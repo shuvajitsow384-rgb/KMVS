@@ -1,0 +1,42 @@
+{
+  "hosting": {
+    "site": "kalimatastore",
+    "public": "public",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**",
+      "assets/aistudio/**"
+    ],
+    "headers": [
+      {
+        "source": "/shop/**",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache"
+          }
+        ]
+      },
+      {
+        "source": "/khata/**",
+        "headers": [
+          {
+            "key": "Cache-Control",
+            "value": "no-cache"
+          }
+        ]
+      }
+    ],
+    "rewrites": [
+      {
+        "source": "/shop/**",
+        "destination": "/shop/index.html"
+      },
+      {
+        "source": "/khata/**",
+        "destination": "/khata/index.html"
+      }
+    ]
+  }
+}

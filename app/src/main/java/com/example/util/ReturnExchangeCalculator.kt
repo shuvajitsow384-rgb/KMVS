@@ -40,6 +40,24 @@ data class ReturnPnlAdjustment(
     val netRefundTotal: Double     // positive = net refunded out; negative = net extra collected
 )
 
+enum class BillReturnStatus {
+    NONE,
+    PARTIAL,
+    RETURNED,
+    EXCHANGED
+}
+
+data class BillReturnAdjustment(
+    val status: BillReturnStatus,
+    val returnsCount: Int,
+    val returnedValue: Double,
+    val replacementValue: Double,
+    val netRevenueDelta: Double,
+    val netCogsDelta: Double,
+    val effectiveRevenue: Double,
+    val effectiveProfit: Double
+)
+
 object ReturnExchangeCalculator {
     const val ACTION_REFUND = "refund"
     const val ACTION_REPLACE = "replace"
@@ -194,21 +212,54 @@ object ReturnExchangeCalculator {
     }
 
     /**
-     * Computes net stock change per productId:
-     * +quantity for returned items (always restocked to sellable inventory),
-     * -quantity for replacement items given to customer.
+     * Computes net stock change per productId in base inventory units:
+     * +baseQty for returned items (restocked to sellable inventory),
+     * -baseQty for replacement items given to customer.
      */
-    fun computeStockDeltas(returnItems: List<ReturnItem>): Map<String, Double> {
+    fun computeStockDeltas(
+        returnItems: List<ReturnItem>,
+        productMap: Map<String, Product> = emptyMap()
+    ): Map<String, Double> {
         val deltas = linkedMapOf<String, Double>()
         for (item in returnItems) {
             val pid = item.productId.trim()
             if (pid.isBlank()) continue
             val qty = item.quantity.coerceAtLeast(0.0)
             if (qty <= EPS) continue
-            val delta = if (isReplacementItem(item)) -qty else qty
+            val prod = productMap[pid]
+            val baseMultiplier = if (prod != null) {
+                PosCartLogic.toBaseMultiplier(prod, item.unitType)
+            } else {
+                1.0
+            }
+            val baseQty = qty * baseMultiplier
+            val delta = if (isReplacementItem(item)) -baseQty else baseQty
             deltas[pid] = roundQty((deltas[pid] ?: 0.0) + delta)
         }
         return deltas
+    }
+
+    /**
+     * Resolves unit cost for a ReturnItem accounting for multi-unit packs, boxes, grams/kg, etc.
+     */
+    fun resolveReturnItemUnitCost(
+        item: ReturnItem,
+        product: Product?
+    ): Double {
+        if (product == null) return 0.0
+        return SaleCostCalculator.resolveUnitCost(product, item.unitType).coerceAtLeast(0.0)
+    }
+
+    /**
+     * Resolves total COGS for a ReturnItem line (unit cost * quantity).
+     */
+    fun resolveReturnItemLineCost(
+        item: ReturnItem,
+        product: Product?
+    ): Double {
+        val qty = item.quantity.coerceAtLeast(0.0)
+        if (qty <= EPS) return 0.0
+        return resolveReturnItemUnitCost(item, product) * qty
     }
 
     /**
@@ -235,10 +286,23 @@ object ReturnExchangeCalculator {
         }
     }
 
+    private fun resolveSignedRefundForReturn(
+        ret: SaleReturn,
+        items: List<ReturnItem>
+    ): Double {
+        return if (items.isNotEmpty() && items.any { isReplacementItem(it) }) {
+            val retVal = items.filterNot { isReplacementItem(it) }.sumOf { it.subtotal }
+            val repVal = items.filter { isReplacementItem(it) }.sumOf { it.subtotal }
+            round2(retVal - repVal)
+        } else {
+            round2(ret.totalRefundAmount)
+        }
+    }
+
     /**
      * Computes period P&L adjustments from returns and exchanges.
      * - Revenue adjusts by -totalRefundAmount (negative for refunds, positive for exchange extra collected)
-     * - COGS adjusts by -returnedCost + replacementCost
+     * - COGS adjusts by -returnedCost + replacementCost (unit-aware)
      */
     fun computePeriodPnlAdjustment(
         periodReturns: List<SaleReturn>,
@@ -259,13 +323,7 @@ object ReturnExchangeCalculator {
 
         for (ret in periodReturns) {
             val items = itemsByReturnId[ret.id].orEmpty()
-            val signedRefund = if (items.isNotEmpty() && items.any { isReplacementItem(it) }) {
-                val retVal = items.filterNot { isReplacementItem(it) }.sumOf { it.subtotal }
-                val repVal = items.filter { isReplacementItem(it) }.sumOf { it.subtotal }
-                round2(retVal - repVal)
-            } else {
-                round2(ret.totalRefundAmount)
-            }
+            val signedRefund = resolveSignedRefundForReturn(ret, items)
 
             val revDelta = -signedRefund
             revenueAdj += revDelta
@@ -281,8 +339,7 @@ object ReturnExchangeCalculator {
 
             for (item in items) {
                 val prod = productMap[item.productId]
-                val unitCost = prod?.costPrice?.coerceAtLeast(0.0) ?: 0.0
-                val lineCost = unitCost * item.quantity.coerceAtLeast(0.0)
+                val lineCost = resolveReturnItemLineCost(item, prod)
                 if (isReplacementItem(item)) {
                     cogsAdj += lineCost
                 } else {
@@ -299,5 +356,101 @@ object ReturnExchangeCalculator {
             creditAdjustment = round2(creditAdj),
             netRefundTotal = round2(netRefundTotal)
         )
+    }
+
+    /**
+     * Computes per-bill net revenue, net profit, and return/exchange status across completed sales.
+     */
+    fun computeBillReturnAdjustments(
+        sales: List<com.example.data.model.Sale>,
+        allSaleItems: List<SaleItem>,
+        allReturns: List<SaleReturn>,
+        allReturnItems: List<ReturnItem>,
+        productMap: Map<String, Product>
+    ): Map<String, BillReturnAdjustment> {
+        val saleItemsBySaleId = allSaleItems.groupBy { it.saleId }
+        val returnsBySaleId = allReturns.groupBy { it.saleId }
+        val returnItemsByReturnId = allReturnItems.groupBy { it.returnId }
+
+        return sales.associate { sale ->
+            val itemsForSale = saleItemsBySaleId[sale.id].orEmpty()
+            val originalRevenue = PnlCalculations.resolveSaleRevenue(sale)
+            val originalProfit = PnlCalculations.calculateBillProfit(sale, itemsForSale, productMap)
+            val returnsForSale = returnsBySaleId[sale.id].orEmpty()
+
+            if (returnsForSale.isEmpty()) {
+                sale.id to BillReturnAdjustment(
+                    status = BillReturnStatus.NONE,
+                    returnsCount = 0,
+                    returnedValue = 0.0,
+                    replacementValue = 0.0,
+                    netRevenueDelta = 0.0,
+                    netCogsDelta = 0.0,
+                    effectiveRevenue = round2(originalRevenue),
+                    effectiveProfit = round2(originalProfit)
+                )
+            } else {
+                var retVal = 0.0
+                var repVal = 0.0
+                var netRevDelta = 0.0
+                var netCogsDelta = 0.0
+                var hasExchange = false
+                val itemsForReturns = mutableListOf<ReturnItem>()
+
+                for (ret in returnsForSale) {
+                    val items = returnItemsByReturnId[ret.id].orEmpty()
+                    itemsForReturns.addAll(items)
+                    val retItems = items.filterNot { isReplacementItem(it) }
+                    val repItems = items.filter { isReplacementItem(it) }
+                    if (ret.type.equals(TYPE_REPLACE, ignoreCase = true) || repItems.isNotEmpty()) {
+                        hasExchange = true
+                    }
+                    val retSum = if (retItems.isNotEmpty()) {
+                        retItems.sumOf { it.subtotal }
+                    } else if (!hasExchange && ret.totalRefundAmount > 0.0) {
+                        ret.totalRefundAmount
+                    } else {
+                        0.0
+                    }
+                    val repSum = repItems.sumOf { it.subtotal }
+                    retVal += retSum
+                    repVal += repSum
+                    netRevDelta += -resolveSignedRefundForReturn(ret, items)
+
+                    for (item in items) {
+                        val lineCost = resolveReturnItemLineCost(item, productMap[item.productId])
+                        if (isReplacementItem(item)) {
+                            netCogsDelta += lineCost
+                        } else {
+                            netCogsDelta -= lineCost
+                        }
+                    }
+                }
+
+                val progress = computeBillReturnProgress(
+                    saleId = sale.id,
+                    saleItems = itemsForSale,
+                    allReturns = returnsForSale,
+                    allReturnItems = itemsForReturns
+                )
+                val status = when {
+                    hasExchange -> BillReturnStatus.EXCHANGED
+                    progress.isFullyReturned -> BillReturnStatus.RETURNED
+                    else -> BillReturnStatus.PARTIAL
+                }
+                val effRev = round2(originalRevenue + netRevDelta)
+                val effProfit = round2(originalProfit + netRevDelta - netCogsDelta)
+                sale.id to BillReturnAdjustment(
+                    status = status,
+                    returnsCount = returnsForSale.size,
+                    returnedValue = round2(retVal),
+                    replacementValue = round2(repVal),
+                    netRevenueDelta = round2(netRevDelta),
+                    netCogsDelta = round2(netCogsDelta),
+                    effectiveRevenue = effRev,
+                    effectiveProfit = effProfit
+                )
+            }
+        }
     }
 }

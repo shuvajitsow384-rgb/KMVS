@@ -72,12 +72,17 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.Product
+import com.example.data.model.ReturnItem
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
+import com.example.data.model.SaleReturn
 import com.example.ui.theme.appColors
 import com.example.util.BengaliReceiptTranslator
+import com.example.util.BillReturnAdjustment
+import com.example.util.BillReturnStatus
 import com.example.util.OnlineOrderSaleHelper
 import com.example.util.PnlCalculations
+import com.example.util.ReturnExchangeCalculator
 import com.example.util.SalesHistoryHelper
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -96,6 +101,10 @@ internal fun SalesHistoryDetailPane(
     canProcessReturn: Boolean,
     isBn: Boolean,
     dateFormat: SimpleDateFormat,
+    billAdjustment: BillReturnAdjustment? = null,
+    returnsForSale: List<SaleReturn> = emptyList(),
+    returnItemsByReturnId: Map<String, List<ReturnItem>> = emptyMap(),
+    onInspectReturnVoucher: ((SaleReturn, List<ReturnItem>) -> Unit)? = null,
     onThermalPrint: () -> Unit,
     onReceiptPreview: () -> Unit,
     onPdfPrint: () -> Unit,
@@ -112,7 +121,11 @@ internal fun SalesHistoryDetailPane(
     val billProfit = remember(sale, items, productMap) {
         PnlCalculations.calculateBillProfit(sale, items, productMap)
     }
-    val marginPct = if (billRevenue > 0.0) (billProfit / billRevenue) * 100.0 else 0.0
+    val hasReturnAdj = billAdjustment != null && billAdjustment.status != BillReturnStatus.NONE
+    val displayRevenue = billAdjustment?.effectiveRevenue ?: billRevenue
+    val displayProfit = billAdjustment?.effectiveProfit ?: billProfit
+    val displayCost = ReturnExchangeCalculator.round2(billCost + (billAdjustment?.netCogsDelta ?: 0.0))
+    val marginPct = if (displayRevenue > 0.005) (displayProfit / displayRevenue) * 100.0 else 0.0
     val totalUnits = remember(items) { items.sumOf { it.quantity } }
     val formattedDate = remember(sale.datetime, dateFormat) {
         dateFormat.format(Date(sale.datetime))
@@ -197,6 +210,38 @@ internal fun SalesHistoryDetailPane(
                                     modifier = Modifier.weight(1f, fill = false)
                                 )
                                 PaymentModeChip(paymentMode = sale.paymentMode)
+                                if (hasReturnAdj && billAdjustment != null) {
+                                    val (badgeLabel, badgeBg, badgeFg) = when (billAdjustment.status) {
+                                        BillReturnStatus.RETURNED -> Triple(
+                                            if (isBn) "ফেরত" else "RETURNED",
+                                            appColors.lightRedTint,
+                                            appColors.dangerAccent
+                                        )
+                                        BillReturnStatus.PARTIAL -> Triple(
+                                            if (isBn) "আংশিক ফেরত" else "PARTIAL",
+                                            appColors.lightGoldTint,
+                                            appColors.accentGold
+                                        )
+                                        BillReturnStatus.EXCHANGED -> Triple(
+                                            if (isBn) "বদল" else "EXCHANGED",
+                                            appColors.infoTint,
+                                            appColors.infoAccent
+                                        )
+                                        BillReturnStatus.NONE -> Triple("", Color.Transparent, Color.Transparent)
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = badgeBg
+                                    ) {
+                                        Text(
+                                            text = badgeLabel,
+                                            color = badgeFg,
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
                             }
                             Text(
                                 text = formattedDate,
@@ -212,17 +257,24 @@ internal fun SalesHistoryDetailPane(
 
                     Column(horizontalAlignment = Alignment.End) {
                         Text(
-                            text = PnlCalculations.formatInr(billRevenue),
+                            text = PnlCalculations.formatInr(displayRevenue),
                             fontWeight = FontWeight.ExtraBold,
                             fontSize = 18.sp,
-                            color = appColors.navyPrimary,
+                            color = if (billAdjustment?.status == BillReturnStatus.RETURNED) appColors.textSecondary else appColors.navyPrimary,
                             modifier = Modifier.testTag("sales_history_sticky_total")
                         )
+                        if (hasReturnAdj) {
+                            Text(
+                                text = "${if (isBn) "মূল বিল" else "Orig"}: ${PnlCalculations.formatInr(billRevenue)}",
+                                fontSize = 10.sp,
+                                color = appColors.textMuted
+                            )
+                        }
                         Text(
-                            text = "${if (isBn) "লাভ" else "Profit"}: ${PnlCalculations.formatInr(billProfit)} (${String.format(Locale.US, "%.1f", marginPct)}%)",
+                            text = "${if (isBn) "লাভ" else "Profit"}: ${PnlCalculations.formatInr(displayProfit)} (${String.format(Locale.US, "%.1f", marginPct)}%)",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = if (billProfit < -0.005) appColors.dangerAccent else appColors.successGreen
+                            color = if (displayProfit < -0.005) appColors.dangerAccent else appColors.successGreen
                         )
                     }
                 }
@@ -485,15 +537,39 @@ internal fun SalesHistoryDetailPane(
 
                         HorizontalDivider(color = appColors.divider)
 
+                        if (hasReturnAdj && billAdjustment != null) {
+                            if (billAdjustment.returnedValue > 0.005) {
+                                DetailAmountRow(
+                                    label = if (isBn) "ফেরত দেওয়া হয়েছে" else "Returned Value",
+                                    value = "-${PnlCalculations.formatInr(billAdjustment.returnedValue)}",
+                                    valueColor = appColors.dangerAccent
+                                )
+                            }
+                            if (billAdjustment.replacementValue > 0.005) {
+                                DetailAmountRow(
+                                    label = if (isBn) "প্রতিস্থাপন মূল্য" else "Replacement Value",
+                                    value = "+${PnlCalculations.formatInr(billAdjustment.replacementValue)}",
+                                    valueColor = appColors.infoAccent
+                                )
+                            }
+                            DetailAmountRow(
+                                label = if (isBn) "নিট সমন্বিত বিল" else "Net Adjusted Bill",
+                                value = PnlCalculations.formatInr(displayRevenue),
+                                valueColor = appColors.navyPrimary,
+                                isBold = true
+                            )
+                            HorizontalDivider(color = appColors.divider)
+                        }
+
                         DetailAmountRow(
-                            label = if (isBn) "মোট কেনা খরচ (Cost)" else "Total Item Cost",
-                            value = PnlCalculations.formatInr(billCost),
+                            label = if (isBn) "মোট কেনা খরচ (Cost)" else if (hasReturnAdj) "Net Item Cost" else "Total Item Cost",
+                            value = PnlCalculations.formatInr(displayCost),
                             valueColor = appColors.textSecondary
                         )
 
                         Surface(
                             shape = RoundedCornerShape(10.dp),
-                            color = if (billProfit < -0.005) appColors.lightRedTint else appColors.lightGreenTint,
+                            color = if (displayProfit < -0.005) appColors.lightRedTint else appColors.lightGreenTint,
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Row(
@@ -507,14 +583,86 @@ internal fun SalesHistoryDetailPane(
                                     text = if (isBn) "নিট লাভ (Margin)" else "Net Bill Profit",
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.5.sp,
-                                    color = if (billProfit < -0.005) appColors.dangerAccent else appColors.successGreen
+                                    color = if (displayProfit < -0.005) appColors.dangerAccent else appColors.successGreen
                                 )
                                 Text(
-                                    text = "${PnlCalculations.formatInr(billProfit)} (${String.format(Locale.US, "%.1f", marginPct)}%)",
+                                    text = "${PnlCalculations.formatInr(displayProfit)} (${String.format(Locale.US, "%.1f", marginPct)}%)",
                                     fontWeight = FontWeight.ExtraBold,
                                     fontSize = 14.sp,
-                                    color = if (billProfit < -0.005) appColors.dangerAccent else appColors.successGreen
+                                    color = if (displayProfit < -0.005) appColors.dangerAccent else appColors.successGreen
                                 )
+                            }
+                        }
+                    }
+                }
+
+                if (returnsForSale.isNotEmpty()) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+                        border = BorderStroke(1.dp, appColors.returnBorder)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = if (isBn) "সংযুক্ত ফেরত ও প্রতিস্থাপন (${returnsForSale.size})" else "Returns & Exchanges Applied (${returnsForSale.size})",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.5.sp,
+                                color = appColors.dangerAccent
+                            )
+                            returnsForSale.forEach { ret ->
+                                val rItems = returnItemsByReturnId[ret.id].orEmpty()
+                                val isReplace = ret.type.equals(ReturnExchangeCalculator.TYPE_REPLACE, ignoreCase = true) ||
+                                    rItems.any { ReturnExchangeCalculator.isReplacementItem(it) }
+                                val vNo = ret.voucherNumber.ifBlank { ret.id }
+                                val signedText = when {
+                                    ret.totalRefundAmount > 0.005 -> "-${PnlCalculations.formatInr(ret.totalRefundAmount)}"
+                                    ret.totalRefundAmount < -0.005 -> "+${PnlCalculations.formatInr(abs(ret.totalRefundAmount))}"
+                                    else -> "₹0.00"
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = appColors.elevatedSurface,
+                                    border = BorderStroke(1.dp, appColors.cardBorder),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable(enabled = onInspectReturnVoucher != null) {
+                                            onInspectReturnVoucher?.invoke(ret, rItems)
+                                        }
+                                        .testTag("sales_history_linked_voucher_${ret.id}")
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = "#$vNo • ${if (isReplace) "EXCHANGE" else "RETURN"}",
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 12.5.sp,
+                                                color = appColors.textPrimary
+                                            )
+                                            Text(
+                                                text = "${dateFormat.format(Date(ret.datetime))} • ${ret.paymentMode}",
+                                                fontSize = 11.sp,
+                                                color = appColors.textSecondary
+                                            )
+                                        }
+                                        Text(
+                                            text = signedText,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.sp,
+                                            color = if (ret.totalRefundAmount > 0.005) appColors.dangerAccent else if (ret.totalRefundAmount < -0.005) appColors.successGreen else appColors.navyPrimary
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

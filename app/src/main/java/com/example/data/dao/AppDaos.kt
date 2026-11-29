@@ -179,6 +179,9 @@ interface SaleReturnDao {
     @Query("SELECT * FROM sale_returns ORDER BY datetime DESC")
     fun getAllReturns(): Flow<List<SaleReturn>>
 
+    @Query("SELECT * FROM sale_returns WHERE id = :id LIMIT 1")
+    suspend fun getReturnById(id: String): SaleReturn?
+
     @Query("SELECT * FROM sale_returns WHERE needsSync = 1")
     suspend fun getReturnsNeedingSync(): List<SaleReturn>
 
@@ -187,6 +190,9 @@ interface SaleReturnDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertReturns(returns: List<SaleReturn>)
+
+    @Query("DELETE FROM sale_returns WHERE id = :id")
+    suspend fun deleteReturnById(id: String)
 }
 
 @Dao
@@ -202,6 +208,9 @@ interface ReturnItemDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertReturnItems(items: List<ReturnItem>)
+
+    @Query("DELETE FROM return_items WHERE returnId = :returnId")
+    suspend fun deleteItemsForReturn(returnId: String)
 }
 
 @Dao

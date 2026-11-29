@@ -5,7 +5,7 @@ import { db } from "/shop/firebase-config.js";
 import {
   SHOP_STRINGS as STRINGS, computeCartSummary, formatErrorDetail, getPurchaseOptions, getQuickPresets,
   isDecimalUnit, loadCartFromStorage, loadSavedLang, makeLineKey, normalizeProductDoc,
-  reconcileCartWithCatalogMap, removeCartLine, roundClean, roundMoney, saveLang,
+  reconcileCartWithCatalogMap, removeCartLine, roundClean, roundMoney, sanitizeProductImageUrl, saveLang,
   setCartLineQuantity, toBnDigits, withTimeout
 } from "/shop/cart.js";
 import { createAuthUiController, initAuthSession } from "/shop/auth.js";
@@ -30,7 +30,8 @@ const state = {
   hasMore: false,
   loadingMore: false,
   searchTimer: null,
-  storeProfilePromise: null
+  storeProfilePromise: null,
+  previewProductId: null
 };
 
 const $ = (id) => document.getElementById(id);
@@ -109,18 +110,38 @@ function formatLimitNotice(warningType, warningLimit, unit) {
   return warningType === "out_of_stock" ? t("outOfStock") : "";
 }
 
-function createPlaceholderIcon() {
+function createPlaceholderIcon(size = 38, className = "img-placeholder") {
   const ns = "http://www.w3.org/2000/svg";
   const mk = (tag, attrs) => {
     const n = document.createElementNS(ns, tag);
     for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
     return n;
   };
-  const wrap = el("div", "img-placeholder");
-  const svg = mk("svg", { viewBox: "0 0 24 24", width: "38", height: "38", fill: "none", stroke: "currentColor", "stroke-width": "1.6", "aria-hidden": "true" });
+  const wrap = el("div", className);
+  const svg = mk("svg", { viewBox: "0 0 24 24", width: String(size), height: String(size), fill: "none", stroke: "currentColor", "stroke-width": "1.6", "aria-hidden": "true" });
   svg.append(mk("path", { d: "M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z" }), mk("line", { x1: "3", y1: "6", x2: "21", y2: "6" }), mk("path", { d: "M16 10a4 4 0 0 1-8 0" }));
   wrap.appendChild(svg);
   return wrap;
+}
+
+function createZoomHintBadge() {
+  const ns = "http://www.w3.org/2000/svg";
+  const mk = (tag, attrs) => {
+    const n = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    return n;
+  };
+  const badge = el("span", "img-zoom-hint");
+  badge.setAttribute("aria-hidden", "true");
+  const svg = mk("svg", { viewBox: "0 0 24 24", width: "14", height: "14", fill: "none", stroke: "currentColor", "stroke-width": "2.2", "stroke-linecap": "round", "stroke-linejoin": "round" });
+  svg.append(
+    mk("circle", { cx: "11", cy: "11", r: "7" }),
+    mk("line", { x1: "21", y1: "21", x2: "16.65", y2: "16.65" }),
+    mk("line", { x1: "11", y1: "8", x2: "11", y2: "14" }),
+    mk("line", { x1: "8", y1: "11", x2: "14", y2: "11" })
+  );
+  badge.appendChild(svg);
+  return badge;
 }
 
 function buildStepper(qty, isDecimal, unit, onDelta, onSetExact) {
@@ -225,11 +246,37 @@ function buildProductCard(product) {
 
   const card = el("article", `product-card${product.inStock ? "" : " out-of-stock"}`);
   const media = el("div", "card-media");
-  if (product.imageUrl) {
-    const img = Object.assign(document.createElement("img"), { className: "product-img", loading: "lazy", alt: getLocalizedProductName(product), src: product.imageUrl });
-    img.addEventListener("error", () => img.replaceWith(createPlaceholderIcon()));
-    media.appendChild(img);
-  } else media.appendChild(createPlaceholderIcon());
+  const safeImgUrl = sanitizeProductImageUrl(product.imageUrl);
+  if (safeImgUrl) {
+    media.classList.add("has-photo");
+    media.setAttribute("role", "button");
+    media.tabIndex = 0;
+    media.setAttribute("aria-label", `${getLocalizedProductName(product)} — ${t("viewPhotoLabel")}`);
+    const img = Object.assign(document.createElement("img"), {
+      className: "product-img",
+      loading: /^https:/i.test(safeImgUrl) ? "lazy" : "eager",
+      alt: getLocalizedProductName(product),
+      src: safeImgUrl
+    });
+    const zoomHint = createZoomHintBadge();
+    const triggerPreview = safeAction(() => {
+      if (media.classList.contains("has-photo")) openPhotoPreview(product);
+    });
+    media.addEventListener("click", triggerPreview);
+    media.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); triggerPreview(e); }
+    });
+    img.addEventListener("error", () => {
+      media.classList.remove("has-photo");
+      media.removeAttribute("role");
+      media.removeAttribute("tabindex");
+      zoomHint.remove();
+      img.replaceWith(createPlaceholderIcon());
+    });
+    media.append(img, zoomHint);
+  } else {
+    media.appendChild(createPlaceholderIcon());
+  }
 
   const effectiveMrp = activeOption.isBase ? product.mrp : roundMoney(product.mrp * activeOption.qty);
   const savings = effectiveMrp > activeOption.price ? roundMoney(effectiveMrp - activeOption.price) : 0;
@@ -302,9 +349,43 @@ function renderCartDrawer() {
     };
     const option = { unit: line.unit, qty: line.unitQtyInBase, price: line.unitPrice, isBase: line.unitQtyInBase === 1 };
     const decimalMode = option.isBase && isDecimalUnit(line.unit), step = decimalMode ? 0.25 : 1;
-    const li = el("li", "cart-item"), top = el("div", "cart-item-top"), info = el("div");
-    info.append(el("h3", "cart-item-name", state.lang === "bn" ? (line.nameBn || line.nameEn) : (line.nameEn || line.nameBn)), el("p", "cart-item-sub", `${fmtMoney(line.unitPrice)} / ${line.unit}`));
-    top.append(info, buildBtn("cart-remove-btn", t("removeBtn"), () => {
+    const li = el("li", "cart-item"), top = el("div", "cart-item-top"), lead = el("div", "cart-item-lead"), info = el("div", "cart-item-info");
+    const thumbWrap = el("div", "cart-thumb-wrap");
+    const thumbUrl = sanitizeProductImageUrl(product.imageUrl || line.imageUrl);
+    const localizedName = state.lang === "bn" ? (line.nameBn || line.nameEn) : (line.nameEn || line.nameBn);
+    if (thumbUrl) {
+      thumbWrap.classList.add("has-photo");
+      thumbWrap.setAttribute("role", "button");
+      thumbWrap.tabIndex = 0;
+      thumbWrap.setAttribute("aria-label", `${localizedName} — ${t("viewPhotoLabel")}`);
+      const thumbImg = Object.assign(document.createElement("img"), {
+        className: "cart-thumb-img",
+        loading: /^https:/i.test(thumbUrl) ? "lazy" : "eager",
+        alt: localizedName,
+        src: thumbUrl
+      });
+      const openFromCart = safeAction(() => {
+        if (thumbWrap.classList.contains("has-photo")) {
+          openPhotoPreview({ ...product, imageUrl: thumbUrl });
+        }
+      });
+      thumbWrap.addEventListener("click", openFromCart);
+      thumbWrap.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); openFromCart(e); }
+      });
+      thumbImg.addEventListener("error", () => {
+        thumbWrap.classList.remove("has-photo");
+        thumbWrap.removeAttribute("role");
+        thumbWrap.removeAttribute("tabindex");
+        thumbImg.replaceWith(createPlaceholderIcon(22, "cart-thumb-placeholder"));
+      });
+      thumbWrap.appendChild(thumbImg);
+    } else {
+      thumbWrap.appendChild(createPlaceholderIcon(22, "cart-thumb-placeholder"));
+    }
+    info.append(el("h3", "cart-item-name", localizedName), el("p", "cart-item-sub", `${fmtMoney(line.unitPrice)} / ${line.unit}`));
+    lead.append(thumbWrap, info);
+    top.append(lead, buildBtn("cart-remove-btn", t("removeBtn"), () => {
       state.cart = removeCartLine(state.cart, line.lineKey);
       state.lineNoticeByKey.delete(line.lineKey);
       refreshCartViews();
@@ -406,11 +487,62 @@ async function loadMoreProducts() {
   } finally { state.loadingMore = false; renderProducts(); }
 }
 
+function syncBodyScrollLock() {
+  const cartOpen = !$("cartBackdrop").classList.contains("hidden");
+  const photoOpen = !$("photoPreviewBackdrop").classList.contains("hidden");
+  document.body.style.overflow = (cartOpen || photoOpen) ? "hidden" : "";
+}
+
 const setCartOpen = (open) => {
   if (!open) clearCartError();
   $("cartBackdrop").classList.toggle("hidden", !open);
-  document.body.style.overflow = open ? "hidden" : "";
+  syncBodyScrollLock();
 };
+
+function renderPhotoPreviewModal(product) {
+  const safeImgUrl = sanitizeProductImageUrl(product?.imageUrl);
+  if (!product || !safeImgUrl) { closePhotoPreview(); return; }
+  const activeOption = getActiveOption(product);
+  const name = getLocalizedProductName(product);
+  const effectiveMrp = activeOption.isBase ? (product.mrp || 0) : roundMoney((product.mrp || 0) * activeOption.qty);
+  const savings = effectiveMrp > activeOption.price ? roundMoney(effectiveMrp - activeOption.price) : 0;
+
+  $("photoPreviewName").textContent = name;
+  const catEl = $("photoPreviewCategory");
+  catEl.textContent = product.category || "";
+  catEl.classList.toggle("hidden", !product.category);
+
+  const imgEl = $("photoPreviewImg");
+  imgEl.src = safeImgUrl;
+  imgEl.alt = name;
+  $("closePhotoPreviewBtn").setAttribute("aria-label", t("closePhotoLabel"));
+
+  $("photoPreviewPrice").textContent = fmtMoney(activeOption.price);
+  $("photoPreviewUnit").textContent = `/ ${activeOption.unit}`;
+  const mrpEl = $("photoPreviewMrp");
+  mrpEl.textContent = fmtMoney(effectiveMrp);
+  mrpEl.classList.toggle("hidden", !(savings > 0));
+
+  const saveEl = $("photoPreviewSaveBadge");
+  saveEl.textContent = savings > 0 ? `${t("savePrefix")} ${fmtMoney(savings, Number.isInteger(savings) ? 0 : 2)}` : "";
+  saveEl.classList.toggle("hidden", !(savings > 0));
+}
+
+function openPhotoPreview(product) {
+  const safeImgUrl = sanitizeProductImageUrl(product?.imageUrl);
+  if (!product || !safeImgUrl) return;
+  state.previewProductId = product.id;
+  renderPhotoPreviewModal(product);
+  $("photoPreviewBackdrop").classList.remove("hidden");
+  syncBodyScrollLock();
+}
+
+function closePhotoPreview() {
+  state.previewProductId = null;
+  $("photoPreviewBackdrop").classList.add("hidden");
+  $("photoPreviewImg").removeAttribute("src");
+  syncBodyScrollLock();
+}
 
 const checkoutController = createCheckoutController({
   getLang: () => state.lang,
@@ -475,6 +607,10 @@ function initEvents() {
     $(id).addEventListener("click", safeAction(() => {
       state.lang = lang; saveLang(lang);
       renderStaticI18n(); renderCategories(); refreshCartViews(); authController.refreshI18n(); checkoutController.refreshI18n();
+      if (state.previewProductId) {
+        const previewProd = state.productsById.get(state.previewProductId);
+        if (previewProd) renderPhotoPreviewModal(previewProd);
+      }
     }));
   }
   $("searchInput").addEventListener("input", safeAction((e) => {
@@ -495,8 +631,14 @@ function initEvents() {
   $("openCartBtn").addEventListener("click", safeAction(() => { renderCartDrawer(); setCartOpen(true); }));
   $("closeCartBtn").addEventListener("click", safeAction(() => setCartOpen(false)));
   $("cartBackdrop").addEventListener("click", (e) => { if (e.target === $("cartBackdrop")) setCartOpen(false); });
+  $("closePhotoPreviewBtn").addEventListener("click", safeAction(() => closePhotoPreview()));
+  $("photoPreviewBackdrop").addEventListener("click", (e) => { if (e.target === $("photoPreviewBackdrop")) closePhotoPreview(); });
   $("checkoutBtn").addEventListener("click", safeAction(() => handleCheckoutButtonClick(), "checkoutOpenError"));
-  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("cartBackdrop").classList.contains("hidden")) setCartOpen(false); });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!$("photoPreviewBackdrop").classList.contains("hidden")) { closePhotoPreview(); return; }
+    if (!$("cartBackdrop").classList.contains("hidden")) setCartOpen(false);
+  });
 }
 
 async function bootApp() {

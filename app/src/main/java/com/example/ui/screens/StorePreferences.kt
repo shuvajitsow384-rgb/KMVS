@@ -86,6 +86,7 @@ object StorePreferences {
     private const val KEY_AUTO_SEND_KHATA_SMS = "auto_send_khata_sms"
     private const val KEY_COST_PRICE_PROFIT_PROTECTION = "cost_price_profit_protection"
     private const val KEY_DELETED_SALE_IDS = "deleted_sale_ids_json"
+    private const val KEY_DELETED_RETURN_IDS = "deleted_return_ids_json"
 
     // Cloud & Google Drive Backup Settings
     private const val KEY_BACKUP_ACCOUNT_EMAIL = "backup_account_email"
@@ -928,6 +929,37 @@ object StorePreferences {
         }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_DELETED_SALE_IDS, arr.toString())
+            .apply()
+    }
+
+    fun getDeletedReturnIds(context: Context): Set<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_DELETED_RETURN_IDS, "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            buildSet {
+                for (i in 0 until arr.length()) {
+                    val id = arr.optString(i, "").trim()
+                    if (id.isNotBlank()) add(id)
+                }
+            }
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    fun addDeletedReturnId(context: Context, returnId: String) {
+        val clean = returnId.trim()
+        if (clean.isBlank()) return
+        val existing = getDeletedReturnIds(context).toMutableList()
+        existing.remove(clean)
+        existing.add(0, clean)
+        val trimmed = existing.take(250)
+        val arr = JSONArray().apply {
+            trimmed.forEach { put(it) }
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_DELETED_RETURN_IDS, arr.toString())
             .apply()
     }
 

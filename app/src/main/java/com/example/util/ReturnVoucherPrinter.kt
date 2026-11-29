@@ -34,7 +34,7 @@ object ReturnVoucherPrinter {
         val store = StoreInfoManager.getReceiptStoreProfile(context)
         val dateStr = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(saleReturn.datetime))
         val voucherNo = saleReturn.voucherNumber.ifBlank { saleReturn.id }
-        val refBill = saleReturn.saleId.takeLast(8)
+        val refBill = BengaliReceiptTranslator.formatBillNumber(saleReturn.saleId)
         val returnedItems = items.filterNot { ReturnExchangeCalculator.isReplacementItem(it) }
         val replacementItems = items.filter { ReturnExchangeCalculator.isReplacementItem(it) }
         val isReplace = saleReturn.type.equals(ReturnExchangeCalculator.TYPE_REPLACE, ignoreCase = true) || replacementItems.isNotEmpty()
@@ -60,7 +60,7 @@ object ReturnVoucherPrinter {
                 }
             )
             appendLine("Voucher #: $voucherNo")
-            appendLine("Ref Bill : #$refBill")
+            appendLine("Ref Bill : $refBill")
             appendLine("Date     : $dateStr")
             appendLine("Customer : ${saleReturn.customerName.ifBlank { "Walk-in Customer" }}")
             if (saleReturn.staffName.isNotBlank()) {
@@ -283,7 +283,7 @@ object ReturnVoucherPrinter {
         val dateStr = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(saleReturn.datetime))
         canvas.drawText("Voucher: #${saleReturn.voucherNumber.ifBlank { saleReturn.id }}", margin, y, leftBold)
         y += 13f
-        canvas.drawText("Ref Bill: #${saleReturn.saleId.takeLast(8)}", margin, y, leftText)
+        canvas.drawText("Ref Bill: ${BengaliReceiptTranslator.formatBillNumber(saleReturn.saleId)}", margin, y, leftText)
         y += 13f
         canvas.drawText("Date: $dateStr", margin, y, leftText)
         y += 13f

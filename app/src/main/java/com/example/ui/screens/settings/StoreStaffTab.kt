@@ -35,6 +35,7 @@ import androidx.compose.material.icons.outlined.HowToReg
 import androidx.compose.material.icons.outlined.LocalShipping
 import androidx.compose.material.icons.outlined.LockOpen
 import androidx.compose.material.icons.outlined.Payments
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.ShoppingBag
 import androidx.compose.material.icons.outlined.Storefront
@@ -98,6 +99,8 @@ fun StoreStaffTab(
     pendingRequestsCount: Int,
     visibleCatalogProductsCount: Int,
     totalCatalogProductsCount: Int,
+    webReadyPhotosCount: Int,
+    photosNeedingUpgradeCount: Int,
     lastCatalogPublishedTimestamp: Long,
     isPublishingCatalog: Boolean,
     publishCatalogProgress: Pair<Int, Int>,
@@ -1044,6 +1047,49 @@ fun StoreStaffTab(
                                     fontSize = 13.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = SettingsPalette.TextPrimary
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("online_catalog_photos_count"),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.PhotoLibrary,
+                                        contentDescription = null,
+                                        tint = if (photosNeedingUpgradeCount > 0) SettingsPalette.Gold else SettingsPalette.Green,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = if (isBn) "ক্যাটালগ ছবি" else "Catalog photos",
+                                        fontSize = 12.5.sp,
+                                        color = SettingsPalette.TextSecondary
+                                    )
+                                }
+                                Text(
+                                    text = if (photosNeedingUpgradeCount > 0) {
+                                        if (isBn) {
+                                            "${webReadyPhotosCount}টি প্রস্তুত · ${photosNeedingUpgradeCount}টি সিঙ্ক বাকি"
+                                        } else {
+                                            "$webReadyPhotosCount ready · $photosNeedingUpgradeCount to sync"
+                                        }
+                                    } else {
+                                        if (isBn) {
+                                            "${webReadyPhotosCount}টি / মোট ${totalCatalogProductsCount}টি"
+                                        } else {
+                                            "$webReadyPhotosCount of $totalCatalogProductsCount ready"
+                                        }
+                                    },
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (photosNeedingUpgradeCount > 0) SettingsPalette.Gold else SettingsPalette.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
 

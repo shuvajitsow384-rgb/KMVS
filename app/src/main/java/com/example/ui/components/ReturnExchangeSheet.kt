@@ -75,17 +75,54 @@ import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.adaptiveDialogSurface
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
+import com.example.util.BengaliReceiptTranslator
 import com.example.util.BillDiscountCalculator
+import com.example.util.PosCartLogic
 import com.example.util.ReturnExchangeCalculator
 import java.util.UUID
 import kotlin.math.abs
 
 private data class ReplacementCartLine(
     val product: Product,
+    val unitType: String,
+    val unitPrice: Double,
     val quantity: Double
 ) {
+    val lineKey: String
+        get() = replacementLineKey(product.id, unitType)
+
     val subtotal: Double
-        get() = ReturnExchangeCalculator.round2(product.sellingPrice * quantity)
+        get() = ReturnExchangeCalculator.round2(unitPrice * quantity)
+}
+
+private data class QtyEditTarget(
+    val isReplacement: Boolean,
+    val key: String,
+    val title: String,
+    val unitType: String,
+    val maxAllowed: Double?
+)
+
+private fun replacementLineKey(productId: String, unitType: String): String =
+    "${productId.trim()}|${unitType.trim().lowercase()}"
+
+private fun nextReplacementStepUp(currentQty: Double, unitType: String): Double {
+    return if (PosCartLogic.isGramOrMlUnit(unitType)) {
+        PosCartLogic.nextIncrementQty(currentQty, unitType)
+    } else {
+        val step = ReturnExchangeCalculator.stepForUnit(unitType)
+        ReturnExchangeCalculator.roundQty(currentQty + step)
+    }
+}
+
+private fun nextReplacementStepDown(currentQty: Double, unitType: String): Double {
+    return if (PosCartLogic.isGramOrMlUnit(unitType)) {
+        PosCartLogic.nextDecrementQty(currentQty, unitType)
+    } else {
+        val step = ReturnExchangeCalculator.stepForUnit(unitType)
+        val next = ReturnExchangeCalculator.roundQty(currentQty - step)
+        if (next <= 0.0005) 0.0 else next
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -108,6 +145,7 @@ fun ReturnItemsSelectionDialog(
     var isReturnOnly by remember { mutableStateOf(true) }
     val returnQuantities = remember(sale.id) { mutableStateMapOf<String, Double>() }
     val replacementLines = remember(sale.id) { mutableStateMapOf<String, ReplacementCartLine>() }
+    val selectedCatalogUnits = remember(sale.id) { mutableStateMapOf<String, String>() }
     var replacementSearch by remember { mutableStateOf("") }
     var showReplacementPicker by remember { mutableStateOf(false) }
 
@@ -121,7 +159,7 @@ fun ReturnItemsSelectionDialog(
     }
     var settlementMode by remember(sale.id) { mutableStateOf(defaultSettlementMode) }
     var noteText by remember(sale.id) { mutableStateOf("") }
-    var qtyEditTarget by remember { mutableStateOf<Triple<String, String, Double>?>(null) } // (saleItemId, title, maxQty)
+    var qtyEditTarget by remember { mutableStateOf<QtyEditTarget?>(null) }
     var qtyEditInput by remember { mutableStateOf("") }
 
     val remainingByItemId = remember(sale.id, saleItems, saleReturns, allReturnItems) {
@@ -178,23 +216,35 @@ fun ReturnItemsSelectionDialog(
     val hasSelectedReturnItems = totalReturnValue > 0.005
     val canSubmit = hasSelectedReturnItems && (isReturnOnly || replacementLines.isNotEmpty())
 
-    // Optional direct numeric quantity editor for decimal/large return quantities
+    // Direct numeric quantity editor for decimal/gram/pack return or replacement quantities
     if (qtyEditTarget != null) {
-        val (targetItemId, targetTitle, maxAllowed) = qtyEditTarget!!
+        val target = qtyEditTarget!!
         AlertDialog(
             onDismissRequest = { qtyEditTarget = null },
-            title = { Text(targetTitle, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            title = { Text(target.title, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = if (isBn) {
-                            "সর্বোচ্চ ফেরতযোগ্য: ${ReturnExchangeCalculator.formatQuantity(maxAllowed)}"
-                        } else {
-                            "Max returnable quantity: ${ReturnExchangeCalculator.formatQuantity(maxAllowed)}"
-                        },
-                        fontSize = 12.sp,
-                        color = appColors.textSecondary
-                    )
+                    if (!target.isReplacement && target.maxAllowed != null) {
+                        Text(
+                            text = if (isBn) {
+                                "সর্বোচ্চ ফেরতযোগ্য: ${ReturnExchangeCalculator.formatQuantity(target.maxAllowed, target.unitType)}"
+                            } else {
+                                "Max returnable: ${ReturnExchangeCalculator.formatQuantity(target.maxAllowed, target.unitType)}"
+                            },
+                            fontSize = 12.sp,
+                            color = appColors.textSecondary
+                        )
+                    } else if (target.isReplacement) {
+                        Text(
+                            text = if (isBn) {
+                                "ইউনিট: ${target.unitType}"
+                            } else {
+                                "Unit: ${target.unitType}"
+                            },
+                            fontSize = 12.sp,
+                            color = appColors.textSecondary
+                        )
+                    }
                     OutlinedTextField(
                         value = qtyEditInput,
                         onValueChange = { raw ->
@@ -202,7 +252,15 @@ fun ReturnItemsSelectionDialog(
                                 qtyEditInput = raw
                             }
                         },
-                        label = { Text(if (isBn) "ফেরত পরিমাণ" else "Return Quantity") },
+                        label = {
+                            Text(
+                                if (target.isReplacement) {
+                                    if (isBn) "প্রতিস্থাপন পরিমাণ (${target.unitType})" else "Replacement Qty (${target.unitType})"
+                                } else {
+                                    if (isBn) "ফেরত পরিমাণ (${target.unitType})" else "Return Qty (${target.unitType})"
+                                }
+                            )
+                        },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
@@ -213,7 +271,23 @@ fun ReturnItemsSelectionDialog(
                 Button(
                     onClick = {
                         val parsed = qtyEditInput.toDoubleOrNull() ?: 0.0
-                        returnQuantities[targetItemId] = ReturnExchangeCalculator.roundQty(parsed.coerceIn(0.0, maxAllowed))
+                        if (target.isReplacement) {
+                            if (parsed <= 0.0005) {
+                                replacementLines.remove(target.key)
+                            } else {
+                                replacementLines[target.key]?.let { existing ->
+                                    val normalized = if (PosCartLogic.isWeightOrVolumeUnit(existing.unitType)) {
+                                        ReturnExchangeCalculator.roundQty(parsed)
+                                    } else {
+                                        PosCartLogic.normalizeQuantityForUnit(parsed, existing.unitType)
+                                    }
+                                    replacementLines[target.key] = existing.copy(quantity = normalized)
+                                }
+                            }
+                        } else {
+                            val maxVal = target.maxAllowed ?: Double.MAX_VALUE
+                            returnQuantities[target.key] = ReturnExchangeCalculator.roundQty(parsed.coerceIn(0.0, maxVal))
+                        }
                         qtyEditTarget = null
                     }
                 ) {
@@ -282,7 +356,7 @@ fun ReturnItemsSelectionDialog(
                                     color = appColors.textPrimary
                                 )
                                 Text(
-                                    text = "Bill #${sale.id.takeLast(8)} • ${sale.customerName.ifBlank { "Walk-in Customer" }}",
+                                    text = "Bill ${BengaliReceiptTranslator.formatBillNumber(sale.id)} • ${sale.customerName.ifBlank { "Walk-in Customer" }}",
                                     fontSize = 11.5.sp,
                                     color = appColors.textSecondary,
                                     maxLines = 1,
@@ -541,7 +615,13 @@ fun ReturnItemsSelectionDialog(
                                                     border = BorderStroke(1.dp, appColors.cardBorder),
                                                     modifier = Modifier.clickable {
                                                         qtyEditInput = if (currentQty > 0.0) ReturnExchangeCalculator.formatQuantity(currentQty) else ""
-                                                        qtyEditTarget = Triple(item.id, displayName, maxRem)
+                                                        qtyEditTarget = QtyEditTarget(
+                                                            isReplacement = false,
+                                                            key = item.id,
+                                                            title = displayName,
+                                                            unitType = item.unitType,
+                                                            maxAllowed = maxRem
+                                                        )
                                                     }
                                                 ) {
                                                     Text(
@@ -638,82 +718,173 @@ fun ReturnItemsSelectionDialog(
                                     )
                                 }
                             } else {
-                                replacementLines.values.forEach { line ->
-                                    val step = ReturnExchangeCalculator.stepForUnit(line.product.unitType)
+                                replacementLines.values.toList().forEach { line ->
+                                    val key = line.lineKey
                                     val pName = if (isBn) line.product.nameBn.ifBlank { line.product.nameEn } else line.product.nameEn.ifBlank { line.product.nameBn }
+                                    val selectableUnits = PosCartLogic.getSelectableUnits(line.product)
+                                    val baseUnit = line.product.unitType.ifBlank { "piece" }
+                                    val neededBase = ReturnExchangeCalculator.roundQty(
+                                        line.quantity * PosCartLogic.toBaseMultiplier(line.product, line.unitType)
+                                    )
+                                    val exceedsStock = neededBase > line.product.currentStock + 0.0005
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
                                         color = appColors.bottomBarSelectedPill.copy(alpha = 0.45f),
-                                        border = BorderStroke(1.dp, appColors.primaryButtonBg.copy(alpha = 0.35f)),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (exceedsStock) appColors.warningAccent.copy(alpha = 0.7f) else appColors.primaryButtonBg.copy(alpha = 0.35f)
+                                        ),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Row(
+                                        Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .padding(10.dp),
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
                                         ) {
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(pName, fontWeight = FontWeight.Bold, fontSize = 13.sp, color = appColors.textPrimary)
-                                                Text(
-                                                    text = "₹${"%.2f".format(line.product.sellingPrice)} / ${line.product.unitType} • Stock: ${ReturnExchangeCalculator.formatQuantity(line.product.currentStock)}",
-                                                    fontSize = 11.sp,
-                                                    color = appColors.textSecondary
-                                                )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(pName, fontWeight = FontWeight.Bold, fontSize = 13.sp, color = appColors.textPrimary)
+                                                    Text(
+                                                        text = "₹${"%.2f".format(line.unitPrice)} / ${line.unitType} • Stock: ${ReturnExchangeCalculator.formatQuantity(line.product.currentStock, baseUnit)}",
+                                                        fontSize = 11.sp,
+                                                        color = if (exceedsStock) appColors.dangerAccent else appColors.textSecondary
+                                                    )
+                                                }
+                                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Surface(
+                                                        shape = CircleShape,
+                                                        color = appColors.cardSurface,
+                                                        border = BorderStroke(1.dp, appColors.cardBorder),
+                                                        modifier = Modifier
+                                                            .size(32.dp)
+                                                            .clickable {
+                                                                val next = nextReplacementStepDown(line.quantity, line.unitType)
+                                                                if (next <= 0.0005) replacementLines.remove(key)
+                                                                else replacementLines[key] = line.copy(quantity = next)
+                                                            }
+                                                    ) {
+                                                        Box(contentAlignment = Alignment.Center) {
+                                                            Icon(Icons.Default.Remove, contentDescription = "Less", modifier = Modifier.size(14.dp))
+                                                        }
+                                                    }
+                                                    Surface(
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        color = appColors.cardSurface,
+                                                        border = BorderStroke(1.dp, appColors.cardBorder),
+                                                        modifier = Modifier
+                                                            .padding(horizontal = 6.dp)
+                                                            .clickable {
+                                                                qtyEditInput = ReturnExchangeCalculator.formatQuantity(line.quantity)
+                                                                qtyEditTarget = QtyEditTarget(
+                                                                    isReplacement = true,
+                                                                    key = key,
+                                                                    title = pName,
+                                                                    unitType = line.unitType,
+                                                                    maxAllowed = null
+                                                                )
+                                                            }
+                                                    ) {
+                                                        Text(
+                                                            text = ReturnExchangeCalculator.formatQuantity(line.quantity, line.unitType),
+                                                            fontWeight = FontWeight.Bold,
+                                                            fontSize = 11.5.sp,
+                                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                                        )
+                                                    }
+                                                    Surface(
+                                                        shape = CircleShape,
+                                                        color = appColors.cardSurface,
+                                                        border = BorderStroke(1.dp, appColors.cardBorder),
+                                                        modifier = Modifier
+                                                            .size(32.dp)
+                                                            .clickable {
+                                                                replacementLines[key] = line.copy(
+                                                                    quantity = nextReplacementStepUp(line.quantity, line.unitType)
+                                                                )
+                                                            }
+                                                    ) {
+                                                        Box(contentAlignment = Alignment.Center) {
+                                                            Icon(Icons.Default.Add, contentDescription = "More", modifier = Modifier.size(14.dp))
+                                                        }
+                                                    }
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        text = "₹${"%.2f".format(line.subtotal)}",
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 12.sp,
+                                                        color = appColors.navyPrimary
+                                                    )
+                                                    IconButton(
+                                                        onClick = { replacementLines.remove(key) },
+                                                        modifier = Modifier.size(28.dp)
+                                                    ) {
+                                                        Icon(Icons.Default.DeleteOutline, contentDescription = "Remove", tint = appColors.dangerAccent, modifier = Modifier.size(16.dp))
+                                                    }
+                                                }
                                             }
-                                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                                Surface(
-                                                    shape = CircleShape,
-                                                    color = appColors.cardSurface,
-                                                    border = BorderStroke(1.dp, appColors.cardBorder),
-                                                    modifier = Modifier
-                                                        .size(28.dp)
-                                                        .clickable {
-                                                            val next = ReturnExchangeCalculator.roundQty(line.quantity - step)
-                                                            if (next <= 0.0005) replacementLines.remove(line.product.id)
-                                                            else replacementLines[line.product.id] = line.copy(quantity = next)
-                                                        }
+
+                                            if (selectableUnits.size > 1) {
+                                                FlowRow(
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                                 ) {
-                                                    Box(contentAlignment = Alignment.Center) {
-                                                        Icon(Icons.Default.Remove, contentDescription = "Less", modifier = Modifier.size(14.dp))
+                                                    selectableUnits.forEach { unitOpt ->
+                                                        val isUnitSelected = unitOpt.equals(line.unitType, ignoreCase = true)
+                                                        val unitPrice = PosCartLogic.resolveRetailUnitPrice(line.product, unitOpt)
+                                                        FilterChip(
+                                                            selected = isUnitSelected,
+                                                            onClick = {
+                                                                if (!isUnitSelected) {
+                                                                    val newKey = replacementLineKey(line.product.id, unitOpt)
+                                                                    val convertedQty = if (PosCartLogic.isGramOrMlUnit(unitOpt)) {
+                                                                        100.0
+                                                                    } else {
+                                                                        PosCartLogic.normalizeQuantityForUnit(line.quantity, unitOpt)
+                                                                    }
+                                                                    replacementLines.remove(key)
+                                                                    val existingTarget = replacementLines[newKey]
+                                                                    if (existingTarget != null) {
+                                                                        replacementLines[newKey] = existingTarget.copy(
+                                                                            quantity = ReturnExchangeCalculator.roundQty(existingTarget.quantity + convertedQty)
+                                                                        )
+                                                                    } else {
+                                                                        replacementLines[newKey] = ReplacementCartLine(
+                                                                            product = line.product,
+                                                                            unitType = unitOpt,
+                                                                            unitPrice = unitPrice,
+                                                                            quantity = convertedQty
+                                                                        )
+                                                                    }
+                                                                }
+                                                            },
+                                                            label = {
+                                                                Text(
+                                                                    text = "$unitOpt (₹${"%.0f".format(unitPrice)})",
+                                                                    fontSize = 10.5.sp,
+                                                                    fontWeight = FontWeight.SemiBold
+                                                                )
+                                                            }
+                                                        )
                                                     }
                                                 }
+                                            }
+
+                                            if (exceedsStock) {
                                                 Text(
-                                                    text = ReturnExchangeCalculator.formatQuantity(line.quantity),
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 12.sp,
-                                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                                    text = if (isBn) {
+                                                        "সতর্কতা: পর্যাপ্ত স্টক নেই (প্রয়োজন ${ReturnExchangeCalculator.formatQuantity(neededBase, baseUnit)})"
+                                                    } else {
+                                                        "Low stock notice: needs ${ReturnExchangeCalculator.formatQuantity(neededBase, baseUnit)}, available ${ReturnExchangeCalculator.formatQuantity(line.product.currentStock, baseUnit)}"
+                                                    },
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = appColors.warningAccent
                                                 )
-                                                Surface(
-                                                    shape = CircleShape,
-                                                    color = appColors.cardSurface,
-                                                    border = BorderStroke(1.dp, appColors.cardBorder),
-                                                    modifier = Modifier
-                                                        .size(28.dp)
-                                                        .clickable {
-                                                            replacementLines[line.product.id] = line.copy(
-                                                                quantity = ReturnExchangeCalculator.roundQty(line.quantity + step)
-                                                            )
-                                                        }
-                                                ) {
-                                                    Box(contentAlignment = Alignment.Center) {
-                                                        Icon(Icons.Default.Add, contentDescription = "More", modifier = Modifier.size(14.dp))
-                                                    }
-                                                }
-                                                Spacer(modifier = Modifier.width(6.dp))
-                                                Text(
-                                                    text = "₹${"%.2f".format(line.subtotal)}",
-                                                    fontWeight = FontWeight.Bold,
-                                                    fontSize = 12.sp,
-                                                    color = appColors.navyPrimary
-                                                )
-                                                IconButton(
-                                                    onClick = { replacementLines.remove(line.product.id) },
-                                                    modifier = Modifier.size(28.dp)
-                                                ) {
-                                                    Icon(Icons.Default.DeleteOutline, contentDescription = "Remove", tint = appColors.dangerAccent, modifier = Modifier.size(16.dp))
-                                                }
                                             }
                                         }
                                     }
@@ -754,7 +925,17 @@ fun ReturnItemsSelectionDialog(
                                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                         filteredCatalog.take(12).forEach { prod ->
                                             val pName = if (isBn) prod.nameBn.ifBlank { prod.nameEn } else prod.nameEn.ifBlank { prod.nameBn }
-                                            val alreadyAdded = replacementLines[prod.id]
+                                            val selectableUnits = PosCartLogic.getSelectableUnits(prod)
+                                            val fallbackUnit = PosCartLogic.resolveQuickAddUnit(prod)
+                                                .takeIf { u -> selectableUnits.any { it.equals(u, ignoreCase = true) } }
+                                                ?: selectableUnits.firstOrNull()
+                                                ?: prod.unitType.ifBlank { "piece" }
+                                            val chosenUnit = selectedCatalogUnits[prod.id] ?: fallbackUnit
+                                            val resolvedPrice = PosCartLogic.resolveRetailUnitPrice(prod, chosenUnit)
+                                            val chosenKey = replacementLineKey(prod.id, chosenUnit)
+                                            val alreadyAdded = replacementLines[chosenKey]
+                                            val baseUnit = prod.unitType.ifBlank { "piece" }
+
                                             Surface(
                                                 shape = RoundedCornerShape(10.dp),
                                                 color = appColors.cardSurface,
@@ -762,40 +943,69 @@ fun ReturnItemsSelectionDialog(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .clickable {
-                                                        val step = ReturnExchangeCalculator.stepForUnit(prod.unitType)
-                                                        val prev = replacementLines[prod.id]?.quantity ?: 0.0
-                                                        replacementLines[prod.id] = ReplacementCartLine(
+                                                        val prev = replacementLines[chosenKey]?.quantity ?: 0.0
+                                                        val nextQty = nextReplacementStepUp(prev, chosenUnit)
+                                                        replacementLines[chosenKey] = ReplacementCartLine(
                                                             product = prod,
-                                                            quantity = ReturnExchangeCalculator.roundQty(prev + step)
+                                                            unitType = chosenUnit,
+                                                            unitPrice = resolvedPrice,
+                                                            quantity = nextQty
                                                         )
                                                     }
                                             ) {
-                                                Row(
+                                                Column(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
                                                         .padding(horizontal = 10.dp, vertical = 8.dp),
-                                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                                    verticalAlignment = Alignment.CenterVertically
+                                                    verticalArrangement = Arrangement.spacedBy(6.dp)
                                                 ) {
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(pName, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                        Text(
-                                                            text = "₹${"%.2f".format(prod.sellingPrice)} / ${prod.unitType} • Stock: ${ReturnExchangeCalculator.formatQuantity(prod.currentStock)}",
-                                                            fontSize = 10.5.sp,
-                                                            color = if (prod.currentStock <= 0.0) appColors.dangerAccent else appColors.textSecondary
-                                                        )
-                                                    }
-                                                    Surface(
-                                                        shape = RoundedCornerShape(8.dp),
-                                                        color = if (alreadyAdded != null) appColors.lightGreenTint else appColors.bottomBarSelectedPill
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalAlignment = Alignment.CenterVertically
                                                     ) {
-                                                        Text(
-                                                            text = if (alreadyAdded != null) "+ ${ReturnExchangeCalculator.formatQuantity(alreadyAdded.quantity)}" else (if (isBn) "+ যোগ" else "+ Add"),
-                                                            fontSize = 11.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            color = if (alreadyAdded != null) appColors.successGreen else appColors.navyPrimary,
-                                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                                        )
+                                                        Column(modifier = Modifier.weight(1f)) {
+                                                            Text(pName, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                            Text(
+                                                                text = "₹${"%.2f".format(resolvedPrice)} / $chosenUnit • Stock: ${ReturnExchangeCalculator.formatQuantity(prod.currentStock, baseUnit)}",
+                                                                fontSize = 10.5.sp,
+                                                                color = if (prod.currentStock <= 0.0) appColors.dangerAccent else appColors.textSecondary
+                                                            )
+                                                        }
+                                                        Surface(
+                                                            shape = RoundedCornerShape(8.dp),
+                                                            color = if (alreadyAdded != null) appColors.lightGreenTint else appColors.bottomBarSelectedPill
+                                                        ) {
+                                                            Text(
+                                                                text = if (alreadyAdded != null) "+ ${ReturnExchangeCalculator.formatQuantity(alreadyAdded.quantity, alreadyAdded.unitType)}" else (if (isBn) "+ যোগ" else "+ Add"),
+                                                                fontSize = 11.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                color = if (alreadyAdded != null) appColors.successGreen else appColors.navyPrimary,
+                                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                                            )
+                                                        }
+                                                    }
+
+                                                    if (selectableUnits.size > 1) {
+                                                        FlowRow(
+                                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                                        ) {
+                                                            selectableUnits.forEach { unitOpt ->
+                                                                val isSelected = unitOpt.equals(chosenUnit, ignoreCase = true)
+                                                                val unitPrice = PosCartLogic.resolveRetailUnitPrice(prod, unitOpt)
+                                                                FilterChip(
+                                                                    selected = isSelected,
+                                                                    onClick = { selectedCatalogUnits[prod.id] = unitOpt },
+                                                                    label = {
+                                                                        Text(
+                                                                            text = "$unitOpt ₹${"%.0f".format(unitPrice)}",
+                                                                            fontSize = 10.5.sp
+                                                                        )
+                                                                    }
+                                                                )
+                                                            }
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1016,9 +1226,9 @@ fun ReturnItemsSelectionDialog(
                                         productId = line.product.id,
                                         productNameEn = line.product.nameEn,
                                         productNameBn = line.product.nameBn,
-                                        unitType = line.product.unitType,
+                                        unitType = line.unitType,
                                         quantity = line.quantity,
-                                        unitPrice = line.product.sellingPrice,
+                                        unitPrice = line.unitPrice,
                                         subtotal = line.subtotal,
                                         action = ReturnExchangeCalculator.ACTION_REPLACE
                                     )

@@ -322,6 +322,24 @@
         </div>
         <button id="closeMyOrdersBtn" type="button" class="icon-close-btn" aria-label="Close">×</button>
       </div>
+      <div id="myOrdersFilterBar" class="my-orders-filter-bar hidden" role="tablist" aria-label="Filter orders by status">
+        <button id="myOrdersFilterAll" type="button" role="tab" aria-selected="true" data-order-filter="ALL" class="order-filter-chip active">
+          <span class="order-filter-label">All</span>
+          <span class="order-filter-count">0</span>
+        </button>
+        <button id="myOrdersFilterPending" type="button" role="tab" aria-selected="false" data-order-filter="PENDING" class="order-filter-chip">
+          <span class="order-filter-label">Pending</span>
+          <span class="order-filter-count">0</span>
+        </button>
+        <button id="myOrdersFilterInProgress" type="button" role="tab" aria-selected="false" data-order-filter="IN_PROGRESS" class="order-filter-chip">
+          <span class="order-filter-label">In Progress</span>
+          <span class="order-filter-count">0</span>
+        </button>
+        <button id="myOrdersFilterCompleted" type="button" role="tab" aria-selected="false" data-order-filter="COMPLETED" class="order-filter-chip">
+          <span class="order-filter-label">Completed</span>
+          <span class="order-filter-count">0</span>
+        </button>
+      </div>
       <div class="modal-body">
         <div id="myOrdersLoading" class="status-box hidden">
           <span class="mini-spinner" aria-hidden="true"></span>
@@ -338,8 +356,33 @@
         <div id="myOrdersEmpty" class="cart-empty hidden">
           <p id="myOrdersEmptyTitle" class="cart-empty-title">No orders yet</p>
           <p id="myOrdersEmptyDesc" class="cart-empty-desc"></p>
+          <button id="myOrdersShowAllBtn" type="button" class="m3-btn m3-btn-tonal btn-compact my-orders-empty-btn hidden">Show all orders</button>
         </div>
         <ul id="myOrdersList" class="my-orders-list hidden"></ul>
+      </div>
+    </div>
+  </div>
+
+  <!-- Product Photo Preview Modal -->
+  <div id="photoPreviewBackdrop" class="photo-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="photoPreviewName">
+    <div class="photo-modal-sheet">
+      <div class="photo-modal-header">
+        <div class="photo-modal-title-wrap">
+          <span id="photoPreviewCategory" class="card-category hidden"></span>
+          <h2 id="photoPreviewName" class="photo-modal-title"></h2>
+        </div>
+        <button id="closePhotoPreviewBtn" type="button" class="icon-close-btn" aria-label="Close photo preview">×</button>
+      </div>
+      <div class="photo-modal-stage">
+        <img id="photoPreviewImg" class="photo-modal-img" alt="">
+        <span id="photoPreviewSaveBadge" class="save-badge hidden"></span>
+      </div>
+      <div class="photo-modal-footer">
+        <div class="price-row">
+          <strong id="photoPreviewPrice" class="photo-modal-price"></strong>
+          <span id="photoPreviewUnit" class="price-unit"></span>
+          <span id="photoPreviewMrp" class="price-mrp hidden"></span>
+        </div>
       </div>
     </div>
   </div>

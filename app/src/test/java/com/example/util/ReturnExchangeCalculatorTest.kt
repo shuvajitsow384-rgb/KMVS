@@ -363,4 +363,148 @@ class ReturnExchangeCalculatorTest {
         assertEquals(1, snapshot.periodReturnsCount)
         assertEquals(-60.0, snapshot.periodNetRefunds, eps)
     }
+
+    @Test
+    fun multiUnitFullReturn_reversesFullMultipackCostAndRestocksBaseUnits() {
+        val now = System.currentTimeMillis()
+        // Maggi: base unit = packet (cost ₹12, selling ₹14), secondary = multipack (ratio 4 packets, selling ₹52)
+        val maggi = Product(
+            id = "p_maggi",
+            nameEn = "Maggi 2-Minute Noodles",
+            unitType = "packet",
+            costPrice = 12.0,
+            sellingPrice = 14.0,
+            secondaryUnitType = "multipack",
+            secondaryUnitRatio = 4.0,
+            boxPrice = 52.0,
+            currentStock = 10.0
+        )
+        val biscuit = Product(
+            id = "p_biscuit",
+            nameEn = "Parle-G",
+            unitType = "packet",
+            costPrice = 8.5,
+            sellingPrice = 10.0,
+            currentStock = 20.0
+        )
+        val milk = Product(
+            id = "p_milk",
+            nameEn = "Amul Taaza Milk",
+            unitType = "packet",
+            costPrice = 25.0,
+            sellingPrice = 27.0,
+            currentStock = 10.0
+        )
+
+        // Bill: 1 packet Maggi (₹14, cost ₹12) + 1 multipack Maggi (₹52, cost ₹48) + 1 Biscuit (₹10, cost ₹8.50) + 1 Milk (₹27, cost ₹25) = ₹103
+        // Total COGS = 12 + 48 + 8.50 + 25 = ₹93.50; Gross Profit = ₹9.50
+        val sale = Sale(
+            id = "sale_maggi_1",
+            finalAmount = 103.0,
+            totalAmount = 103.0,
+            paymentMode = "UPI",
+            receivedAmount = 103.0,
+            datetime = now
+        )
+        val saleItems = listOf(
+            SaleItem(id = "si1", saleId = sale.id, productId = maggi.id, unitType = "packet", quantity = 1.0, unitPrice = 14.0, costPrice = 12.0, subtotal = 14.0, totalCost = 12.0),
+            SaleItem(id = "si2", saleId = sale.id, productId = maggi.id, unitType = "multipack", quantity = 1.0, unitPrice = 52.0, costPrice = 48.0, subtotal = 52.0, totalCost = 48.0),
+            SaleItem(id = "si3", saleId = sale.id, productId = biscuit.id, unitType = "packet", quantity = 1.0, unitPrice = 10.0, costPrice = 8.5, subtotal = 10.0, totalCost = 8.5),
+            SaleItem(id = "si4", saleId = sale.id, productId = milk.id, unitType = "packet", quantity = 1.0, unitPrice = 27.0, costPrice = 25.0, subtotal = 27.0, totalCost = 25.0)
+        )
+
+        val ret = SaleReturn(
+            id = "RET-B3FA2FEB",
+            saleId = sale.id,
+            type = ReturnExchangeCalculator.TYPE_RETURN,
+            totalRefundAmount = 103.0,
+            paymentMode = ReturnExchangeCalculator.MODE_UPI,
+            datetime = now
+        )
+        val retItems = listOf(
+            ReturnItem(id = "ri1", returnId = ret.id, productId = maggi.id, unitType = "packet", quantity = 1.0, unitPrice = 14.0, subtotal = 14.0, action = ReturnExchangeCalculator.ACTION_REFUND),
+            ReturnItem(id = "ri2", returnId = ret.id, productId = maggi.id, unitType = "multipack", quantity = 1.0, unitPrice = 52.0, subtotal = 52.0, action = ReturnExchangeCalculator.ACTION_REFUND),
+            ReturnItem(id = "ri3", returnId = ret.id, productId = biscuit.id, unitType = "packet", quantity = 1.0, unitPrice = 10.0, subtotal = 10.0, action = ReturnExchangeCalculator.ACTION_REFUND),
+            ReturnItem(id = "ri4", returnId = ret.id, productId = milk.id, unitType = "packet", quantity = 1.0, unitPrice = 27.0, subtotal = 27.0, action = ReturnExchangeCalculator.ACTION_REFUND)
+        )
+
+        val prodMap = mapOf(maggi.id to maggi, biscuit.id to biscuit, milk.id to milk)
+
+        // Base-unit stock restock: Maggi = 1 + 4 = +5 packets
+        val stockDeltas = ReturnExchangeCalculator.computeStockDeltas(retItems, prodMap)
+        assertEquals(5.0, stockDeltas[maggi.id] ?: -1.0, eps)
+        assertEquals(1.0, stockDeltas[biscuit.id] ?: -1.0, eps)
+        assertEquals(1.0, stockDeltas[milk.id] ?: -1.0, eps)
+
+        // Full return P&L must net to exact 0.00 (never -₹36.00)
+        val snapshot = PnlCalculations.buildSnapshot(
+            period = PnlTimeRange.TODAY,
+            sales = listOf(sale),
+            allSaleItems = saleItems,
+            products = prodMap.values.toList(),
+            expenses = emptyList(),
+            stockOutEntries = emptyList(),
+            customers = emptyList(),
+            suppliers = emptyList(),
+            ledgerEntries = emptyList(),
+            employees = emptyList(),
+            salaryDues = emptyList(),
+            salaryPayments = emptyList(),
+            employeeAdvances = emptyList(),
+            saleReturns = listOf(ret),
+            allReturnItems = retItems,
+            nowMillis = now
+        )
+        assertEquals(0.0, snapshot.totalRevenue, eps)
+        assertEquals(0.0, snapshot.cogs, eps)
+        assertEquals(0.0, snapshot.grossProfit, eps)
+        assertEquals(0.0, snapshot.upiSales, eps)
+
+        val billAdjs = ReturnExchangeCalculator.computeBillReturnAdjustments(
+            sales = listOf(sale),
+            allSaleItems = saleItems,
+            allReturns = listOf(ret),
+            allReturnItems = retItems,
+            productMap = prodMap
+        )
+        val adj = billAdjs[sale.id]!!
+        assertEquals(BillReturnStatus.RETURNED, adj.status)
+        assertEquals(0.0, adj.effectiveRevenue, eps)
+        assertEquals(0.0, adj.effectiveProfit, eps)
+    }
+
+    @Test
+    fun computeStockDeltas_handlesMultiUnitBoxAndGramReplacements() {
+        val soap = Product(
+            id = "p_soap",
+            nameEn = "Soap",
+            unitType = "piece",
+            costPrice = 20.0,
+            sellingPrice = 25.0,
+            piecesPerBox = 6,
+            boxPrice = 140.0
+        )
+        val sugar = Product(
+            id = "p_sugar",
+            nameEn = "Sugar",
+            unitType = "kg",
+            costPrice = 40.0,
+            sellingPrice = 50.0,
+            secondaryUnitType = "g",
+            secondaryUnitRatio = 1000.0
+        )
+        val prodMap = mapOf(soap.id to soap, sugar.id to sugar)
+        val items = listOf(
+            ReturnItem(id = "r1", returnId = "ex1", productId = soap.id, unitType = "box", quantity = 1.0, action = ReturnExchangeCalculator.ACTION_REPLACE),
+            ReturnItem(id = "r2", returnId = "ex1", productId = sugar.id, unitType = "g", quantity = 500.0, action = ReturnExchangeCalculator.ACTION_REPLACE)
+        )
+
+        val deltas = ReturnExchangeCalculator.computeStockDeltas(items, prodMap)
+        assertEquals(-6.0, deltas[soap.id] ?: 0.0, eps)
+        assertEquals(-0.5, deltas[sugar.id] ?: 0.0, eps)
+
+        // Cost check: 1 box = 6 * 20 = 120; 500g = 0.5 * 40 = 20
+        assertEquals(120.0, ReturnExchangeCalculator.resolveReturnItemLineCost(items[0], soap), eps)
+        assertEquals(20.0, ReturnExchangeCalculator.resolveReturnItemLineCost(items[1], sugar), eps)
+    }
 }

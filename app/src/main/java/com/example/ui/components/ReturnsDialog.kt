@@ -62,6 +62,7 @@ import com.example.ui.theme.AdaptiveDialogContainer
 import com.example.ui.theme.adaptiveDialogSurface
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
+import com.example.util.BengaliReceiptTranslator
 import com.example.util.ReturnExchangeCalculator
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -79,6 +80,8 @@ fun ReturnsDialog(
     currentUser: AuthUser?,
     staffId: String = "",
     staffName: String = "",
+    canDeleteReturn: Boolean = true,
+    onDeleteReturn: ((String) -> Unit)? = null,
     onProcessReturn: (SaleReturn, List<ReturnItem>) -> Unit,
     onDismissRequest: () -> Unit
 ) {
@@ -165,6 +168,8 @@ fun ReturnsDialog(
             returnItems = items,
             customerPhone = custPhone,
             justCreated = justCreated,
+            canDeleteReturn = canDeleteReturn,
+            onDeleteReturn = onDeleteReturn,
             onDismissRequest = { voucherPreview = null }
         )
     }
@@ -386,7 +391,7 @@ fun ReturnsDialog(
                                             Column(modifier = Modifier.weight(1f)) {
                                                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                                     Text(
-                                                        text = "Bill #${sale.id.takeLast(8)}",
+                                                        text = "Bill ${BengaliReceiptTranslator.formatBillNumber(sale.id)}",
                                                         fontWeight = FontWeight.Bold,
                                                         fontSize = 14.sp,
                                                         color = appColors.navyPrimary
@@ -577,7 +582,7 @@ fun ReturnsDialog(
                                                 }
                                                 Spacer(modifier = Modifier.height(4.dp))
                                                 Text(
-                                                    text = "Bill #${ret.saleId.takeLast(8)} • ${ret.customerName.ifBlank { "Walk-in Customer" }}",
+                                                    text = "Bill ${BengaliReceiptTranslator.formatBillNumber(ret.saleId)} • ${ret.customerName.ifBlank { "Walk-in Customer" }}",
                                                     fontSize = 11.5.sp,
                                                     color = appColors.textSecondary,
                                                     maxLines = 1,

@@ -8,8 +8,10 @@ import com.example.data.model.EmployeeSalaryPayment
 import com.example.data.model.Expense
 import com.example.data.model.LedgerEntry
 import com.example.data.model.Product
+import com.example.data.model.ReturnItem
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
+import com.example.data.model.SaleReturn
 import com.example.data.model.StockOutEntry
 import com.example.data.model.Supplier
 import com.example.util.MonthlyTrendSpan
@@ -255,5 +257,113 @@ class PnlCalculationsTest {
             nowMillis = now
         )
         assertEquals(25.0, afterUndo, 0.01)
+    }
+
+    @Test
+    fun buildSnapshot_adjustsOnlineAndWalkInChannelsAndProductBiForReturnsAndExchanges() {
+        val now = System.currentTimeMillis()
+        val prodA = Product(
+            id = "p_tea",
+            nameEn = "Tea",
+            category = "Beverages",
+            unitType = "packet",
+            costPrice = 40.0,
+            sellingPrice = 50.0,
+            currentStock = 10.0
+        )
+        val prodB = Product(
+            id = "p_coffee",
+            nameEn = "Coffee",
+            category = "Beverages",
+            unitType = "packet",
+            costPrice = 80.0,
+            sellingPrice = 100.0,
+            currentStock = 5.0
+        )
+
+        val onlineSale = Sale(
+            id = "online_s1",
+            datetime = now,
+            totalAmount = 150.0,
+            finalAmount = 150.0,
+            paymentMode = "UPI",
+            receivedAmount = 150.0,
+            notes = "[ONLINE] Order #1"
+        )
+        val walkInSale = Sale(
+            id = "walk_s2",
+            datetime = now,
+            totalAmount = 100.0,
+            finalAmount = 100.0,
+            paymentMode = "CASH",
+            receivedAmount = 100.0
+        )
+        val saleItems = listOf(
+            SaleItem(id = "si_on", saleId = onlineSale.id, productId = prodA.id, unitType = "packet", quantity = 3.0, unitPrice = 50.0, costPrice = 40.0, subtotal = 150.0, totalCost = 120.0),
+            SaleItem(id = "si_wk", saleId = walkInSale.id, productId = prodA.id, unitType = "packet", quantity = 2.0, unitPrice = 50.0, costPrice = 40.0, subtotal = 100.0, totalCost = 80.0)
+        )
+
+        // Return 1 packet Tea (₹50) from online sale (refund ₹50 UPI)
+        val onlineRet = SaleReturn(
+            id = "ret_on",
+            saleId = onlineSale.id,
+            type = "RETURN",
+            totalRefundAmount = 50.0,
+            paymentMode = "UPI",
+            datetime = now
+        )
+        // Return 1 packet Tea (₹50) from walk-in sale & replace with 1 packet Coffee (₹100) -> +₹50 CASH
+        val walkInEx = SaleReturn(
+            id = "ret_wk_ex",
+            saleId = walkInSale.id,
+            type = "REPLACE",
+            totalRefundAmount = -50.0,
+            paymentMode = "CASH",
+            datetime = now
+        )
+        val returnItems = listOf(
+            ReturnItem(id = "ri_on_1", returnId = onlineRet.id, productId = prodA.id, unitType = "packet", quantity = 1.0, unitPrice = 50.0, subtotal = 50.0, action = "refund"),
+            ReturnItem(id = "ri_wk_1", returnId = walkInEx.id, productId = prodA.id, unitType = "packet", quantity = 1.0, unitPrice = 50.0, subtotal = 50.0, action = "refund"),
+            ReturnItem(id = "ri_wk_2", returnId = walkInEx.id, productId = prodB.id, unitType = "packet", quantity = 1.0, unitPrice = 100.0, subtotal = 100.0, action = "replace")
+        )
+
+        val snapshot = PnlCalculations.buildSnapshot(
+            period = PnlTimeRange.TODAY,
+            sales = listOf(onlineSale, walkInSale),
+            allSaleItems = saleItems,
+            products = listOf(prodA, prodB),
+            expenses = emptyList(),
+            stockOutEntries = emptyList(),
+            customers = emptyList(),
+            suppliers = emptyList(),
+            ledgerEntries = emptyList(),
+            employees = emptyList(),
+            salaryDues = emptyList(),
+            salaryPayments = emptyList(),
+            employeeAdvances = emptyList(),
+            saleReturns = listOf(onlineRet, walkInEx),
+            allReturnItems = returnItems,
+            nowMillis = now
+        )
+
+        // Online channel: 150 - 50 = 100 rev, 120 - 40 = 80 cogs -> 20 gross profit
+        assertEquals(100.0, snapshot.onlineRevenue, 0.01)
+        assertEquals(20.0, snapshot.onlineGrossProfit, 0.01)
+        // Walk-in channel: 100 + 50 = 150 rev, 80 - 40 + 80 = 120 cogs -> 30 gross profit
+        assertEquals(150.0, snapshot.walkInRevenue, 0.01)
+        assertEquals(30.0, snapshot.walkInGrossProfit, 0.01)
+
+        // Product BI: Tea sold 5 - 2 = 3 pkts (rev 150, cogs 120, profit 30); Coffee = 1 pkt (rev 100, cogs 80, profit 20)
+        val teaStat = snapshot.biSummary.productAnalytics.first { it.productId == prodA.id }
+        val coffeeStat = snapshot.biSummary.productAnalytics.first { it.productId == prodB.id }
+        assertEquals(3.0, teaStat.qtySold, 0.001)
+        assertEquals(150.0, teaStat.revenue, 0.01)
+        assertEquals(120.0, teaStat.cogs, 0.01)
+        assertEquals(30.0, teaStat.grossProfit, 0.01)
+
+        assertEquals(1.0, coffeeStat.qtySold, 0.001)
+        assertEquals(100.0, coffeeStat.revenue, 0.01)
+        assertEquals(80.0, coffeeStat.cogs, 0.01)
+        assertEquals(20.0, coffeeStat.grossProfit, 0.01)
     }
 }

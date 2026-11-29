@@ -607,24 +607,34 @@ class FirestoreManager private constructor(private val appContext: Context) {
         return try {
             var batch = firestore.batch()
             var opsInBatch = 0
+            var bytesInBatch = 0
             val productsCol = firestore.collection("products")
             val catalogCol = firestore.collection(com.example.util.OnlineCatalogPublisher.COLLECTION_PUBLIC_CATALOG)
 
-            suspend fun flushIfNeeded(neededOps: Int) {
-                if (opsInBatch > 0 && opsInBatch + neededOps > com.example.util.OnlineCatalogPublisher.BATCH_SIZE) {
+            suspend fun flushIfNeeded(neededOps: Int, neededBytes: Int) {
+                if (opsInBatch > 0 && (
+                        opsInBatch + neededOps > com.example.util.OnlineCatalogPublisher.BATCH_SIZE ||
+                            bytesInBatch + neededBytes > com.example.util.OnlineCatalogPublisher.MAX_BATCH_PAYLOAD_BYTES
+                        )
+                ) {
                     batch.commit().await()
                     batch = firestore.batch()
                     opsInBatch = 0
+                    bytesInBatch = 0
                 }
             }
 
             for (product in validProducts) {
                 val mirror = product.id in catalogMirrorIds
                 val neededOps = if (mirror) 2 else 1
-                flushIfNeeded(neededOps)
+                val productBytes = 1_024 + product.imageUri.length
+                val mirrorBytes = if (mirror) com.example.util.OnlineCatalogPublisher.estimateCatalogPayloadBytes(product) else 0
+                val neededBytes = productBytes + mirrorBytes
+                flushIfNeeded(neededOps, neededBytes)
 
                 batch.set(productsCol.document(product.id), productToMap(product), SetOptions.merge())
                 opsInBatch++
+                bytesInBatch += productBytes
                 if (mirror) {
                     batch.set(
                         catalogCol.document(product.id),
@@ -634,6 +644,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         )
                     )
                     opsInBatch++
+                    bytesInBatch += mirrorBytes
                 }
             }
             if (opsInBatch > 0) {
@@ -1027,6 +1038,88 @@ class FirestoreManager private constructor(private val appContext: Context) {
             Result.success(Unit)
         } catch (e: Exception) {
             DataSyncManager.recordError("Push sale return error: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    // Delete SaleReturn, its ReturnItems, linked LedgerEntries (and public_ledger mirror) and update Customer in Firestore
+    suspend fun deleteSaleReturn(
+        returnId: String,
+        itemIds: List<String> = emptyList(),
+        ledgerEntryIds: List<String> = emptyList(),
+        customerId: String = "",
+        updatedCustomer: Customer? = null
+    ): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
+        return try {
+            val allItemIds = itemIds.filter { it.isNotBlank() }.toMutableSet()
+            try {
+                val querySnap = firestore.collection("return_items")
+                    .whereEqualTo("returnId", returnId)
+                    .get()
+                    .await()
+                querySnap.documents.forEach { allItemIds.add(it.id) }
+            } catch (_: Exception) {
+            }
+
+            val allLedgerIds = ledgerEntryIds.filter { it.isNotBlank() }.toMutableSet()
+            var resolvedCustomerId = customerId.trim()
+            try {
+                val ledgerSnap = firestore.collection("ledger_entries")
+                    .whereEqualTo("referenceId", returnId)
+                    .get()
+                    .await()
+                ledgerSnap.documents.forEach { doc ->
+                    allLedgerIds.add(doc.id)
+                    if (resolvedCustomerId.isBlank() &&
+                        doc.getString("partyType").equals("CUSTOMER", ignoreCase = true)
+                    ) {
+                        resolvedCustomerId = doc.getString("partyId")?.trim().orEmpty()
+                    }
+                }
+            } catch (_: Exception) {
+            }
+
+            val refsToDelete = mutableListOf<com.google.firebase.firestore.DocumentReference>()
+            refsToDelete += firestore.collection("sales_returns").document(returnId)
+            allItemIds.forEach { itemId ->
+                refsToDelete += firestore.collection("return_items").document(itemId)
+            }
+            allLedgerIds.forEach { entryId ->
+                refsToDelete += firestore.collection("ledger_entries").document(entryId)
+                if (resolvedCustomerId.isNotBlank()) {
+                    refsToDelete += firestore.collection("customers")
+                        .document(resolvedCustomerId)
+                        .collection("public_ledger")
+                        .document(entryId)
+                }
+            }
+
+            val deleteChunks = refsToDelete.chunked(380)
+            if (deleteChunks.isEmpty()) {
+                if (updatedCustomer != null) {
+                    firestore.collection("customers")
+                        .document(updatedCustomer.id)
+                        .set(customerToMap(updatedCustomer), SetOptions.merge())
+                        .await()
+                }
+            } else {
+                deleteChunks.forEachIndexed { index, chunk ->
+                    val batch = firestore.batch()
+                    chunk.forEach { batch.delete(it) }
+                    if (index == deleteChunks.lastIndex && updatedCustomer != null) {
+                        batch.set(
+                            firestore.collection("customers").document(updatedCustomer.id),
+                            customerToMap(updatedCustomer),
+                            SetOptions.merge()
+                        )
+                    }
+                    batch.commit().await()
+                }
+            }
+            Result.success(Unit)
+        } catch (e: Exception) {
+            DataSyncManager.recordError("Delete sale return error: ${e.message}")
             Result.failure(e)
         }
     }
@@ -1692,10 +1785,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
 
     /**
      * One-time idempotent publisher for `public_catalog/{productId}`.
-     * Writes every product by its productId in batches of 400 using strict safe field allowlist.
+     * Writes every product by its productId in batches using strict safe field allowlist,
+     * and persists any upgraded compressed `imageUri` fields back to `products/{productId}`.
      */
     suspend fun publishOnlineCatalog(
         products: List<Product>,
+        upgradedProductIds: Set<String> = emptySet(),
+        failedPhotoCount: Int = 0,
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
     ): Result<com.example.util.PublishCatalogResult> {
         val firestore = db ?: return Result.failure(
@@ -1706,6 +1802,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
         val nowMs = System.currentTimeMillis()
         val visibleCount = com.example.util.OnlineCatalogPublisher.countVisibleProducts(validProducts)
         val hiddenCount = (total - visibleCount).coerceAtLeast(0)
+        val photosSyncedCount = com.example.util.OnlineCatalogPublisher.countWebReadyPhotos(validProducts)
 
         if (validProducts.isEmpty()) {
             onProgress(0, 0)
@@ -1715,40 +1812,86 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     visibleCount = 0,
                     hiddenCount = 0,
                     batchesCommitted = 0,
-                    publishedAtMs = nowMs
+                    publishedAtMs = nowMs,
+                    photosSyncedCount = 0,
+                    photosUpgradedCount = 0,
+                    photosFailedCount = 0
                 )
             )
         }
 
         return try {
-            val chunks = com.example.util.OnlineCatalogPublisher.chunkProductsForBatch(validProducts)
+            val productsCol = firestore.collection("products")
             val catalogCol = firestore.collection(com.example.util.OnlineCatalogPublisher.COLLECTION_PUBLIC_CATALOG)
             var done = 0
             var committedBatches = 0
+            var batch = firestore.batch()
+            var opsInBatch = 0
+            var bytesInBatch = 0
+            var pendingProductsInBatch = 0
 
-            for (chunk in chunks) {
-                val batch = firestore.batch()
-                for (product in chunk) {
-                    val payload = com.example.util.OnlineCatalogPublisher.toPublicCatalogMap(
-                        product = product,
-                        updatedAtValue = FieldValue.serverTimestamp()
-                    )
-                    batch.set(catalogCol.document(product.id), payload)
+            suspend fun flushBatch() {
+                if (opsInBatch > 0) {
+                    batch.commit().await()
+                    committedBatches++
+                    done += pendingProductsInBatch
+                    onProgress(done, total)
+                    batch = firestore.batch()
+                    opsInBatch = 0
+                    bytesInBatch = 0
+                    pendingProductsInBatch = 0
                 }
-                batch.commit().await()
-                committedBatches++
-                done += chunk.size
-                onProgress(done, total)
             }
 
-            DataSyncManager.recordSuccess("Published $total products to public_catalog ($committedBatches batch)")
+            for (product in validProducts) {
+                val shouldUpgradeProductDoc = product.id in upgradedProductIds
+                val neededOps = if (shouldUpgradeProductDoc) 2 else 1
+                val catalogBytes = com.example.util.OnlineCatalogPublisher.estimateCatalogPayloadBytes(product)
+                val productUpgradeBytes = if (shouldUpgradeProductDoc) (256 + product.imageUri.length) else 0
+                val neededBytes = catalogBytes + productUpgradeBytes
+
+                if (opsInBatch > 0 && (
+                        opsInBatch + neededOps > com.example.util.OnlineCatalogPublisher.BATCH_SIZE ||
+                            bytesInBatch + neededBytes > com.example.util.OnlineCatalogPublisher.MAX_BATCH_PAYLOAD_BYTES
+                        )
+                ) {
+                    flushBatch()
+                }
+
+                if (shouldUpgradeProductDoc) {
+                    batch.set(
+                        productsCol.document(product.id),
+                        mapOf("imageUri" to product.imageUri),
+                        SetOptions.merge()
+                    )
+                    opsInBatch++
+                    bytesInBatch += productUpgradeBytes
+                }
+
+                val payload = com.example.util.OnlineCatalogPublisher.toPublicCatalogMap(
+                    product = product,
+                    updatedAtValue = FieldValue.serverTimestamp()
+                )
+                batch.set(catalogCol.document(product.id), payload)
+                opsInBatch++
+                bytesInBatch += catalogBytes
+                pendingProductsInBatch++
+            }
+            flushBatch()
+
+            DataSyncManager.recordSuccess(
+                "Published $total products ($photosSyncedCount with photos) to public_catalog ($committedBatches batch)"
+            )
             Result.success(
                 com.example.util.PublishCatalogResult(
                     publishedCount = total,
                     visibleCount = visibleCount,
                     hiddenCount = hiddenCount,
                     batchesCommitted = committedBatches,
-                    publishedAtMs = nowMs
+                    publishedAtMs = nowMs,
+                    photosSyncedCount = photosSyncedCount,
+                    photosUpgradedCount = upgradedProductIds.size,
+                    photosFailedCount = failedPhotoCount
                 )
             )
         } catch (e: Exception) {
@@ -1827,7 +1970,10 @@ class FirestoreManager private constructor(private val appContext: Context) {
             barcode = data["barcode"]?.toString() ?: "",
             secondaryUnitType = data["secondaryUnitType"]?.toString() ?: "",
             secondaryUnitRatio = (data["secondaryUnitRatio"] as? Number)?.toDouble() ?: 0.0,
-            imageUri = data["imageUri"]?.toString() ?: "",
+            imageUri = listOf("imageUri", "imageUrl", "photoUri", "photoUrl", "image")
+                .firstNotNullOfOrNull { key ->
+                    data[key]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                } ?: "",
             expiryDate = data["expiryDate"]?.toString() ?: "",
             wholesalePrice = (data["wholesalePrice"] as? Number)?.toDouble() ?: 0.0,
             wholesaleMinQty = (data["wholesaleMinQty"] as? Number)?.toDouble() ?: 0.0,

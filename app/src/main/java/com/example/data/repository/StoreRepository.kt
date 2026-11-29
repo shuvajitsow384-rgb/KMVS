@@ -71,6 +71,11 @@ class StoreRepository private constructor(
             addAll(com.example.ui.screens.StorePreferences.getDeletedSaleIds(context))
         }
     }
+    private val deletedReturnIds: MutableSet<String> by lazy {
+        ConcurrentHashMap.newKeySet<String>().apply {
+            addAll(com.example.ui.screens.StorePreferences.getDeletedReturnIds(context))
+        }
+    }
 
     private fun shouldMirrorStockChange(
         productId: String,
@@ -513,7 +518,7 @@ class StoreRepository private constructor(
                     firestoreManager.streamSaleReturns().collect { remote ->
                         if (remote.isNotEmpty()) {
                             val pendingIds = database.saleReturnDao().getReturnsNeedingSync().map { it.id }.toSet()
-                            val toInsert = remote.filter { it.id !in pendingIds }
+                            val toInsert = remote.filter { it.id !in pendingIds && it.id !in deletedReturnIds }
                             if (toInsert.isNotEmpty()) {
                                 database.saleReturnDao().insertReturns(toInsert)
                             }
@@ -529,7 +534,10 @@ class StoreRepository private constructor(
                 try {
                     firestoreManager.streamReturnItems().collect { remote ->
                         if (remote.isNotEmpty()) {
-                            database.returnItemDao().insertReturnItems(remote)
+                            val toInsert = remote.filter { it.returnId !in deletedReturnIds }
+                            if (toInsert.isNotEmpty()) {
+                                database.returnItemDao().insertReturnItems(toInsert)
+                            }
                         }
                     }
                 } catch (e: Exception) {
@@ -821,23 +829,29 @@ class StoreRepository private constructor(
     // CRUD operations for Products
     suspend fun saveProduct(product: Product): Result<Unit> = withContext(Dispatchers.IO) {
         val existing = database.productDao().getProductById(product.id)
-        val mutationType = com.example.util.OnlineCatalogPublisher.classifyProductMutation(existing, product)
+        val normalizedPhoto = com.example.util.PhotoCompressor.normalizeForCatalog(context, product.imageUri)
+        val normalizedProduct = if (normalizedPhoto.wasUpgraded) {
+            product.copy(imageUri = normalizedPhoto.resolvedUri)
+        } else {
+            product
+        }
+        val mutationType = com.example.util.OnlineCatalogPublisher.classifyProductMutation(existing, normalizedProduct)
         val nowMs = System.currentTimeMillis()
         val shouldMirrorCatalog = when (mutationType) {
             com.example.util.CatalogMutationType.FULL_METADATA -> true
             com.example.util.CatalogMutationType.STOCK_ONLY -> shouldMirrorStockChange(
-                productId = product.id,
+                productId = normalizedProduct.id,
                 oldStock = existing?.currentStock ?: 0.0,
-                newStock = product.currentStock,
+                newStock = normalizedProduct.currentStock,
                 nowMs = nowMs
             )
             com.example.util.CatalogMutationType.NONE -> false
         }
-        if (mutationType == com.example.util.CatalogMutationType.FULL_METADATA && product.id.isNotBlank()) {
-            pendingCatalogMetaIds.add(product.id)
+        if (mutationType == com.example.util.CatalogMutationType.FULL_METADATA && normalizedProduct.id.isNotBlank()) {
+            pendingCatalogMetaIds.add(normalizedProduct.id)
         }
 
-        val localProduct = product.copy(needsSync = true)
+        val localProduct = normalizedProduct.copy(needsSync = true)
         database.productDao().insertProduct(localProduct)
         updatePendingSyncCount()
 
@@ -2482,14 +2496,15 @@ class StoreRepository private constructor(
             database.returnItemDao().insertReturnItems(normalizedItems)
         }
 
-        // Apply net inventory adjustments: +qty for returned items (always restocked), -qty for replacement items
-        val stockDeltas = com.example.util.ReturnExchangeCalculator.computeStockDeltas(normalizedItems)
+        // Apply net inventory adjustments in base units: +baseQty for returned items, -baseQty for replacement items
+        val productMap = database.productDao().getAllProductsSync().associateBy { it.id }
+        val stockDeltas = com.example.util.ReturnExchangeCalculator.computeStockDeltas(normalizedItems, productMap)
         val updatedProducts = mutableListOf<Product>()
         val catalogMirrorIds = mutableSetOf<String>()
         val nowMs = System.currentTimeMillis()
         for ((productId, delta) in stockDeltas) {
             if (kotlin.math.abs(delta) < 0.0005) continue
-            val prod = database.productDao().getProductById(productId)
+            val prod = productMap[productId] ?: database.productDao().getProductById(productId)
             if (prod != null) {
                 val newStock = com.example.util.ReturnExchangeCalculator.roundQty(
                     (prod.currentStock + delta).coerceAtLeast(0.0)
@@ -2570,9 +2585,102 @@ class StoreRepository private constructor(
 
         if (firestoreManager.isInitialized) {
             val res = firestoreManager.pushSaleReturn(localReturn, normalizedItems)
-            if (res.isSuccess) {
+            if (res.isSuccess && localReturn.id !in deletedReturnIds) {
                 database.saleReturnDao().insertReturn(localReturn.copy(needsSync = false))
                 updatePendingSyncCount()
+            }
+        }
+    }
+
+    // Undo / Delete Return or Replacement Voucher (reverses base-unit stock, removes Khata ledger & deletes locally + Firestore)
+    suspend fun deleteSaleReturn(returnId: String) = withContext(Dispatchers.IO) {
+        val saleReturn = database.saleReturnDao().getReturnById(returnId) ?: return@withContext
+        val items = database.returnItemDao().getItemsForReturnSync(returnId)
+        val linkedLedgerEntries = database.ledgerDao().getEntriesByReferenceId(returnId)
+
+        deletedReturnIds.add(returnId)
+        com.example.ui.screens.StorePreferences.addDeletedReturnId(context, returnId)
+
+        // 1. Reverse net inventory adjustments applied by this voucher
+        val productMap = database.productDao().getAllProductsSync().associateBy { it.id }
+        val forwardDeltas = com.example.util.ReturnExchangeCalculator.computeStockDeltas(items, productMap)
+        val reversedProducts = mutableListOf<Product>()
+        val catalogMirrorIds = mutableSetOf<String>()
+        val nowMs = System.currentTimeMillis()
+        for ((productId, forwardDelta) in forwardDeltas) {
+            if (kotlin.math.abs(forwardDelta) < 0.0005) continue
+            val prod = productMap[productId] ?: database.productDao().getProductById(productId) ?: continue
+            val newStock = com.example.util.ReturnExchangeCalculator.roundQty(
+                (prod.currentStock - forwardDelta).coerceAtLeast(0.0)
+            )
+            val updatedProd = prod.copy(
+                currentStock = newStock,
+                needsSync = true
+            )
+            database.productDao().insertProduct(updatedProd)
+            reversedProducts.add(updatedProd)
+            if (shouldMirrorStockChange(prod.id, prod.currentStock, newStock, nowMs)) {
+                catalogMirrorIds.add(prod.id)
+            }
+        }
+        if (firestoreManager.isInitialized && reversedProducts.isNotEmpty()) {
+            scope.launch {
+                val res = firestoreManager.pushProductsBatch(reversedProducts, catalogMirrorIds)
+                if (res.isSuccess) {
+                    database.productDao().insertProducts(reversedProducts.map { it.copy(needsSync = false) })
+                    markCatalogSynced(catalogMirrorIds, nowMs)
+                    updatePendingSyncCount()
+                }
+            }
+        }
+
+        // 2. Remove linked Khata ledger entries & recalculate customer balance
+        if (linkedLedgerEntries.isNotEmpty()) {
+            database.ledgerDao().deleteEntriesByReferenceId(returnId)
+        }
+        val khataEffect = com.example.util.ReturnExchangeCalculator.resolveKhataLedgerEffect(saleReturn)
+        var updatedCustomerForDelete: Customer? = null
+        if (saleReturn.customerId.isNotBlank() && (khataEffect != null || linkedLedgerEntries.isNotEmpty())) {
+            val customer = database.customerDao().getCustomerById(saleReturn.customerId)
+            if (customer != null) {
+                val remainingEntries = database.ledgerDao().getEntriesForPartySync(customer.id)
+                val recalculatedBalance = if (remainingEntries.isNotEmpty() || linkedLedgerEntries.isNotEmpty()) {
+                    com.example.util.LedgerCalculator.calculateCustomerBalance(customer.id, remainingEntries)
+                } else {
+                    com.example.util.ReturnExchangeCalculator.round2(
+                        customer.balance - (khataEffect?.balanceDelta ?: 0.0)
+                    )
+                }
+                val updatedCust = customer.copy(balance = recalculatedBalance, needsSync = true)
+                database.customerDao().insertCustomer(updatedCust)
+                updatedCustomerForDelete = updatedCust
+            }
+        }
+
+        // 3. Delete voucher and line items locally
+        database.withTransaction {
+            database.saleReturnDao().deleteReturnById(returnId)
+            database.returnItemDao().deleteItemsForReturn(returnId)
+        }
+        updatePendingSyncCount()
+
+        // 4. Delete from Firestore (sales_returns, return_items, ledger_entries, public_ledger, customer balance)
+        if (firestoreManager.isInitialized) {
+            val itemIds = items.map { it.id }
+            val ledgerIds = linkedLedgerEntries.map { it.id }
+            val custTarget = updatedCustomerForDelete
+            scope.launch {
+                val deleteRes = firestoreManager.deleteSaleReturn(
+                    returnId = returnId,
+                    itemIds = itemIds,
+                    ledgerEntryIds = ledgerIds,
+                    customerId = saleReturn.customerId,
+                    updatedCustomer = custTarget
+                )
+                if (deleteRes.isSuccess && custTarget != null) {
+                    database.customerDao().insertCustomer(custTarget.copy(needsSync = false))
+                    updatePendingSyncCount()
+                }
             }
         }
     }
@@ -2596,9 +2704,19 @@ class StoreRepository private constructor(
         val stockOutDao = database.stockOutDao()
         val batchDao = database.productBatchDao()
 
-        // 1. Pending Products (batched, mirroring public_catalog only for metadata edits or throttled/flipped stock)
-        val pendingProducts = productDao.getProductsNeedingSync()
-        if (pendingProducts.isNotEmpty()) {
+        // 1. Pending Products (batched, normalizing local/oversized photos and mirroring public_catalog)
+        val rawPendingProducts = productDao.getProductsNeedingSync()
+        if (rawPendingProducts.isNotEmpty()) {
+            val pendingProducts = rawPendingProducts.map { prod ->
+                val norm = com.example.util.PhotoCompressor.normalizeForCatalog(context, prod.imageUri)
+                if (norm.wasUpgraded) prod.copy(imageUri = norm.resolvedUri) else prod
+            }
+            val upgradedLocal = pendingProducts.filterIndexed { idx, prod ->
+                prod.imageUri != rawPendingProducts[idx].imageUri
+            }
+            if (upgradedLocal.isNotEmpty()) {
+                productDao.insertProducts(upgradedLocal)
+            }
             val syncNowMs = System.currentTimeMillis()
             val mirrorIds = pendingProducts.filter { prod ->
                 prod.id in pendingCatalogMetaIds ||
@@ -2725,9 +2843,10 @@ class StoreRepository private constructor(
         val returnItemDao = database.returnItemDao()
         val pendingReturns = saleReturnDao.getReturnsNeedingSync()
         for (ret in pendingReturns) {
+            if (ret.id in deletedReturnIds) continue
             val items = returnItemDao.getItemsForReturnSync(ret.id)
             val result = firestoreManager.pushSaleReturn(ret, items)
-            if (result.isSuccess) {
+            if (result.isSuccess && ret.id !in deletedReturnIds) {
                 saleReturnDao.insertReturn(ret.copy(needsSync = false))
             } else {
                 anyFailed = true
@@ -2776,11 +2895,41 @@ class StoreRepository private constructor(
             }
             return@withContext Result.failure(IllegalStateException(msg))
         }
-        val allProducts = database.productDao().getAllProductsSync()
-        val result = firestoreManager.publishOnlineCatalog(allProducts, onProgress)
+        val rawProducts = database.productDao().getAllProductsSync()
+        val upgradedProducts = mutableListOf<Product>()
+        val upgradedIds = mutableSetOf<String>()
+        var failedPhotoCount = 0
+
+        val normalizedProducts = rawProducts.map { product ->
+            val norm = com.example.util.PhotoCompressor.normalizeForCatalog(context, product.imageUri)
+            if (norm.hadUnreadableSource) {
+                failedPhotoCount++
+            }
+            if (norm.wasUpgraded && norm.resolvedUri != product.imageUri) {
+                val updated = product.copy(imageUri = norm.resolvedUri)
+                upgradedProducts.add(updated)
+                if (updated.id.isNotBlank()) {
+                    upgradedIds.add(updated.id)
+                }
+                updated
+            } else {
+                product
+            }
+        }
+
+        if (upgradedProducts.isNotEmpty()) {
+            database.productDao().insertProducts(upgradedProducts)
+        }
+
+        val result = firestoreManager.publishOnlineCatalog(
+            products = normalizedProducts,
+            upgradedProductIds = upgradedIds,
+            failedPhotoCount = failedPhotoCount,
+            onProgress = onProgress
+        )
         if (result.isSuccess) {
             val summary = result.getOrThrow()
-            markCatalogSynced(allProducts.map { it.id }, summary.publishedAtMs)
+            markCatalogSynced(normalizedProducts.map { it.id }, summary.publishedAtMs)
             com.example.ui.screens.StorePreferences.setLastCatalogPublishedTimestamp(context, summary.publishedAtMs)
         }
         result

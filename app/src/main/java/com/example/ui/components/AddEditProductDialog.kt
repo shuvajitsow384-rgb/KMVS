@@ -114,8 +114,10 @@ import com.example.util.PhotoCompressor
 import com.example.util.ProductFormErrorField
 import com.example.util.ProductFormValidator
 import com.example.util.VariantInputSnapshot
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -561,9 +563,20 @@ fun AddEditProductFormContent(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         if (uri != null) {
-            PhotoCompressor.compressUriToBase64(context, uri)?.let { base64 ->
-                imageUri = base64
-                cameraPermissionNotice = null
+            coroutineScope.launch {
+                val base64 = withContext(Dispatchers.IO) {
+                    PhotoCompressor.compressUriToBase64(context, uri)
+                }
+                if (!base64.isNullOrEmpty()) {
+                    imageUri = base64
+                    cameraPermissionNotice = null
+                } else {
+                    cameraPermissionNotice = if (isBn) {
+                        "ছবিটি পড়া যায়নি। অনুগ্রহ করে অন্য একটি ছবি বেছে নিন।"
+                    } else {
+                        "Could not process this photo. Please try another image."
+                    }
+                }
             }
         }
     }
@@ -572,9 +585,20 @@ fun AddEditProductFormContent(
         contract = ActivityResultContracts.TakePicturePreview()
     ) { bitmap ->
         if (bitmap != null) {
-            PhotoCompressor.compressBitmapToBase64(bitmap)?.let { base64 ->
-                imageUri = base64
-                cameraPermissionNotice = null
+            coroutineScope.launch {
+                val base64 = withContext(Dispatchers.IO) {
+                    PhotoCompressor.compressBitmapToBase64(bitmap)
+                }
+                if (!base64.isNullOrEmpty()) {
+                    imageUri = base64
+                    cameraPermissionNotice = null
+                } else {
+                    cameraPermissionNotice = if (isBn) {
+                        "ক্যামেরার ছবি সংরক্ষণ করা যায়নি। আবার চেষ্টা করুন।"
+                    } else {
+                        "Could not compress camera photo. Please try again."
+                    }
+                }
             }
         }
     }

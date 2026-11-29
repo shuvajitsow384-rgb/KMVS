@@ -434,22 +434,40 @@ object PnlCalculations {
         val netProfit = grossProfit - shopExpensesTotal - stockLossTotal
         val netMarginPct = if (totalRevenue > 0.0) (netProfit / totalRevenue) * 100.0 else 0.0
 
-        // Channel breakdown
+        // Channel breakdown (adjusted for returns & replacements linked to each channel)
+        val completedSalesById = completedSales.associateBy { it.id }
+        val onlineReturns = filteredReturns.filter { ret ->
+            completedSalesById[ret.saleId]?.let { isOnlineSale(it) } == true
+        }
+        val walkInReturns = filteredReturns.filterNot { ret ->
+            completedSalesById[ret.saleId]?.let { isOnlineSale(it) } == true
+        }
+        val onlineReturnAdj = ReturnExchangeCalculator.computePeriodPnlAdjustment(
+            periodReturns = onlineReturns,
+            allReturnItems = allReturnItems,
+            productMap = productMap
+        )
+        val walkInReturnAdj = ReturnExchangeCalculator.computePeriodPnlAdjustment(
+            periodReturns = walkInReturns,
+            allReturnItems = allReturnItems,
+            productMap = productMap
+        )
+
         val onlineSalesList = filteredSales.filter { isOnlineSale(it) }
         val walkInSalesList = filteredSales.filterNot { isOnlineSale(it) }
 
-        val onlineRevenue = onlineSalesList.sumOf { resolveSaleRevenue(it) }
-        val onlineCogs = onlineSalesList.sumOf { sale ->
+        val onlineRevenue = onlineSalesList.sumOf { resolveSaleRevenue(it) } + onlineReturnAdj.revenueAdjustment
+        val onlineCogs = (onlineSalesList.sumOf { sale ->
             (itemsBySaleId[sale.id] ?: emptyList()).sumOf { resolveSaleItemCost(it, productMap) }
-        }
+        } + onlineReturnAdj.cogsAdjustment).coerceAtLeast(0.0)
         val onlineGrossProfit = onlineRevenue - onlineCogs
 
-        val walkInRevenue = walkInSalesList.sumOf { resolveSaleRevenue(it) }
-        val walkInCogs = walkInSalesList.sumOf { sale ->
+        val walkInRevenue = walkInSalesList.sumOf { resolveSaleRevenue(it) } + walkInReturnAdj.revenueAdjustment
+        val walkInCogs = (walkInSalesList.sumOf { sale ->
             (itemsBySaleId[sale.id] ?: emptyList()).sumOf { resolveSaleItemCost(it, productMap) }
-        }
+        } + walkInReturnAdj.cogsAdjustment).coerceAtLeast(0.0)
         val walkInGrossProfit = walkInRevenue - walkInCogs
-        val onlineSharePct = if (totalRevenue > 0.0) (onlineRevenue / totalRevenue) * 100.0 else 0.0
+        val onlineSharePct = if (totalRevenue > 0.0) ((onlineRevenue / totalRevenue) * 100.0).coerceIn(0.0, 100.0) else 0.0
 
         // Payment Breakdown (adjusted for Cash / UPI / Khata return & exchange settlements)
         val cashSales = filteredSales.filter { it.paymentMode.equals("CASH", ignoreCase = true) }.sumOf { sale ->
@@ -502,11 +520,13 @@ object PnlCalculations {
             .filter { !it.status.equals("SETTLED", ignoreCase = true) && !it.status.equals("REPAID", ignoreCase = true) }
             .sumOf { it.amount }
 
-        // BI Summary across period items + genuine stock-outs (with proportional bill discount allocation)
+        // BI Summary across period items + returns/replacements + genuine stock-outs
         val biSummary = buildBiInsights(
             products = products,
             periodSales = filteredSales,
             periodItems = filteredItems,
+            periodReturns = filteredReturns,
+            allReturnItems = allReturnItems,
             periodStockOuts = genuineLossEntries,
             isBn = isBn
         )
@@ -591,6 +611,8 @@ object PnlCalculations {
         products: List<Product>,
         periodSales: List<Sale>,
         periodItems: List<SaleItem>,
+        periodReturns: List<SaleReturn>,
+        allReturnItems: List<ReturnItem>,
         periodStockOuts: List<StockOutEntry>,
         isBn: Boolean
     ): BiInsightsSummary {
@@ -602,25 +624,55 @@ object PnlCalculations {
                 putAll(BillDiscountCalculator.resolveItemDiscountShares(salesById[saleId], saleItems))
             }
         }
+        val periodReturnIds = periodReturns.map { it.id }.toSet()
+        val periodReturnItems = allReturnItems.filter { it.returnId in periodReturnIds }
+        val returnItemsByProduct = periodReturnItems.groupBy { it.productId }
+
         val itemsByProduct = periodItems.groupBy { it.productId }
         val stockOutsByProduct = periodStockOuts.groupBy { it.productId }
 
-        val allIds = (productMap.keys + itemsByProduct.keys + stockOutsByProduct.keys).distinct()
+        val allIds = (productMap.keys + itemsByProduct.keys + returnItemsByProduct.keys + stockOutsByProduct.keys).distinct()
         val stats = allIds.map { id ->
             val product = productMap[id]
             val items = itemsByProduct[id].orEmpty()
+            val retItemsForProd = returnItemsByProduct[id].orEmpty()
             val outs = stockOutsByProduct[id].orEmpty()
-            val qtySold = items.sumOf { it.quantity }
-            val revenue = items.sumOf { item ->
+
+            val retReturned = retItemsForProd.filterNot { ReturnExchangeCalculator.isReplacementItem(it) }
+            val retReplaced = retItemsForProd.filter { ReturnExchangeCalculator.isReplacementItem(it) }
+
+            val soldQty = items.sumOf { item ->
+                val factor = if (product != null) PosCartLogic.toBaseMultiplier(product, item.unitType) else 1.0
+                item.quantity * factor
+            }
+            val returnedQty = retReturned.sumOf { item ->
+                val factor = if (product != null) PosCartLogic.toBaseMultiplier(product, item.unitType) else 1.0
+                item.quantity * factor
+            }
+            val replacedQty = retReplaced.sumOf { item ->
+                val factor = if (product != null) PosCartLogic.toBaseMultiplier(product, item.unitType) else 1.0
+                item.quantity * factor
+            }
+            val qtySold = ReturnExchangeCalculator.roundQty((soldQty - returnedQty + replacedQty).coerceAtLeast(0.0))
+
+            val soldRevenue = items.sumOf { item ->
                 resolveSaleItemNetRevenue(item, itemDiscountShares[item.id] ?: 0.0)
             }
-            val cogs = items.sumOf { resolveSaleItemCost(it, productMap) }
+            val retRevenueDelta = retReplaced.sumOf { it.subtotal } - retReturned.sumOf { it.subtotal }
+            val revenue = ReturnExchangeCalculator.round2(soldRevenue + retRevenueDelta)
+
+            val soldCogs = items.sumOf { resolveSaleItemCost(it, productMap) }
+            val retCogsDelta = retReplaced.sumOf { ReturnExchangeCalculator.resolveReturnItemLineCost(it, product) } -
+                retReturned.sumOf { ReturnExchangeCalculator.resolveReturnItemLineCost(it, product) }
+            val cogs = (soldCogs + retCogsDelta).coerceAtLeast(0.0)
             val gross = revenue - cogs
             val loss = outs.sumOf { resolveStockOutValue(it, productMap) }
             val net = gross - loss
             val marginPct = if (revenue > 0.0) (gross / revenue) * 100.0 else 0.0
 
             val fallbackItemName = items.firstOrNull()?.let {
+                if (isBn && it.productNameBn.isNotBlank()) it.productNameBn else it.productNameEn
+            } ?: retItemsForProd.firstOrNull()?.let {
                 if (isBn && it.productNameBn.isNotBlank()) it.productNameBn else it.productNameEn
             } ?: outs.firstOrNull()?.productName.orEmpty()
             val name = product?.let {

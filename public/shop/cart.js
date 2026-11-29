@@ -99,7 +99,7 @@ export function loadCartFromStorage() {
         minOrderQty: Math.max(0.001, roundClean(Number(item.minOrderQty) || 1)),
         maxOrderQty: Math.max(0.001, roundClean(Number(item.maxOrderQty) || 50)),
         availableQty: Math.max(0, roundClean(Number(item.availableQty) || 0)),
-        imageUrl: String(item.imageUrl || "")
+        imageUrl: sanitizeProductImageUrl(item.imageUrl)
       }));
   } catch {
     return [];
@@ -108,7 +108,13 @@ export function loadCartFromStorage() {
 
 export function saveCartToStorage(lines) {
   try {
-    window.localStorage.setItem(CART_STORAGE_KEY, JSON.stringify(lines));
+    // Strip large inline Base64 data URIs before writing to localStorage to avoid quota overflow;
+    // thumbnails rehydrate automatically from the live public_catalog map in memory.
+    const compact = (Array.isArray(lines) ? lines : []).map((line) => ({
+      ...line,
+      imageUrl: sanitizeHttpsUrl(line?.imageUrl)
+    }));
+    window.localStorage.setItem(CART_STORAGE_KEY, JSON.stringify(compact));
     return true;
   } catch {
     return false;
@@ -390,9 +396,41 @@ export function getPurchaseOptions(product) {
 
 export const toBnDigits = (s) => String(s).replace(/\d/g, (d) => "০১২৩৪৫৬৭৮৯"[Number(d)]);
 
+const MAX_INLINE_IMAGE_CHARS = 950000;
+const RASTER_DATA_IMAGE_RE = /^data:image\/(jpeg|jpg|png|webp)(?:;[a-z0-9._=-]+)*;base64,([A-Za-z0-9+/=_-]+)$/i;
+const RAW_BASE64_RE = /^[A-Za-z0-9+/=_-]{64,}$/;
+
 export function sanitizeHttpsUrl(raw) {
   const s = String(raw || "").trim();
   return /^https:\/\/[^\s/$.?#].[^\s]*$/i.test(s) ? s : "";
+}
+
+export function sanitizeProductImageUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  if (/^https:\/\//i.test(s)) return sanitizeHttpsUrl(s);
+  if (/^data:image\//i.test(s)) {
+    const compact = s.replace(/\s+/g, "");
+    if (compact.length > MAX_INLINE_IMAGE_CHARS) return "";
+    const match = RASTER_DATA_IMAGE_RE.exec(compact);
+    if (!match || !match[2]) return "";
+    const mime = match[1].toLowerCase() === "jpg" ? "jpeg" : match[1].toLowerCase();
+    const payload = match[2].replace(/-/g, "+").replace(/_/g, "/");
+    return `data:image/${mime};base64,${payload}`;
+  }
+  const compact = s.replace(/\s+/g, "");
+  if (compact.length <= MAX_INLINE_IMAGE_CHARS && RAW_BASE64_RE.test(compact)) {
+    const payload = compact.replace(/-/g, "+").replace(/_/g, "/");
+    const inferredMime = payload.startsWith("/9j/")
+      ? "jpeg"
+      : payload.startsWith("iVBOR")
+        ? "png"
+        : payload.startsWith("UklGR")
+          ? "webp"
+          : "";
+    if (inferredMime) return `data:image/${inferredMime};base64,${payload}`;
+  }
+  return "";
 }
 
 export function normalizeProductDoc(docSnap) {
@@ -419,7 +457,7 @@ export function normalizeProductDoc(docSnap) {
     price: Math.max(0, roundMoney(Number(d.price) || 0)),
     mrp: Math.max(0, roundMoney(Number(d.mrp) || 0)),
     packs,
-    imageUrl: sanitizeHttpsUrl(d.imageUrl),
+    imageUrl: sanitizeProductImageUrl(d.imageUrl || d.imageUri || d.photoUrl || d.photoUri || d.image),
     inStock: Boolean(d.inStock) && availableQty > 0,
     availableQty,
     minOrderQty,
@@ -476,5 +514,49 @@ export const SHOP_STRINGS = {
   maxLimit: ["Max order limit: {qty} {unit}", "সর্বোচ্চ অর্ডার সীমা: {qty} {unit}"],
   maxCartItems: ["Maximum {qty} items allowed per order", "প্রতি অর্ডারে সর্বোচ্চ {qty}টি আইটেম যোগ করা যায়"],
   minAdjusted: ["Minimum order is {qty} {unit}", "সর্বনিম্ন অর্ডার {qty} {unit}"],
-  minRemoved: ["Minimum order is {qty} {unit} — item removed", "সর্বনিম্ন অর্ডার {qty} {unit} — সরানো হয়েছে"]
+  minRemoved: ["Minimum order is {qty} {unit} — item removed", "সর্বনিম্ন অর্ডার {qty} {unit} — সরানো হয়েছে"],
+  viewPhotoLabel: ["View larger photo", "বড় ছবি দেখুন"],
+  closePhotoLabel: ["Close photo preview", "ছবি বন্ধ করুন"]
 };
+
+export const ORDER_FILTER_KEYS = ["ALL", "PENDING", "IN_PROGRESS", "COMPLETED"];
+
+export function classifyOrderStatusBucket(rawStatus) {
+  const s = String(rawStatus || "").trim().toUpperCase();
+  if (s === "CANCELLED" || s === "REJECTED") return "CANCELLED";
+  if (s === "COMPLETED" || s === "DELIVERED") return "COMPLETED";
+  if (
+    s === "ACCEPTED" || s === "CONFIRMED" || s === "PREPARING" ||
+    s === "PACKING" || s === "IN_PROGRESS" || s === "READY" ||
+    s === "READY_FOR_PICKUP" || s === "OUT_FOR_DELIVERY"
+  ) {
+    return "IN_PROGRESS";
+  }
+  return "PENDING";
+}
+
+export function normalizeOrderFilterKey(filterKey) {
+  const key = String(filterKey || "ALL").trim().toUpperCase();
+  return ORDER_FILTER_KEYS.includes(key) ? key : "ALL";
+}
+
+export function countMyOrdersByFilter(orders) {
+  const counts = { ALL: 0, PENDING: 0, IN_PROGRESS: 0, COMPLETED: 0 };
+  if (!Array.isArray(orders)) return counts;
+  for (const order of orders) {
+    counts.ALL += 1;
+    const bucket = classifyOrderStatusBucket(order?.status);
+    if (bucket === "PENDING") counts.PENDING += 1;
+    else if (bucket === "IN_PROGRESS") counts.IN_PROGRESS += 1;
+    else if (bucket === "COMPLETED") counts.COMPLETED += 1;
+  }
+  return counts;
+}
+
+export function filterMyOrders(orders, filterKey = "ALL") {
+  if (!Array.isArray(orders)) return [];
+  const key = normalizeOrderFilterKey(filterKey);
+  if (key === "ALL") return orders.slice();
+  return orders.filter((order) => classifyOrderStatusBucket(order?.status) === key);
+}
+

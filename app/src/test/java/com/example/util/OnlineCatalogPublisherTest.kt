@@ -268,4 +268,115 @@ class OnlineCatalogPublisherTest {
         assertEquals("Published 1 product", OnlineCatalogPublisher.formatPublishResultMessage(1, isBn = false))
         assertEquals("11টি পণ্য প্রকাশ করা হয়েছে", OnlineCatalogPublisher.formatPublishResultMessage(11, isBn = true))
     }
+
+    @Test
+    fun sanitizePublicImageUrl_allowsHttpsAndCompressedRasterDataUrlsAndBlocksUnsafeSchemes() {
+        val jpegData = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ=="
+        val pngData = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="
+        val webpData = "data:image/webp;base64,UklGRh4AAABXRUJQ"
+
+        assertEquals(
+            "https://cdn.example.com/item.webp",
+            OnlineCatalogPublisher.sanitizePublicImageUrl("  https://cdn.example.com/item.webp ")
+        )
+        assertEquals(jpegData, OnlineCatalogPublisher.sanitizePublicImageUrl("  $jpegData \n "))
+        assertEquals(pngData, OnlineCatalogPublisher.sanitizePublicImageUrl(pngData))
+        assertEquals(webpData, OnlineCatalogPublisher.sanitizePublicImageUrl(webpData))
+
+        // Strictly reject SVG, javascript, http, local URIs, and oversized inline payloads
+        assertEquals("", OnlineCatalogPublisher.sanitizePublicImageUrl("data:image/svg+xml;base64,PHN2Zz48L3N2Zz4="))
+        assertEquals("", OnlineCatalogPublisher.sanitizePublicImageUrl("javascript:alert(1)"))
+        assertEquals("", OnlineCatalogPublisher.sanitizePublicImageUrl("http://example.com/a.jpg"))
+        assertEquals("", OnlineCatalogPublisher.sanitizePublicImageUrl("content://media/external/images/media/42"))
+        assertEquals("", OnlineCatalogPublisher.sanitizePublicImageUrl("file:///sdcard/photo.jpg"))
+
+        val oversized = "data:image/jpeg;base64," + "A".repeat(OnlineCatalogPublisher.MAX_INLINE_IMAGE_CHARS)
+        assertEquals("", OnlineCatalogPublisher.sanitizePublicImageUrl(oversized))
+
+        // Verify toPublicCatalogMap and classifyProductMutation preserve and track compressed app photos
+        val withPhoto = sampleRichProduct().copy(imageUri = jpegData)
+        val catalogMap = OnlineCatalogPublisher.toPublicCatalogMap(withPhoto, "TS")
+        assertEquals(jpegData, catalogMap["imageUrl"])
+
+        val noPhoto = sampleRichProduct().copy(imageUri = "")
+        assertEquals(
+            CatalogMutationType.FULL_METADATA,
+            OnlineCatalogPublisher.classifyProductMutation(noPhoto, withPhoto)
+        )
+    }
+
+    @Test
+    fun chunkProductsForBatch_splitsByByteBudgetForPhotoRichCatalogs() {
+        val photoPayload = "data:image/jpeg;base64," + "A".repeat(100_000)
+        val photoProducts = (1..10).map { i ->
+            sampleRichProduct(id = "photo_$i").copy(imageUri = photoPayload)
+        }
+        // Budget 250_000 bytes -> ~2 products per batch (each ~101 KB)
+        val chunks = OnlineCatalogPublisher.chunkProductsForBatch(
+            products = photoProducts,
+            batchSize = 400,
+            maxPayloadBytes = 250_000
+        )
+        assertEquals(5, chunks.size)
+        assertTrue(chunks.all { it.size == 2 })
+    }
+
+    @Test
+    fun sanitizePublicImageUrl_normalizesMimeParamsUrlSafeBase64AndRawRasterPayloads() {
+        val withParams = "data:image/jpg;charset=utf-8;base64,/9j_4AAQ-SkZ"
+        assertEquals(
+            "data:image/jpeg;base64,/9j/4AAQ+SkZ",
+            OnlineCatalogPublisher.sanitizePublicImageUrl(withParams)
+        )
+
+        val rawJpeg = "/9j/" + "A".repeat(70)
+        assertEquals(
+            "data:image/jpeg;base64,$rawJpeg",
+            OnlineCatalogPublisher.sanitizePublicImageUrl(rawJpeg)
+        )
+
+        val rawPng = "iVBOR" + "B".repeat(70)
+        assertEquals(
+            "data:image/png;base64,$rawPng",
+            OnlineCatalogPublisher.sanitizePublicImageUrl(rawPng)
+        )
+    }
+
+    @Test
+    fun photoCounters_andPublishResultWithPhotosMessage_reportSyncedAndFailedCounts() {
+        val readyHttps = sampleRichProduct(id = "p1").copy(imageUri = "https://cdn.example.com/1.jpg")
+        val readyData = sampleRichProduct(id = "p2").copy(imageUri = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQ==")
+        val localContent = sampleRichProduct(id = "p3").copy(imageUri = "content://media/external/images/media/99")
+        val noPhoto = sampleRichProduct(id = "p4").copy(imageUri = "")
+
+        val list = listOf(readyHttps, readyData, localContent, noPhoto)
+        assertEquals(3, OnlineCatalogPublisher.countProductsWithPhotos(list))
+        assertEquals(2, OnlineCatalogPublisher.countWebReadyPhotos(list))
+        assertEquals(1, OnlineCatalogPublisher.countPhotosNeedingUpgrade(list))
+
+        val okSummary = PublishCatalogResult(
+            publishedCount = 4,
+            visibleCount = 4,
+            hiddenCount = 0,
+            batchesCommitted = 1,
+            publishedAtMs = 1_700_000_000_000L,
+            photosSyncedCount = 3,
+            photosUpgradedCount = 1,
+            photosFailedCount = 0
+        )
+        assertEquals(
+            "Published 4 products • 3 with photos",
+            OnlineCatalogPublisher.formatPublishResultWithPhotosMessage(okSummary, isBn = false)
+        )
+
+        val warnSummary = okSummary.copy(photosSyncedCount = 2, photosFailedCount = 1)
+        assertEquals(
+            "Published 4 products • 2 with photos (1 unreadable local)",
+            OnlineCatalogPublisher.formatPublishResultWithPhotosMessage(warnSummary, isBn = false)
+        )
+        assertEquals(
+            "4টি পণ্য প্রকাশ করা হয়েছে • 2টি ছবি সিঙ্ক (1টি অপাঠ্য)",
+            OnlineCatalogPublisher.formatPublishResultWithPhotosMessage(warnSummary, isBn = true)
+        )
+    }
 }

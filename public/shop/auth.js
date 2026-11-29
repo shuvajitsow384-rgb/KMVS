@@ -6,7 +6,15 @@ import {
   collection, doc, getDoc, getDocs, limit, orderBy, query, where
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { auth, db } from "/shop/firebase-config.js";
-import { formatErrorDetail, toBnDigits, withTimeout } from "/shop/cart.js";
+import {
+  classifyOrderStatusBucket,
+  countMyOrdersByFilter,
+  filterMyOrders,
+  formatErrorDetail,
+  normalizeOrderFilterKey,
+  toBnDigits,
+  withTimeout
+} from "/shop/cart.js";
 
 const LOAD_TIMEOUT_MS = 10000;
 
@@ -24,6 +32,17 @@ const AUTH_STRINGS = {
   myOrdersLoading: ["Loading your orders…", "আপনার অর্ডার লোড হচ্ছে…"],
   myOrdersEmptyTitle: ["No orders yet", "এখনও কোনো অর্ডার নেই"],
   myOrdersEmptyDesc: ["Orders you place will appear here for easy tracking.", "আপনি অর্ডার করলে সহজে ট্র্যাক করার জন্য এখানে দেখাবে।"],
+  myOrdersFilterEmptyPendingTitle: ["No pending orders", "কোনো অপেক্ষমাণ অর্ডার নেই"],
+  myOrdersFilterEmptyPendingDesc: ["You have no pending orders waiting for confirmation.", "নিশ্চিতকরণের অপেক্ষায় কোনো অর্ডার নেই।"],
+  myOrdersFilterEmptyProgressTitle: ["No orders in progress", "কোনো চলমান অর্ডার নেই"],
+  myOrdersFilterEmptyProgressDesc: ["Orders being packed or delivered will appear here.", "প্যাকিং বা ডেলিভারির পথে থাকা অর্ডার এখানে দেখাবে।"],
+  myOrdersFilterEmptyCompletedTitle: ["No completed orders", "কোনো সম্পন্ন অর্ডার নেই"],
+  myOrdersFilterEmptyCompletedDesc: ["Your delivered or completed orders will appear here.", "সম্পন্ন বা ডেলিভারি হওয়া অর্ডার এখানে দেখাবে।"],
+  myOrdersShowAll: ["Show all orders", "সব অর্ডার দেখুন"],
+  filterAll: ["All", "সব"],
+  filterPending: ["Pending", "অপেক্ষমাণ"],
+  filterInProgress: ["In Progress", "চলমান"],
+  filterCompleted: ["Completed", "সম্পন্ন"],
   myOrdersErr: ["Could not load your orders right now.", "এই মুহূর্তে আপনার অর্ডার লোড করা যায়নি।"],
   myOrdersSignInPrompt: ["Please sign in to view your orders.", "আপনার অর্ডার দেখতে অনুগ্রহ করে সাইন ইন করুন।"],
   retryBtn: ["Retry", "আবার চেষ্টা করুন"],
@@ -102,16 +121,17 @@ export async function fetchCustomerAccountProfile(uid) {
 
 function mapOrderStatusBadge(rawStatus, orderType, lang) {
   const s = String(rawStatus || "").trim().toUpperCase();
+  const bucket = classifyOrderStatusBucket(s);
   const isBn = lang === "bn";
   const pick = (key) => AUTH_STRINGS[key][isBn ? 1 : 0];
-  if (["CANCELLED", "REJECTED"].includes(s)) return { label: pick("statusCancelled"), cls: "badge-cancelled" };
-  if (["COMPLETED", "DELIVERED"].includes(s)) return { label: pick("statusCompleted"), cls: "badge-completed" };
-  if (s === "OUT_FOR_DELIVERY") return { label: pick("statusOutForDelivery"), cls: "badge-progress" };
-  if (["READY", "READY_FOR_PICKUP"].includes(s)) {
-    const isDeliv = String(orderType || "").toUpperCase().includes("DELIV");
-    return { label: pick(isDeliv ? "statusOutForDelivery" : "statusReady"), cls: "badge-progress" };
-  }
-  if (["ACCEPTED", "CONFIRMED", "PREPARING", "PACKING", "IN_PROGRESS"].includes(s)) {
+  if (bucket === "CANCELLED") return { label: pick("statusCancelled"), cls: "badge-cancelled" };
+  if (bucket === "COMPLETED") return { label: pick("statusCompleted"), cls: "badge-completed" };
+  if (bucket === "IN_PROGRESS") {
+    if (s === "OUT_FOR_DELIVERY") return { label: pick("statusOutForDelivery"), cls: "badge-progress" };
+    if (s === "READY" || s === "READY_FOR_PICKUP") {
+      const isDeliv = String(orderType || "").toUpperCase().includes("DELIV");
+      return { label: pick(isDeliv ? "statusOutForDelivery" : "statusReady"), cls: "badge-progress" };
+    }
     return { label: pick("statusConfirmed"), cls: "badge-progress" };
   }
   return { label: pick("statusPlaced"), cls: "badge-placed" };
@@ -133,6 +153,15 @@ export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirec
   let signingIn = false;
   let menuOpen = false;
   let cachedOrders = [];
+  let activeOrderFilter = "ALL";
+  let ordersLoaded = false;
+
+  const FILTER_BUTTON_MAP = [
+    { id: "myOrdersFilterAll", key: "ALL", labelKey: "filterAll" },
+    { id: "myOrdersFilterPending", key: "PENDING", labelKey: "filterPending" },
+    { id: "myOrdersFilterInProgress", key: "IN_PROGRESS", labelKey: "filterInProgress" },
+    { id: "myOrdersFilterCompleted", key: "COMPLETED", labelKey: "filterCompleted" }
+  ];
 
   function reportError(friendlyMsg, err) {
     if (typeof onError === "function") onError(friendlyMsg, err);
@@ -165,11 +194,78 @@ export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirec
     }
   }
 
+  function renderMyOrdersFilterBar() {
+    const filterBar = $("myOrdersFilterBar");
+    if (!filterBar) return;
+    const hasOrders = ordersLoaded && cachedOrders.length > 0;
+    filterBar.classList.toggle("hidden", !hasOrders);
+    if (!hasOrders) return;
+
+    const counts = countMyOrdersByFilter(cachedOrders);
+    for (const item of FILTER_BUTTON_MAP) {
+      const btn = $(item.id);
+      if (!btn) continue;
+      const isSelected = activeOrderFilter === item.key;
+      btn.classList.toggle("active", isSelected);
+      btn.setAttribute("aria-selected", String(isSelected));
+      const labelEl = btn.querySelector(".order-filter-label");
+      const countEl = btn.querySelector(".order-filter-count");
+      if (labelEl) labelEl.textContent = tr(item.labelKey);
+      if (countEl) countEl.textContent = fmtDigits(counts[item.key] || 0);
+    }
+  }
+
+  function updateEmptyOrdersCopy() {
+    const showAllBtn = $("myOrdersShowAllBtn");
+    if (cachedOrders.length === 0 || activeOrderFilter === "ALL") {
+      $("myOrdersEmptyTitle").textContent = tr("myOrdersEmptyTitle");
+      $("myOrdersEmptyDesc").textContent = tr("myOrdersEmptyDesc");
+      showAllBtn?.classList.add("hidden");
+    } else if (activeOrderFilter === "PENDING") {
+      $("myOrdersEmptyTitle").textContent = tr("myOrdersFilterEmptyPendingTitle");
+      $("myOrdersEmptyDesc").textContent = tr("myOrdersFilterEmptyPendingDesc");
+      if (showAllBtn) {
+        showAllBtn.textContent = tr("myOrdersShowAll");
+        showAllBtn.classList.remove("hidden");
+      }
+    } else if (activeOrderFilter === "IN_PROGRESS") {
+      $("myOrdersEmptyTitle").textContent = tr("myOrdersFilterEmptyProgressTitle");
+      $("myOrdersEmptyDesc").textContent = tr("myOrdersFilterEmptyProgressDesc");
+      if (showAllBtn) {
+        showAllBtn.textContent = tr("myOrdersShowAll");
+        showAllBtn.classList.remove("hidden");
+      }
+    } else {
+      $("myOrdersEmptyTitle").textContent = tr("myOrdersFilterEmptyCompletedTitle");
+      $("myOrdersEmptyDesc").textContent = tr("myOrdersFilterEmptyCompletedDesc");
+      if (showAllBtn) {
+        showAllBtn.textContent = tr("myOrdersShowAll");
+        showAllBtn.classList.remove("hidden");
+      }
+    }
+  }
+
   function renderMyOrdersList() {
     const listEl = $("myOrdersList");
-    if (!listEl || cachedOrders.length === 0) return;
+    const emptyEl = $("myOrdersEmpty");
+    if (!listEl || !emptyEl) return;
+
+    renderMyOrdersFilterBar();
+
+    if (!ordersLoaded) return;
+
+    const filtered = filterMyOrders(cachedOrders, activeOrderFilter);
+    if (filtered.length === 0) {
+      listEl.classList.add("hidden");
+      listEl.replaceChildren();
+      updateEmptyOrdersCopy();
+      emptyEl.classList.remove("hidden");
+      return;
+    }
+
+    emptyEl.classList.add("hidden");
     const frag = document.createDocumentFragment();
-    for (const item of cachedOrders) {
+    for (const item of filtered) {
       const badge = mapOrderStatusBadge(item.status, item.orderType, getLang());
       const li = makeEl("li", "my-order-card");
       const top = makeEl("div", "my-order-top");
@@ -195,6 +291,12 @@ export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirec
       frag.appendChild(li);
     }
     listEl.replaceChildren(frag);
+    listEl.classList.remove("hidden");
+  }
+
+  function setOrdersFilter(filterKey) {
+    activeOrderFilter = normalizeOrderFilterKey(filterKey);
+    renderMyOrdersList();
   }
 
   function renderMyOrdersI18n() {
@@ -202,11 +304,11 @@ export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirec
     $("myOrdersTitle").textContent = tr("myOrdersTitle");
     $("myOrdersSub").textContent = tr("myOrdersSub");
     $("myOrdersLoadingText").textContent = tr("myOrdersLoading");
-    $("myOrdersEmptyTitle").textContent = tr("myOrdersEmptyTitle");
-    $("myOrdersEmptyDesc").textContent = tr("myOrdersEmptyDesc");
     $("myOrdersRetryBtn").textContent = tr("retryBtn");
     $("myOrdersTechSummary").textContent = tr("technicalDetails");
-    if (!$("myOrdersList").classList.contains("hidden")) renderMyOrdersList();
+    renderMyOrdersFilterBar();
+    updateEmptyOrdersCopy();
+    if (ordersLoaded) renderMyOrdersList();
   }
 
   async function triggerSignIn(reasonIntent = "") {
@@ -258,6 +360,8 @@ export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirec
     const listEl = $("myOrdersList");
 
     cachedOrders = [];
+    ordersLoaded = false;
+    activeOrderFilter = "ALL";
     renderMyOrdersI18n();
     backdrop.classList.remove("hidden");
     document.body.style.overflow = "hidden";
@@ -276,9 +380,10 @@ export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirec
       );
       const snap = await withTimeout(getDocs(q), LOAD_TIMEOUT_MS, "My orders query");
       loadingEl.classList.add("hidden");
+      ordersLoaded = true;
 
       if (snap.empty) {
-        emptyEl.classList.remove("hidden");
+        renderMyOrdersList();
         return;
       }
 
@@ -293,9 +398,10 @@ export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirec
         };
       });
       renderMyOrdersList();
-      listEl.classList.remove("hidden");
     } catch (err) {
       loadingEl.classList.add("hidden");
+      ordersLoaded = false;
+      renderMyOrdersFilterBar();
       const detail = formatErrorDetail(err);
       $("myOrdersErrorMsg").textContent = tr("myOrdersErr");
       $("myOrdersTechText").textContent = detail;
@@ -338,6 +444,14 @@ export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirec
       } catch (err) {
         reportError(tr("myOrdersErr"), err);
       }
+    });
+    for (const item of FILTER_BUTTON_MAP) {
+      $(item.id)?.addEventListener("click", () => {
+        setOrdersFilter(item.key);
+      });
+    }
+    $("myOrdersShowAllBtn")?.addEventListener("click", () => {
+      setOrdersFilter("ALL");
     });
     $("menuSignOutBtn")?.addEventListener("click", async () => {
       await handleSignOutClick();

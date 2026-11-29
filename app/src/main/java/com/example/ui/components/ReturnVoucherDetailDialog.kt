@@ -19,9 +19,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AssignmentReturn
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -31,8 +34,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -51,6 +58,7 @@ import com.example.ui.theme.AdaptiveDialogContainer
 import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.adaptiveDialogSurface
 import com.example.ui.theme.appColors
+import com.example.util.BengaliReceiptTranslator
 import com.example.util.ReturnExchangeCalculator
 import com.example.util.ReturnVoucherPrinter
 import java.text.SimpleDateFormat
@@ -64,11 +72,14 @@ fun ReturnVoucherDetailDialog(
     returnItems: List<ReturnItem>,
     customerPhone: String = "",
     justCreated: Boolean = false,
+    canDeleteReturn: Boolean = false,
+    onDeleteReturn: ((String) -> Unit)? = null,
     onDismissRequest: () -> Unit
 ) {
     val context = LocalContext.current
     val isBn = LanguageManager.isBengali
     val appColors = MaterialTheme.appColors
+    var showDeleteConfirm by remember { mutableStateOf(false) }
 
     val returnedItems = remember(returnItems) {
         returnItems.filterNot { ReturnExchangeCalculator.isReplacementItem(it) }
@@ -97,6 +108,75 @@ fun ReturnVoucherDetailDialog(
         SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(saleReturn.datetime))
     }
     val voucherNo = saleReturn.voucherNumber.ifBlank { saleReturn.id }
+
+    if (showDeleteConfirm && onDeleteReturn != null) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            modifier = Modifier.testTag("delete_return_voucher_confirm_dialog"),
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.WarningAmber,
+                    contentDescription = null,
+                    tint = appColors.dangerAccent,
+                    modifier = Modifier.size(30.dp)
+                )
+            },
+            title = {
+                Text(
+                    text = if (isBn) "ভাউচার বাতিল / মুছবেন?" else "Undo / Delete Voucher?",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = if (isBn) {
+                            "ভাউচার #$voucherNo (বিল ${BengaliReceiptTranslator.formatBillNumber(saleReturn.saleId)}) মুছে ফেলা হবে।"
+                        } else {
+                            "Voucher #$voucherNo (Bill ${BengaliReceiptTranslator.formatBillNumber(saleReturn.saleId)}) will be reversed and deleted."
+                        },
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.5.sp,
+                        color = appColors.textPrimary
+                    )
+                    Text(
+                        text = if (isBn) {
+                            "• ফেরত যোগ হওয়া বা প্রতিস্থাপনের স্টক আগের অবস্থায় ফিরিয়ে আনা হবে।\n• খাতা (Khata) ব্যালেন্স ও P&L রিপোর্ট স্বয়ংক্রিয়ভাবে ঠিক হবে।"
+                        } else {
+                            "• Restocked returned stock and issued replacement stock will be reversed.\n• Any linked Khata ledger adjustment and bill/P&L totals will be restored."
+                        },
+                        fontSize = 12.5.sp,
+                        color = appColors.textSecondary
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showDeleteConfirm = false },
+                    modifier = Modifier.testTag("delete_return_voucher_cancel")
+                ) {
+                    Text(if (isBn) "বাতিল" else "Cancel", fontWeight = FontWeight.Bold)
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteConfirm = false
+                        onDeleteReturn(saleReturn.id)
+                        onDismissRequest()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                    modifier = Modifier.testTag("delete_return_voucher_confirm")
+                ) {
+                    Text(
+                        text = if (isBn) "হ্যাঁ, বাতিল করুন" else "Undo & Delete",
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                }
+            }
+        )
+    }
 
     Dialog(
         onDismissRequest = onDismissRequest,
@@ -213,7 +293,7 @@ fun ReturnVoucherDetailDialog(
                             ) {
                                 VoucherMetaRow(
                                     label = if (isBn) "মূল বিল:" else "Ref Bill:",
-                                    value = "#${saleReturn.saleId.takeLast(8)}"
+                                    value = BengaliReceiptTranslator.formatBillNumber(saleReturn.saleId)
                                 )
                                 VoucherMetaRow(
                                     label = if (isBn) "তারিখ ও সময়:" else "Date & Time:",
@@ -452,6 +532,29 @@ fun ReturnVoucherDetailDialog(
                                 },
                                 fontWeight = FontWeight.Bold,
                                 fontSize = adaptiveBodySize(12.sp)
+                            )
+                        }
+                    }
+
+                    if (onDeleteReturn != null && canDeleteReturn) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        OutlinedButton(
+                            onClick = { showDeleteConfirm = true },
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, appColors.dangerAccent.copy(alpha = 0.55f)),
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = appColors.dangerAccent),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("delete_return_voucher_button")
+                        ) {
+                            Icon(Icons.Default.DeleteOutline, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isBn) "ভাউচার বাতিল / মুছুন (রিভার্স)" else "Undo / Delete Voucher",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = adaptiveBodySize(12.5.sp)
                             )
                         }
                     }

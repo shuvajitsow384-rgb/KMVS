@@ -89,6 +89,8 @@ import com.example.ui.theme.adaptiveDialogSurface
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
 import com.example.util.BengaliReceiptTranslator
+import com.example.util.BillDiscountCalculator
+import com.example.util.BillReturnStatus
 import com.example.util.ExpenseDateUtils
 import com.example.util.PnlCalculations
 import com.example.util.ReturnExchangeCalculator
@@ -129,7 +131,9 @@ fun DailySalesSummaryDialog(
     staffId: String = "",
     staffName: String = "",
     canDeleteSales: Boolean = true,
+    canDeleteReturns: Boolean = canDeleteSales,
     onDeleteSale: (String) -> Unit = {},
+    onDeleteReturn: ((String) -> Unit)? = null,
     onProcessReturn: ((SaleReturn, List<ReturnItem>) -> Unit)? = null,
     onDismissRequest: () -> Unit
 ) {
@@ -260,37 +264,81 @@ fun DailySalesSummaryDialog(
     val debtRepaidCount = filteredRepayments.size
     val debtRepaidAmount = filteredRepayments.sumOf { it.amount }
 
-    val totalItemsSold = remember(filteredSales, allSaleItems) {
+    val totalItemsSold = remember(filteredSales, allSaleItems, filteredReturns, allReturnItems) {
         val saleIds = filteredSales.map { it.id }.toSet()
-        allSaleItems.filter { it.saleId in saleIds }.sumOf { it.quantity }
+        val sold = allSaleItems.filter { it.saleId in saleIds }.sumOf { it.quantity }
+        val retIds = filteredReturns.map { it.id }.toSet()
+        val periodRetItems = allReturnItems.filter { it.returnId in retIds }
+        val returned = periodRetItems.filterNot { ReturnExchangeCalculator.isReplacementItem(it) }.sumOf { it.quantity }
+        val replaced = periodRetItems.filter { ReturnExchangeCalculator.isReplacementItem(it) }.sumOf { it.quantity }
+        ReturnExchangeCalculator.roundQty((sold - returned + replaced).coerceAtLeast(0.0))
     }
 
     val avgOrderValue = if (filteredSales.isNotEmpty()) {
         totalRevenue / filteredSales.size
     } else 0.0
 
-    // Category Profit Margins
-    val categoryStats = remember(filteredSales, allSaleItems, productMap, isBn) {
+    // Category Profit Margins (net of bill discounts, returns & exchanges)
+    val categoryStats = remember(filteredSales, allSaleItems, filteredReturns, allReturnItems, productMap, isBn) {
         val saleIds = filteredSales.map { it.id }.toSet()
+        val filteredSalesById = filteredSales.associateBy { it.id }
         val periodItems = allSaleItems.filter { it.saleId in saleIds }
-        if (periodItems.isEmpty()) return@remember emptyList()
+        val retIds = filteredReturns.map { it.id }.toSet()
+        val periodRetItems = allReturnItems.filter { it.returnId in retIds }
+        if (periodItems.isEmpty() && periodRetItems.isEmpty()) return@remember emptyList()
 
-        val grouped = periodItems.groupBy { item ->
-            productMap[item.productId]?.category?.trim()?.takeIf { it.isNotBlank() }
-                ?: (if (isBn) "অন্যান্য" else "Uncategorized")
+        val discountSharesBySaleId = filteredSales.associate { s ->
+            s.id to BillDiscountCalculator.resolveItemDiscountShares(s, itemsBySaleId[s.id].orEmpty())
         }
-        val rawTotals = grouped.map { (categoryName, items) ->
-            val salesAmt = items.sumOf { if (it.subtotal > 0.0) it.subtotal else it.unitPrice * it.quantity }
-            val costAmt = items.sumOf { PnlCalculations.resolveSaleItemCost(it, productMap) }
-            val profitAmt = salesAmt - costAmt
-            val qty = items.sumOf { it.quantity }
-            Triple(categoryName, Triple(salesAmt, costAmt, profitAmt), qty)
+
+        val uncategorized = if (isBn) "অন্যান্য" else "Uncategorized"
+        data class CatAccum(var sales: Double = 0.0, var cost: Double = 0.0, var qty: Double = 0.0)
+        val accumByCat = linkedMapOf<String, CatAccum>()
+
+        periodItems.forEach { item ->
+            val catName = productMap[item.productId]?.category?.trim()?.takeIf { it.isNotBlank() } ?: uncategorized
+            val share = discountSharesBySaleId[item.saleId]?.get(item.id) ?: 0.0
+            val itemNetSales = PnlCalculations.resolveSaleItemNetRevenue(item, share)
+            val itemCost = PnlCalculations.resolveSaleItemCost(item, productMap)
+            val acc = accumByCat.getOrPut(catName) { CatAccum() }
+            acc.sales += itemNetSales
+            acc.cost += itemCost
+            acc.qty += item.quantity
         }
-        val totalCatSales = rawTotals.sumOf { it.second.first }
-        rawTotals.map { (name, financials, qty) ->
+
+        periodRetItems.forEach { rItem ->
+            val prod = productMap[rItem.productId]
+            val catName = prod?.category?.trim()?.takeIf { it.isNotBlank() } ?: uncategorized
+            val lineCost = ReturnExchangeCalculator.resolveReturnItemLineCost(rItem, prod)
+            val acc = accumByCat.getOrPut(catName) { CatAccum() }
+            if (ReturnExchangeCalculator.isReplacementItem(rItem)) {
+                acc.sales += rItem.subtotal
+                acc.cost += lineCost
+                acc.qty += rItem.quantity
+            } else {
+                acc.sales -= rItem.subtotal
+                acc.cost -= lineCost
+                acc.qty -= rItem.quantity
+            }
+        }
+
+        val nonEmpty = accumByCat.entries.mapNotNull { (name, acc) ->
+            val cleanSales = ReturnExchangeCalculator.round2(acc.sales)
+            val cleanCost = ReturnExchangeCalculator.round2(acc.cost)
+            val cleanProfit = ReturnExchangeCalculator.round2(cleanSales - cleanCost)
+            val cleanQty = ReturnExchangeCalculator.roundQty(acc.qty.coerceAtLeast(0.0))
+            if (abs(cleanSales) <= 0.005 && abs(cleanCost) <= 0.005 && abs(cleanProfit) <= 0.005 && cleanQty <= 0.0005) {
+                null
+            } else {
+                Triple(name, Triple(cleanSales, cleanCost, cleanProfit), cleanQty)
+            }
+        }
+
+        val totalCatSales = nonEmpty.sumOf { it.second.first.coerceAtLeast(0.0) }
+        nonEmpty.map { (name, financials, qty) ->
             val (salesAmt, costAmt, profitAmt) = financials
-            val marginPct = if (salesAmt > 0.0) (profitAmt / salesAmt) * 100.0 else 0.0
-            val sharePct = if (totalCatSales > 0.0) (salesAmt / totalCatSales) * 100.0 else 0.0
+            val marginPct = if (salesAmt > 0.005) (profitAmt / salesAmt) * 100.0 else 0.0
+            val sharePct = if (totalCatSales > 0.005) (salesAmt.coerceAtLeast(0.0) / totalCatSales) * 100.0 else 0.0
             CategoryMarginStat(
                 name = name,
                 sales = salesAmt,
@@ -303,10 +351,20 @@ fun DailySalesSummaryDialog(
         }
     }
 
+    val billAdjBySaleId = remember(filteredSales, allSaleItems, returns, allReturnItems, productMap) {
+        ReturnExchangeCalculator.computeBillReturnAdjustments(
+            sales = filteredSales,
+            allSaleItems = allSaleItems,
+            allReturns = returns,
+            allReturnItems = allReturnItems,
+            productMap = productMap
+        )
+    }
+
     val avgCategoryMarginPct = remember(categoryStats) {
         val totalSalesCat = categoryStats.sumOf { it.sales }
         val totalProfitCat = categoryStats.sumOf { it.profit }
-        if (totalSalesCat > 0.0) (totalProfitCat / totalSalesCat) * 100.0 else 0.0
+        if (totalSalesCat > 0.005) (totalProfitCat / totalSalesCat) * 100.0 else 0.0
     }
 
     val topCategory = remember(categoryStats) {
@@ -729,6 +787,10 @@ fun DailySalesSummaryDialog(
                             ) {
                                 items(filteredSales, key = { it.id }) { sale ->
                                     val profit = calculateProfitForSale(sale)
+                                    val billAdj = billAdjBySaleId[sale.id]
+                                    val hasReturnAdj = billAdj != null && billAdj.status != BillReturnStatus.NONE
+                                    val displayRevenue = billAdj?.effectiveRevenue ?: PnlCalculations.resolveSaleRevenue(sale)
+                                    val displayProfit = billAdj?.effectiveProfit ?: profit
                                     val itemsInSale = itemsBySaleId[sale.id].orEmpty()
                                     val count = itemsInSale.size
                                     val isDuplicate = sale.id in suspectedDuplicateIds
@@ -763,7 +825,10 @@ fun DailySalesSummaryDialog(
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
                                                 Column(modifier = Modifier.weight(1f)) {
-                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
                                                         Surface(
                                                             shape = RoundedCornerShape(6.dp),
                                                             color = when (sale.paymentMode.uppercase()) {
@@ -784,7 +849,38 @@ fun DailySalesSummaryDialog(
                                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                                             )
                                                         }
-                                                        Spacer(modifier = Modifier.width(8.dp))
+                                                        if (hasReturnAdj && billAdj != null) {
+                                                            val (badgeLabel, badgeBg, badgeFg) = when (billAdj.status) {
+                                                                BillReturnStatus.RETURNED -> Triple(
+                                                                    if (isBn) "ফেরত" else "RETURNED",
+                                                                    appColors.lightRedTint,
+                                                                    appColors.dangerAccent
+                                                                )
+                                                                BillReturnStatus.PARTIAL -> Triple(
+                                                                    if (isBn) "আংশিক ফেরত" else "PARTIAL",
+                                                                    appColors.lightGoldTint,
+                                                                    appColors.accentGold
+                                                                )
+                                                                BillReturnStatus.EXCHANGED -> Triple(
+                                                                    if (isBn) "বদল" else "EXCHANGED",
+                                                                    appColors.infoTint,
+                                                                    appColors.infoAccent
+                                                                )
+                                                                BillReturnStatus.NONE -> Triple("", Color.Transparent, Color.Transparent)
+                                                            }
+                                                            Surface(
+                                                                shape = RoundedCornerShape(6.dp),
+                                                                color = badgeBg
+                                                            ) {
+                                                                Text(
+                                                                    text = badgeLabel,
+                                                                    color = badgeFg,
+                                                                    fontSize = 9.5.sp,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                                                )
+                                                            }
+                                                        }
                                                         val cName = if (sale.customerName.isNotBlank()) sale.customerName else (if (isBn) "খুচরা ক্রেতা" else "Walk-in Customer")
                                                         Text(
                                                             text = cName,
@@ -837,15 +933,22 @@ fun DailySalesSummaryDialog(
                                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                                     Column(horizontalAlignment = Alignment.End) {
                                                         Text(
-                                                            text = "₹${"%.2f".format(sale.finalAmount)}",
+                                                            text = PnlCalculations.formatInr(displayRevenue),
                                                             fontWeight = FontWeight.Bold,
                                                             fontSize = 15.sp,
-                                                            color = appColors.textPrimary
+                                                            color = if (billAdj?.status == BillReturnStatus.RETURNED) appColors.textSecondary else appColors.textPrimary
                                                         )
+                                                        if (hasReturnAdj) {
+                                                            Text(
+                                                                text = "${if (isBn) "মূল" else "Orig"}: ${PnlCalculations.formatInr(PnlCalculations.resolveSaleRevenue(sale))}",
+                                                                fontSize = 10.sp,
+                                                                color = appColors.textMuted
+                                                            )
+                                                        }
                                                         Text(
-                                                            text = "Profit: ${PnlCalculations.formatInr(profit)}",
+                                                            text = "${if (isBn) "লাভ" else "Profit"}: ${PnlCalculations.formatInr(displayProfit)}",
                                                             fontSize = 11.sp,
-                                                            color = if (profit < -0.005) appColors.dangerAccent else appColors.successGreen,
+                                                            color = if (displayProfit < -0.005) appColors.dangerAccent else appColors.successGreen,
                                                             fontWeight = FontWeight.Medium
                                                         )
                                                     }
@@ -866,6 +969,30 @@ fun DailySalesSummaryDialog(
                                                         .padding(top = 10.dp),
                                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                                 ) {
+                                                    if (hasReturnAdj && billAdj != null) {
+                                                        Surface(
+                                                            shape = RoundedCornerShape(8.dp),
+                                                            color = appColors.lightRedTint.copy(alpha = 0.6f),
+                                                            modifier = Modifier.fillMaxWidth()
+                                                        ) {
+                                                            val adjParts = buildList {
+                                                                if (billAdj.returnedValue > 0.005) {
+                                                                    add("${if (isBn) "ফেরত" else "Returned"} -${PnlCalculations.formatInr(billAdj.returnedValue)}")
+                                                                }
+                                                                if (billAdj.replacementValue > 0.005) {
+                                                                    add("${if (isBn) "বদল" else "Exchange"} +${PnlCalculations.formatInr(billAdj.replacementValue)}")
+                                                                }
+                                                                add("${if (isBn) "নিট বিল" else "Net"} ${PnlCalculations.formatInr(billAdj.effectiveRevenue)}")
+                                                            }
+                                                            Text(
+                                                                text = adjParts.joinToString(" • "),
+                                                                fontSize = 11.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                color = appColors.textPrimary,
+                                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                                            )
+                                                        }
+                                                    }
                                                     HorizontalDivider(color = appColors.divider)
                                                     if (itemsInSale.isEmpty()) {
                                                         Text(
@@ -1146,6 +1273,8 @@ fun DailySalesSummaryDialog(
             returnItems = voucherItems,
             customerPhone = phone,
             justCreated = false,
+            canDeleteReturn = canDeleteReturns,
+            onDeleteReturn = onDeleteReturn,
             onDismissRequest = { selectedReturnVoucher = null }
         )
     }
@@ -1162,7 +1291,9 @@ fun DailySalesSummaryDialog(
             staffName = staffName,
             initialSaleId = salesHistoryInitialSaleId,
             canDeleteSales = canDeleteSales,
+            canDeleteReturns = canDeleteReturns,
             onDeleteSale = onDeleteSale,
+            onDeleteReturn = onDeleteReturn,
             onProcessReturn = onProcessReturn,
             onDismissRequest = {
                 showSalesHistoryModal = false

@@ -861,6 +861,14 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun deleteSaleReturn(returnId: String, onComplete: () -> Unit = {}) {
+        viewModelScope.launch {
+            repository.deleteSaleReturn(returnId)
+            logStaffActivity("Undid / deleted return voucher #$returnId", "OPERATIONS")
+            onComplete()
+        }
+    }
+
     suspend fun getItemsForSaleSync(saleId: String): List<SaleItem> {
         return repository.getItemsForSaleSync(saleId)
     }

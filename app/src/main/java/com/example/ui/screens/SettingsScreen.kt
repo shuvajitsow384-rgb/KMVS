@@ -286,6 +286,12 @@ fun SettingsScreen(
                     val visibleCatalogCount = remember(products) {
                         com.example.util.OnlineCatalogPublisher.countVisibleProducts(products)
                     }
+                    val webReadyPhotosCount = remember(products) {
+                        com.example.util.OnlineCatalogPublisher.countWebReadyPhotos(products)
+                    }
+                    val photosNeedingUpgradeCount = remember(products) {
+                        com.example.util.OnlineCatalogPublisher.countPhotosNeedingUpgrade(products)
+                    }
                     StoreStaffTab(
                         isBn = isBn,
                         storeName = storeName,
@@ -302,6 +308,8 @@ fun SettingsScreen(
                         pendingRequestsCount = pendingRequests.size,
                         visibleCatalogProductsCount = visibleCatalogCount,
                         totalCatalogProductsCount = products.size,
+                        webReadyPhotosCount = webReadyPhotosCount,
+                        photosNeedingUpgradeCount = photosNeedingUpgradeCount,
                         lastCatalogPublishedTimestamp = lastCatalogPublishedTs,
                         isPublishingCatalog = isPublishingCatalog,
                         publishCatalogProgress = publishCatalogProgress,
@@ -309,11 +317,13 @@ fun SettingsScreen(
                             viewModel.publishOnlineCatalog { result ->
                                 if (result.isSuccess) {
                                     val summary = result.getOrThrow()
-                                    val msg = com.example.util.OnlineCatalogPublisher.formatPublishResultMessage(
-                                        publishedCount = summary.publishedCount,
+                                    val msg = com.example.util.OnlineCatalogPublisher.formatPublishResultWithPhotosMessage(
+                                        result = summary,
                                         isBn = isBn
                                     )
-                                    recordLog("Published ${summary.publishedCount} products to online catalog")
+                                    recordLog(
+                                        "Published ${summary.publishedCount} products (${summary.photosSyncedCount} with photos) to online catalog"
+                                    )
                                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                 } else {
                                     val errMsg = result.exceptionOrNull()?.message

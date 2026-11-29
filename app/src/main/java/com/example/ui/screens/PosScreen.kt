@@ -1732,6 +1732,7 @@ fun PosScreen(
             staffId = billStaffId,
             staffName = billStaffName,
             canDeleteSales = (currentUser?.canDeleteSales != false) || onRequestOwnerPinUnlock != null,
+            canDeleteReturns = (currentUser?.canDeleteSales != false) || onRequestOwnerPinUnlock != null,
             onDeleteSale = { saleId ->
                 if (currentUser?.canDeleteSales != false) {
                     viewModel.deleteSale(saleId)
@@ -1740,6 +1741,24 @@ fun PosScreen(
                     onRequestOwnerPinUnlock?.invoke(if (isBn) "বিল মুছুন" else "Delete Sale") {
                         viewModel.deleteSale(saleId)
                         viewModel.logStaffActivity("Deleted sale #$saleId (Owner PIN override)", "OPERATIONS")
+                    }
+                }
+            },
+            onDeleteReturn = { returnId ->
+                val doUndo = {
+                    viewModel.deleteSaleReturn(returnId) {
+                        Toast.makeText(
+                            context,
+                            if (isBn) "ভাউচার বাতিল হয়েছে এবং স্টক ও হিসাব পুনরুদ্ধার হয়েছে" else "Return voucher reversed & deleted",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                if (currentUser?.canDeleteSales != false) {
+                    doUndo()
+                } else {
+                    onRequestOwnerPinUnlock?.invoke(if (isBn) "ফেরত ভাউচার বাতিল" else "Undo Return Voucher") {
+                        doUndo()
                     }
                 }
             },
@@ -1763,6 +1782,7 @@ fun PosScreen(
             staffName = billStaffName,
             initialSaleId = null,
             canDeleteSales = (currentUser?.canDeleteSales != false) || onRequestOwnerPinUnlock != null,
+            canDeleteReturns = (currentUser?.canDeleteSales != false) || onRequestOwnerPinUnlock != null,
             onDeleteSale = { saleId ->
                 if (currentUser?.canDeleteSales != false) {
                     viewModel.deleteSale(saleId)
@@ -1771,6 +1791,24 @@ fun PosScreen(
                     onRequestOwnerPinUnlock?.invoke(if (isBn) "বিল মুছুন" else "Delete Sale") {
                         viewModel.deleteSale(saleId)
                         viewModel.logStaffActivity("Deleted sale #$saleId (Owner PIN override)", "OPERATIONS")
+                    }
+                }
+            },
+            onDeleteReturn = { returnId ->
+                val doUndo = {
+                    viewModel.deleteSaleReturn(returnId) {
+                        Toast.makeText(
+                            context,
+                            if (isBn) "ভাউচার বাতিল হয়েছে এবং স্টক ও হিসাব পুনরুদ্ধার হয়েছে" else "Return voucher reversed & deleted",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                if (currentUser?.canDeleteSales != false) {
+                    doUndo()
+                } else {
+                    onRequestOwnerPinUnlock?.invoke(if (isBn) "ফেরত ভাউচার বাতিল" else "Undo Return Voucher") {
+                        doUndo()
                     }
                 }
             },
@@ -1793,6 +1831,25 @@ fun PosScreen(
             currentUser = currentUser,
             staffId = billStaffId,
             staffName = billStaffName,
+            canDeleteReturn = (currentUser?.canDeleteSales != false) || onRequestOwnerPinUnlock != null,
+            onDeleteReturn = { returnId ->
+                val doUndo = {
+                    viewModel.deleteSaleReturn(returnId) {
+                        Toast.makeText(
+                            context,
+                            if (isBn) "ভাউচার বাতিল হয়েছে এবং স্টক ও হিসাব পুনরুদ্ধার হয়েছে" else "Return voucher reversed & deleted",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+                if (currentUser?.canDeleteSales != false) {
+                    doUndo()
+                } else {
+                    onRequestOwnerPinUnlock?.invoke(if (isBn) "ফেরত ভাউচার বাতিল" else "Undo Return Voucher") {
+                        doUndo()
+                    }
+                }
+            },
             onProcessReturn = { saleReturn, returnItems ->
                 viewModel.recordSaleReturn(saleReturn, returnItems) {
                     Toast.makeText(

@@ -102,9 +102,12 @@ import com.example.ui.theme.ThemeSuccessGreen
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isExpandedTabletWidth
 import com.example.util.BengaliReceiptTranslator
+import com.example.util.BillReturnAdjustment
+import com.example.util.BillReturnStatus
 import com.example.util.OnlineOrderSaleHelper
 import com.example.util.PnlCalculations
 import com.example.util.ReceiptPrinter
+import com.example.util.ReturnExchangeCalculator
 import com.example.util.SalesHistoryHelper
 import com.example.util.SalesHistoryPaymentFilter
 import com.example.util.SalesHistoryPeriod
@@ -112,6 +115,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 @Composable
 fun SalesHistoryDialog(
@@ -125,7 +129,9 @@ fun SalesHistoryDialog(
     staffName: String = "",
     initialSaleId: String? = null,
     canDeleteSales: Boolean = true,
+    canDeleteReturns: Boolean = canDeleteSales,
     onDeleteSale: (String) -> Unit = {},
+    onDeleteReturn: ((String) -> Unit)? = null,
     onProcessReturn: ((SaleReturn, List<ReturnItem>) -> Unit)? = null,
     onDismissRequest: () -> Unit
 ) {
@@ -145,7 +151,9 @@ fun SalesHistoryDialog(
         val latestStaffName by rememberUpdatedState(staffName)
         val latestInitialSaleId by rememberUpdatedState(initialSaleId)
         val latestCanDeleteSales by rememberUpdatedState(canDeleteSales)
+        val latestCanDeleteReturns by rememberUpdatedState(canDeleteReturns)
         val latestOnDeleteSale by rememberUpdatedState(onDeleteSale)
+        val latestOnDeleteReturn by rememberUpdatedState(onDeleteReturn)
         val latestOnProcessReturn by rememberUpdatedState(onProcessReturn)
         val latestOnDismiss by rememberUpdatedState(onDismissRequest)
 
@@ -162,7 +170,9 @@ fun SalesHistoryDialog(
                     staffName = latestStaffName,
                     initialSaleId = latestInitialSaleId,
                     canDeleteSales = latestCanDeleteSales,
+                    canDeleteReturns = latestCanDeleteReturns,
                     onDeleteSale = { latestOnDeleteSale(it) },
+                    onDeleteReturn = latestOnDeleteReturn,
                     onProcessReturn = latestOnProcessReturn,
                     onDismissRequest = { latestOnDismiss() },
                     isActivityOverlay = true
@@ -208,7 +218,9 @@ fun SalesHistoryDialog(
                 staffName = staffName,
                 initialSaleId = initialSaleId,
                 canDeleteSales = canDeleteSales,
+                canDeleteReturns = canDeleteReturns,
                 onDeleteSale = onDeleteSale,
+                onDeleteReturn = onDeleteReturn,
                 onProcessReturn = onProcessReturn,
                 onDismissRequest = onDismissRequest,
                 isActivityOverlay = false
@@ -230,7 +242,9 @@ private fun SalesHistoryScreenContent(
     staffName: String,
     initialSaleId: String?,
     canDeleteSales: Boolean,
+    canDeleteReturns: Boolean,
     onDeleteSale: (String) -> Unit,
+    onDeleteReturn: ((String) -> Unit)?,
     onProcessReturn: ((SaleReturn, List<ReturnItem>) -> Unit)?,
     onDismissRequest: () -> Unit,
     isActivityOverlay: Boolean
@@ -241,8 +255,19 @@ private fun SalesHistoryScreenContent(
 
     val completedSales = remember(sales) { SalesHistoryHelper.completedSalesOnly(sales) }
     val itemsBySaleId = remember(allSaleItems) { allSaleItems.groupBy { it.saleId } }
+    val returnsBySaleId = remember(saleReturns) { saleReturns.groupBy { it.saleId } }
+    val returnItemsByReturnId = remember(allReturnItems) { allReturnItems.groupBy { it.returnId } }
     val productMap = remember(products) { products.associateBy { it.id } }
     val customerMap = remember(customers) { customers.associateBy { it.id } }
+    val billAdjBySaleId = remember(completedSales, allSaleItems, saleReturns, allReturnItems, productMap) {
+        ReturnExchangeCalculator.computeBillReturnAdjustments(
+            sales = completedSales,
+            allSaleItems = allSaleItems,
+            allReturns = saleReturns,
+            allReturnItems = allReturnItems,
+            productMap = productMap
+        )
+    }
     val suspectedDuplicateIds = remember(completedSales, itemsBySaleId) {
         SalesHistoryHelper.findSuspectedDuplicateSaleIds(completedSales, itemsBySaleId)
     }
@@ -279,6 +304,7 @@ private fun SalesHistoryScreenContent(
     var saleForReceiptPreview by remember { mutableStateOf<Pair<Sale, List<SaleItem>>?>(null) }
     var saleForReturn by remember { mutableStateOf<Pair<Sale, List<SaleItem>>?>(null) }
     var createdReturnVoucher by remember { mutableStateOf<Pair<SaleReturn, List<ReturnItem>>?>(null) }
+    var inspectedReturnVoucher by remember { mutableStateOf<Pair<SaleReturn, List<ReturnItem>>?>(null) }
 
     val filteredSales = remember(
         completedSales,
@@ -410,7 +436,23 @@ private fun SalesHistoryScreenContent(
             returnItems = items,
             customerPhone = phone,
             justCreated = true,
+            canDeleteReturn = canDeleteReturns,
+            onDeleteReturn = onDeleteReturn,
             onDismissRequest = { createdReturnVoucher = null }
+        )
+    }
+
+    if (inspectedReturnVoucher != null) {
+        val (ret, items) = inspectedReturnVoucher!!
+        val phone = customerMap[ret.customerId]?.phone.orEmpty()
+        ReturnVoucherDetailDialog(
+            saleReturn = ret,
+            returnItems = items,
+            customerPhone = phone,
+            justCreated = false,
+            canDeleteReturn = canDeleteReturns,
+            onDeleteReturn = onDeleteReturn,
+            onDismissRequest = { inspectedReturnVoucher = null }
         )
     }
 
@@ -640,6 +682,9 @@ private fun SalesHistoryScreenContent(
                                 SalesHistoryListPane(
                                     filteredSales = filteredSales,
                                     itemsBySaleId = itemsBySaleId,
+                                    billAdjBySaleId = billAdjBySaleId,
+                                    returnsBySaleId = returnsBySaleId,
+                                    returnItemsByReturnId = returnItemsByReturnId,
                                     productMap = productMap,
                                     suspectedDuplicateIds = suspectedDuplicateIds,
                                     selectedPeriod = selectedPeriod,
@@ -684,6 +729,10 @@ private fun SalesHistoryScreenContent(
                                         canProcessReturn = onProcessReturn != null,
                                         isBn = isBn,
                                         dateFormat = detailDateFormat,
+                                        billAdjustment = billAdjBySaleId[selectedSale.id],
+                                        returnsForSale = returnsBySaleId[selectedSale.id].orEmpty(),
+                                        returnItemsByReturnId = returnItemsByReturnId,
+                                        onInspectReturnVoucher = { ret, rItems -> inspectedReturnVoucher = ret to rItems },
                                         onThermalPrint = {
                                             if (saleItems.isNotEmpty()) saleForThermalPrint = selectedSale to saleItems
                                         },
@@ -723,6 +772,10 @@ private fun SalesHistoryScreenContent(
                                 canProcessReturn = onProcessReturn != null,
                                 isBn = isBn,
                                 dateFormat = detailDateFormat,
+                                billAdjustment = billAdjBySaleId[selectedSale.id],
+                                returnsForSale = returnsBySaleId[selectedSale.id].orEmpty(),
+                                returnItemsByReturnId = returnItemsByReturnId,
+                                onInspectReturnVoucher = { ret, rItems -> inspectedReturnVoucher = ret to rItems },
                                 onThermalPrint = {
                                     if (saleItems.isNotEmpty()) saleForThermalPrint = selectedSale to saleItems
                                 },
@@ -747,6 +800,9 @@ private fun SalesHistoryScreenContent(
                             SalesHistoryListPane(
                                 filteredSales = filteredSales,
                                 itemsBySaleId = itemsBySaleId,
+                                billAdjBySaleId = billAdjBySaleId,
+                                returnsBySaleId = returnsBySaleId,
+                                returnItemsByReturnId = returnItemsByReturnId,
                                 productMap = productMap,
                                 suspectedDuplicateIds = suspectedDuplicateIds,
                                 selectedPeriod = selectedPeriod,
@@ -780,6 +836,9 @@ private fun SalesHistoryScreenContent(
 private fun SalesHistoryListPane(
     filteredSales: List<Sale>,
     itemsBySaleId: Map<String, List<SaleItem>>,
+    billAdjBySaleId: Map<String, BillReturnAdjustment>,
+    returnsBySaleId: Map<String, List<SaleReturn>>,
+    returnItemsByReturnId: Map<String, List<ReturnItem>>,
     productMap: Map<String, Product>,
     suspectedDuplicateIds: Set<String>,
     selectedPeriod: SalesHistoryPeriod,
@@ -796,18 +855,27 @@ private fun SalesHistoryListPane(
     onSearchQueryChange: (String) -> Unit,
     onSelectSale: (Sale) -> Unit
 ) {
-    val totalSales = remember(filteredSales) {
-        filteredSales.sumOf { PnlCalculations.resolveSaleRevenue(it) }
+    val totalSales = remember(filteredSales, billAdjBySaleId) {
+        filteredSales.sumOf { billAdjBySaleId[it.id]?.effectiveRevenue ?: PnlCalculations.resolveSaleRevenue(it) }
     }
-    val totalProfit = remember(filteredSales, itemsBySaleId, productMap) {
+    val totalProfit = remember(filteredSales, itemsBySaleId, productMap, billAdjBySaleId) {
         filteredSales.sumOf { sale ->
-            PnlCalculations.calculateBillProfit(sale, itemsBySaleId[sale.id].orEmpty(), productMap)
+            billAdjBySaleId[sale.id]?.effectiveProfit
+                ?: PnlCalculations.calculateBillProfit(sale, itemsBySaleId[sale.id].orEmpty(), productMap)
         }
     }
-    val totalUnits = remember(filteredSales, itemsBySaleId) {
-        filteredSales.sumOf { sale ->
+    val totalUnits = remember(filteredSales, itemsBySaleId, returnsBySaleId, returnItemsByReturnId) {
+        val soldUnits = filteredSales.sumOf { sale ->
             itemsBySaleId[sale.id].orEmpty().sumOf { it.quantity }
         }
+        val retDelta = filteredSales.sumOf { sale ->
+            returnsBySaleId[sale.id].orEmpty().sumOf { ret ->
+                returnItemsByReturnId[ret.id].orEmpty().sumOf { rItem ->
+                    if (ReturnExchangeCalculator.isReplacementItem(rItem)) rItem.quantity else -rItem.quantity
+                }
+            }
+        }
+        ReturnExchangeCalculator.roundQty((soldUnits + retDelta).coerceAtLeast(0.0))
     }
 
     val appColors = MaterialTheme.appColors
@@ -1065,6 +1133,10 @@ private fun SalesHistoryListPane(
                 items(filteredSales, key = { it.id }) { sale ->
                     val saleItems = itemsBySaleId[sale.id].orEmpty()
                     val profit = PnlCalculations.calculateBillProfit(sale, saleItems, productMap)
+                    val billAdj = billAdjBySaleId[sale.id]
+                    val hasReturnAdj = billAdj != null && billAdj.status != BillReturnStatus.NONE
+                    val displayRevenue = billAdj?.effectiveRevenue ?: PnlCalculations.resolveSaleRevenue(sale)
+                    val displayProfit = billAdj?.effectiveProfit ?: profit
                     val isSelected = selectedSaleId == sale.id
                     val isDuplicate = sale.id in suspectedDuplicateIds
                     val itemCount = if (saleItems.isNotEmpty()) saleItems.size else 1
@@ -1107,6 +1179,38 @@ private fun SalesHistoryListPane(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     PaymentModeChip(paymentMode = sale.paymentMode)
+                                    if (hasReturnAdj && billAdj != null) {
+                                        val (badgeLabel, badgeBg, badgeFg) = when (billAdj.status) {
+                                            BillReturnStatus.RETURNED -> Triple(
+                                                if (isBn) "ফেরত" else "RETURNED",
+                                                appColors.lightRedTint,
+                                                appColors.dangerAccent
+                                            )
+                                            BillReturnStatus.PARTIAL -> Triple(
+                                                if (isBn) "আংশিক ফেরত" else "PARTIAL",
+                                                appColors.lightGoldTint,
+                                                appColors.accentGold
+                                            )
+                                            BillReturnStatus.EXCHANGED -> Triple(
+                                                if (isBn) "বদল" else "EXCHANGED",
+                                                appColors.infoTint,
+                                                appColors.infoAccent
+                                            )
+                                            BillReturnStatus.NONE -> Triple("", Color.Transparent, Color.Transparent)
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = badgeBg
+                                        ) {
+                                            Text(
+                                                text = badgeLabel,
+                                                color = badgeFg,
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
                                     Text(
                                         text = custName,
                                         fontWeight = FontWeight.Bold,
@@ -1167,16 +1271,23 @@ private fun SalesHistoryListPane(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Column(horizontalAlignment = Alignment.End) {
                                     Text(
-                                        text = PnlCalculations.formatInr(sale.finalAmount),
+                                        text = PnlCalculations.formatInr(displayRevenue),
                                         fontWeight = FontWeight.ExtraBold,
                                         fontSize = 15.sp,
-                                        color = appColors.navyPrimary
+                                        color = if (billAdj?.status == BillReturnStatus.RETURNED) appColors.textSecondary else appColors.navyPrimary
                                     )
+                                    if (hasReturnAdj) {
+                                        Text(
+                                            text = "${if (isBn) "মূল" else "Orig"}: ${PnlCalculations.formatInr(PnlCalculations.resolveSaleRevenue(sale))}",
+                                            fontSize = 10.sp,
+                                            color = appColors.textMuted
+                                        )
+                                    }
                                     Text(
-                                        text = "${if (isBn) "লাভ" else "Profit"}: ${PnlCalculations.formatInr(profit)}",
+                                        text = "${if (isBn) "লাভ" else "Profit"}: ${PnlCalculations.formatInr(displayProfit)}",
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
-                                        color = if (profit < -0.005) appColors.dangerAccent else appColors.successGreen
+                                        color = if (displayProfit < -0.005) appColors.dangerAccent else appColors.successGreen
                                     )
                                 }
                                 Spacer(modifier = Modifier.width(4.dp))
