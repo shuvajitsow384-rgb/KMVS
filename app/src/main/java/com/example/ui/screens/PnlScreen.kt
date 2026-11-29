@@ -1,0 +1,662 @@
+package com.example.ui.screens
+
+import android.content.Context
+import android.content.Intent
+import android.widget.Toast
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import com.example.ui.theme.AdaptiveTwoCardRow
+import com.example.ui.theme.adaptiveCenteredPage
+import com.example.ui.theme.appColors
+import com.example.data.ai.AiAdvisorUiState
+import com.example.data.auth.AuthUser
+import com.example.data.model.Product
+import com.example.ui.components.DailySalesSummaryDialog
+import com.example.ui.components.OfflineLocalModeDialog
+import com.example.ui.components.ReorderHubDialog
+import com.example.ui.components.SalesHistoryDialog
+import com.example.ui.components.StockInDialog
+import com.example.ui.components.StockOutReportDialog
+import com.example.ui.i18n.AppLanguage
+import com.example.ui.i18n.LanguageState
+import com.example.ui.screens.expense.FullExpenseReportDialog
+import com.example.ui.screens.pnl.AiBusinessAdvisorCard
+import com.example.ui.screens.pnl.AiBusinessAdvisorDialog
+import com.example.ui.screens.pnl.BusinessIntelligenceCard
+import com.example.ui.screens.pnl.BusinessIntelligenceDialog
+import com.example.ui.screens.pnl.ChannelBreakdownCard
+import com.example.ui.screens.pnl.CustomerDebtRepaidCard
+import com.example.ui.screens.pnl.MonthlyProfitTrendCard
+import com.example.ui.screens.pnl.NetProfitHeroCard
+import com.example.ui.screens.pnl.PnlBreakdownCard
+import com.example.ui.screens.pnl.PnlLowStockBanner
+import com.example.ui.screens.pnl.PnlPeriodSelector
+import com.example.ui.screens.pnl.PnlTopStatusRow
+import com.example.ui.screens.pnl.RepaymentDetailsDialog
+import com.example.ui.screens.pnl.SalesPaymentBreakdownCard
+import com.example.ui.screens.pnl.ShareFullBusinessReportButton
+import com.example.ui.screens.pnl.ShopOperatingExpenseCard
+import com.example.ui.screens.pnl.StaffPayrollCard
+import com.example.ui.screens.pnl.StockOutWastageCard
+import com.example.ui.screens.pnl.ValuationAndDuesCard
+import com.example.ui.screens.pnl.WeeklySalesTrendCard
+import com.example.ui.viewmodel.StoreViewModel
+import com.example.util.ChartStyleMode
+import com.example.util.MonthlyTrendSpan
+import com.example.util.PnlCalculations
+import com.example.util.PnlSnapshot
+import com.example.util.PnlTimeRange
+import com.example.util.SalesTrendSpan
+import java.util.Locale
+
+@Composable
+fun PnlScreen(
+    viewModel: StoreViewModel,
+    currentUser: AuthUser? = null,
+    onRequestOwnerPinUnlock: ((reason: String, onUnlocked: () -> Unit) -> Unit)? = null
+) {
+    val context = LocalContext.current
+    val isBn = LanguageState.currentLanguage == AppLanguage.BN
+
+    val sales by viewModel.sales.collectAsState()
+    val allSaleItems by viewModel.allSaleItems.collectAsState()
+    val saleReturns by viewModel.saleReturns.collectAsState()
+    val allReturnItems by viewModel.allReturnItems.collectAsState()
+    val activeStaffId by viewModel.activeStaffId.collectAsState()
+    val activeStaffName by viewModel.activeStaffName.collectAsState()
+    val isOwnerActive = activeStaffId == com.example.util.StaffAccessEngine.OWNER_PROFILE_ID
+    val pnlStaffId = if (isOwnerActive) (currentUser?.email ?: "") else activeStaffId
+    val pnlStaffName = if (isOwnerActive) (currentUser?.displayName?.ifBlank { activeStaffName } ?: activeStaffName) else activeStaffName
+    val products by viewModel.products.collectAsState()
+    val expenses by viewModel.expenses.collectAsState()
+    val stockOutEntries by viewModel.stockOutEntries.collectAsState()
+    val customers by viewModel.customers.collectAsState()
+    val suppliers by viewModel.suppliers.collectAsState()
+    val ledgerEntries by viewModel.ledgerEntries.collectAsState()
+    val employees by viewModel.employees.collectAsState()
+    val salaryDues by viewModel.salaryDues.collectAsState()
+    val salaryPayments by viewModel.salaryPayments.collectAsState()
+    val employeeAdvances by viewModel.employeeAdvances.collectAsState()
+
+    val syncStatus by viewModel.syncStatus.collectAsState()
+    val pendingSyncCount by viewModel.pendingSyncCount.collectAsState()
+    val lastSyncTimestamp by viewModel.lastSyncTimestamp.collectAsState()
+    val aiAdvisorState by viewModel.aiAdvisorState.collectAsState()
+    val aiAdvisorPeriod by viewModel.aiAdvisorPeriod.collectAsState()
+    val savedAiAnalyses by viewModel.savedAiAnalyses.collectAsState()
+
+    var selectedRangeKey by rememberSaveable { mutableStateOf(PnlTimeRange.TODAY.name) }
+    val selectedRange = remember(selectedRangeKey) {
+        runCatching { PnlTimeRange.valueOf(selectedRangeKey) }.getOrDefault(PnlTimeRange.TODAY)
+    }
+    var monthlySpanKey by rememberSaveable { mutableStateOf(MonthlyTrendSpan.SIX_MONTHS.name) }
+    val monthlySpan = remember(monthlySpanKey) {
+        runCatching { MonthlyTrendSpan.valueOf(monthlySpanKey) }.getOrDefault(MonthlyTrendSpan.SIX_MONTHS)
+    }
+    var monthlyChartModeKey by rememberSaveable { mutableStateOf(ChartStyleMode.LINE.name) }
+    val monthlyChartMode = remember(monthlyChartModeKey) {
+        runCatching { ChartStyleMode.valueOf(monthlyChartModeKey) }.getOrDefault(ChartStyleMode.LINE)
+    }
+    var salesTrendSpanKey by rememberSaveable { mutableStateOf(SalesTrendSpan.SEVEN_DAYS.name) }
+    val salesTrendSpan = remember(salesTrendSpanKey) {
+        runCatching { SalesTrendSpan.valueOf(salesTrendSpanKey) }.getOrDefault(SalesTrendSpan.SEVEN_DAYS)
+    }
+    var salesChartModeKey by rememberSaveable { mutableStateOf(ChartStyleMode.LINE.name) }
+    val salesChartMode = remember(salesChartModeKey) {
+        runCatching { ChartStyleMode.valueOf(salesChartModeKey) }.getOrDefault(ChartStyleMode.LINE)
+    }
+
+    // Dialog states
+    var showSyncDialog by remember { mutableStateOf(false) }
+    var showAiDialog by remember { mutableStateOf(false) }
+    var showBiDialog by remember { mutableStateOf(false) }
+    var showFullExpenseDialog by remember { mutableStateOf(false) }
+    var showStockOutDialog by remember { mutableStateOf(false) }
+    var showDailySalesDialog by remember { mutableStateOf(false) }
+    var showSalesHistoryDialog by remember { mutableStateOf(false) }
+    var showRepaymentDetailsDialog by remember { mutableStateOf(false) }
+    var showReorderHubDialog by remember { mutableStateOf(false) }
+    var stockInProduct by remember { mutableStateOf<Product?>(null) }
+
+    val snapshot = remember(
+        selectedRange,
+        sales,
+        allSaleItems,
+        saleReturns,
+        allReturnItems,
+        products,
+        expenses,
+        stockOutEntries,
+        customers,
+        suppliers,
+        ledgerEntries,
+        employees,
+        salaryDues,
+        salaryPayments,
+        employeeAdvances,
+        isBn
+    ) {
+        PnlCalculations.buildSnapshot(
+            period = selectedRange,
+            sales = sales,
+            allSaleItems = allSaleItems,
+            products = products,
+            expenses = expenses,
+            stockOutEntries = stockOutEntries,
+            customers = customers,
+            suppliers = suppliers,
+            ledgerEntries = ledgerEntries,
+            employees = employees,
+            salaryDues = salaryDues,
+            salaryPayments = salaryPayments,
+            employeeAdvances = employeeAdvances,
+            saleReturns = saleReturns,
+            allReturnItems = allReturnItems,
+            isBn = isBn
+        )
+    }
+
+    val monthlyTrend = remember(
+        monthlySpan,
+        sales,
+        allSaleItems,
+        saleReturns,
+        allReturnItems,
+        products,
+        expenses,
+        stockOutEntries
+    ) {
+        PnlCalculations.calculateMonthlyTrend(
+            span = monthlySpan,
+            sales = sales,
+            allSaleItems = allSaleItems,
+            products = products,
+            expenses = expenses,
+            stockOutEntries = stockOutEntries,
+            saleReturns = saleReturns,
+            allReturnItems = allReturnItems
+        )
+    }
+
+    val salesTrendSummary = remember(
+        salesTrendSpan,
+        sales,
+        allSaleItems,
+        saleReturns,
+        allReturnItems,
+        products
+    ) {
+        PnlCalculations.calculateSalesTrend(
+            span = salesTrendSpan,
+            sales = sales,
+            allSaleItems = allSaleItems,
+            products = products,
+            saleReturns = saleReturns,
+            allReturnItems = allReturnItems
+        )
+    }
+
+    // Dialogs
+    if (showSyncDialog) {
+        OfflineLocalModeDialog(
+            syncStatus = syncStatus,
+            currentUser = currentUser,
+            lastSyncTimestamp = lastSyncTimestamp ?: 0L,
+            onSyncNow = {
+                viewModel.triggerManualSync()
+                Toast.makeText(
+                    context,
+                    if (isBn) "ক্লাউড সিঙ্ক শুরু হয়েছে..." else "Syncing with cloud...",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onDismissRequest = { showSyncDialog = false }
+        )
+    }
+
+    val currentSavedAiAnalysis = savedAiAnalyses[selectedRange]
+
+    if (showAiDialog) {
+        AiBusinessAdvisorDialog(
+            state = if (aiAdvisorPeriod == null || aiAdvisorPeriod == selectedRange) aiAdvisorState else AiAdvisorUiState.Idle,
+            savedAnalysis = currentSavedAiAnalysis,
+            snapshot = snapshot,
+            isBn = isBn,
+            onRetry = {
+                viewModel.analyzeBusinessWithAi(snapshot = snapshot, period = selectedRange, isBn = isBn)
+            },
+            onDismiss = { showAiDialog = false }
+        )
+    }
+
+    if (showBiDialog) {
+        BusinessIntelligenceDialog(
+            snapshot = snapshot,
+            isBn = isBn,
+            onDismiss = { showBiDialog = false }
+        )
+    }
+
+    if (showFullExpenseDialog) {
+        FullExpenseReportDialog(
+            expenses = snapshot.shopOperatingExpenses,
+            dateRangeLabel = if (isBn) selectedRange.bnLabel else selectedRange.enLabel,
+            isBn = isBn,
+            onDismiss = { showFullExpenseDialog = false }
+        )
+    }
+
+    if (showStockOutDialog) {
+        StockOutReportDialog(
+            entries = stockOutEntries,
+            onDismissRequest = { showStockOutDialog = false }
+        )
+    }
+
+    if (showDailySalesDialog) {
+        DailySalesSummaryDialog(
+            sales = sales,
+            allSaleItems = allSaleItems,
+            returns = saleReturns,
+            allReturnItems = allReturnItems,
+            products = products,
+            ledgerEntries = ledgerEntries,
+            expenses = expenses,
+            stockOutEntries = stockOutEntries,
+            customers = customers,
+            staffId = pnlStaffId,
+            staffName = pnlStaffName,
+            canDeleteSales = (currentUser?.canDeleteSales != false) || onRequestOwnerPinUnlock != null,
+            onDeleteSale = { saleId ->
+                if (currentUser?.canDeleteSales != false) {
+                    viewModel.deleteSale(saleId)
+                    viewModel.logStaffActivity("Deleted sale #$saleId from P&L Daily Summary", "OPERATIONS")
+                } else {
+                    onRequestOwnerPinUnlock?.invoke(if (isBn) "বিল মুছুন" else "Delete Sale") {
+                        viewModel.deleteSale(saleId)
+                        viewModel.logStaffActivity("Deleted sale #$saleId (Owner PIN override)", "OPERATIONS")
+                    }
+                }
+            },
+            onProcessReturn = { saleReturn, returnItems ->
+                viewModel.recordSaleReturn(saleReturn, returnItems)
+            },
+            onDismissRequest = { showDailySalesDialog = false }
+        )
+    }
+
+    if (showSalesHistoryDialog) {
+        SalesHistoryDialog(
+            sales = sales,
+            allSaleItems = allSaleItems,
+            products = products,
+            customers = customers,
+            saleReturns = saleReturns,
+            allReturnItems = allReturnItems,
+            staffId = pnlStaffId,
+            staffName = pnlStaffName,
+            initialSaleId = null,
+            canDeleteSales = (currentUser?.canDeleteSales != false) || onRequestOwnerPinUnlock != null,
+            onDeleteSale = { saleId ->
+                if (currentUser?.canDeleteSales != false) {
+                    viewModel.deleteSale(saleId)
+                    viewModel.logStaffActivity("Deleted sale #$saleId from P&L Sales History", "OPERATIONS")
+                } else {
+                    onRequestOwnerPinUnlock?.invoke(if (isBn) "বিল মুছুন" else "Delete Sale") {
+                        viewModel.deleteSale(saleId)
+                        viewModel.logStaffActivity("Deleted sale #$saleId (Owner PIN override)", "OPERATIONS")
+                    }
+                }
+            },
+            onProcessReturn = { saleReturn, returnItems ->
+                viewModel.recordSaleReturn(saleReturn, returnItems)
+            },
+            onDismissRequest = { showSalesHistoryDialog = false }
+        )
+    }
+
+    if (showRepaymentDetailsDialog) {
+        RepaymentDetailsDialog(
+            entries = snapshot.todayRepaymentEntries,
+            title = if (isBn) "আজকের বাকি আদায়ের বিবরণ" else "Today's Khata Repayments",
+            isBn = isBn,
+            onDismiss = { showRepaymentDetailsDialog = false }
+        )
+    }
+
+    if (showReorderHubDialog) {
+        ReorderHubDialog(
+            products = products,
+            onRestockProduct = { targetProduct, addedQty ->
+                viewModel.saveProduct(targetProduct.copy(currentStock = targetProduct.currentStock + addedQty)) { res ->
+                    if (res.isFailure) {
+                        Toast.makeText(
+                            context,
+                            res.exceptionOrNull()?.message ?: "Failed to sync restock",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            },
+            onCustomRestock = { targetProduct, _ ->
+                stockInProduct = targetProduct
+            },
+            onDismissRequest = { showReorderHubDialog = false }
+        )
+    }
+
+    if (stockInProduct != null) {
+        val suppNames = suppliers.map { it.name }.filter { it.isNotBlank() }.ifEmpty {
+            listOf("Anath Ghosh", "Dabur wholesale", "GOLAM MOSTAFA")
+        }
+        StockInDialog(
+            product = stockInProduct!!,
+            suppliersList = suppNames,
+            onConfirmStockIn = { updatedProd, purchase, purchaseItem, batch ->
+                viewModel.saveProduct(updatedProd) { res ->
+                    if (res.isFailure) {
+                        Toast.makeText(
+                            context,
+                            res.exceptionOrNull()?.message ?: "Failed to sync stock update",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+                if (purchase != null && purchaseItem != null) {
+                    viewModel.recordPurchase(purchase, listOf(purchaseItem))
+                }
+                if (batch != null) {
+                    viewModel.saveBatch(batch)
+                }
+                stockInProduct = null
+            },
+            onDismissRequest = { stockInProduct = null }
+        )
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(androidx.compose.material3.MaterialTheme.appColors.background),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        LazyColumn(
+            modifier = Modifier
+                .adaptiveCenteredPage()
+                .fillMaxWidth()
+                .fillMaxHeight(),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // 1. Top RBAC & Cloud Sync Bar
+            item {
+                PnlTopStatusRow(
+                    roleLabel = currentUser?.role?.name ?: "ADMIN",
+                    syncStatus = syncStatus,
+                    pendingCount = pendingSyncCount,
+                    onOpenSyncDialog = { showSyncDialog = true },
+                    onSyncNow = {
+                        viewModel.triggerManualSync()
+                        Toast.makeText(
+                            context,
+                            if (isBn) "ক্লাউড সিঙ্ক শুরু হয়েছে..." else "Syncing with cloud...",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                )
+            }
+
+            // 2. Period Selector Tabs
+            item {
+                PnlPeriodSelector(
+                    selectedRange = selectedRange,
+                    isBn = isBn,
+                    onSelect = { selectedRangeKey = it.name }
+                )
+            }
+
+            // 3 & 4. AI Business Advisor + Business Intelligence (2 columns on Expanded tablet)
+            item {
+                AdaptiveTwoCardRow(
+                    spacing = 12.dp,
+                    first = {
+                        AiBusinessAdvisorCard(
+                            period = selectedRange,
+                            savedAnalysis = currentSavedAiAnalysis,
+                            advisorState = aiAdvisorState,
+                            activeAdvisorPeriod = aiAdvisorPeriod,
+                            isBn = isBn,
+                            onRefreshClick = {
+                                viewModel.analyzeBusinessWithAi(
+                                    snapshot = snapshot,
+                                    period = selectedRange,
+                                    isBn = isBn
+                                )
+                            },
+                            onGenerateNewClick = {
+                                showAiDialog = true
+                                viewModel.analyzeBusinessWithAi(
+                                    snapshot = snapshot,
+                                    period = selectedRange,
+                                    isBn = isBn
+                                )
+                            },
+                            onOpenSavedDialog = {
+                                showAiDialog = true
+                            }
+                        )
+                    },
+                    second = {
+                        BusinessIntelligenceCard(
+                            snapshot = snapshot,
+                            isBn = isBn,
+                            onExploreClick = { showBiDialog = true }
+                        )
+                    }
+                )
+            }
+
+            // 5. NET PROFIT / LOSS Hero Card
+            item {
+                NetProfitHeroCard(snapshot = snapshot, isBn = isBn)
+            }
+
+            // 6 & 7. Profit & Loss Breakdown + Channel Breakdown
+            item {
+                AdaptiveTwoCardRow(
+                    spacing = 12.dp,
+                    first = {
+                        PnlBreakdownCard(
+                            snapshot = snapshot,
+                            isBn = isBn,
+                            onExpenseDetailsClick = { showFullExpenseDialog = true }
+                        )
+                    },
+                    second = {
+                        ChannelBreakdownCard(snapshot = snapshot, isBn = isBn)
+                    }
+                )
+            }
+
+            // 8 & 9. Shop Operating Expense + Stock-Out / Wastage Cost Report
+            item {
+                AdaptiveTwoCardRow(
+                    spacing = 12.dp,
+                    first = {
+                        ShopOperatingExpenseCard(
+                            snapshot = snapshot,
+                            isBn = isBn,
+                            onViewDetailedReport = { showFullExpenseDialog = true }
+                        )
+                    },
+                    second = {
+                        StockOutWastageCard(
+                            snapshot = snapshot,
+                            isBn = isBn,
+                            onViewStockOutReport = { showStockOutDialog = true }
+                        )
+                    }
+                )
+            }
+
+            // 10 & 11. Sales Payment Breakdown + Customer Debt Repaid (Khata)
+            item {
+                AdaptiveTwoCardRow(
+                    spacing = 12.dp,
+                    first = {
+                        SalesPaymentBreakdownCard(
+                            snapshot = snapshot,
+                            isBn = isBn,
+                            onViewDailyTransactions = { showDailySalesDialog = true },
+                            onOpenSalesHistory = { showSalesHistoryDialog = true }
+                        )
+                    },
+                    second = {
+                        CustomerDebtRepaidCard(
+                            snapshot = snapshot,
+                            isBn = isBn,
+                            onViewRepaymentDetails = { showRepaymentDetailsDialog = true }
+                        )
+                    }
+                )
+            }
+
+            // 12 & 13. Valuation & Dues Summary + Staff Payroll & Salary Summary
+            item {
+                AdaptiveTwoCardRow(
+                    spacing = 12.dp,
+                    first = { ValuationAndDuesCard(snapshot = snapshot, isBn = isBn) },
+                    second = { StaffPayrollCard(snapshot = snapshot, isBn = isBn) }
+                )
+            }
+
+            // 14 & 15. Monthly Profit Trend + Weekly Sales Trend
+            item {
+                AdaptiveTwoCardRow(
+                    spacing = 12.dp,
+                    first = {
+                        MonthlyProfitTrendCard(
+                            trend = monthlyTrend,
+                            selectedSpan = monthlySpan,
+                            chartMode = monthlyChartMode,
+                            isBn = isBn,
+                            onSelectSpan = { monthlySpanKey = it.name },
+                            onSelectChartMode = { monthlyChartModeKey = it.name }
+                        )
+                    },
+                    second = {
+                        WeeklySalesTrendCard(
+                            summary = salesTrendSummary,
+                            span = salesTrendSpan,
+                            chartMode = salesChartMode,
+                            isBn = isBn,
+                            onSelectSpan = { salesTrendSpanKey = it.name },
+                            onSelectChartMode = { salesChartModeKey = it.name }
+                        )
+                    }
+                )
+            }
+
+            // 16. Conditional Low Stock Restocking Alert Banner (only shown when low-stock items exist)
+            if (snapshot.lowStockTotalCount > 0) {
+                item {
+                    PnlLowStockBanner(
+                        snapshot = snapshot,
+                        isBn = isBn,
+                        onOpenReorderHub = { showReorderHubDialog = true }
+                    )
+                }
+            }
+
+            // 17. Bottom Full Business Report Share Button (capped at 600dp & centered on tablets)
+            item {
+                Box(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    ShareFullBusinessReportButton(
+                        isBn = isBn,
+                        onClick = { shareFullBusinessReport(context, isBn, snapshot) }
+                    )
+                }
+            }
+
+            item { Spacer(modifier = Modifier.height(16.dp)) }
+        }
+    }
+}
+
+fun shareFullBusinessReport(
+    context: Context,
+    isBn: Boolean,
+    snapshot: PnlSnapshot
+) {
+    val rangeLabel = if (isBn) snapshot.period.bnLabel else snapshot.period.enLabel
+    val report = buildString {
+        if (isBn) {
+            appendLine("📈 কালীমাতা ভ্যারাইটি স্টোর - পূর্ণাঙ্গ ব্যবসায়িক রিপোর্ট ($rangeLabel)")
+            appendLine("==========================================")
+            appendLine("💰 মোট বিক্রি (Revenue): ${PnlCalculations.formatInr(snapshot.totalRevenue)} (${snapshot.completedSalesCount} বিল)")
+            appendLine("📦 বিক্রীত পণ্যের ক্রয়মূল্য (COGS): ${PnlCalculations.formatInr(snapshot.cogs)}")
+            appendLine("📊 মোট মুনাফা (Gross Profit): ${PnlCalculations.formatInr(snapshot.grossProfit)}")
+            appendLine("🏪 দোকানের খরচ (ব্যক্তিগত বাদে): ${PnlCalculations.formatInr(snapshot.shopExpensesTotal)}")
+            appendLine("🗑️ স্টক ক্ষতি (Stock Loss): ${PnlCalculations.formatInr(snapshot.stockLossTotal)}")
+            appendLine("✨ নিট লাভ (NET PROFIT): ${PnlCalculations.formatInr(snapshot.netProfit)} (${String.format(Locale.US, "%.1f", snapshot.netMarginPct)}%)")
+            appendLine("👤 মালিকের উত্তোলন (Owner's Drawing, নিট লাভের বাইরে): ${PnlCalculations.formatInr(snapshot.ownersDrawingTotal)}")
+            appendLine("------------------------------------------")
+            appendLine("🛒 চ্যানেল: Online ${snapshot.onlineOrdersCount} (${PnlCalculations.formatInr(snapshot.onlineRevenue)}) | Walk-in ${snapshot.walkInOrdersCount} (${PnlCalculations.formatInr(snapshot.walkInRevenue)})")
+            appendLine("💵 নগদ: ${PnlCalculations.formatInr(snapshot.cashSales)} | UPI: ${PnlCalculations.formatInr(snapshot.upiSales)} | বাকি: ${PnlCalculations.formatInr(snapshot.creditSales)}")
+            appendLine("🤝 বাকি আদায়: ${PnlCalculations.formatInr(snapshot.khataRepaidInPeriod)}")
+            appendLine("📦 স্টক মূল্যায়ন (Cost): ${PnlCalculations.formatInr(snapshot.inventoryCostValuation)}")
+            appendLine("📋 গ্রাহক পাওনা: ${PnlCalculations.formatInr(snapshot.customerReceivables)} | সাপ্লায়ার দেনা: ${PnlCalculations.formatInr(snapshot.supplierPayables)}")
+        } else {
+            appendLine("📈 Kali Mata Variety Store - Full Business P&L Report ($rangeLabel)")
+            appendLine("==========================================")
+            appendLine("💰 Total Sales Revenue: ${PnlCalculations.formatInr(snapshot.totalRevenue)} (${snapshot.completedSalesCount} Bills)")
+            appendLine("📦 Cost of Goods Sold (COGS): -${PnlCalculations.formatInr(snapshot.cogs)}")
+            appendLine("📊 Gross Profit: ${PnlCalculations.formatInr(snapshot.grossProfit)}")
+            appendLine("🏪 Shop Expenses (excl. personal): -${PnlCalculations.formatInr(snapshot.shopExpensesTotal)}")
+            appendLine("🗑️ Stock Loss: -${PnlCalculations.formatInr(snapshot.stockLossTotal)}")
+            appendLine("✨ NET PROFIT: ${PnlCalculations.formatInr(snapshot.netProfit)} (${String.format(Locale.US, "%.1f", snapshot.netMarginPct)}% Margin)")
+            appendLine("👤 Owner's Drawing (outside Net Profit): ${PnlCalculations.formatInr(snapshot.ownersDrawingTotal)}")
+            appendLine("------------------------------------------")
+            appendLine("🛒 Channels: Online ${snapshot.onlineOrdersCount} (${PnlCalculations.formatInr(snapshot.onlineRevenue)}) | Walk-in ${snapshot.walkInOrdersCount} (${PnlCalculations.formatInr(snapshot.walkInRevenue)})")
+            appendLine("💵 Payments: Cash ${PnlCalculations.formatInr(snapshot.cashSales)} | UPI ${PnlCalculations.formatInr(snapshot.upiSales)} | Credit ${PnlCalculations.formatInr(snapshot.creditSales)}")
+            appendLine("🤝 Khata Repaid This Period: +${PnlCalculations.formatInr(snapshot.khataRepaidInPeriod)} (${snapshot.khataRepaidCountInPeriod} payments)")
+            appendLine("📦 Inventory Valuation (Cost): ${PnlCalculations.formatInr(snapshot.inventoryCostValuation)}")
+            appendLine("📋 Customer Receivables: ${PnlCalculations.formatInr(snapshot.customerReceivables)} | Supplier Payables: ${PnlCalculations.formatInr(snapshot.supplierPayables)}")
+            appendLine("👥 Monthly Payroll: ${PnlCalculations.formatInr(snapshot.committedMonthlyPayroll)} | Owed: ${PnlCalculations.formatInr(snapshot.outstandingSalaryOwed)}")
+        }
+    }
+
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = "text/plain"
+        putExtra(Intent.EXTRA_TEXT, report)
+    }
+    context.startActivity(
+        Intent.createChooser(
+            intent,
+            if (isBn) "ব্যবসায়িক রিপোর্ট শেয়ার করুন" else "Share Full Business Report"
+        )
+    )
+}

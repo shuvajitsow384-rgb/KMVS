@@ -1,0 +1,445 @@
+package com.example.ui.components
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import com.example.data.model.Customer
+import com.example.ui.i18n.LanguageManager
+import com.example.ui.theme.AdaptiveDialogContainer
+import com.example.ui.theme.TABLET_MIN_TOUCH_TARGET
+import com.example.ui.theme.ThemeCardBorder
+import com.example.ui.theme.ThemeLightGreenTint
+import com.example.ui.theme.ThemeNavyPrimary
+import com.example.ui.theme.ThemeSuccessGreen
+import com.example.ui.theme.adaptiveBodySize
+import com.example.ui.theme.adaptiveDialogSurface
+import com.example.ui.theme.appColors
+import com.example.ui.theme.isTabletWidth
+import java.util.UUID
+
+@Composable
+fun SelectCustomerDialog(
+    customers: List<Customer>,
+    selectedCustomer: Customer?,
+    onSelectCustomer: (Customer) -> Unit,
+    onAddNewCustomer: (Customer) -> Unit,
+    onDismissRequest: () -> Unit
+) {
+    val isBn = LanguageManager.isBengali
+    var searchQuery by remember { mutableStateOf("") }
+    var showAddDialog by remember { mutableStateOf(false) }
+
+    val filteredCustomers = remember(customers, searchQuery) {
+        if (searchQuery.isBlank()) customers
+        else customers.filter {
+            it.name.contains(searchQuery, ignoreCase = true) ||
+                    it.phone.contains(searchQuery, ignoreCase = true)
+        }
+    }
+
+    if (showAddDialog) {
+        AddCustomerModal(
+            onDismissRequest = { showAddDialog = false },
+            onSaveCustomer = { newCust ->
+                onAddNewCustomer(newCust)
+                onSelectCustomer(newCust)
+                showAddDialog = false
+                onDismissRequest()
+            }
+        )
+    }
+
+    val appColors = MaterialTheme.appColors
+
+    Dialog(
+        onDismissRequest = onDismissRequest,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        val tabletWidth = isTabletWidth()
+        AdaptiveDialogContainer {
+            Surface(
+                modifier = Modifier
+                    .adaptiveDialogSurface(compactFillFraction = 0.92f)
+                    .heightIn(max = 640.dp)
+                    .padding(vertical = 16.dp),
+                shape = RoundedCornerShape(24.dp),
+                color = appColors.cardSurface,
+                tonalElevation = 6.dp
+            ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp)
+            ) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isBn) "বাকির জন্য গ্রাহক নির্বাচন করুন" else "Select Customer for Credit Sale",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 16.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { showAddDialog = true }) {
+                            Icon(
+                                imageVector = Icons.Default.PersonAdd,
+                                contentDescription = "Add Customer",
+                                tint = appColors.navyPrimary
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Search Bar
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = {
+                        Text(if (isBn) "নাম বা ফোন দিয়ে খুঁজুন..." else "Search by name or phone...", fontSize = 13.sp)
+                    },
+                    leadingIcon = {
+                        Icon(imageVector = Icons.Default.Search, contentDescription = null, tint = appColors.textMuted)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("customer_search_input"),
+                    shape = RoundedCornerShape(12.dp),
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = appColors.elevatedSurface,
+                        unfocusedContainerColor = appColors.elevatedSurface
+                    )
+                )
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                // Customer List
+                LazyColumn(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(filteredCustomers, key = { it.id }) { customer ->
+                        val isSelected = selectedCustomer?.id == customer.id
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    onSelectCustomer(customer)
+                                    onDismissRequest()
+                                }
+                                .testTag("customer_item_${customer.id}"),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isSelected) appColors.lightGreenTint else appColors.elevatedSurface
+                            ),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, if (isSelected) appColors.successGreen else appColors.cardBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = customer.name,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp,
+                                        color = appColors.textPrimary
+                                    )
+                                    if (customer.phone.isNotBlank()) {
+                                        Text(
+                                            text = customer.phone,
+                                            fontSize = 12.sp,
+                                            color = appColors.textSecondary
+                                        )
+                                    }
+                                }
+
+                                val dueColor = if (customer.balance > 0.0) appColors.dangerAccent else appColors.successGreen
+                                Text(
+                                    text = "Due: ₹${"%.2f".format(customer.balance)}",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = dueColor
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Bottom Close button (matching Screenshot)
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier
+                        .align(Alignment.End)
+                        .then(if (tabletWidth) Modifier.heightIn(min = TABLET_MIN_TOUCH_TARGET) else Modifier)
+                        .clickable { onDismissRequest() }
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = if (isBn) "বন্ধ করুন" else "Close",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = adaptiveBodySize(13.sp),
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(horizontal = 24.dp, vertical = 10.dp)
+                        )
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+
+@Composable
+fun AddCustomerModal(
+    onDismissRequest: () -> Unit,
+    onSaveCustomer: (Customer) -> Unit
+) {
+    val isBn = LanguageManager.isBengali
+    var name by remember { mutableStateOf("") }
+    var phone by remember { mutableStateOf("") }
+    var previousBalance by remember { mutableStateOf("") }
+    var creditLimitText by remember { mutableStateOf("") }
+
+    val creditPresets = listOf(
+        "₹1,000" to "1000",
+        "₹2,000" to "2000",
+        "₹5,000" to "5000",
+        "₹10,000" to "10000",
+        "No Limit" to "999999"
+    )
+
+    val appColors = MaterialTheme.appColors
+
+    Dialog(
+        onDismissRequest = onDismissRequest,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        val tabletWidth = isTabletWidth()
+        AdaptiveDialogContainer {
+            Surface(
+                modifier = Modifier
+                    .adaptiveDialogSurface(compactFillFraction = 0.92f)
+                    .padding(vertical = 16.dp),
+                shape = RoundedCornerShape(24.dp),
+                color = appColors.cardSurface,
+                tonalElevation = 6.dp
+            ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp)
+            ) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PersonAdd,
+                        contentDescription = null,
+                        tint = appColors.navyPrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (isBn) "নতুন গ্রাহক যোগ করুন" else "Add New Customer",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+
+                // Customer Name
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text(if (isBn) "গ্রাহকের নাম *" else "Customer Name *") },
+                    shape = RoundedCornerShape(12.dp),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Mobile Number
+                OutlinedTextField(
+                    value = phone,
+                    onValueChange = { phone = it },
+                    label = { Text(if (isBn) "মোবাইল নম্বর" else "Mobile Number") },
+                    shape = RoundedCornerShape(12.dp),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Previous Balance / Due
+                OutlinedTextField(
+                    value = previousBalance,
+                    onValueChange = { previousBalance = it },
+                    label = { Text(if (isBn) "পূর্বের বাকি / ব্যালেন্স (₹)" else "Previous Balance / Due (₹)") },
+                    shape = RoundedCornerShape(12.dp),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Credit Limit
+                OutlinedTextField(
+                    value = creditLimitText,
+                    onValueChange = { creditLimitText = it },
+                    label = { Text(if (isBn) "বাকি সীমা (₹) - ঐচ্ছিক" else "Credit Limit (₹) - Optional") },
+                    shape = RoundedCornerShape(12.dp),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // Preset Chips for Credit Limit
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    items(creditPresets) { (label, value) ->
+                        val isSelected = creditLimitText == value
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (isSelected) appColors.primaryButtonBg else appColors.elevatedSurface,
+                            border = androidx.compose.foundation.BorderStroke(
+                                1.dp,
+                                if (isSelected) appColors.primaryButtonBg else appColors.cardBorder
+                            ),
+                            modifier = Modifier.clickable { creditLimitText = value }
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 11.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) Color.White else appColors.textPrimary,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(20.dp))
+
+                // Buttons
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    TextButton(
+                        onClick = onDismissRequest,
+                        modifier = if (tabletWidth) Modifier.heightIn(min = TABLET_MIN_TOUCH_TARGET) else Modifier
+                    ) {
+                        Text(if (isBn) "বাতিল" else "Cancel", color = appColors.navyPrimary, fontWeight = FontWeight.Bold, fontSize = adaptiveBodySize(14.sp))
+                    }
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
+                    Button(
+                        onClick = {
+                            if (name.isNotBlank()) {
+                                val balanceVal = previousBalance.toDoubleOrNull() ?: 0.0
+                                val limitVal = creditLimitText.toDoubleOrNull() ?: 5000.0
+                                val newCust = Customer(
+                                    id = UUID.randomUUID().toString(),
+                                    name = name.trim(),
+                                    phone = phone.trim(),
+                                    balance = balanceVal,
+                                    creditLimit = limitVal
+                                )
+                                onSaveCustomer(newCust)
+                            }
+                        },
+                        enabled = name.isNotBlank(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = appColors.primaryButtonBg,
+                            contentColor = Color.White
+                        ),
+                        modifier = if (tabletWidth) Modifier.heightIn(min = TABLET_MIN_TOUCH_TARGET) else Modifier
+                    ) {
+                        Text(if (isBn) "সংরক্ষণ ও নির্বাচন" else "Save & Select", fontWeight = FontWeight.Bold, fontSize = adaptiveBodySize(14.sp))
+                    }
+                }
+            }
+        }
+        }
+    }
+}

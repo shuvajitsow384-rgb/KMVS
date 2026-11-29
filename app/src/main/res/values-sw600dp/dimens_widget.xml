@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="widget_padding">18dp</dimen>
+    <dimen name="widget_store_title_size">17sp</dimen>
+    <dimen name="widget_label_size">11.5sp</dimen>
+    <dimen name="widget_hero_sales_size">32sp</dimen>
+    <dimen name="widget_delta_text_size">12sp</dimen>
+    <dimen name="widget_pill_text_size">13sp</dimen>
+    <dimen name="widget_pill_pad_h">12dp</dimen>
+    <dimen name="widget_pill_pad_v">6dp</dimen>
+    <dimen name="widget_goal_text_size">12sp</dimen>
+    <dimen name="widget_goal_bar_height">12dp</dimen>
+    <dimen name="widget_privacy_btn_size">48dp</dimen>
+    <dimen name="widget_privacy_btn_pad">11dp</dimen>
+    <dimen name="widget_action_btn_height">48dp</dimen>
+    <dimen name="widget_action_btn_text_size">13.5sp</dimen>
+    <dimen name="widget_section_gap">8dp</dimen>
+    <dimen name="widget_min_flex_gap">8dp</dimen>
+</resources>

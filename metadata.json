@@ -1,0 +1,6 @@
+{
+  "name": "KMVS",
+  "description": "Grocery POS and Khata app for Kali Mata Variety Store",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

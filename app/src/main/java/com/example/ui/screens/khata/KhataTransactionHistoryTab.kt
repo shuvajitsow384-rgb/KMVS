@@ -1,0 +1,927 @@
+package com.example.ui.screens.khata
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CalendarMonth
+import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.ReceiptLong
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.data.model.Customer
+import com.example.data.model.LedgerEntry
+import com.example.data.model.SaleItem
+import com.example.data.model.Supplier
+import com.example.ui.components.LedgerBalanceTransitionStrip
+import com.example.ui.i18n.LanguageManager
+import com.example.ui.theme.TABLET_MAX_CONTROL_WIDTH
+import com.example.ui.theme.adaptiveBodySize
+import com.example.ui.theme.appColors
+import com.example.util.KhataUtils
+import com.example.utils.LedgerBalanceSnapshot
+import com.example.utils.LedgerCalculator
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+
+private val PERIOD_OPTIONS = listOf(
+    "All Time",
+    "Today",
+    "Yesterday",
+    "Last 7 Days",
+    "This Month",
+    "Custom Range"
+)
+
+private val PARTY_OPTIONS = listOf(
+    "All Parties",
+    "Customers",
+    "Suppliers"
+)
+
+private val ENTRY_OPTIONS = listOf(
+    "All Entries",
+    "Payments In/Out",
+    "Credit Sales / Invoices"
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun KhataTransactionHistoryTab(
+    ledgerEntries: List<LedgerEntry>,
+    customers: List<Customer>,
+    suppliers: List<Supplier>,
+    allSaleItems: List<SaleItem>,
+    isTablet: Boolean
+) {
+    val isBn = LanguageManager.isBengali
+
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedPeriod by rememberSaveable { mutableStateOf("All Time") }
+    var selectedPartyFilter by rememberSaveable { mutableStateOf("All Parties") }
+    var selectedEntryFilter by rememberSaveable { mutableStateOf("All Entries") }
+
+    var customStartMillis by rememberSaveable { mutableStateOf<Long?>(null) }
+    var customEndMillis by rememberSaveable { mutableStateOf<Long?>(null) }
+    var showStartDatePicker by remember { mutableStateOf(false) }
+    var showEndDatePicker by remember { mutableStateOf(false) }
+
+    val expandedItemsMap = remember { mutableStateMapOf<String, Boolean>() }
+
+    val dateTimeFormat = remember { SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()) }
+    val shortDateFormat = remember { SimpleDateFormat("dd MMM yyyy", Locale.getDefault()) }
+
+    val customerNameMap = remember(customers) { customers.associate { it.id to it.name } }
+    val supplierNameMap = remember(suppliers) { suppliers.associate { it.id to it.name } }
+    val saleItemsBySaleId = remember(allSaleItems) { allSaleItems.groupBy { it.saleId } }
+
+    // Always compute per-party running balances over full unfiltered ledger so filtered views stay accurate
+    val runningBalancesByEntryId = remember(ledgerEntries) {
+        LedgerCalculator.calculateAllPartyRunningBalances(ledgerEntries)
+    }
+
+    val filteredEntries = remember(
+        ledgerEntries,
+        searchQuery,
+        selectedPeriod,
+        customStartMillis,
+        customEndMillis,
+        selectedPartyFilter,
+        selectedEntryFilter,
+        customerNameMap,
+        supplierNameMap
+    ) {
+        val cal = Calendar.getInstance().apply {
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val startOfToday = cal.timeInMillis
+        val dayMs = 24L * 60 * 60 * 1000L
+
+        val (rangeStart, rangeEnd) = when (selectedPeriod) {
+            "Today" -> startOfToday to (startOfToday + dayMs - 1L)
+            "Yesterday" -> (startOfToday - dayMs) to (startOfToday - 1L)
+            "Last 7 Days" -> (startOfToday - 6L * dayMs) to Long.MAX_VALUE
+            "This Month" -> {
+                val monthCal = Calendar.getInstance().apply {
+                    set(Calendar.DAY_OF_MONTH, 1)
+                    set(Calendar.HOUR_OF_DAY, 0)
+                    set(Calendar.MINUTE, 0)
+                    set(Calendar.SECOND, 0)
+                    set(Calendar.MILLISECOND, 0)
+                }
+                monthCal.timeInMillis to Long.MAX_VALUE
+            }
+            "Custom Range" -> {
+                val s = customStartMillis?.let { startOfDayMillis(it) } ?: Long.MIN_VALUE
+                val e = customEndMillis?.let { endOfDayMillis(it) } ?: Long.MAX_VALUE
+                s to e
+            }
+            else -> Long.MIN_VALUE to Long.MAX_VALUE
+        }
+
+        val query = searchQuery.trim()
+        ledgerEntries.filter { entry ->
+            val inPeriod = entry.datetime in rangeStart..rangeEnd
+            if (!inPeriod) return@filter false
+
+            val isSupp = KhataUtils.isSupplierParty(entry)
+            val matchesParty = when (selectedPartyFilter) {
+                "Customers" -> !isSupp
+                "Suppliers" -> isSupp
+                else -> true
+            }
+            if (!matchesParty) return@filter false
+
+            val isPayment = KhataUtils.isPaymentEntry(entry)
+            val matchesEntry = when (selectedEntryFilter) {
+                "Payments In/Out" -> isPayment
+                "Credit Sales / Invoices" -> !isPayment
+                else -> true
+            }
+            if (!matchesEntry) return@filter false
+
+            if (query.isBlank()) return@filter true
+
+            val resolvedPartyName = entry.partyName.ifBlank {
+                if (isSupp) supplierNameMap[entry.partyId].orEmpty()
+                else customerNameMap[entry.partyId].orEmpty()
+            }
+            resolvedPartyName.contains(query, ignoreCase = true) ||
+                entry.note.contains(query, ignoreCase = true) ||
+                entry.type.contains(query, ignoreCase = true) ||
+                entry.referenceId.contains(query, ignoreCase = true)
+        }.sortedWith(compareByDescending<LedgerEntry>({ it.datetime }).thenByDescending { it.id })
+    }
+
+    val paymentsInTotal = remember(filteredEntries) {
+        filteredEntries.filter { !KhataUtils.isSupplierParty(it) && KhataUtils.isPaymentEntry(it) }
+            .sumOf { it.amount }
+    }
+    val creditGivenTotal = remember(filteredEntries) {
+        filteredEntries.filter { !KhataUtils.isSupplierParty(it) && KhataUtils.isCreditOrInvoiceEntry(it) }
+            .sumOf { it.amount }
+    }
+    val supplierPaidTotal = remember(filteredEntries) {
+        filteredEntries.filter { KhataUtils.isSupplierParty(it) && KhataUtils.isPaymentEntry(it) }
+            .sumOf { it.amount }
+    }
+
+    val chipColors = FilterChipDefaults.filterChipColors(
+        selectedContainerColor = MaterialTheme.appColors.primaryButtonBg,
+        selectedLabelColor = Color.White,
+        containerColor = MaterialTheme.appColors.cardSurface,
+        labelColor = MaterialTheme.appColors.textSecondary
+    )
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.appColors.background),
+        contentAlignment = Alignment.TopCenter
+    ) {
+        LazyColumn(
+            modifier = Modifier
+                .then(if (isTablet) Modifier.widthIn(max = 980.dp).fillMaxWidth() else Modifier.fillMaxWidth())
+                .testTag("khata_transaction_history_list"),
+            contentPadding = PaddingValues(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            // Search Field
+            item {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = {
+                        Text(
+                            text = if (isBn) "নাম, নোট বা ইনভয়েস দিয়ে খুঁজুন..." else "Search by party name, note, or invoice...",
+                            fontSize = adaptiveBodySize(12.sp, 14.sp)
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.Search,
+                            contentDescription = "Search",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    trailingIcon = if (searchQuery.isNotBlank()) {
+                        {
+                            IconButton(onClick = { searchQuery = "" }) {
+                                Icon(
+                                    imageVector = Icons.Default.Clear,
+                                    contentDescription = "Clear search",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    } else null,
+                    singleLine = true,
+                    modifier = Modifier
+                        .then(if (isTablet) Modifier.widthIn(max = TABLET_MAX_CONTROL_WIDTH).fillMaxWidth() else Modifier.fillMaxWidth())
+                        .testTag("khata_history_search"),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedContainerColor = MaterialTheme.appColors.cardSurface,
+                        unfocusedContainerColor = MaterialTheme.appColors.cardSurface,
+                        focusedBorderColor = MaterialTheme.appColors.navyPrimary,
+                        unfocusedBorderColor = MaterialTheme.appColors.cardBorder
+                    )
+                )
+            }
+
+            // Period Chips Row
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    PERIOD_OPTIONS.forEach { period ->
+                        FilterChip(
+                            selected = selectedPeriod == period,
+                            onClick = {
+                                selectedPeriod = period
+                                if (period == "Custom Range" && customStartMillis == null) {
+                                    val now = System.currentTimeMillis()
+                                    customStartMillis = now - 7L * 24L * 60L * 60L * 1000L
+                                    customEndMillis = now
+                                }
+                            },
+                            label = {
+                                Text(
+                                    text = period,
+                                    fontSize = adaptiveBodySize(11.sp, 13.sp),
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            },
+                            colors = chipColors,
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selectedPeriod == period,
+                                borderColor = MaterialTheme.appColors.cardBorder
+                            )
+                        )
+                    }
+                }
+            }
+
+            // Custom Range Date Selectors
+            if (selectedPeriod == "Custom Range") {
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.appColors.cardSurface,
+                            border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = if (isTablet) 48.dp else 40.dp)
+                                .clickable { showStartDatePicker = true }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CalendarMonth,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.appColors.navyPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "From: ${customStartMillis?.let { shortDateFormat.format(Date(it)) } ?: "Select"}",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.appColors.textPrimary
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.appColors.cardSurface,
+                            border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = if (isTablet) 48.dp else 40.dp)
+                                .clickable { showEndDatePicker = true }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CalendarMonth,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.appColors.navyPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "To: ${customEndMillis?.let { shortDateFormat.format(Date(it)) } ?: "Select"}",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.appColors.textPrimary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Party Chips Row
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    PARTY_OPTIONS.forEach { party ->
+                        FilterChip(
+                            selected = selectedPartyFilter == party,
+                            onClick = { selectedPartyFilter = party },
+                            label = {
+                                Text(
+                                    text = party,
+                                    fontSize = adaptiveBodySize(11.sp, 13.sp),
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            },
+                            colors = chipColors,
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selectedPartyFilter == party,
+                                borderColor = MaterialTheme.appColors.cardBorder
+                            )
+                        )
+                    }
+                }
+            }
+
+            // Entry Type Chips Row
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ENTRY_OPTIONS.forEach { entryFilter ->
+                        FilterChip(
+                            selected = selectedEntryFilter == entryFilter,
+                            onClick = { selectedEntryFilter = entryFilter },
+                            label = {
+                                Text(
+                                    text = entryFilter,
+                                    fontSize = adaptiveBodySize(11.sp, 13.sp),
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            },
+                            colors = chipColors,
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selectedEntryFilter == entryFilter,
+                                borderColor = MaterialTheme.appColors.cardBorder
+                            )
+                        )
+                    }
+                }
+            }
+
+            // Period Ledger Summary Card
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("period_ledger_summary_card"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.appColors.cardSurface),
+                    border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Period Ledger Summary",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.appColors.textPrimary
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.appColors.bottomBarSelectedPill
+                            ) {
+                                Text(
+                                    text = "${filteredEntries.size} Entries",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.appColors.navyPrimary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.appColors.cardBorder)
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            SummaryMetricBox(
+                                label = "Payments In",
+                                amount = paymentsInTotal,
+                                valueColor = MaterialTheme.appColors.successGreen,
+                                tintColor = MaterialTheme.appColors.lightGreenTint,
+                                modifier = Modifier.weight(1f)
+                            )
+                            SummaryMetricBox(
+                                label = "Credit Given",
+                                amount = creditGivenTotal,
+                                valueColor = MaterialTheme.appColors.dangerAccent,
+                                tintColor = MaterialTheme.appColors.lightRedTint,
+                                modifier = Modifier.weight(1f)
+                            )
+                            SummaryMetricBox(
+                                label = "Supplier Paid",
+                                amount = supplierPaidTotal,
+                                valueColor = MaterialTheme.appColors.accentMaroon,
+                                tintColor = MaterialTheme.appColors.restockAlertTint,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Ledger Entries List (Newest First)
+            if (filteredEntries.isEmpty()) {
+                item {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.appColors.cardSurface),
+                        border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(28.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ReceiptLong,
+                                contentDescription = null,
+                                tint = MaterialTheme.appColors.textMuted,
+                                modifier = Modifier.size(40.dp)
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = if (isBn) "কোনো লেনদেন পাওয়া যায়নি" else "No matching ledger transactions",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.appColors.textPrimary
+                            )
+                            Text(
+                                text = if (isBn) "অন্য সময়সীমা বা ফিল্টার চেষ্টা করুন" else "Try clearing search or selecting another period",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.appColors.textSecondary
+                            )
+                        }
+                    }
+                }
+            } else {
+                items(filteredEntries, key = { it.id }) { entry ->
+                    val isSupp = KhataUtils.isSupplierParty(entry)
+                    val partyName = entry.partyName.ifBlank {
+                        if (isSupp) supplierNameMap[entry.partyId] ?: "Supplier"
+                        else customerNameMap[entry.partyId] ?: "Customer"
+                    }
+                    val isPayment = KhataUtils.isPaymentEntry(entry)
+                    val isCreditSale = !isSupp && !isPayment && entry.referenceId.isNotBlank()
+                    val saleItemsForEntry = if (isCreditSale || (!isSupp && entry.referenceId.isNotBlank())) {
+                        saleItemsBySaleId[entry.referenceId].orEmpty()
+                    } else {
+                        emptyList()
+                    }
+                    val isExpanded = expandedItemsMap[entry.id] == true
+
+                    LedgerTransactionRowCard(
+                        entry = entry,
+                        partyName = partyName,
+                        isSupplier = isSupp,
+                        isPayment = isPayment,
+                        isBn = isBn,
+                        dateText = dateTimeFormat.format(Date(entry.datetime)),
+                        balanceSnapshot = runningBalancesByEntryId[entry.id],
+                        saleItems = saleItemsForEntry,
+                        isExpanded = isExpanded,
+                        onToggleExpand = { expandedItemsMap[entry.id] = !isExpanded }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showStartDatePicker) {
+        val state = rememberDatePickerState(initialSelectedDateMillis = customStartMillis ?: System.currentTimeMillis())
+        DatePickerDialog(
+            onDismissRequest = { showStartDatePicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        customStartMillis = state.selectedDateMillis
+                        showStartDatePicker = false
+                    }
+                ) { Text("Apply") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showStartDatePicker = false }) { Text("Cancel") }
+            }
+        ) {
+            DatePicker(state = state)
+        }
+    }
+
+    if (showEndDatePicker) {
+        val state = rememberDatePickerState(initialSelectedDateMillis = customEndMillis ?: System.currentTimeMillis())
+        DatePickerDialog(
+            onDismissRequest = { showEndDatePicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        customEndMillis = state.selectedDateMillis
+                        showEndDatePicker = false
+                    }
+                ) { Text("Apply") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEndDatePicker = false }) { Text("Cancel") }
+            }
+        ) {
+            DatePicker(state = state)
+        }
+    }
+}
+
+@Composable
+private fun SummaryMetricBox(
+    label: String,
+    amount: Double,
+    valueColor: Color,
+    tintColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = tintColor
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = label,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.appColors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "₹${String.format(Locale.US, "%.2f", amount)}",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                color = valueColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun LedgerTransactionRowCard(
+    entry: LedgerEntry,
+    partyName: String,
+    isSupplier: Boolean,
+    isPayment: Boolean,
+    isBn: Boolean,
+    dateText: String,
+    balanceSnapshot: LedgerBalanceSnapshot? = null,
+    saleItems: List<SaleItem>,
+    isExpanded: Boolean,
+    onToggleExpand: () -> Unit
+) {
+    val initials = remember(partyName) {
+        val parts = partyName.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        when {
+            parts.size >= 2 -> "${parts[0].first()}${parts[1].first()}".uppercase(Locale.US)
+            parts.size == 1 -> parts[0].take(2).uppercase(Locale.US)
+            else -> if (isSupplier) "SU" else "CU"
+        }
+    }
+
+    val entryTypeLabel = remember(entry.type, isSupplier, isPayment) {
+        val t = entry.type.uppercase(Locale.US)
+        when {
+            isSupplier && isPayment -> "Payment Made"
+            isSupplier -> "Purchase Bill"
+            t == "SALE_CREDIT" -> "Credit Sale"
+            t == "CREDIT_GIVEN" || t == "DEBIT" -> "Credit Given"
+            t.contains("INTEREST") -> "Interest"
+            t == "OPENING_BALANCE" || t == "OPENING_DUE" || t == "INITIAL_DUE" -> "Opening Due"
+            isPayment -> "Payment In"
+            else -> t.replace("_", " ")
+        }
+    }
+
+    val amountColor = if (isPayment) MaterialTheme.appColors.successGreen else MaterialTheme.appColors.dangerAccent
+    val signedAmountText = "${if (isPayment) "-" else "+"} ₹${String.format(Locale.US, "%.2f", entry.amount)}"
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.appColors.cardSurface),
+        border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Initials Avatar
+                Surface(
+                    shape = CircleShape,
+                    color = if (isSupplier) MaterialTheme.appColors.restockAlertTint else MaterialTheme.appColors.bottomBarSelectedPill,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = initials,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isSupplier) MaterialTheme.appColors.accentMaroon else MaterialTheme.appColors.navyPrimary
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(10.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = partyName,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.appColors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+
+                        // Cust / Supp Badge
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (isSupplier) MaterialTheme.appColors.restockAlertTint else MaterialTheme.appColors.bottomBarSelectedPill
+                        ) {
+                            Text(
+                                text = if (isSupplier) "Supp" else "Cust",
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isSupplier) MaterialTheme.appColors.accentMaroon else MaterialTheme.appColors.navyPrimary,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+
+                        // Entry Type Badge
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (isPayment) MaterialTheme.appColors.lightGreenTint else MaterialTheme.appColors.lightRedTint
+                        ) {
+                            Text(
+                                text = entryTypeLabel,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isPayment) MaterialTheme.appColors.successGreen else MaterialTheme.appColors.dangerAccent,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(2.dp))
+
+                    Text(
+                        text = dateText,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.appColors.textSecondary
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Text(
+                    text = signedAmountText,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = amountColor
+                )
+            }
+
+            if (entry.note.isNotBlank()) {
+                Text(
+                    text = entry.note,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.appColors.textSecondary
+                )
+            }
+
+            if (balanceSnapshot != null) {
+                LedgerBalanceTransitionStrip(
+                    snapshot = balanceSnapshot,
+                    entryId = entry.id,
+                    isSupplier = isSupplier,
+                    isBn = isBn
+                )
+            }
+
+            if (saleItems.isNotEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.appColors.bottomBarSelectedPill,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleExpand() }
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Items (${saleItems.size})",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.appColors.navyPrimary
+                            )
+                            Icon(
+                                imageVector = if (isExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                contentDescription = if (isExpanded) "Hide Items" else "Show Items",
+                                tint = MaterialTheme.appColors.navyPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+
+                        AnimatedVisibility(visible = isExpanded) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 6.dp),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                HorizontalDivider(color = MaterialTheme.appColors.cardBorder)
+                                Spacer(modifier = Modifier.height(2.dp))
+                                saleItems.forEach { item ->
+                                    val itemName = if (isBn && item.productNameBn.isNotBlank()) {
+                                        item.productNameBn
+                                    } else {
+                                        item.productNameEn
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "• $itemName (${formatQty(item.quantity)} ${item.unitType} × ₹${String.format(Locale.US, "%.2f", item.unitPrice)})",
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.appColors.textSecondary,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = "₹${String.format(Locale.US, "%.2f", item.subtotal)}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.appColors.textPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun formatQty(qty: Double): String {
+    return if (qty % 1.0 == 0.0) qty.toInt().toString() else String.format(Locale.US, "%.2f", qty)
+}
+
+private fun startOfDayMillis(millis: Long): Long {
+    val cal = Calendar.getInstance().apply {
+        timeInMillis = millis
+        set(Calendar.HOUR_OF_DAY, 0)
+        set(Calendar.MINUTE, 0)
+        set(Calendar.SECOND, 0)
+        set(Calendar.MILLISECOND, 0)
+    }
+    return cal.timeInMillis
+}
+
+private fun endOfDayMillis(millis: Long): Long {
+    val cal = Calendar.getInstance().apply {
+        timeInMillis = millis
+        set(Calendar.HOUR_OF_DAY, 23)
+        set(Calendar.MINUTE, 59)
+        set(Calendar.SECOND, 59)
+        set(Calendar.MILLISECOND, 999)
+    }
+    return cal.timeInMillis
+}

@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#1B5E20">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Customer Khata Statement</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Bengali:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/khata/style.css">
+  <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js" defer onerror="this.onerror=null;this.src='https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js'"></script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top App Header -->
+    <header class="top-header">
+      <div class="header-top-row">
+        <div class="store-brand">
+          <div class="brand-badge" aria-hidden="true">K</div>
+          <div class="brand-text">
+            <h1 id="storeName" class="store-name">Customer Khata</h1>
+            <p id="headerSubtitle" class="header-subtitle" data-i18n="statementSubtitle">Digital Khata Statement</p>
+          </div>
+        </div>
+        <div class="lang-toggle" role="group" aria-label="Language toggle">
+          <button id="langEnBtn" type="button" class="lang-btn active" data-lang="en">EN</button>
+          <button id="langBnBtn" type="button" class="lang-btn" data-lang="bn">বাংলা</button>
+        </div>
+      </div>
+
+      <div id="customerMetaBar" class="customer-meta hidden">
+        <div class="meta-item">
+          <span class="meta-label" data-i18n="customerLabel">Customer</span>
+          <strong id="customerName" class="meta-value">—</strong>
+        </div>
+        <div class="meta-item meta-right">
+          <span class="meta-label" data-i18n="lastUpdatedLabel">Last updated</span>
+          <span id="lastUpdated" class="meta-time">—</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Content Container -->
+    <main class="main-content">
+      <!-- Loading State -->
+      <section id="loadingView" class="state-card" aria-live="polite">
+        <div class="spinner" aria-hidden="true"></div>
+        <h2 class="state-title" data-i18n="loadingTitle">Loading your Khata…</h2>
+        <p class="state-desc" data-i18n="loadingDesc">Fetching latest transactions and balance.</p>
+      </section>
+
+      <!-- Invalid / Revoked Link State -->
+      <section id="invalidView" class="state-card error-state hidden" aria-live="assertive">
+        <div class="state-icon error-icon" aria-hidden="true">!</div>
+        <h2 id="invalidTitle" class="state-title" data-i18n="invalidLinkTitle">Link not valid</h2>
+        <p id="invalidDesc" class="state-desc" data-i18n="invalidLinkDesc">
+          This Khata link is invalid, expired, or has been revoked. Please ask the store for a fresh link.
+        </p>
+        <details id="invalidTechDetails" class="tech-details hidden">
+          <summary data-i18n="technicalDetails">Technical details</summary>
+          <pre id="invalidTechText"></pre>
+        </details>
+      </section>
+
+      <!-- Active Khata Statement View -->
+      <div id="statementView" class="statement-view hidden">
+        <!-- Total Due Hero Card -->
+        <section id="dueCard" class="m3-card due-card due-clear" aria-live="polite">
+          <div class="due-card-top">
+            <span id="dueLabel" class="due-label" data-i18n="totalDue">Total due</span>
+            <span id="liveBadge" class="live-chip">
+              <span class="live-dot" aria-hidden="true"></span>
+              <span data-i18n="liveLabel">Live</span>
+            </span>
+          </div>
+          <div id="dueAmount" class="due-amount">₹0.00</div>
+          <p id="dueStatusText" class="due-status-text" data-i18n="noDues">No dues</p>
+          <div class="due-summary-row">
+            <div class="due-stat">
+              <span class="stat-label" data-i18n="totalBaki">Total credit</span>
+              <strong id="totalDebitText" class="stat-value">₹0.00</strong>
+            </div>
+            <div class="stat-divider" aria-hidden="true"></div>
+            <div class="due-stat">
+              <span class="stat-label" data-i18n="totalPaid">Total paid</span>
+              <strong id="totalCreditText" class="stat-value">₹0.00</strong>
+            </div>
+          </div>
+        </section>
+
+        <!-- Claim Submitted Banner -->
+        <section id="claimSuccessBanner" class="m3-card success-banner hidden" role="status">
+          <div class="success-banner-icon" aria-hidden="true">✓</div>
+          <div class="success-banner-body">
+            <strong data-i18n="claimSubmittedTitle">Payment report sent</strong>
+            <p id="claimSuccessMsg"></p>
+          </div>
+        </section>
+
+        <!-- Pay Now Section -->
+        <section id="paySection" class="m3-card pay-card hidden">
+          <div class="section-head">
+            <div>
+              <h2 class="section-title" data-i18n="payNowTitle">Pay Now</h2>
+              <p class="section-sub" data-i18n="payNowSub">Scan the QR code in any UPI app or copy the UPI ID below.</p>
+            </div>
+          </div>
+
+          <div id="upiReadyBox" class="upi-ready-box">
+            <div class="qr-frame">
+              <canvas id="upiQrCanvas" width="240" height="240" aria-label="UPI Payment QR Code"></canvas>
+            </div>
+            <div class="upi-meta">
+              <span class="upi-amount-pill" id="qrAmountPill">₹0.00</span>
+              <div class="upi-id-row">
+                <span class="upi-id-label" data-i18n="upiIdLabel">UPI ID</span>
+                <code id="upiIdValue" class="upi-id-code">—</code>
+              </div>
+            </div>
+            <div class="pay-actions-grid">
+              <button id="copyUpiBtn" type="button" class="m3-btn m3-btn-tonal">
+                <span data-i18n="copyUpiId">Copy UPI ID</span>
+              </button>
+              <button id="downloadQrBtn" type="button" class="m3-btn m3-btn-outlined">
+                <span data-i18n="downloadQr">Download QR</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="upiMissingBox" class="upi-missing-box hidden">
+            <p data-i18n="upiNotConfigured">
+              Store UPI ID is not configured yet. Please pay at the store or ask the shopkeeper for UPI details.
+            </p>
+          </div>
+
+          <button id="openClaimBtn" type="button" class="m3-btn m3-btn-filled full-width">
+            <span data-i18n="ivePaidBtn">I've Paid</span>
+          </button>
+        </section>
+
+        <!-- Standalone I've Paid Action when due is 0 or UPI missing -->
+        <section id="paidOnlySection" class="m3-card compact-action-card hidden">
+          <p class="compact-hint" data-i18n="alreadyPaidHint">Already made a payment? Report it to the store for confirmation.</p>
+          <button id="openClaimBtnAlt" type="button" class="m3-btn m3-btn-tonal full-width">
+            <span data-i18n="ivePaidBtn">I've Paid</span>
+          </button>
+        </section>
+
+        <!-- Transactions List -->
+        <section class="m3-card ledger-card">
+          <div class="section-head ledger-head">
+            <h2 class="section-title" data-i18n="transactionsTitle">Transactions</h2>
+            <span id="txCountChip" class="count-chip">0</span>
+          </div>
+
+          <div id="txEmptyState" class="empty-ledger hidden">
+            <p data-i18n="noTransactions">No transactions recorded yet.</p>
+          </div>
+
+          <ul id="txList" class="tx-list" aria-label="Ledger transactions"></ul>
+        </section>
+      </div>
+    </main>
+
+    <footer class="page-footer">
+      <span id="footerStoreName">KMVS</span>
+      <span aria-hidden="true">•</span>
+      <span data-i18n="footerNote">Read-only customer statement</span>
+    </footer>
+  </div>
+
+  <!-- "I've Paid" Payment Claim Modal -->
+  <div id="claimModalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="claimModalTitle">
+    <div class="modal-sheet">
+      <div class="modal-header">
+        <h2 id="claimModalTitle" class="modal-title" data-i18n="claimModalTitle">Report Payment</h2>
+        <button id="closeClaimModalBtn" type="button" class="icon-close-btn" aria-label="Close">×</button>
+      </div>
+
+      <form id="claimForm" class="claim-form" novalidate>
+        <div class="field-group">
+          <label for="claimAmountInput" class="field-label" data-i18n="amountLabel">Amount Paid (₹)</label>
+          <input
+            id="claimAmountInput"
+            name="amount"
+            type="number"
+            inputmode="decimal"
+            step="0.01"
+            min="0.01"
+            required
+            class="m3-input"
+            placeholder="0.00"
+          >
+        </div>
+
+        <div class="field-group">
+          <label for="claimNoteInput" class="field-label" data-i18n="noteLabel">Note / UTR Reference (optional)</label>
+          <input
+            id="claimNoteInput"
+            name="note"
+            type="text"
+            maxlength="240"
+            class="m3-input"
+            data-i18n-placeholder="notePlaceholder"
+            placeholder="e.g. GPay UTR 4123..."
+          >
+        </div>
+
+        <div class="field-group">
+          <label for="claimFileInput" class="field-label" data-i18n="screenshotLabel">Payment Screenshot (optional)</label>
+          <div class="file-picker-box">
+            <input id="claimFileInput" type="file" accept="image/jpeg,image/png,image/webp" class="file-input">
+            <div id="fileInfoRow" class="file-info-row hidden">
+              <div class="file-preview-meta">
+                <img id="filePreviewThumb" class="file-preview-thumb" alt="Screenshot preview">
+                <span id="fileNameText" class="file-name"></span>
+              </div>
+              <button id="clearFileBtn" type="button" class="text-btn" data-i18n="removeFile">Remove</button>
+            </div>
+            <p class="field-hint" data-i18n="screenshotHint">Auto-compressed to under 700 KB before upload.</p>
+          </div>
+        </div>
+
+        <!-- Live Staged Pipeline Status -->
+        <div id="pipelineStatusBox" class="pipeline-box hidden" aria-live="polite">
+          <div class="pipeline-row">
+            <span class="mini-spinner" aria-hidden="true"></span>
+            <span id="pipelineStatusText" class="pipeline-text"></span>
+          </div>
+          <div class="pipeline-steps" aria-hidden="true">
+            <span class="step-pill" data-step="read" data-i18n="stepRead">Read</span>
+            <span class="step-pill" data-step="compress" data-i18n="stepCompress">Compress</span>
+            <span class="step-pill" data-step="encode" data-i18n="stepEncode">Encode</span>
+            <span class="step-pill" data-step="check" data-i18n="stepCheck">Check</span>
+            <span class="step-pill" data-step="upload" data-i18n="stepUpload">Upload</span>
+          </div>
+        </div>
+
+        <!-- Friendly Error + Collapsible Technical Details -->
+        <div id="claimErrorBox" class="error-banner hidden" role="alert">
+          <p id="claimErrorMsg" class="error-banner-msg"></p>
+          <details id="claimTechDetails" class="tech-details hidden">
+            <summary data-i18n="technicalDetails">Technical details</summary>
+            <pre id="claimTechText"></pre>
+          </details>
+        </div>
+
+        <div class="modal-actions">
+          <button id="cancelClaimBtn" type="button" class="m3-btn m3-btn-outlined" data-i18n="cancelBtn">Cancel</button>
+          <button id="submitClaimBtn" type="submit" class="m3-btn m3-btn-filled" data-i18n="submitClaimBtn">Submit Payment</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/khata/app.js"></script>
+</body>
+</html>

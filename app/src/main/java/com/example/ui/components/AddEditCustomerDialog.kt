@@ -1,0 +1,443 @@
+package com.example.ui.components
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.data.model.Customer
+import com.example.ui.i18n.AppLanguage
+import com.example.ui.i18n.LanguageState
+import com.example.util.KhataUtils
+import java.util.UUID
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AddEditCustomerDialog(
+    customer: Customer? = null,
+    onDismiss: () -> Unit,
+    onSave: (Customer) -> Unit,
+    onDelete: ((String) -> Unit)? = null
+) {
+    val isBn = LanguageState.currentLanguage == AppLanguage.BN
+
+    var name by remember { mutableStateOf(customer?.name ?: "") }
+    var phone by remember { mutableStateOf(customer?.phone ?: "") }
+    var creditLimitText by remember {
+        mutableStateOf(customer?.creditLimit?.toString() ?: "5000.0")
+    }
+    var interestExempt by remember { mutableStateOf(customer?.interestExempt ?: false) }
+    var customRateText by remember {
+        mutableStateOf(if ((customer?.customInterestRate ?: 0.0) > 0.0) customer?.customInterestRate.toString() else "")
+    }
+    var customGraceText by remember {
+        mutableStateOf(if ((customer?.customGracePeriodDays ?: 0) > 0) customer?.customGracePeriodDays.toString() else "")
+    }
+    var shareToken by remember {
+        mutableStateOf(
+            customer?.shareToken?.ifBlank { KhataUtils.generateShareToken() }
+                ?: KhataUtils.generateShareToken()
+        )
+    }
+
+    var photoUri by remember { mutableStateOf(customer?.photoUri ?: "") }
+    val context = androidx.compose.ui.platform.LocalContext.current
+
+    val photoPickerLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia()
+    ) { uri: android.net.Uri? ->
+        if (uri != null) {
+            val base64 = com.example.util.PhotoCompressor.compressUriToBase64(context, uri)
+            if (base64 != null) {
+                photoUri = base64
+            }
+        }
+    }
+
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(16.dp)
+            .testTag("add_edit_customer_dialog"),
+        title = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = if (customer == null) Icons.Default.PersonAdd else Icons.Default.Edit,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = if (customer == null) {
+                            if (isBn) "নতুন গ্রাহক যোগ করুন" else "Add New Customer"
+                        } else {
+                            if (isBn) "গ্রাহক তথ্য সম্পাদনা" else "Edit Customer"
+                        },
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                    )
+                }
+                IconButton(onClick = onDismiss) {
+                    Icon(Icons.Default.Close, contentDescription = "Close")
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (errorMessage != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = errorMessage ?: "",
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
+                // Customer Photo Picker
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val customerBitmap = remember(photoUri) {
+                        if (photoUri.isNotBlank()) com.example.util.PhotoCompressor.base64ToBitmap(photoUri) else null
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(72.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .clickable {
+                                photoPickerLauncher.launch(
+                                    androidx.activity.result.PickVisualMediaRequest(
+                                        androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly
+                                    )
+                                )
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (customerBitmap != null) {
+                            androidx.compose.foundation.Image(
+                                bitmap = customerBitmap.asImageBitmap(),
+                                contentDescription = "Customer Photo",
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = androidx.compose.ui.layout.ContentScale.Crop
+                            )
+                        } else {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(
+                                    Icons.Default.CameraAlt,
+                                    contentDescription = "Add Photo",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                                Text(
+                                    text = if (isBn) "ছবি" else "Photo",
+                                    fontSize = 10.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Name field
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = {
+                        name = it
+                        errorMessage = null
+                    },
+                    label = { Text(if (isBn) "গ্রাহকের নাম *" else "Customer Name *") },
+                    leadingIcon = { Icon(Icons.Default.Person, contentDescription = null) },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("customer_name_input")
+                )
+
+                // Phone field
+                OutlinedTextField(
+                    value = phone,
+                    onValueChange = {
+                        phone = it
+                        errorMessage = null
+                    },
+                    label = { Text(if (isBn) "মোবাইল নম্বর *" else "Mobile Number *") },
+                    leadingIcon = { Icon(Icons.Default.Phone, contentDescription = null) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("customer_phone_input")
+                )
+
+                // Credit Limit
+                OutlinedTextField(
+                    value = creditLimitText,
+                    onValueChange = { creditLimitText = it },
+                    label = { Text(if (isBn) "ক্রেডিট লিমিট (₹)" else "Credit Limit (₹)") },
+                    leadingIcon = { Icon(Icons.Default.AccountBalanceWallet, contentDescription = null) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("customer_credit_limit_input"),
+                    supportingText = {
+                        Text(if (isBn) "ডিফল্ট সীমা ₹৫,০০০" else "Default credit limit ₹5,000")
+                    }
+                )
+
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
+                // Interest Rules Card
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                    ),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (isBn) "সুদ ও গ্রেস পিরিয়ড নিয়ম" else "Interest & Grace Period Rules",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.primary
+                        )
+
+                        // Interest Exempt toggle
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isBn) "সুদ ছাড় (Exempt)" else "Interest Exempt",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+                                )
+                                Text(
+                                    text = if (isBn) "এই গ্রাহকের থেকে কখনো সুদ নেওয়া হবে না" else "Never charge interest on this customer's dues",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = interestExempt,
+                                onCheckedChange = { interestExempt = it },
+                                modifier = Modifier.testTag("customer_interest_exempt_switch")
+                            )
+                        }
+
+                        if (!interestExempt) {
+                            // Custom Interest Rate
+                            OutlinedTextField(
+                                value = customRateText,
+                                onValueChange = { customRateText = it },
+                                label = { Text(if (isBn) "কাস্টম মাসিক সুদ (%/মাস)" else "Custom Monthly Interest (%/mo)") },
+                                placeholder = { Text(if (isBn) "ফাঁকা রাখলে গ্লোবাল সেটিং" else "Empty = Global setting") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("customer_custom_rate_input")
+                            )
+
+                            // Custom Grace Days
+                            OutlinedTextField(
+                                value = customGraceText,
+                                onValueChange = { customGraceText = it },
+                                label = { Text(if (isBn) "কাস্টম গ্রেস পিরিয়ড (দিন)" else "Custom Grace Period (days)") },
+                                placeholder = { Text(if (isBn) "ফাঁকা রাখলে গ্লোবাল সেটিং" else "Empty = Global setting") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("customer_custom_grace_input")
+                            )
+                        }
+                    }
+                }
+
+                // Public Web Share Link Token
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f)
+                    ),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (isBn) "ডিজিটাল খাতা শেয়ার টোকেন" else "Digital Khata Share Token",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            IconButton(
+                                onClick = { shareToken = KhataUtils.generateShareToken() },
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .testTag("regenerate_customer_token_button")
+                            ) {
+                                Icon(Icons.Default.Refresh, contentDescription = "Regenerate Token", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = KhataUtils.getWebKhataUrl(shareToken),
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                // Delete option if editing
+                if (customer != null && onDelete != null) {
+                    TextButton(
+                        onClick = { showDeleteConfirm = true },
+                        colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .testTag("delete_customer_button")
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (isBn) "গ্রাহক মুছে ফেলুন" else "Delete Customer")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (name.isBlank()) {
+                        errorMessage = if (isBn) "গ্রাহকের নাম আবশ্যক" else "Customer name is required"
+                        return@Button
+                    }
+                    if (phone.isBlank()) {
+                        errorMessage = if (isBn) "মোবাইল নম্বর আবশ্যক" else "Phone number is required"
+                        return@Button
+                    }
+
+                    val limit = creditLimitText.toDoubleOrNull() ?: 5000.0
+                    val rate = customRateText.toDoubleOrNull() ?: 0.0
+                    val grace = customGraceText.toIntOrNull() ?: 0
+
+                    val newCustomer = Customer(
+                        id = customer?.id ?: UUID.randomUUID().toString(),
+                        name = name.trim(),
+                        phone = phone.trim(),
+                        balance = customer?.balance ?: 0.0,
+                        photoUri = photoUri,
+                        creditLimit = limit,
+                        shareToken = shareToken,
+                        interestExempt = interestExempt,
+                        customInterestRate = rate,
+                        customGracePeriodDays = grace,
+                        needsSync = true
+                    )
+                    onSave(newCustomer)
+                    onDismiss()
+                },
+                modifier = Modifier.testTag("save_customer_button")
+            ) {
+                Text(if (isBn) "সংরক্ষণ করুন" else "Save Customer")
+            }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onDismiss) {
+                Text(if (isBn) "বাতিল" else "Cancel")
+            }
+        }
+    )
+
+    if (showDeleteConfirm && customer != null && onDelete != null) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text(if (isBn) "গ্রাহক মুছতে নিশ্চিত?" else "Delete Customer?") },
+            text = {
+                Text(
+                    if (isBn) {
+                        "আপনি কি সত্যিই '${customer.name}' গ্রাহকটিকে মুছতে চান? তার বর্তমান বাকি ₹${customer.balance}।"
+                    } else {
+                        "Are you sure you want to delete customer '${customer.name}'? Current balance is Rs. ${customer.balance}."
+                    }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDelete(customer.id)
+                        showDeleteConfirm = false
+                        onDismiss()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text(if (isBn) "হ্যাঁ, মুছুন" else "Delete")
+                }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { showDeleteConfirm = false }) {
+                    Text(if (isBn) "না" else "Cancel")
+                }
+            }
+        )
+    }
+}

@@ -1,0 +1,772 @@
+package com.example.ui.components
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.PointOfSale
+import androidx.compose.material.icons.filled.QrCode
+import androidx.compose.material.icons.filled.Remove
+import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Divider
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.BottomSheetDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.data.auth.AuthUser
+import com.example.data.auth.UserRole
+import com.example.data.model.Customer
+import com.example.data.model.Sale
+import com.example.data.model.SaleItem
+import com.example.ui.i18n.LanguageManager
+import com.example.ui.model.CartItem
+import com.example.ui.theme.TABLET_DIALOG_MAX_WIDTH
+import com.example.ui.theme.TABLET_MIN_TOUCH_TARGET
+import com.example.ui.theme.adaptiveBodySize
+import com.example.ui.theme.appColors
+import com.example.util.HardwareScannerManager
+import com.example.util.SaleCostCalculator
+import com.example.ui.theme.isTabletWidth
+import com.example.util.ReceiptPrinter
+import java.util.UUID
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CartBottomSheet(
+    cartItems: List<CartItem>,
+    customers: List<Customer>,
+    currentUser: AuthUser?,
+    onDismissRequest: () -> Unit,
+    onUpdateQuantity: (String, Double) -> Unit,
+    onRemoveItem: (String) -> Unit,
+    onHoldBill: (Sale, List<SaleItem>) -> Unit,
+    onCompleteSale: (Sale, List<SaleItem>, Customer?) -> Unit
+) {
+    val isBn = LanguageManager.isBengali
+    val tabletWidth = isTabletWidth()
+    val appColors = MaterialTheme.appColors
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    // Customer Selection
+    var selectedCustomer by remember { mutableStateOf<Customer?>(null) }
+    var customerDropdownExpanded by remember { mutableStateOf(false) }
+    var customerSearchQuery by remember { mutableStateOf("") }
+    var showAddCustomerDialog by remember { mutableStateOf(false) }
+
+    // Discount
+    var discountText by remember { mutableStateOf("0") }
+    var isPercentDiscount by remember { mutableStateOf(false) }
+    var permissionWarningMessage by remember { mutableStateOf<String?>(null) }
+
+    // Payment Mode: "CASH", "UPI", "CREDIT", "SPLIT"
+    var selectedPaymentMode by remember { mutableStateOf("CASH") }
+    var cashTenderedText by remember { mutableStateOf("") }
+    var splitReceivedText by remember { mutableStateOf("") }
+    var notesText by remember { mutableStateOf("") }
+
+    // Calculations
+    val rawSubtotal = cartItems.sumOf { it.subtotal }
+    val discountVal = discountText.toDoubleOrNull() ?: 0.0
+    val calculatedDiscount = if (isPercentDiscount) {
+        (rawSubtotal * (discountVal / 100.0)).coerceIn(0.0, rawSubtotal)
+    } else {
+        discountVal.coerceIn(0.0, rawSubtotal)
+    }
+    val finalTotal = (rawSubtotal - calculatedDiscount).coerceAtLeast(0.0)
+
+    val cashTendered = cashTenderedText.toDoubleOrNull() ?: finalTotal
+    val changeAmount = (cashTendered - finalTotal).coerceAtLeast(0.0)
+
+    val splitReceived = splitReceivedText.toDoubleOrNull() ?: 0.0
+    val splitDue = (finalTotal - splitReceived).coerceAtLeast(0.0)
+
+    // Check staff discount permission
+    val canDiscount = currentUser == null || currentUser.isPermanentAdmin ||
+            currentUser.role == UserRole.ADMIN || currentUser.role == UserRole.STORE_MANAGER ||
+            currentUser.canGiveDiscount
+
+    val customerBalance = selectedCustomer?.balance ?: 0.0
+    val customerLimit = selectedCustomer?.creditLimit ?: 5000.0
+    val projectedBalance = customerBalance + if (selectedPaymentMode == "CREDIT") finalTotal else 0.0
+    val isOverCreditLimit = selectedPaymentMode == "CREDIT" && projectedBalance > customerLimit
+
+    if (permissionWarningMessage != null) {
+        AlertDialog(
+            onDismissRequest = { permissionWarningMessage = null },
+            title = { Text(if (isBn) "অনুমতি নেই" else "Permission Denied") },
+            text = { Text(permissionWarningMessage ?: "") },
+            confirmButton = {
+                TextButton(onClick = { permissionWarningMessage = null }) {
+                    Text(if (isBn) "ঠিক আছে" else "OK")
+                }
+            }
+        )
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismissRequest,
+        sheetState = sheetState,
+        sheetMaxWidth = if (tabletWidth) TABLET_DIALOG_MAX_WIDTH else BottomSheetDefaults.SheetMaxWidth,
+        containerColor = MaterialTheme.colorScheme.surface,
+        dragHandle = null
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 16.dp)
+        ) {
+            // Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = Icons.Default.PointOfSale,
+                        contentDescription = null,
+                        tint = appColors.infoAccent,
+                        modifier = Modifier.size(26.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (isBn) "বিক্রয় বিল ও কার্ট (${cartItems.size})" else "Bill & Checkout (${cartItems.size})",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                IconButton(onClick = onDismissRequest) {
+                    Icon(imageVector = Icons.Default.Close, contentDescription = "Close")
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Customer Selector Row
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = appColors.elevatedSurface)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { customerDropdownExpanded = true }
+                        .padding(12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Person,
+                            contentDescription = null,
+                            tint = appColors.infoAccent,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column {
+                            val custLabel = selectedCustomer?.name ?: if (isBn) "খুচরা ক্রেতা (Walk-in)" else "Walk-in Customer"
+                            Text(
+                                text = custLabel,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp
+                            )
+                            if (selectedCustomer != null) {
+                                Text(
+                                    text = "Ph: ${selectedCustomer?.phone} • ${if (isBn) "বাকি:" else "Due:"} ₹${"%.2f".format(selectedCustomer?.balance ?: 0.0)} (Lim: ₹${"%.0f".format(customerLimit)})",
+                                    fontSize = 11.sp,
+                                    color = if (isOverCreditLimit) appColors.dangerAccent else appColors.textSecondary
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = if (isBn) "পরিবর্তন ▾" else "Change ▾",
+                        color = appColors.infoAccent,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+
+                DropdownMenu(
+                    expanded = customerDropdownExpanded,
+                    onDismissRequest = { customerDropdownExpanded = false }
+                ) {
+                    DropdownMenuItem(
+                        text = { Text(if (isBn) "খুচরা ক্রেতা (Walk-in)" else "Walk-in Customer") },
+                        onClick = {
+                            selectedCustomer = null
+                            customerDropdownExpanded = false
+                        }
+                    )
+                    customers.forEach { customer ->
+                        DropdownMenuItem(
+                            text = { Text("${customer.name} (${customer.phone}) - Due: ₹${customer.balance.toInt()}") },
+                            onClick = {
+                                selectedCustomer = customer
+                                customerDropdownExpanded = false
+                            }
+                        )
+                    }
+                }
+            }
+
+            // Credit Limit Warning Banner
+            if (isOverCreditLimit) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = appColors.lightRedTint,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.WarningAmber,
+                            contentDescription = null,
+                            tint = appColors.dangerAccent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isBn) "সতর্কতা: ক্রেতার ক্রেডিট সীমা (₹${customerLimit.toInt()}) অতিক্রম করবে!" else "Warning: Customer will exceed credit limit (₹${customerLimit.toInt()})!",
+                            color = appColors.dangerAccent,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Cart Items List
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 160.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                items(cartItems, key = { it.id }) { item ->
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.2f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                val name = if (isBn && item.product.nameBn.isNotBlank()) item.product.nameBn else item.product.nameEn
+                                Text(
+                                    text = name,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp
+                                )
+                                Text(
+                                    text = "₹${"%.1f".format(item.unitPrice)} / ${item.unitType}",
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+
+                            // Stepper
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    onClick = {
+                                        val newQ = item.quantity - 1.0
+                                        if (newQ <= 0) onRemoveItem(item.id) else onUpdateQuantity(item.id, newQ)
+                                    },
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .background(MaterialTheme.colorScheme.surfaceVariant, CircleShape)
+                                ) {
+                                    Icon(imageVector = Icons.Default.Remove, contentDescription = null, modifier = Modifier.size(14.dp))
+                                }
+
+                                val qStr = if (item.quantity % 1.0 == 0.0) "${item.quantity.toInt()}" else "%.1f".format(item.quantity)
+                                Text(
+                                    text = qStr,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                )
+
+                                IconButton(
+                                    onClick = { onUpdateQuantity(item.id, item.quantity + 1.0) },
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .background(MaterialTheme.colorScheme.surfaceVariant, CircleShape)
+                                ) {
+                                    Icon(imageVector = Icons.Default.Add, contentDescription = null, modifier = Modifier.size(14.dp))
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.width(10.dp))
+
+                            Text(
+                                text = "₹${"%.2f".format(item.subtotal)}",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                color = appColors.infoAccent
+                            )
+
+                            IconButton(
+                                onClick = { onRemoveItem(item.id) },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Delete,
+                                    contentDescription = "Remove",
+                                    tint = appColors.dangerAccent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Discount Input Row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                DisposableEffect(Unit) {
+                    onDispose {
+                        HardwareScannerManager.setOtherTextFieldFocused("CART_DISCOUNT", false)
+                        HardwareScannerManager.setOtherTextFieldFocused("CART_CASH", false)
+                    }
+                }
+                OutlinedTextField(
+                    value = discountText,
+                    onValueChange = { input ->
+                        if (canDiscount) {
+                            discountText = input
+                        } else {
+                            permissionWarningMessage = if (isBn) "শুধুমাত্র অ্যাডমিন বা অনুমোদিত কর্মীরা ডিসকাউন্ট দিতে পারেন।" else "Only Admin or authorized staff can give discounts."
+                        }
+                    },
+                    label = { Text(if (isBn) "ছাড় (Discount)" else "Discount") },
+                    prefix = { Text(if (isPercentDiscount) "% " else "₹ ") },
+                    modifier = Modifier
+                        .weight(1f)
+                        .onFocusChanged {
+                            HardwareScannerManager.setOtherTextFieldFocused("CART_DISCOUNT", it.isFocused)
+                        },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                )
+
+                FilterChip(
+                    selected = !isPercentDiscount,
+                    onClick = { isPercentDiscount = false },
+                    label = { Text("₹") }
+                )
+                FilterChip(
+                    selected = isPercentDiscount,
+                    onClick = { isPercentDiscount = true },
+                    label = { Text("%") }
+                )
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Payment Mode Selector Chips
+            Text(
+                text = if (isBn) "পেমেন্ট মাধ্যম:" else "Payment Method:",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf("CASH" to "💵 Cash", "UPI" to "📱 UPI", "CREDIT" to "📖 Khata").forEach { (mode, label) ->
+                    val isSelected = selectedPaymentMode == mode
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isSelected) appColors.primaryButtonBg else appColors.elevatedSurface,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clickable {
+                                if (mode == "CREDIT" && selectedCustomer == null) {
+                                    permissionWarningMessage = if (isBn) "বাকি খাতার জন্য একজন ক্রেতা নির্বাচন করতে হবে।" else "Please select a customer for Khata credit billing."
+                                } else {
+                                    selectedPaymentMode = mode
+                                }
+                            }
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (isSelected) Color.White else appColors.textPrimary,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Payment Mode Specific Details
+            when (selectedPaymentMode) {
+                "CASH" -> {
+                    Column {
+                        // Quick Cash Chips
+                        LazyRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            item {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = appColors.infoTint,
+                                    modifier = Modifier
+                                        .clickable { cashTenderedText = "%.2f".format(finalTotal) }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Text("Exact ₹${"%.0f".format(finalTotal)}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = appColors.infoAccent)
+                                }
+                            }
+                            listOf(10, 50, 100, 500, 2000).forEach { addVal ->
+                                item {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = appColors.elevatedSurface,
+                                        modifier = Modifier
+                                            .clickable {
+                                                val curr = cashTenderedText.toDoubleOrNull() ?: finalTotal
+                                                cashTenderedText = "%.0f".format(curr + addVal)
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Text("+₹$addVal", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = appColors.textPrimary)
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = cashTenderedText,
+                                onValueChange = { cashTenderedText = it },
+                                label = { Text(if (isBn) "প্রাপ্ত নগদ (₹)" else "Cash Tendered (₹)") },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .onFocusChanged {
+                                        HardwareScannerManager.setOtherTextFieldFocused("CART_CASH", it.isFocused)
+                                    },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
+                            )
+                            Card(
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(8.dp),
+                                colors = CardDefaults.cardColors(containerColor = appColors.lightGreenTint)
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Text(if (isBn) "ফেরত দিতে হবে:" else "Change to Return:", fontSize = 10.sp, color = appColors.successGreen)
+                                    Text("₹${"%.2f".format(changeAmount)}", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = appColors.successGreen)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                "UPI" -> {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = appColors.infoTint,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(imageVector = Icons.Default.QrCode, contentDescription = null, tint = appColors.infoAccent, modifier = Modifier.size(28.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column {
+                                val sheetContext = androidx.compose.ui.platform.LocalContext.current
+                                val savedUpiVpa = com.example.data.store.StoreInfoManager
+                                    .getReceiptStoreProfile(sheetContext).upiVpa
+                                Text(if (isBn) "ইউপিআই কিউআর কোড" else "UPI / QR Payment", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = appColors.infoAccent)
+                                Text(
+                                    text = if (savedUpiVpa.isNotBlank()) {
+                                        "ID: $savedUpiVpa"
+                                    } else {
+                                        if (isBn) "সেটিংস থেকে UPI VPA সেট করুন" else "Set UPI VPA in Settings"
+                                    },
+                                    fontSize = 11.sp,
+                                    color = appColors.infoAccent
+                                )
+                            }
+                        }
+                    }
+                }
+
+                "CREDIT" -> {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = appColors.lightGoldTint,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                text = if (isBn) "ক্রেতার খাতায় বকেয়া যোগ হবে: ₹${"%.2f".format(finalTotal)}" else "Entire amount ₹${"%.2f".format(finalTotal)} will be added to Customer Khata",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = appColors.warningAccent
+                            )
+                            Text(
+                                text = "${if (isBn) "বর্তমান বকেয়া:" else "Current Balance:"} ₹${"%.2f".format(customerBalance)} ➔ ${if (isBn) "নতুন বকেয়া:" else "New Balance:"} ₹${"%.2f".format(projectedBalance)}",
+                                fontSize = 11.sp,
+                                color = appColors.warningAccent
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Net Payable Card
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF2563EB))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = if (isBn) "সর্বমোট প্রদেয় টাকা" else "NET PAYABLE",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White.copy(alpha = 0.8f)
+                        )
+                        Text(
+                            text = "₹${"%.2f".format(finalTotal)}",
+                            fontSize = 22.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = Color.White
+                        )
+                    }
+
+                    if (calculatedDiscount > 0) {
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color.White.copy(alpha = 0.2f)
+                        ) {
+                            Text(
+                                text = "Saved ₹${"%.0f".format(calculatedDiscount)}",
+                                color = Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Action Buttons: Hold Bill & Complete Sale
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        val saleId = UUID.randomUUID().toString()
+                        val saleItems = cartItems.map { itToSaleItem(it, saleId) }
+                        val heldSale = Sale(
+                            id = saleId,
+                            datetime = System.currentTimeMillis(),
+                            totalAmount = rawSubtotal,
+                            discount = calculatedDiscount,
+                            finalAmount = finalTotal,
+                            paymentMode = "HOLD",
+                            customerId = selectedCustomer?.id ?: "",
+                            customerName = selectedCustomer?.name ?: (if (isBn) "খুচরা ক্রেতা" else "Walk-in Customer"),
+                            isHeld = true,
+                            notes = notesText,
+                            staffId = currentUser?.email ?: "",
+                            staffName = currentUser?.displayName ?: "Staff"
+                        )
+                        onHoldBill(heldSale, saleItems)
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .then(if (tabletWidth) Modifier.heightIn(min = TABLET_MIN_TOUCH_TARGET) else Modifier),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Icon(imageVector = Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(if (isBn) "হোল্ড করুন" else "Hold Bill", fontSize = adaptiveBodySize(14.sp))
+                }
+
+                Button(
+                    onClick = {
+                        val saleId = UUID.randomUUID().toString()
+                        val saleItems = cartItems.map { itToSaleItem(it, saleId) }
+
+                        val dueAmt = if (selectedPaymentMode == "CREDIT") finalTotal else 0.0
+                        val rcvdAmt = when (selectedPaymentMode) {
+                            "CASH" -> cashTendered
+                            "UPI" -> finalTotal
+                            else -> 0.0
+                        }
+
+                        val cleanPaymentMode = when (selectedPaymentMode.uppercase()) {
+                            "UPI" -> "UPI"
+                            "CREDIT" -> "CREDIT"
+                            else -> "CASH"
+                        }
+
+                        val sale = Sale(
+                            id = saleId,
+                            datetime = System.currentTimeMillis(),
+                            totalAmount = rawSubtotal,
+                            discount = calculatedDiscount,
+                            finalAmount = finalTotal,
+                            paymentMode = cleanPaymentMode,
+                            customerId = selectedCustomer?.id ?: "",
+                            customerName = selectedCustomer?.name ?: (if (isBn) "খুচরা ক্রেতা" else "Walk-in Customer"),
+                            isHeld = false,
+                            notes = notesText,
+                            receivedAmount = rcvdAmt,
+                            dueAmount = dueAmt,
+                            previousBalance = customerBalance,
+                            staffId = currentUser?.email ?: "",
+                            staffName = currentUser?.displayName ?: "Staff",
+                            needsSync = true
+                        )
+
+                        onCompleteSale(sale, saleItems, selectedCustomer)
+                    },
+                    modifier = Modifier
+                        .weight(1.6f)
+                        .then(if (tabletWidth) Modifier.heightIn(min = TABLET_MIN_TOUCH_TARGET) else Modifier)
+                        .testTag("complete_sale_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF15803D),
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text(
+                        text = if (isBn) "✓ বিল সম্পন্ন ও প্রিন্ট" else "✓ Complete & Print",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = adaptiveBodySize(14.sp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun itToSaleItem(cartItem: CartItem, saleId: String): SaleItem {
+    val raw = SaleItem(
+        id = UUID.randomUUID().toString(),
+        saleId = saleId,
+        productId = cartItem.product.id,
+        productNameEn = cartItem.product.nameEn,
+        productNameBn = cartItem.product.nameBn,
+        unitType = cartItem.unitType,
+        quantity = cartItem.quantity,
+        unitPrice = cartItem.unitPrice,
+        costPrice = cartItem.costPrice,
+        subtotal = com.example.util.BillDiscountCalculator.round2(cartItem.subtotal),
+        totalCost = cartItem.costPrice * cartItem.quantity,
+        mrp = cartItem.mrp,
+        variantBarcode = cartItem.variantBarcode
+    )
+    return SaleCostCalculator.normalizeSaleItem(raw, cartItem.product)
+}

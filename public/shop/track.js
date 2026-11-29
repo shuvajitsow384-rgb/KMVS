@@ -1,0 +1,300 @@
+import { doc, getDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+import { db } from "/shop/firebase-config.js";
+import { formatErrorDetail, loadSavedLang, saveLang, toBnDigits } from "/shop/cart.js";
+
+const ORDER_REF_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+const TRACK_STRINGS = {
+  headerSub: ["Live Order Tracking", "লাইভ অর্ডার ট্র্যাকিং"],
+  backToShop: ["Shop", "দোকান"],
+  lookupLabel: ["Order Number", "অর্ডার নম্বর"],
+  lookupPlaceholder: ["e.g. KM-261126-A7K2M", "যেমন KM-261126-A7K2M"],
+  lookupBtn: ["Track", "ট্র্যাক"],
+  retryBtn: ["Retry", "আবার চেষ্টা করুন"],
+  loadingTitle: ["Loading order status…", "অর্ডারের তথ্য লোড হচ্ছে…"],
+  notFoundTitle: ["Order not found", "অর্ডার খুঁজে পাওয়া যায়নি"],
+  notFoundDesc: ["Please check your order number and try again.", "অনুগ্রহ করে আপনার অর্ডার নম্বর যাচাই করে আবার চেষ্টা করুন।"],
+  emptyInputErr: ["Please enter an order number to track.", "ট্র্যাক করার জন্য একটি অর্ডার নম্বর লিখুন।"],
+  errorTitle: ["Could not load order", "অর্ডার লোড করা যায়নি"],
+  errorDesc: ["Please check your internet connection and try again.", "ইন্টারনেট সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।"],
+  technicalDetails: ["Technical details", "প্রযুক্তিগত বিবরণ"],
+  orderLabel: ["Order Number", "অর্ডার নম্বর"],
+  liveLabel: ["Live", "লাইভ"],
+  cancelledTitle: ["Cancelled", "অর্ডার বাতিল হয়েছে"],
+  cancelReasonPrefix: ["Reason:", "কারণ:"],
+  noReason: ["Cancelled by store.", "দোকান থেকে বাতিল করা হয়েছে।"],
+  stepPlaced: ["Placed", "অর্ডার হয়েছে"],
+  stepConfirmed: ["Confirmed", "নিশ্চিত হয়েছে"],
+  stepReady: ["Ready", "পিকআপের জন্য প্রস্তুত"],
+  stepOutForDelivery: ["Out for delivery", "ডেলিভারির জন্য বের হয়েছে"],
+  stepCompleted: ["Completed", "সম্পন্ন হয়েছে"],
+  metaType: ["Fulfillment", "ডেলিভারি / পিকআপ"],
+  pickup: ["Store Pickup", "দোকান থেকে পিকআপ"],
+  delivery: ["Home Delivery", "হোম ডেলিভারি"],
+  metaSlot: ["Time Slot", "পছন্দের সময়"],
+  metaItems: ["Items", "পণ্য সংখ্যা"],
+  metaTotal: ["Total", "মোট মূল্য"],
+  updatedPrefix: ["Last updated:", "সর্বশেষ আপডেট:"],
+  footerTag: ["Live Order Status", "লাইভ অর্ডার স্ট্যাটাস"]
+};
+
+const state = {
+  lang: loadSavedLang(),
+  storeNameEn: "KMVS Store",
+  storeNameBn: "",
+  orderNumber: "",
+  orderData: null,
+  statusMode: "idle", // idle | loading | ready | not_found | error
+  errorDescKey: "errorDesc",
+  errorDetail: "",
+  unsubscribe: null
+};
+
+const $ = (id) => document.getElementById(id);
+const tr = (key) => (TRACK_STRINGS[key] ? TRACK_STRINGS[key][state.lang === "bn" ? 1 : 0] : key);
+const fmtDigits = (v) => (state.lang === "bn" ? toBnDigits(v) : String(v));
+
+function fmtMoney(n) {
+  const num = Number.isFinite(Number(n)) ? Math.max(0, Number(n)) : 0;
+  return `₹${fmtDigits(num.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }))}`;
+}
+
+function fmtDateTime(ms) {
+  if (!Number.isFinite(Number(ms)) || Number(ms) <= 0) return "—";
+  const str = new Date(Number(ms)).toLocaleString("en-IN", {
+    day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: true
+  });
+  return fmtDigits(str);
+}
+
+function makeEl(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+export function resolveOrderStage(rawStatus, orderType) {
+  const s = String(rawStatus || "").trim().toUpperCase();
+  const isDelivery = String(orderType || "").trim().toUpperCase().includes("DELIV");
+
+  if (s === "CANCELLED" || s === "REJECTED") {
+    return { cancelled: true, stepIndex: -1, isDelivery, raw: s };
+  }
+  if (s === "COMPLETED" || s === "DELIVERED") {
+    return { cancelled: false, stepIndex: 3, isDelivery, raw: s };
+  }
+  if (s === "READY" || s === "READY_FOR_PICKUP" || s === "OUT_FOR_DELIVERY") {
+    return { cancelled: false, stepIndex: 2, isDelivery: isDelivery || s === "OUT_FOR_DELIVERY", raw: s };
+  }
+  if (["ACCEPTED", "CONFIRMED", "PREPARING", "PACKING", "IN_PROGRESS"].includes(s)) {
+    return { cancelled: false, stepIndex: 1, isDelivery, raw: s };
+  }
+  return { cancelled: false, stepIndex: 0, isDelivery, raw: s || "PENDING" };
+}
+
+function extractOrderNumberFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const candidate = (params.get("id") || params.get("orderId") || params.get("order") || "").trim();
+  return candidate.replace(/^#/, "").trim();
+}
+
+function showTrackError(descKey, err) {
+  state.statusMode = "error";
+  state.errorDescKey = descKey || "errorDesc";
+  state.errorDetail = formatErrorDetail(err);
+  renderView();
+}
+
+function renderI18n() {
+  document.documentElement.lang = state.lang;
+  $("langEnBtn").classList.toggle("active", state.lang === "en");
+  $("langBnBtn").classList.toggle("active", state.lang === "bn");
+  const storeName = (state.lang === "bn" ? state.storeNameBn || state.storeNameEn : state.storeNameEn || state.storeNameBn) || "KMVS Store";
+  $("trackStoreName").textContent = storeName;
+  $("trackFooterName").textContent = storeName;
+  $("trackHeaderSub").textContent = tr("headerSub");
+  $("backToShopLink").textContent = tr("backToShop");
+  $("lookupLabel").textContent = tr("lookupLabel");
+  $("lookupInput").placeholder = tr("lookupPlaceholder");
+  $("lookupSubmitBtn").textContent = tr("lookupBtn");
+  $("trackLoadingTitle").textContent = tr("loadingTitle");
+  $("trackNotFoundTitle").textContent = tr("notFoundTitle");
+  $("trackNotFoundDesc").textContent = tr("notFoundDesc");
+  $("trackErrorTitle").textContent = tr("errorTitle");
+  $("trackRetryBtn").textContent = tr("retryBtn");
+  $("trackTechSummary").textContent = tr("technicalDetails");
+  $("trackOrderLabel").textContent = tr("orderLabel");
+  $("trackLiveLabel").textContent = tr("liveLabel");
+  $("trackCancelledTitle").textContent = tr("cancelledTitle");
+  $("metaTypeLabel").textContent = tr("metaType");
+  $("metaSlotLabel").textContent = tr("metaSlot");
+  $("metaItemsLabel").textContent = tr("metaItems");
+  $("metaTotalLabel").textContent = tr("metaTotal");
+  $("trackFooterTag").textContent = tr("footerTag");
+  renderView();
+}
+
+function renderView() {
+  $("trackLoadingCard").classList.toggle("hidden", state.statusMode !== "loading");
+  $("trackNotFoundCard").classList.toggle("hidden", state.statusMode !== "not_found");
+  $("trackErrorCard").classList.toggle("hidden", state.statusMode !== "error");
+  $("trackDetailsCard").classList.toggle("hidden", state.statusMode !== "ready");
+
+  if (state.statusMode === "error") {
+    $("trackErrorDesc").textContent = tr(state.errorDescKey || "errorDesc");
+    $("trackTechText").textContent = state.errorDetail;
+    $("trackTechDetails").classList.toggle("hidden", !state.errorDetail);
+    return;
+  }
+  if (state.statusMode !== "ready" || !state.orderData) return;
+
+  const d = state.orderData;
+  const stage = resolveOrderStage(d.status, d.orderType);
+
+  $("trackOrderNum").textContent = `#${d.orderNumber || state.orderNumber}`;
+  $("metaTypeVal").textContent = stage.isDelivery ? tr("delivery") : tr("pickup");
+  $("metaSlotVal").textContent = d.deliveryTimeSlot ? fmtDigits(d.deliveryTimeSlot) : "—";
+  $("metaItemsVal").textContent = Number.isFinite(Number(d.itemCount)) ? fmtDigits(Number(d.itemCount)) : "—";
+  $("metaTotalVal").textContent = fmtMoney(d.totalAmount);
+  $("trackUpdatedText").textContent = `${tr("updatedPrefix")} ${fmtDateTime(d.updatedAt || d.createdAt)}`;
+
+  const cancelBox = $("trackCancelledBox");
+  const timeline = $("trackTimeline");
+  timeline.replaceChildren();
+
+  if (stage.cancelled) {
+    const reason = String(d.cancellationReason || d.rejectionReason || "").trim();
+    $("trackCancelReason").textContent = reason ? `${tr("cancelReasonPrefix")} ${reason}` : tr("noReason");
+    cancelBox.classList.remove("hidden");
+    timeline.classList.add("hidden");
+    return;
+  }
+
+  cancelBox.classList.add("hidden");
+  timeline.classList.remove("hidden");
+
+  const steps = [
+    tr("stepPlaced"),
+    tr("stepConfirmed"),
+    stage.isDelivery ? tr("stepOutForDelivery") : tr("stepReady"),
+    tr("stepCompleted")
+  ];
+
+  const frag = document.createDocumentFragment();
+  steps.forEach((label, idx) => {
+    const li = makeEl("li", "timeline-step");
+    if (idx < stage.stepIndex) li.classList.add("done");
+    else if (idx === stage.stepIndex) li.classList.add("current");
+    const dot = makeEl("span", "timeline-dot", idx <= stage.stepIndex ? "✓" : String(idx + 1));
+    const text = makeEl("span", "timeline-label", label);
+    li.append(dot, text);
+    frag.appendChild(li);
+  });
+  timeline.replaceChildren(frag);
+}
+
+function subscribeToOrderRef(orderNumber) {
+  try {
+    if (typeof state.unsubscribe === "function") {
+      state.unsubscribe();
+      state.unsubscribe = null;
+    }
+    const clean = String(orderNumber || "").replace(/^#/, "").trim();
+    state.orderNumber = clean;
+    $("lookupInput").value = clean;
+
+    if (!clean || !ORDER_REF_ID_PATTERN.test(clean)) {
+      state.statusMode = "not_found";
+      state.orderData = null;
+      renderView();
+      return;
+    }
+
+    state.statusMode = "loading";
+    state.orderData = null;
+    renderView();
+
+    const refDoc = doc(db, "order_refs", clean);
+    state.unsubscribe = onSnapshot(
+      refDoc,
+      (snap) => {
+        if (!snap.exists()) {
+          state.statusMode = "not_found";
+          state.orderData = null;
+          renderView();
+          return;
+        }
+        state.orderData = snap.data() || {};
+        state.statusMode = "ready";
+        renderView();
+      },
+      (err) => {
+        showTrackError("errorDesc", err);
+      }
+    );
+  } catch (err) {
+    showTrackError("errorDesc", err);
+  }
+}
+
+async function fetchStoreName() {
+  try {
+    const snap = await getDoc(doc(db, "store_settings", "main_store_profile"));
+    if (snap.exists()) {
+      const s = snap.data() || {};
+      state.storeNameEn = String(s.storeName || s.store_name || s.shopName || "KMVS Store").trim();
+      state.storeNameBn = String(s.storeNameBn || s.store_name_bn || s.shopNameBn || "").trim();
+      renderI18n();
+    }
+  } catch { /* fallback defaults */ }
+}
+
+function initEvents() {
+  for (const [id, lang] of [["langEnBtn", "en"], ["langBnBtn", "bn"]]) {
+    $(id).addEventListener("click", () => {
+      try {
+        state.lang = lang;
+        saveLang(lang);
+        renderI18n();
+      } catch (err) {
+        showTrackError("errorDesc", err);
+      }
+    });
+  }
+  $("trackLookupForm").addEventListener("submit", (e) => {
+    e.preventDefault();
+    try {
+      const raw = String($("lookupInput").value || "").replace(/^#/, "").trim();
+      if (!raw) {
+        showTrackError("emptyInputErr", null);
+        return;
+      }
+      const targetUrl = `/shop/track.html?id=${encodeURIComponent(raw)}`;
+      window.history.replaceState(null, "", targetUrl);
+      subscribeToOrderRef(raw);
+    } catch (err) {
+      showTrackError("errorDesc", err);
+    }
+  });
+  $("trackRetryBtn").addEventListener("click", () => {
+    try {
+      const target = state.orderNumber || String($("lookupInput").value || "").replace(/^#/, "").trim();
+      if (!target) {
+        showTrackError("emptyInputErr", null);
+        return;
+      }
+      subscribeToOrderRef(target);
+    } catch (err) {
+      showTrackError("errorDesc", err);
+    }
+  });
+  window.addEventListener("beforeunload", () => {
+    if (typeof state.unsubscribe === "function") state.unsubscribe();
+  });
+}
+
+initEvents();
+renderI18n();
+void fetchStoreName();
+subscribeToOrderRef(extractOrderNumberFromUrl());

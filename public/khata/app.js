@@ -1,0 +1,810 @@
+import { collection, doc, getDoc, onSnapshot, serverTimestamp, setDoc } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+import { db } from "/khata/firebase-config.js";
+
+const VPA_REGEX = /^[A-Za-z0-9._-]{2,}@[A-Za-z0-9.-]{2,}$/;
+const PLACEHOLDER_VPAS = new Set(["kalimata.store@upi", "kalimata@upi", "yourupi@upi", "yourname@upi", "yourname@bank", "example@upi", "test@upi", "demo@upi", "placeholder@upi", "store@upi", "name@handle"]);
+const DEBIT_TYPES = new Set(["SALE_CREDIT", "CREDIT_GIVEN", "CREDIT", "DEBIT", "REPLACEMENT_DUE", "DUE", "OPENING_BALANCE", "INITIAL_DUE", "OPENING_DUE", "OPENING_CREDIT", "INTEREST", "INTEREST_ACCRUED", "INTEREST_CHARGED"]);
+const PAYMENT_TYPES = new Set(["PAYMENT_RECEIVED", "PAYMENT", "RETURN_REFUND", "CREDIT_REDUCED", "REFUND"]);
+const ALLOWED_MIME_TYPES = new Set(["image/jpeg", "image/jpg", "image/png", "image/webp"]);
+const MIN_FILE_BYTES = 5 * 1024;
+const MAX_SCREENSHOT_CHARS = 450000;
+const CLAIM_TIMEOUT_NO_IMG_MS = 15000;
+const CLAIM_TIMEOUT_WITH_IMG_MS = 40000;
+const CLAIM_COOLDOWN_MS = 30000;
+const PIPELINE_STEPS = ["read", "compress", "encode", "check", "upload"];
+
+const STRINGS = {
+  statementSubtitle: ["Digital Khata Statement", "ডিজিটাল খাতা বিবরণী"],
+  customerLabel: ["Customer", "গ্রাহক"],
+  lastUpdatedLabel: ["Last updated", "সর্বশেষ আপডেট"],
+  loadingTitle: ["Loading your Khata…", "আপনার খাতা লোড হচ্ছে…"],
+  loadingDesc: ["Fetching latest transactions and balance.", "সর্বশেষ লেনদেন এবং বকেয়া হিসাব আনা হচ্ছে।"],
+  invalidLinkTitle: ["Link not valid", "লিঙ্কটি বৈধ নয়"],
+  invalidLinkDesc: ["This Khata link is invalid, expired, or has been revoked. Please ask the store for a fresh link.", "এই খাতা লিঙ্কটি সঠিক নয়, মেয়াদ শেষ হয়েছে বা বাতিল করা হয়েছে। অনুগ্রহ করে দোকান থেকে নতুন লিঙ্ক নিন।"],
+  technicalDetails: ["Technical details", "প্রযুক্তিগত বিবরণ"],
+  totalDue: ["Total due", "মোট বকেয়া"],
+  liveLabel: ["Live", "লাইভ"],
+  noDues: ["No dues", "কোনো বকেয়া নেই"],
+  dueRemaining: ["Outstanding balance to pay", "পরিশোধযোগ্য বকেয়া টাকা"],
+  advanceCredit: ["Advance credit balance", "অগ্রিম জমা আছে"],
+  totalBaki: ["Total credit", "মোট বাকি"],
+  totalPaid: ["Total paid", "মোট জমা"],
+  claimSubmittedTitle: ["Payment reported", "পেমেন্ট রিপোর্ট পাঠানো হয়েছে"],
+  claimSubmittedBody: ["Payment reported: ₹{amount}. The shop will confirm it soon.", "পেমেন্ট জানানো হয়েছে: ₹{amount}। দোকানদার শীঘ্রই নিশ্চিত করবেন।"],
+  lastClaimNote: ["You reported ₹{amount} at {time} - waiting for confirmation", "আপনি {time}-এ ₹{amount} জানিয়েছেন - নিশ্চিতকরণের অপেক্ষায়"],
+  payNowTitle: ["Pay Now", "এখনই পেমেন্ট করুন"],
+  payNowSub: ["Scan the QR code in any UPI app or copy the UPI ID below.", "যেকোনো UPI অ্যাপ দিয়ে QR স্ক্যান করুন অথবা নিচের UPI আইডি কপি করুন।"],
+  upiIdLabel: ["UPI ID", "UPI আইডি"],
+  copyUpiId: ["Copy UPI ID", "UPI আইডি কপি করুন"],
+  downloadQr: ["Download QR", "QR ডাউনলোড করুন"],
+  upiNotConfigured: ["Store UPI ID is not configured yet. Please pay at the store or ask the shopkeeper for UPI details.", "দোকানের UPI আইডি এখনও সেট করা হয়নি। অনুগ্রহ করে দোকানে পেমেন্ট করুন বা দোকানদারের থেকে UPI জেনে নিন।"],
+  ivePaidBtn: ["I've Paid", "আমি পেমেন্ট করেছি"],
+  alreadyPaidHint: ["Already made a payment? Report it to the store for confirmation.", "আগেই পেমেন্ট করে থাকলে যাচাইয়ের জন্য দোকানকে জানান।"],
+  transactionsTitle: ["Transactions", "লেনদেনের তালিকা"],
+  noTransactions: ["No transactions recorded yet.", "এখনও কোনো লেনদেন নথিভুক্ত হয়নি।"],
+  footerNote: ["Read-only customer statement", "শুধুমাত্র দেখার জন্য গ্রাহক খাতা"],
+  claimModalTitle: ["Report Payment", "পেমেন্ট জানান"],
+  amountLabel: ["Amount Paid (₹)", "প্রদত্ত টাকার পরিমাণ (₹)"],
+  noteLabel: ["Note / UTR Reference (optional)", "নোট / UTR নম্বর (ঐচ্ছিক)"],
+  notePlaceholder: ["e.g. GPay UTR 4123...", "যেমন GPay UTR 4123..."],
+  screenshotLabel: ["Payment Screenshot (optional)", "পেমেন্টের স্ক্রিনশট (ঐচ্ছিক)"],
+  removeFile: ["Remove", "মুছুন"],
+  screenshotHint: ["Auto-compressed to under 450 KB before upload.", "আপলোডের আগে স্বয়ংক্রিয়ভাবে ৪৫০ KB-এর নিচে কম্প্রেস হবে।"],
+  stepRead: ["Read", "পড়া"], stepCompress: ["Compress", "কম্প্রেস"], stepEncode: ["Encode", "এনকোড"],
+  stepCheck: ["Check", "যাচাই"], stepUpload: ["Upload", "আপলোড"],
+  cancelBtn: ["Cancel", "বাতিল"], submitClaimBtn: ["Submit Payment", "পেমেন্ট জমা দিন"],
+  tryAgainBtn: ["Try again", "আবার চেষ্টা করুন"],
+  debitTag: ["Due", "বাকি"], creditTag: ["Paid", "জমা"], balPrefix: ["Bal:", "বাকি:"], billPrefix: ["Bill", "বিল"],
+  defaultDebitDesc: ["Credit entry", "বাকি এন্ট্রি"], defaultCreditDesc: ["Payment received", "টাকা জমা"],
+  copiedUpi: ["UPI ID copied", "UPI আইডি কপি হয়েছে"], copyFailed: ["Could not copy UPI ID", "UPI আইডি কপি করা যায়নি"],
+  qrDownloaded: ["QR downloaded", "QR ডাউনলোড হয়েছে"], qrUnavailable: ["QR could not be generated", "QR তৈরি করা যায়নি"],
+  statusRead: ["Reading screenshot…", "স্ক্রিনশট পড়া হচ্ছে…"],
+  statusReadRetry: ["Retrying image read…", "আবার স্ক্রিনশট পড়ার চেষ্টা হচ্ছে…"],
+  statusCompress: ["Compressing screenshot…", "ছবি কম্প্রেস করা হচ্ছে…"],
+  statusCheck: ["Checking payment details…", "পেমেন্ট তথ্য যাচাই হচ্ছে…"],
+  statusUpload: ["Uploading payment report…", "পেমেন্ট রিপোর্ট আপলোড হচ্ছে…"],
+  statusStillSending: ["Still sending - please wait. Do NOT tap Submit again.", "এখনও পাঠানো হচ্ছে - অনুগ্রহ করে অপেক্ষা করুন। আবার Submit ট্যাপ করবেন না।"],
+  errInvalidAmount: ["Please enter a valid payment amount greater than ₹0.", "অনুগ্রহ করে ₹০-এর বেশি সঠিক পরিমাণ লিখুন।"],
+  errSmallFile: ["Selected file is under 5 KB and looks like an incomplete cloud file. Choose it again from Files or Gallery, or submit without a screenshot.", "ফাইলটির আকার ৫ KB-এর কম এবং অসম্পূর্ণ মনে হচ্ছে। Files বা Gallery থেকে আবার দিন, অথবা স্ক্রিনশট ছাড়াই জমা দিন।"],
+  errNotImage: ["Please choose a JPG, PNG, or WebP screenshot, or submit without a screenshot.", "অনুগ্রহ করে একটি JPG, PNG বা WebP ছবি নির্বাচন করুন, অথবা স্ক্রিনশট ছাড়াই জমা দিন।"],
+  errReadPhoto: ["Could not read this photo. Choose it again from Files or Gallery, or submit without a screenshot.", "এই ছবিটি পড়া যায়নি। Files বা Gallery থেকে আবার নির্বাচন করুন, অথবা স্ক্রিনশট ছাড়াই জমা দিন।"],
+  errTooLarge: ["Screenshot could not be compressed under 450 KB. Please choose a smaller image or submit without a screenshot.", "স্ক্রিনশটটি ৪৫০ KB-এর নিচে কম্প্রেস করা যায়নি। ছোট ছবি দিন অথবা স্ক্রিনশট ছাড়াই জমা দিন।"],
+  errGenericClaim: ["Could not submit your payment report right now. Please try again.", "এই মুহূর্তে পেমেন্ট রিপোর্ট পাঠানো যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।"]
+};
+
+const state = {
+  lang: "en", token: "", customerId: "", customerName: "", storeName: "KMVS",
+  upiVpa: "", entries: [], currentDue: 0, totalDebit: 0, totalCredit: 0,
+  lastUpdated: null, lastQrUrl: "", submitting: false, readingFile: false,
+  filePickSeq: 0, screenshotDataUrl: "", screenshotRawBytes: 0,
+  activeClaimId: "", claimSentOnce: false, lastReportedClaim: null,
+  lastSuccessAmount: null, claimCooldownUntil: 0, cooldownTimerId: null,
+  unsubscribeLedger: null
+};
+
+const $ = (id) => document.getElementById(id);
+const t = (key) => (STRINGS[key] ? STRINGS[key][state.lang === "bn" ? 1 : 0] : key);
+const toBnDigits = (s) => String(s).replace(/\d/g, (d) => "০১২৩৪৫৬৭৮৯"[Number(d)]);
+const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const makeErr = (msg, key) => Object.assign(new Error(msg), key ? { userMessageKey: key } : {});
+
+function makeEl(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+
+function formatMoney(val) {
+  const f = (Number.isFinite(val) ? Math.abs(val) : 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return state.lang === "bn" ? `₹${toBnDigits(f)}` : `₹${f}`;
+}
+
+function formatDateTime(ms) {
+  if (!ms) return "—";
+  const s = new Date(ms).toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: true });
+  return state.lang === "bn" ? toBnDigits(s) : s;
+}
+
+function formatTimeHHMM(ms) {
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const s = `${hh}:${mm}`;
+  return state.lang === "bn" ? toBnDigits(s) : s;
+}
+
+function sanitizeVpa(raw) {
+  const trimmed = String(raw || "").trim();
+  return trimmed && !PLACEHOLDER_VPAS.has(trimmed.toLowerCase()) && VPA_REGEX.test(trimmed) ? trimmed : "";
+}
+
+function extractShareToken() {
+  const params = new URLSearchParams(window.location.search);
+  let candidate = (params.get("t") || params.get("token") || "").trim();
+  if (!candidate) {
+    const parts = window.location.pathname.split("/").filter(Boolean);
+    const idx = parts.findIndex((p) => p.toLowerCase() === "khata");
+    if (idx >= 0 && parts[idx + 1] && parts[idx + 1] !== "index.html") {
+      try { candidate = decodeURIComponent(parts[idx + 1]).trim(); } catch { candidate = ""; }
+    }
+  }
+  return /^[A-Za-z0-9_-]{4,128}$/.test(candidate) ? candidate : "";
+}
+
+function parseTimestampMs(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (raw && typeof raw.toMillis === "function") return raw.toMillis();
+  if (raw && typeof raw.seconds === "number") return raw.seconds * 1000;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+function isPaymentLedgerEntry(entry) {
+  const type = String(entry.type || "").trim().toUpperCase();
+  const note = String(entry.note || "");
+  if (PAYMENT_TYPES.has(type) || (type === "CREDIT" && /return|refund/i.test(note))) return true;
+  return !(DEBIT_TYPES.has(type) || /credit|due|opening/i.test(note));
+}
+
+function computeLedgerRows(rawEntries) {
+  const sortedAsc = [...rawEntries].sort((a, b) => (a.datetime - b.datetime) || a.id.localeCompare(b.id));
+  let running = 0, totalDebit = 0, totalCredit = 0;
+  const annotated = sortedAsc.map((entry) => {
+    const amt = Math.max(0, Number(entry.amount) || 0);
+    const isPayment = isPaymentLedgerEntry(entry);
+    if (isPayment) { running -= amt; totalCredit += amt; } else { running += amt; totalDebit += amt; }
+    return { ...entry, amount: amt, isPayment, runningBalance: Math.round(running * 100) / 100 };
+  });
+  return {
+    rowsNewestFirst: annotated.reverse(),
+    currentDue: Math.round(running * 100) / 100,
+    totalDebit: Math.round(totalDebit * 100) / 100,
+    totalCredit: Math.round(totalCredit * 100) / 100
+  };
+}
+
+function buildDynamicUpiUrl(upiVpa, storeName, amount) {
+  const cleanVpa = sanitizeVpa(upiVpa);
+  const rounded = Math.round(amount * 100) / 100;
+  if (!cleanVpa || !Number.isFinite(rounded) || rounded <= 0) return "";
+  const pn = encodeURIComponent(String(storeName || "Store").trim().slice(0, 50));
+  const tr = encodeURIComponent(`KHATA${state.token.slice(0, 12).toUpperCase()}`);
+  return `upi://pay?pa=${cleanVpa}&pn=${pn}&am=${rounded.toFixed(2)}&cu=INR&tn=Khata%20Due%20Payment&tr=${tr}&mc=0000&mode=02&purpose=00`;
+}
+
+function renderQrToCanvas(canvas, text, borderPx) {
+  if (typeof window.qrcode !== "function") return false;
+  const qr = window.qrcode(0, "M");
+  qr.addData(text);
+  qr.make();
+  const count = qr.getModuleCount();
+  const cell = Math.max(4, Math.floor(220 / count));
+  const totalPx = cell * count + borderPx * 2;
+  canvas.width = totalPx;
+  canvas.height = totalPx;
+  const ctx = canvas.getContext("2d");
+  ctx.fillStyle = "#FFFFFF";
+  ctx.fillRect(0, 0, totalPx, totalPx);
+  ctx.fillStyle = "#000000";
+  for (let r = 0; r < count; r += 1) {
+    for (let c = 0; c < count; c += 1) {
+      if (qr.isDark(r, c)) ctx.fillRect(borderPx + c * cell, borderPx + r * cell, cell, cell);
+    }
+  }
+  return true;
+}
+
+function showToast(msg) {
+  const el = $("toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(showToast.timer);
+  showToast.timer = setTimeout(() => el.classList.add("hidden"), 2600);
+}
+
+/* ---------- Last Claim Persistence & Cooldown UI ---------- */
+function getLastClaimStorageKey() {
+  return `kmvs_khata_last_claim_${state.customerId || state.token || "default"}`;
+}
+
+function saveLastReportedClaim(claimInfo) {
+  state.lastReportedClaim = claimInfo;
+  try {
+    sessionStorage.setItem(getLastClaimStorageKey(), JSON.stringify(claimInfo));
+  } catch { /* ignore storage restrictions */ }
+}
+
+function loadLastReportedClaim() {
+  try {
+    const raw = sessionStorage.getItem(getLastClaimStorageKey());
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && Number.isFinite(parsed.amount) && parsed.amount > 0 && Number.isFinite(parsed.reportedAt)) {
+      state.lastReportedClaim = parsed;
+      const remaining = parsed.reportedAt + CLAIM_COOLDOWN_MS - Date.now();
+      if (remaining > 0) startClaimCooldown(parsed.reportedAt + CLAIM_COOLDOWN_MS);
+    }
+  } catch { /* ignore storage restrictions */ }
+}
+
+function ensureDynamicClaimUi() {
+  const errorBox = $("claimErrorBox");
+  if (errorBox && !$("retryClaimBtn")) {
+    const retryBtn = makeEl("button", "m3-btn m3-btn-outlined hidden", t("tryAgainBtn"));
+    retryBtn.id = "retryClaimBtn";
+    retryBtn.type = "button";
+    retryBtn.style.cssText = "width:100%;margin-top:10px;min-height:42px;";
+    retryBtn.addEventListener("click", () => { void submitActiveClaim(); });
+    errorBox.insertBefore(retryBtn, $("claimTechDetails"));
+  }
+  for (const [btnId, noteId] of [["openClaimBtn", "lastClaimNoteMain"], ["openClaimBtnAlt", "lastClaimNoteAlt"]]) {
+    const btn = $(btnId);
+    if (btn && !$(noteId)) {
+      const note = makeEl("p", "field-hint hidden");
+      note.id = noteId;
+      note.style.cssText = "margin:8px 0 0;text-align:center;color:var(--md-primary);font-weight:600;font-size:12.5px;";
+      btn.insertAdjacentElement("afterend", note);
+    }
+  }
+}
+
+function renderLastClaimNotes() {
+  ensureDynamicClaimUi();
+  const info = state.lastReportedClaim;
+  const text = info
+    ? t("lastClaimNote")
+      .replace("{amount}", formatMoney(info.amount).replace(/^₹/, ""))
+      .replace("{time}", formatTimeHHMM(info.reportedAt))
+    : "";
+  for (const id of ["lastClaimNoteMain", "lastClaimNoteAlt"]) {
+    const el = $(id);
+    if (!el) continue;
+    el.textContent = text;
+    el.classList.toggle("hidden", !info);
+  }
+}
+
+function updatePaidButtonCooldownUi() {
+  const remainingMs = state.claimCooldownUntil - Date.now();
+  const secs = remainingMs > 0 ? Math.ceil(remainingMs / 1000) : 0;
+  const baseLabel = t("ivePaidBtn");
+  const label = secs > 0
+    ? (state.lang === "bn" ? `${baseLabel} (${toBnDigits(secs)} সে.)` : `${baseLabel} (${secs}s)`)
+    : baseLabel;
+  for (const id of ["openClaimBtn", "openClaimBtnAlt"]) {
+    const btn = $(id);
+    if (!btn) continue;
+    btn.disabled = secs > 0;
+    const span = btn.querySelector("span") || btn;
+    span.textContent = label;
+  }
+  if (secs <= 0 && state.cooldownTimerId !== null) {
+    clearInterval(state.cooldownTimerId);
+    state.cooldownTimerId = null;
+  }
+}
+
+function startClaimCooldown(untilMs) {
+  state.claimCooldownUntil = untilMs;
+  updatePaidButtonCooldownUi();
+  if (state.cooldownTimerId !== null) clearInterval(state.cooldownTimerId);
+  state.cooldownTimerId = setInterval(updatePaidButtonCooldownUi, 500);
+}
+
+function applyTranslations() {
+  document.documentElement.lang = state.lang === "bn" ? "bn" : "en";
+  document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.getAttribute("data-i18n")); });
+  document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => { el.setAttribute("placeholder", t(el.getAttribute("data-i18n-placeholder"))); });
+  $("langEnBtn").classList.toggle("active", state.lang === "en");
+  $("langBnBtn").classList.toggle("active", state.lang === "bn");
+  const retryBtn = $("retryClaimBtn");
+  if (retryBtn) retryBtn.textContent = t("tryAgainBtn");
+  if (state.lastSuccessAmount !== null) {
+    $("claimSuccessMsg").textContent = t("claimSubmittedBody").replace("{amount}", formatMoney(state.lastSuccessAmount).replace(/^₹/, ""));
+  }
+  renderStatement();
+  renderLastClaimNotes();
+  updatePaidButtonCooldownUi();
+}
+
+function renderStatement() {
+  const title = state.storeName || "KMVS";
+  $("storeName").textContent = title;
+  $("footerStoreName").textContent = title;
+  document.title = `${title} — ${t("statementSubtitle")}`;
+  if (state.customerId) {
+    $("customerName").textContent = state.customerName || t("customerLabel");
+    $("customerMetaBar").classList.remove("hidden");
+  }
+  $("lastUpdated").textContent = state.lastUpdated ? formatDateTime(state.lastUpdated) : "—";
+
+  const due = state.currentDue;
+  const hasDue = due > 0.005;
+  $("dueCard").classList.toggle("due-owing", hasDue);
+  $("dueCard").classList.toggle("due-clear", !hasDue);
+  $("dueAmount").textContent = hasDue ? formatMoney(due) : formatMoney(0);
+  $("dueStatusText").textContent = hasDue ? t("dueRemaining") : (due < -0.005 ? `${t("advanceCredit")}: ${formatMoney(Math.abs(due))}` : t("noDues"));
+  $("totalDebitText").textContent = formatMoney(state.totalDebit);
+  $("totalCreditText").textContent = formatMoney(state.totalCredit);
+
+  const hasValidUpi = Boolean(state.upiVpa);
+  $("paySection").classList.toggle("hidden", !hasDue);
+  $("paidOnlySection").classList.toggle("hidden", hasDue);
+  if (hasDue) {
+    $("upiReadyBox").classList.toggle("hidden", !hasValidUpi);
+    $("upiMissingBox").classList.toggle("hidden", hasValidUpi);
+    if (hasValidUpi) {
+      state.lastQrUrl = buildDynamicUpiUrl(state.upiVpa, state.storeName, due);
+      $("qrAmountPill").textContent = formatMoney(due);
+      $("upiIdValue").textContent = state.upiVpa;
+      if (state.lastQrUrl) renderQrToCanvas($("upiQrCanvas"), state.lastQrUrl, 12);
+    }
+  }
+
+  const listEl = $("txList");
+  listEl.replaceChildren();
+  $("txCountChip").textContent = state.lang === "bn" ? toBnDigits(state.entries.length) : String(state.entries.length);
+  $("txEmptyState").classList.toggle("hidden", state.entries.length > 0);
+
+  for (const row of state.entries) {
+    const li = makeEl("li", "tx-item");
+    const left = makeEl("div", "tx-left");
+    const refTag = row.referenceId ? row.referenceId.slice(-6).toUpperCase() : "";
+    const refShort = refTag ? `${t("billPrefix")} #${refTag}` : "";
+    left.append(makeEl("div", "tx-desc", row.note || refShort || (row.isPayment ? t("defaultCreditDesc") : t("defaultDebitDesc"))));
+
+    const meta = makeEl("div", "tx-meta");
+    meta.append(
+      makeEl("span", `tx-badge ${row.isPayment ? "credit" : "debit"}`, row.isPayment ? t("creditTag") : t("debitTag")),
+      makeEl("span", "", formatDateTime(row.datetime))
+    );
+    if (row.note && refShort && !row.note.includes(refTag)) meta.append(makeEl("span", "", `• ${refShort}`));
+    left.append(meta);
+
+    const right = makeEl("div", "tx-right");
+    right.append(
+      makeEl("div", `tx-amount ${row.isPayment ? "credit" : "debit"}`, `${row.isPayment ? "−" : "+"}${formatMoney(row.amount)}`),
+      makeEl("div", "tx-running", `${t("balPrefix")} ${row.runningBalance < -0.005 ? "−" : ""}${formatMoney(Math.abs(row.runningBalance))}`)
+    );
+    li.append(left, right);
+    listEl.append(li);
+  }
+}
+
+function showInvalidLink(reason) {
+  $("loadingView").classList.add("hidden");
+  $("statementView").classList.add("hidden");
+  $("invalidView").classList.remove("hidden");
+  $("invalidTechText").textContent = reason || "";
+  $("invalidTechDetails").classList.toggle("hidden", !reason);
+}
+
+async function loadKhataPage() {
+  const token = extractShareToken();
+  if (!token) { showInvalidLink("Missing or malformed share token in URL."); return; }
+  state.token = token;
+  try {
+    const shareSnap = await getDoc(doc(db, "shareLinks", token));
+    if (!shareSnap.exists()) { showInvalidLink(`shareLinks/${token} not found.`); return; }
+    const linkData = shareSnap.data() || {};
+    const revoked = linkData.revoked === true || linkData.active === false || String(linkData.status || "").toLowerCase() === "revoked";
+    const expiresAt = parseTimestampMs(linkData.expiresAt);
+    const customerId = String(linkData.customerId || "").trim();
+    if (revoked || (expiresAt > 0 && expiresAt < Date.now()) || !customerId) {
+      showInvalidLink("Share link is revoked, expired, or missing customerId.");
+      return;
+    }
+    state.customerId = customerId;
+    loadLastReportedClaim();
+    renderLastClaimNotes();
+    updatePaidButtonCooldownUi();
+
+    const storeSnap = await getDoc(doc(db, "store_settings", "main_store_profile"));
+    if (storeSnap.exists()) {
+      const s = storeSnap.data() || {};
+      state.storeName = String(s.storeName || s.store_name || s.shopName || s.name || "KMVS").trim() || "KMVS";
+      state.upiVpa = sanitizeVpa(s.upiVpa || s.upi_vpa || s.upiId || s.upi_id || s.vpa || "");
+    }
+    state.customerName = String(linkData.customerName || "").trim();
+
+    state.unsubscribeLedger = onSnapshot(
+      collection(db, "customers", customerId, "public_ledger"),
+      (snapshot) => {
+        const rawEntries = snapshot.docs.map((d) => {
+          const data = d.data() || {};
+          return {
+            id: String(data.id || d.id), partyType: String(data.partyType || "CUSTOMER"),
+            partyId: String(data.partyId || customerId), partyName: String(data.partyName || ""),
+            type: String(data.type || "DEBIT"), amount: Number(data.amount) || 0,
+            datetime: parseTimestampMs(data.datetime), note: String(data.note || "").trim(),
+            referenceId: String(data.referenceId || "").trim(), dueDate: String(data.dueDate || "").trim()
+          };
+        });
+        const computed = computeLedgerRows(rawEntries);
+        Object.assign(state, {
+          entries: computed.rowsNewestFirst, currentDue: computed.currentDue,
+          totalDebit: computed.totalDebit, totalCredit: computed.totalCredit, lastUpdated: Date.now()
+        });
+        $("loadingView").classList.add("hidden");
+        $("invalidView").classList.add("hidden");
+        $("statementView").classList.remove("hidden");
+        renderStatement();
+      },
+      (err) => showInvalidLink(`Ledger listener error (${err.code || "unknown"}): ${err.message || err}`)
+    );
+  } catch (err) {
+    showInvalidLink(`Load failed (${err.code || "error"}): ${err.message || err}`);
+  }
+}
+
+/* ---------- Staged Payment Claim Pipeline ---------- */
+function setPipelineStage(stage, message) {
+  $("pipelineStatusBox").classList.remove("hidden");
+  $("pipelineStatusText").textContent = message;
+  const activeIdx = PIPELINE_STEPS.indexOf(stage);
+  document.querySelectorAll(".step-pill").forEach((pill) => {
+    const idx = PIPELINE_STEPS.indexOf(pill.getAttribute("data-step"));
+    pill.classList.toggle("active", idx === activeIdx);
+    pill.classList.toggle("done", idx >= 0 && idx < activeIdx);
+  });
+}
+
+function showClaimError(friendlyMsg, techDetails, showRetry = false) {
+  ensureDynamicClaimUi();
+  $("claimErrorMsg").textContent = friendlyMsg;
+  $("claimErrorBox").classList.remove("hidden");
+  $("claimTechText").textContent = techDetails || "";
+  $("claimTechDetails").classList.toggle("hidden", !techDetails);
+  const retryBtn = $("retryClaimBtn");
+  if (retryBtn) {
+    retryBtn.textContent = t("tryAgainBtn");
+    retryBtn.classList.toggle("hidden", !showRetry);
+  }
+}
+
+function clearStoredScreenshot() {
+  state.screenshotDataUrl = "";
+  state.screenshotRawBytes = 0;
+  $("claimFileInput").value = "";
+  $("filePreviewThumb").removeAttribute("src");
+  $("fileNameText").textContent = "";
+  $("fileInfoRow").classList.add("hidden");
+}
+
+function readBufferWithFileReader(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (reader.result instanceof ArrayBuffer && reader.result.byteLength > 0) {
+        resolve(reader.result);
+      } else {
+        reject(new Error("FileReader returned empty buffer."));
+      }
+    };
+    reader.onerror = () => reject(reader.error || new Error("FileReader failed."));
+    reader.onabort = () => reject(new Error("FileReader aborted."));
+    reader.readAsArrayBuffer(file);
+  });
+}
+
+async function readBufferOnce(file) {
+  if (typeof file.arrayBuffer === "function") {
+    try {
+      return await file.arrayBuffer();
+    } catch (arrErr) {
+      try {
+        return await readBufferWithFileReader(file);
+      } catch {
+        throw arrErr;
+      }
+    }
+  }
+  return await readBufferWithFileReader(file);
+}
+
+async function readFileBufferWithRetry(file) {
+  try {
+    return await readBufferOnce(file);
+  } catch {
+    setPipelineStage("read", t("statusReadRetry"));
+    await delay(1500);
+    return await readBufferOnce(file);
+  }
+}
+
+async function decodeBitmapFromBuffer(buffer, mimeType) {
+  const blob = new Blob([buffer], { type: mimeType || "image/jpeg" });
+  if (typeof createImageBitmap === "function") {
+    return await createImageBitmap(blob);
+  }
+  const objectUrl = URL.createObjectURL(blob);
+  try {
+    return await new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = () => reject(new Error("Could not decode selected image."));
+      img.src = objectUrl;
+    });
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+async function compressBufferToDataUrl(buffer, mimeType) {
+  const bitmap = await decodeBitmapFromBuffer(buffer, mimeType);
+  const canvas = document.createElement("canvas");
+  const ctx = canvas.getContext("2d");
+  try {
+    const srcW = bitmap.width || 1;
+    const srcH = bitmap.height || 1;
+    for (const maxWidth of [1000, 820, 680, 540, 420]) {
+      const scale = Math.min(1, maxWidth / srcW, (maxWidth * 1.8) / srcH);
+      canvas.width = Math.max(1, Math.round(srcW * scale));
+      canvas.height = Math.max(1, Math.round(srcH * scale));
+      ctx.fillStyle = "#FFFFFF";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      for (const q of [0.78, 0.66, 0.54, 0.44, 0.34, 0.26, 0.2]) {
+        const encoded = canvas.toDataURL("image/jpeg", q);
+        if (encoded.length < MAX_SCREENSHOT_CHARS) return encoded;
+      }
+    }
+    throw makeErr("Compressed image exceeds 450,000 character limit.", "errTooLarge");
+  } finally {
+    if (bitmap && typeof bitmap.close === "function") bitmap.close();
+  }
+}
+
+async function handleFileSelection() {
+  const input = $("claimFileInput");
+  const file = input.files && input.files[0] ? input.files[0] : null;
+  const pickSeq = ++state.filePickSeq;
+  $("claimErrorBox").classList.add("hidden");
+  state.screenshotDataUrl = "";
+  state.screenshotRawBytes = 0;
+  $("filePreviewThumb").removeAttribute("src");
+  $("fileInfoRow").classList.add("hidden");
+  if (!file) return;
+
+  state.readingFile = true;
+  $("submitClaimBtn").disabled = true;
+  try {
+    const mime = String(file.type || "").toLowerCase();
+    if (mime && !ALLOWED_MIME_TYPES.has(mime) && !mime.startsWith("image/")) {
+      throw makeErr(`Unsupported MIME type: ${mime}`, "errNotImage");
+    }
+    if (file.size < MIN_FILE_BYTES) {
+      throw makeErr(`File too small (${file.size} bytes < ${MIN_FILE_BYTES}).`, "errSmallFile");
+    }
+
+    setPipelineStage("read", t("statusRead"));
+    const rawBuffer = await readFileBufferWithRetry(file);
+    if (pickSeq !== state.filePickSeq) return;
+    if (rawBuffer.byteLength < MIN_FILE_BYTES) {
+      throw makeErr(`Read buffer too small (${rawBuffer.byteLength} bytes < ${MIN_FILE_BYTES}).`, "errSmallFile");
+    }
+
+    setPipelineStage("compress", t("statusCompress"));
+    const dataUrl = await compressBufferToDataUrl(rawBuffer, mime);
+    if (pickSeq !== state.filePickSeq) return;
+    if (!dataUrl.startsWith("data:image/jpeg;base64,")) {
+      throw makeErr("Unexpected compressed image format.", "errReadPhoto");
+    }
+
+    state.screenshotDataUrl = dataUrl;
+    state.screenshotRawBytes = rawBuffer.byteLength;
+    const sizeKb = Math.max(1, Math.round(dataUrl.length / 1024));
+    $("filePreviewThumb").src = dataUrl;
+    $("fileNameText").textContent = `${file.name || "screenshot.jpg"} (${sizeKb} KB)`;
+    $("fileInfoRow").classList.remove("hidden");
+  } catch (err) {
+    if (pickSeq !== state.filePickSeq) return;
+    clearStoredScreenshot();
+    const friendly = err && err.userMessageKey ? t(err.userMessageKey) : t("errReadPhoto");
+    const tech = `${err && err.name ? `[${err.name}] ` : ""}${err && err.message ? err.message : String(err)}`;
+    showClaimError(friendly, tech, false);
+  } finally {
+    input.value = "";
+    if (pickSeq === state.filePickSeq) {
+      state.readingFile = false;
+      if (!state.submitting) {
+        $("pipelineStatusBox").classList.add("hidden");
+        $("submitClaimBtn").disabled = false;
+      }
+    }
+  }
+}
+
+function generateNewClaimId() {
+  if (!state.customerId) return "";
+  return doc(collection(db, "customers", state.customerId, "payment_claims")).id;
+}
+
+function resetClaimForm() {
+  state.filePickSeq += 1;
+  state.readingFile = false;
+  $("claimForm").reset();
+  clearStoredScreenshot();
+  ["pipelineStatusBox", "claimErrorBox"].forEach((id) => $(id).classList.add("hidden"));
+  if (!state.submitting) $("submitClaimBtn").disabled = false;
+}
+
+function openClaimModal() {
+  if (Date.now() < state.claimCooldownUntil) return;
+  ensureDynamicClaimUi();
+  resetClaimForm();
+  state.activeClaimId = generateNewClaimId();
+  state.claimSentOnce = false;
+  if (state.currentDue > 0.005) $("claimAmountInput").value = state.currentDue.toFixed(2);
+  $("submitClaimBtn").disabled = false;
+  $("claimModalBackdrop").classList.remove("hidden");
+  $("claimAmountInput").focus();
+}
+
+function closeClaimModal() {
+  if (state.submitting) return;
+  state.activeClaimId = "";
+  state.claimSentOnce = false;
+  $("claimModalBackdrop").classList.add("hidden");
+}
+
+function isDuplicateSaveError(err, isRetry) {
+  const code = String((err && err.code) || "").toLowerCase();
+  if (code.includes("already-exists")) return true;
+  if (isRetry && code.includes("permission-denied")) return true;
+  return false;
+}
+
+async function runClaimPipeline(amount, note) {
+  setPipelineStage("check", t("statusCheck"));
+  if (!state.customerId) throw new Error("Missing customerId.");
+  if (!state.activeClaimId) state.activeClaimId = generateNewClaimId();
+  const claimId = state.activeClaimId;
+
+  const cleanNote = typeof note === "string" ? note.trim().slice(0, 240) : String(note || "").trim().slice(0, 240);
+  const payload = { status: "pending", amount: Math.round(amount * 100) / 100, note: cleanNote, createdAt: serverTimestamp() };
+
+  const storedDataUrl = state.screenshotDataUrl;
+  if (storedDataUrl) {
+    if (state.screenshotRawBytes > 0 && state.screenshotRawBytes < MIN_FILE_BYTES) {
+      throw makeErr(`Screenshot source under 5 KB (${state.screenshotRawBytes} bytes).`, "errSmallFile");
+    }
+    if (!storedDataUrl.startsWith("data:image/jpeg;base64,") || storedDataUrl.length < 128) {
+      throw makeErr("Stored screenshot data URL is incomplete.", "errReadPhoto");
+    }
+    if (storedDataUrl.length >= MAX_SCREENSHOT_CHARS) {
+      throw makeErr(`Screenshot length ${storedDataUrl.length} exceeds 450,000 characters.`, "errTooLarge");
+    }
+    payload.screenshot = storedDataUrl;
+  }
+
+  setPipelineStage("upload", t("statusUpload"));
+  const claimRef = doc(db, "customers", state.customerId, "payment_claims", claimId);
+  const isRetry = state.claimSentOnce;
+  state.claimSentOnce = true;
+  try {
+    await setDoc(claimRef, payload);
+  } catch (err) {
+    if (isDuplicateSaveError(err, isRetry)) return claimId;
+    throw err;
+  }
+  return claimId;
+}
+
+async function submitActiveClaim() {
+  if (state.submitting || state.readingFile) return;
+  $("claimErrorBox").classList.add("hidden");
+
+  const amount = Number.parseFloat($("claimAmountInput").value);
+  const note = String($("claimNoteInput").value || "").trim().slice(0, 240);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    showClaimError(t("errInvalidAmount"), "Validation failed: amount <= 0 or NaN.", false);
+    return;
+  }
+
+  state.submitting = true;
+  $("submitClaimBtn").disabled = true;
+  $("cancelClaimBtn").disabled = true;
+  $("closeClaimModalBtn").disabled = true;
+
+  const slowTimeoutMs = state.screenshotDataUrl ? CLAIM_TIMEOUT_WITH_IMG_MS : CLAIM_TIMEOUT_NO_IMG_MS;
+  let stillSendingTimerId = setTimeout(() => {
+    if (state.submitting) {
+      setPipelineStage("upload", t("statusStillSending"));
+    }
+  }, slowTimeoutMs);
+
+  try {
+    const savedClaimId = await runClaimPipeline(amount, note);
+    const roundedAmt = Math.round(amount * 100) / 100;
+    const now = Date.now();
+    state.lastSuccessAmount = roundedAmt;
+    saveLastReportedClaim({ amount: roundedAmt, reportedAt: now, claimId: savedClaimId });
+    renderLastClaimNotes();
+    startClaimCooldown(now + CLAIM_COOLDOWN_MS);
+
+    const formattedAmt = formatMoney(roundedAmt).replace(/^₹/, "");
+    const confirmText = t("claimSubmittedBody").replace("{amount}", formattedAmt);
+    $("claimSuccessMsg").textContent = confirmText;
+    $("claimSuccessBanner").classList.remove("hidden");
+    resetClaimForm();
+    state.submitting = false;
+    closeClaimModal();
+    showToast(confirmText);
+  } catch (err) {
+    const friendly = err && err.userMessageKey ? t(err.userMessageKey) : t("errGenericClaim");
+    const tech = `${err && err.code ? `[${err.code}] ` : ""}${err && err.message ? err.message : String(err)}`;
+    showClaimError(friendly, tech, true);
+  } finally {
+    if (stillSendingTimerId !== null) clearTimeout(stillSendingTimerId);
+    state.submitting = false;
+    $("submitClaimBtn").disabled = false;
+    $("cancelClaimBtn").disabled = false;
+    $("closeClaimModalBtn").disabled = false;
+    $("pipelineStatusBox").classList.add("hidden");
+  }
+}
+
+async function handleClaimSubmit(event) {
+  event.preventDefault();
+  await submitActiveClaim();
+}
+
+async function handleCopyUpi() {
+  if (!state.upiVpa) return;
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(state.upiVpa);
+    } else {
+      const ta = makeEl("textarea");
+      ta.value = state.upiVpa;
+      ta.setAttribute("readonly", "");
+      ta.style.cssText = "position:fixed;opacity:0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    showToast(t("copiedUpi"));
+  } catch { showToast(t("copyFailed")); }
+}
+
+function handleDownloadQr() {
+  if (!state.lastQrUrl) { showToast(t("qrUnavailable")); return; }
+  const exportCanvas = document.createElement("canvas");
+  if (!renderQrToCanvas(exportCanvas, state.lastQrUrl, 40)) { showToast(t("qrUnavailable")); return; }
+  const link = document.createElement("a");
+  link.download = `khata-upi-qr-${state.token.slice(0, 8)}.png`;
+  link.href = exportCanvas.toDataURL("image/png");
+  link.click();
+  showToast(t("qrDownloaded"));
+}
+
+function bindEvents() {
+  ensureDynamicClaimUi();
+  $("langEnBtn").addEventListener("click", () => { state.lang = "en"; applyTranslations(); });
+  $("langBnBtn").addEventListener("click", () => { state.lang = "bn"; applyTranslations(); });
+  $("copyUpiBtn").addEventListener("click", () => { handleCopyUpi(); });
+  $("downloadQrBtn").addEventListener("click", handleDownloadQr);
+  $("openClaimBtn").addEventListener("click", openClaimModal);
+  $("openClaimBtnAlt").addEventListener("click", openClaimModal);
+  $("closeClaimModalBtn").addEventListener("click", closeClaimModal);
+  $("cancelClaimBtn").addEventListener("click", closeClaimModal);
+  $("claimModalBackdrop").addEventListener("click", (e) => { if (e.target === $("claimModalBackdrop")) closeClaimModal(); });
+  $("claimFileInput").addEventListener("change", () => { void handleFileSelection(); });
+  $("clearFileBtn").addEventListener("click", () => {
+    state.filePickSeq += 1;
+    clearStoredScreenshot();
+    $("claimErrorBox").classList.add("hidden");
+  });
+  $("claimForm").addEventListener("submit", (e) => { void handleClaimSubmit(e); });
+  window.addEventListener("beforeunload", () => {
+    if (typeof state.unsubscribeLedger === "function") state.unsubscribeLedger();
+    if (state.cooldownTimerId !== null) clearInterval(state.cooldownTimerId);
+  });
+}
+
+bindEvents();
+applyTranslations();
+loadKhataPage();

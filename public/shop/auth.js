@@ -1,0 +1,384 @@
+import {
+  GoogleAuthProvider, browserLocalPersistence, getRedirectResult,
+  onAuthStateChanged, setPersistence, signInWithPopup, signInWithRedirect, signOut
+} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import {
+  collection, doc, getDoc, getDocs, limit, orderBy, query, where
+} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+import { auth, db } from "/shop/firebase-config.js";
+import { formatErrorDetail, toBnDigits, withTimeout } from "/shop/cart.js";
+
+const LOAD_TIMEOUT_MS = 10000;
+
+const AUTH_STRINGS = {
+  signIn: ["Sign in", "সাইন ইন"],
+  signingIn: ["Signing in…", "সাইন ইন হচ্ছে…"],
+  myOrders: ["My orders", "আমার অর্ডার"],
+  signOut: ["Sign out", "সাইন আউট"],
+  signedOutMsg: ["Signed out", "সাইন আউট হয়েছে"],
+  signInError: ["Could not sign in with Google. Please try again.", "গুগল দিয়ে সাইন ইন করা যায়নি। আবার চেষ্টা করুন।"],
+  signOutError: ["Could not sign out right now. Please try again.", "এই মুহূর্তে সাইন আউট করা যায়নি। আবার চেষ্টা করুন।"],
+  popupClosed: ["Sign-in was cancelled.", "সাইন ইন বাতিল করা হয়েছে।"],
+  myOrdersTitle: ["My Orders", "আমার অর্ডারসমূহ"],
+  myOrdersSub: ["Showing your last 20 orders", "আপনার সর্বশেষ ২০টি অর্ডার"],
+  myOrdersLoading: ["Loading your orders…", "আপনার অর্ডার লোড হচ্ছে…"],
+  myOrdersEmptyTitle: ["No orders yet", "এখনও কোনো অর্ডার নেই"],
+  myOrdersEmptyDesc: ["Orders you place will appear here for easy tracking.", "আপনি অর্ডার করলে সহজে ট্র্যাক করার জন্য এখানে দেখাবে।"],
+  myOrdersErr: ["Could not load your orders right now.", "এই মুহূর্তে আপনার অর্ডার লোড করা যায়নি।"],
+  myOrdersSignInPrompt: ["Please sign in to view your orders.", "আপনার অর্ডার দেখতে অনুগ্রহ করে সাইন ইন করুন।"],
+  retryBtn: ["Retry", "আবার চেষ্টা করুন"],
+  trackBtn: ["Track", "ট্র্যাক"],
+  technicalDetails: ["Technical details", "প্রযুক্তিগত বিবরণ"],
+  statusPlaced: ["Placed", "অর্ডার হয়েছে"],
+  statusConfirmed: ["Confirmed", "নিশ্চিত হয়েছে"],
+  statusReady: ["Ready", "প্রস্তুত"],
+  statusOutForDelivery: ["Out for delivery", "ডেলিভারির পথে"],
+  statusCompleted: ["Completed", "সম্পন্ন"],
+  statusCancelled: ["Cancelled", "বাতিল"]
+};
+
+const POPUP_FALLBACK_CODES = new Set([
+  "auth/popup-blocked",
+  "auth/operation-not-supported-in-this-browser"
+]);
+
+export function getCustomerFirstName(user) {
+  if (!user) return "";
+  const display = String(user.displayName || "").trim();
+  if (display) return display.split(/\s+/)[0];
+  const email = String(user.email || "").trim();
+  if (email.includes("@")) return email.split("@")[0];
+  return "Account";
+}
+
+export async function initAuthSession() {
+  try {
+    await setPersistence(auth, browserLocalPersistence);
+  } catch { /* fallback default persistence */ }
+  try {
+    await getRedirectResult(auth);
+  } catch (err) {
+    return { redirectError: err };
+  }
+  return { redirectError: null };
+}
+
+export async function signInWithGoogle() {
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: "select_account" });
+  try {
+    const cred = await signInWithPopup(auth, provider);
+    return { user: cred.user, redirected: false };
+  } catch (err) {
+    const code = String(err?.code || "");
+    if (POPUP_FALLBACK_CODES.has(code)) {
+      await signInWithRedirect(auth, provider);
+      return { user: null, redirected: true };
+    }
+    throw err;
+  }
+}
+
+export async function signOutCustomer() {
+  await signOut(auth);
+}
+
+export function subscribeAuth(callback) {
+  return onAuthStateChanged(auth, callback);
+}
+
+export async function fetchCustomerAccountProfile(uid) {
+  if (!uid) return null;
+  const snap = await withTimeout(getDoc(doc(db, "customer_accounts", uid)), LOAD_TIMEOUT_MS, "Customer profile");
+  if (!snap.exists()) return null;
+  const d = snap.data() || {};
+  return {
+    name: String(d.name || "").trim(),
+    phone: String(d.phone || "").trim(),
+    address: String(d.address || "").trim(),
+    email: String(d.email || "").trim()
+  };
+}
+
+function mapOrderStatusBadge(rawStatus, orderType, lang) {
+  const s = String(rawStatus || "").trim().toUpperCase();
+  const isBn = lang === "bn";
+  const pick = (key) => AUTH_STRINGS[key][isBn ? 1 : 0];
+  if (["CANCELLED", "REJECTED"].includes(s)) return { label: pick("statusCancelled"), cls: "badge-cancelled" };
+  if (["COMPLETED", "DELIVERED"].includes(s)) return { label: pick("statusCompleted"), cls: "badge-completed" };
+  if (s === "OUT_FOR_DELIVERY") return { label: pick("statusOutForDelivery"), cls: "badge-progress" };
+  if (["READY", "READY_FOR_PICKUP"].includes(s)) {
+    const isDeliv = String(orderType || "").toUpperCase().includes("DELIV");
+    return { label: pick(isDeliv ? "statusOutForDelivery" : "statusReady"), cls: "badge-progress" };
+  }
+  if (["ACCEPTED", "CONFIRMED", "PREPARING", "PACKING", "IN_PROGRESS"].includes(s)) {
+    return { label: pick("statusConfirmed"), cls: "badge-progress" };
+  }
+  return { label: pick("statusPlaced"), cls: "badge-placed" };
+}
+
+function makeEl(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirect, onToast, onError }) {
+  const $ = (id) => document.getElementById(id);
+  const tr = (key) => (AUTH_STRINGS[key] ? AUTH_STRINGS[key][getLang() === "bn" ? 1 : 0] : key);
+  const fmtDigits = (v) => (getLang() === "bn" ? toBnDigits(v) : String(v));
+
+  let currentUser = auth.currentUser;
+  let signingIn = false;
+  let menuOpen = false;
+  let cachedOrders = [];
+
+  function reportError(friendlyMsg, err) {
+    if (typeof onError === "function") onError(friendlyMsg, err);
+    else onToast(friendlyMsg);
+  }
+
+  function setMenuOpen(open) {
+    menuOpen = Boolean(open && currentUser);
+    $("accountMenu")?.classList.toggle("hidden", !menuOpen);
+    $("accountBtn")?.setAttribute("aria-expanded", String(menuOpen));
+  }
+
+  function renderAuthHeader() {
+    const signInBtn = $("headerSignInBtn");
+    const menuWrap = $("accountMenuWrap");
+    if (!signInBtn || !menuWrap) return;
+
+    if (currentUser) {
+      signInBtn.classList.add("hidden");
+      menuWrap.classList.remove("hidden");
+      $("accountNameLabel").textContent = getCustomerFirstName(currentUser);
+      $("menuMyOrdersBtn").textContent = tr("myOrders");
+      $("menuSignOutBtn").textContent = tr("signOut");
+    } else {
+      setMenuOpen(false);
+      menuWrap.classList.add("hidden");
+      signInBtn.classList.remove("hidden");
+      signInBtn.disabled = signingIn;
+      signInBtn.textContent = signingIn ? tr("signingIn") : tr("signIn");
+    }
+  }
+
+  function renderMyOrdersList() {
+    const listEl = $("myOrdersList");
+    if (!listEl || cachedOrders.length === 0) return;
+    const frag = document.createDocumentFragment();
+    for (const item of cachedOrders) {
+      const badge = mapOrderStatusBadge(item.status, item.orderType, getLang());
+      const li = makeEl("li", "my-order-card");
+      const top = makeEl("div", "my-order-top");
+      top.append(
+        makeEl("strong", "my-order-num", `#${item.orderNumber}`),
+        makeEl("span", `order-status-pill ${badge.cls}`, badge.label)
+      );
+
+      const dateStr = item.createdMs > 0
+        ? fmtDigits(new Date(item.createdMs).toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: true }))
+        : "—";
+      const totalStr = `₹${fmtDigits(item.total.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }))}`;
+
+      const bottom = makeEl("div", "my-order-bottom");
+      const metaCol = makeEl("div", "my-order-meta");
+      metaCol.append(makeEl("div", "my-order-date", dateStr), makeEl("div", "my-order-total", totalStr));
+
+      const trackLink = makeEl("a", "m3-btn m3-btn-tonal my-order-track-btn", tr("trackBtn"));
+      trackLink.href = `/shop/track.html?id=${encodeURIComponent(item.orderNumber)}`;
+
+      bottom.append(metaCol, trackLink);
+      li.append(top, bottom);
+      frag.appendChild(li);
+    }
+    listEl.replaceChildren(frag);
+  }
+
+  function renderMyOrdersI18n() {
+    if (!$("myOrdersModalBackdrop")) return;
+    $("myOrdersTitle").textContent = tr("myOrdersTitle");
+    $("myOrdersSub").textContent = tr("myOrdersSub");
+    $("myOrdersLoadingText").textContent = tr("myOrdersLoading");
+    $("myOrdersEmptyTitle").textContent = tr("myOrdersEmptyTitle");
+    $("myOrdersEmptyDesc").textContent = tr("myOrdersEmptyDesc");
+    $("myOrdersRetryBtn").textContent = tr("retryBtn");
+    $("myOrdersTechSummary").textContent = tr("technicalDetails");
+    if (!$("myOrdersList").classList.contains("hidden")) renderMyOrdersList();
+  }
+
+  async function triggerSignIn(reasonIntent = "") {
+    if (currentUser) return currentUser;
+    if (signingIn) return null;
+    signingIn = true;
+    renderAuthHeader();
+    try {
+      if (typeof onBeforeRedirect === "function" && reasonIntent) {
+        onBeforeRedirect(reasonIntent);
+      }
+      const res = await signInWithGoogle();
+      if (res.redirected) return null;
+      return res.user;
+    } catch (err) {
+      const code = String(err?.code || "");
+      if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
+        onToast(tr("popupClosed"));
+      } else {
+        reportError(tr("signInError"), err);
+      }
+      return null;
+    } finally {
+      signingIn = false;
+      renderAuthHeader();
+    }
+  }
+
+  async function handleSignOutClick() {
+    setMenuOpen(false);
+    try {
+      await signOutCustomer();
+      onToast(tr("signedOutMsg"));
+    } catch (err) {
+      reportError(tr("signOutError"), err);
+    }
+  }
+
+  async function openMyOrdersModal() {
+    setMenuOpen(false);
+    if (!currentUser) {
+      onToast(tr("myOrdersSignInPrompt"));
+      return;
+    }
+    const backdrop = $("myOrdersModalBackdrop");
+    const loadingEl = $("myOrdersLoading");
+    const errEl = $("myOrdersErrorBox");
+    const emptyEl = $("myOrdersEmpty");
+    const listEl = $("myOrdersList");
+
+    cachedOrders = [];
+    renderMyOrdersI18n();
+    backdrop.classList.remove("hidden");
+    document.body.style.overflow = "hidden";
+    loadingEl.classList.remove("hidden");
+    errEl.classList.add("hidden");
+    emptyEl.classList.add("hidden");
+    listEl.classList.add("hidden");
+    listEl.replaceChildren();
+
+    try {
+      const q = query(
+        collection(db, "orders"),
+        where("customerId", "==", currentUser.uid),
+        orderBy("createdAt", "desc"),
+        limit(20)
+      );
+      const snap = await withTimeout(getDocs(q), LOAD_TIMEOUT_MS, "My orders query");
+      loadingEl.classList.add("hidden");
+
+      if (snap.empty) {
+        emptyEl.classList.remove("hidden");
+        return;
+      }
+
+      cachedOrders = snap.docs.map((docSnap) => {
+        const d = docSnap.data() || {};
+        return {
+          orderNumber: String(d.orderNumber || docSnap.id).trim(),
+          createdMs: typeof d.createdAt === "number" ? d.createdAt : 0,
+          total: Number.isFinite(Number(d.totalAmount)) ? Number(d.totalAmount) : 0,
+          status: String(d.status || "PENDING"),
+          orderType: String(d.orderType || "PICKUP")
+        };
+      });
+      renderMyOrdersList();
+      listEl.classList.remove("hidden");
+    } catch (err) {
+      loadingEl.classList.add("hidden");
+      const detail = formatErrorDetail(err);
+      $("myOrdersErrorMsg").textContent = tr("myOrdersErr");
+      $("myOrdersTechText").textContent = detail;
+      $("myOrdersTechDetails").classList.toggle("hidden", !detail);
+      errEl.classList.remove("hidden");
+    }
+  }
+
+  function closeMyOrdersModal() {
+    $("myOrdersModalBackdrop")?.classList.add("hidden");
+    document.body.style.overflow = "";
+  }
+
+  function bindEvents() {
+    $("headerSignInBtn")?.addEventListener("click", async () => {
+      try {
+        await triggerSignIn("");
+      } catch (err) {
+        reportError(tr("signInError"), err);
+      }
+    });
+    $("accountBtn")?.addEventListener("click", (e) => {
+      try {
+        e.stopPropagation();
+        setMenuOpen(!menuOpen);
+      } catch (err) {
+        reportError(tr("signInError"), err);
+      }
+    });
+    $("menuMyOrdersBtn")?.addEventListener("click", async () => {
+      try {
+        await openMyOrdersModal();
+      } catch (err) {
+        reportError(tr("myOrdersErr"), err);
+      }
+    });
+    $("myOrdersRetryBtn")?.addEventListener("click", async () => {
+      try {
+        await openMyOrdersModal();
+      } catch (err) {
+        reportError(tr("myOrdersErr"), err);
+      }
+    });
+    $("menuSignOutBtn")?.addEventListener("click", async () => {
+      await handleSignOutClick();
+    });
+    $("closeMyOrdersBtn")?.addEventListener("click", () => {
+      try {
+        closeMyOrdersModal();
+      } catch (err) {
+        reportError(tr("myOrdersErr"), err);
+      }
+    });
+    $("myOrdersModalBackdrop")?.addEventListener("click", (e) => {
+      if (e.target === $("myOrdersModalBackdrop")) closeMyOrdersModal();
+    });
+    document.addEventListener("click", (e) => {
+      if (menuOpen && !$("accountMenuWrap")?.contains(e.target)) setMenuOpen(false);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        setMenuOpen(false);
+        if (!$("myOrdersModalBackdrop")?.classList.contains("hidden")) closeMyOrdersModal();
+      }
+    });
+  }
+
+  bindEvents();
+  const unsub = subscribeAuth((user) => {
+    currentUser = user;
+    renderAuthHeader();
+    if (typeof onAuthChanged === "function") onAuthChanged(user);
+  });
+
+  return {
+    getUser: () => currentUser,
+    getSignInErrorLabel: () => tr("signInError"),
+    triggerSignIn,
+    openMyOrdersModal,
+    refreshI18n: () => {
+      renderAuthHeader();
+      renderMyOrdersI18n();
+    },
+    destroy: unsub
+  };
+}

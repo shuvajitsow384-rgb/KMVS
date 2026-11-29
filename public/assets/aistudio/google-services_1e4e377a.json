@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "483129391335",
+    "project_id": "amar-dukan-test",
+    "storage_bucket": "amar-dukan-test.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:483129391335:android:02fa43a0612a51fa6dca42",
+        "android_client_info": {
+          "package_name": "com.aistudio.kalimata.rebuild"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "483129391335-2boncjmh3b1et3qnb65eik55he5ni30i.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCS4EqUVosmiIqpqE8CiTeOaJS55W26D7I"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "483129391335-2boncjmh3b1et3qnb65eik55he5ni30i.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

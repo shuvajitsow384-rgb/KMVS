@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#1B5E20">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Track Order — KMVS Store</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Bengali:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/shop/style.css">
+</head>
+<body>
+  <div class="shop-shell">
+    <header class="top-header">
+      <div class="header-inner">
+        <div class="brand-row">
+          <div class="brand-badge" aria-hidden="true">K</div>
+          <div class="brand-text">
+            <h1 id="trackStoreName" class="store-name">KMVS Store</h1>
+            <div class="store-meta-row">
+              <span id="trackHeaderSub">Live Order Tracking</span>
+            </div>
+          </div>
+        </div>
+        <div class="header-actions">
+          <div class="lang-toggle" role="group" aria-label="Language toggle">
+            <button id="langEnBtn" type="button" class="lang-btn active" data-lang="en">EN</button>
+            <button id="langBnBtn" type="button" class="lang-btn" data-lang="bn">বাংলা</button>
+          </div>
+          <a id="backToShopLink" href="/shop/" class="cart-header-btn track-shop-link">Shop</a>
+        </div>
+      </div>
+    </header>
+
+    <main class="main-content track-main">
+      <form id="trackLookupForm" class="track-lookup-card" novalidate>
+        <label id="lookupLabel" for="lookupInput" class="field-label">Order Number</label>
+        <div class="lookup-row">
+          <input id="lookupInput" type="text" class="m3-input" placeholder="e.g. KM-261126-A7K2M" autocomplete="off">
+          <button id="lookupSubmitBtn" type="submit" class="m3-btn m3-btn-filled">Track</button>
+        </div>
+      </form>
+
+      <section id="trackLoadingCard" class="state-card hidden" aria-live="polite">
+        <div class="mini-spinner track-spinner" aria-hidden="true"></div>
+        <h2 id="trackLoadingTitle" class="state-title">Loading order status…</h2>
+      </section>
+
+      <section id="trackNotFoundCard" class="state-card hidden" role="status">
+        <div class="state-icon neutral-icon" aria-hidden="true">?</div>
+        <h2 id="trackNotFoundTitle" class="state-title">Order not found</h2>
+        <p id="trackNotFoundDesc" class="state-desc"></p>
+      </section>
+
+      <section id="trackErrorCard" class="state-card hidden" role="alert">
+        <div class="state-icon" aria-hidden="true">!</div>
+        <h2 id="trackErrorTitle" class="state-title">Could not load order</h2>
+        <p id="trackErrorDesc" class="state-desc"></p>
+        <button id="trackRetryBtn" type="button" class="m3-btn m3-btn-filled">Retry</button>
+        <details id="trackTechDetails" class="tech-details hidden">
+          <summary id="trackTechSummary">Technical details</summary>
+          <pre id="trackTechText"></pre>
+        </details>
+      </section>
+
+      <section id="trackDetailsCard" class="track-card hidden" aria-live="polite">
+        <div class="track-head">
+          <div>
+            <span id="trackOrderLabel" class="meta-small">Order Number</span>
+            <h2 id="trackOrderNum" class="track-order-num">—</h2>
+          </div>
+          <span class="live-chip">
+            <span class="live-dot" aria-hidden="true"></span>
+            <span id="trackLiveLabel">Live</span>
+          </span>
+        </div>
+
+        <div id="trackCancelledBox" class="cancelled-box hidden" role="alert">
+          <strong id="trackCancelledTitle">Cancelled</strong>
+          <p id="trackCancelReason" class="cancel-reason-text"></p>
+        </div>
+
+        <ol id="trackTimeline" class="timeline" aria-label="Order progress"></ol>
+
+        <div class="track-meta-grid">
+          <div class="track-meta-item">
+            <span id="metaTypeLabel" class="meta-small">Fulfillment</span>
+            <strong id="metaTypeVal">—</strong>
+          </div>
+          <div class="track-meta-item">
+            <span id="metaSlotLabel" class="meta-small">Time Slot</span>
+            <strong id="metaSlotVal">—</strong>
+          </div>
+          <div class="track-meta-item">
+            <span id="metaItemsLabel" class="meta-small">Items</span>
+            <strong id="metaItemsVal">—</strong>
+          </div>
+          <div class="track-meta-item">
+            <span id="metaTotalLabel" class="meta-small">Total</span>
+            <strong id="metaTotalVal">—</strong>
+          </div>
+        </div>
+
+        <p id="trackUpdatedText" class="track-updated-at"></p>
+      </section>
+    </main>
+
+    <footer class="page-footer">
+      <span id="trackFooterName">KMVS Store</span>
+      <span aria-hidden="true">•</span>
+      <span id="trackFooterTag">Live Order Status</span>
+    </footer>
+  </div>
+
+  <script type="module" src="/shop/track.js"></script>
+</body>
+</html>

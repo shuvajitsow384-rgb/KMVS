@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Storefront awning -->
+    <path
+        android:pathData="M28,32 L80,32 L84,44 L24,44 Z"
+        android:fillColor="#FFD54F" />
+    <!-- Awning scalloped flaps -->
+    <path
+        android:pathData="M24,44 Q28,50 32,44 Q36,50 40,44 Q44,50 48,44 Q52,50 56,44 Q60,50 64,44 Q68,50 72,44 Q76,50 80,44 Q84,50 84,44"
+        android:strokeWidth="2"
+        android:strokeColor="#FFB300"
+        android:fillColor="#FFD54F" />
+    <!-- Shop pillars & base -->
+    <path
+        android:pathData="M28,48 L34,48 L34,74 L28,74 Z"
+        android:fillColor="#E0F2F1" />
+    <path
+        android:pathData="M74,48 L80,48 L80,74 L74,74 Z"
+        android:fillColor="#E0F2F1" />
+    <path
+        android:pathData="M24,74 L84,74 L84,78 L24,78 Z"
+        android:fillColor="#FFFFFF" />
+    <!-- Center Shopping Bag / Register with Rupee / Kali Mata emblem -->
+    <path
+        android:pathData="M42,52 L66,52 C67.5,52 68.5,53.2 68.5,54.7 L67,72 C67,73.1 66.1,74 65,74 L43,74 C41.9,74 41,73.1 41,72 L39.5,54.7 C39.5,53.2 40.5,52 42,52 Z"
+        android:fillColor="#FFFFFF" />
+    <path
+        android:pathData="M48,52 C48,48.5 50.5,46 54,46 C57.5,46 60,48.5 60,52"
+        android:strokeWidth="2.5"
+        android:strokeColor="#FFFFFF"
+        android:fillColor="#00000000" />
+    <!-- Rupee symbol on bag -->
+    <path
+        android:pathData="M50,58 L58,58 M50,61 L58,61 M51,58 L51,68 M51,61 C54,61 56,62 56,64 C56,66 53,66.5 51,66.5 L57,71"
+        android:strokeWidth="1.6"
+        android:strokeColor="#0B7A57"
+        android:strokeLineCap="round" />
+</vector>

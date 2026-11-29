@@ -1,0 +1,1389 @@
+package com.example.ui.screens.expense
+
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.example.data.model.LedgerEntry
+import com.example.data.model.Supplier
+import com.example.ui.theme.AdaptiveDialogContainer
+import com.example.ui.theme.BrandGreen
+import com.example.ui.theme.adaptiveBodySize
+import com.example.ui.theme.adaptiveDialogSurface
+import com.example.ui.theme.adaptiveMaxControlWidth
+import com.example.ui.theme.appColors
+import com.example.ui.theme.isExpandedTabletWidth
+import com.example.ui.theme.isTabletWidth
+import com.example.ui.viewmodel.StoreViewModel
+import com.example.utils.LedgerCalculator
+import java.text.SimpleDateFormat
+import java.util.*
+
+@Composable
+fun SuppliersTab(
+    viewModel: StoreViewModel,
+    isBn: Boolean
+) {
+    val suppliers by viewModel.suppliers.collectAsState()
+    val ledgerEntries by viewModel.ledgerEntries.collectAsState()
+    val isExpanded = isExpandedTabletWidth()
+    val isTablet = isTabletWidth()
+
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var selectedSupplierId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showAddEditDialog by remember { mutableStateOf(false) }
+    var supplierToEdit by remember { mutableStateOf<Supplier?>(null) }
+    var supplierForPayment by remember { mutableStateOf<Supplier?>(null) }
+    var supplierForLedger by remember { mutableStateOf<Supplier?>(null) }
+    var supplierToDelete by remember { mutableStateOf<Supplier?>(null) }
+
+    // Reconcile live balances for each supplier
+    val reconciledSuppliers = remember(suppliers, ledgerEntries) {
+        suppliers.map { sup ->
+            val liveBal = LedgerCalculator.calculateSupplierBalance(sup.id, ledgerEntries)
+            sup.copy(balance = liveBal)
+        }
+    }
+
+    val totalPayable = remember(reconciledSuppliers) {
+        reconciledSuppliers.filter { it.balance > 0 }.sumOf { it.balance }
+    }
+
+    val filteredSuppliers = remember(reconciledSuppliers, searchQuery) {
+        if (searchQuery.isBlank()) reconciledSuppliers
+        else {
+            val q = searchQuery.trim().lowercase()
+            reconciledSuppliers.filter {
+                it.name.lowercase().contains(q) ||
+                        it.phone.contains(q) ||
+                        it.address.lowercase().contains(q) ||
+                        it.gstin.lowercase().contains(q)
+            }
+        }
+    }
+
+    val effectiveSelectedSupplier = remember(filteredSuppliers, selectedSupplierId) {
+        filteredSuppliers.find { it.id == selectedSupplierId } ?: filteredSuppliers.firstOrNull()
+    }
+
+    val listPane: @Composable (Modifier) -> Unit = { containerModifier ->
+        Box(modifier = containerModifier) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                item { Spacer(modifier = Modifier.height(4.dp)) }
+
+                // Summary Banner
+                item {
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("suppliers_summary_card"),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
+                        elevation = CardDefaults.cardElevation(2.dp)
+                    ) {
+                        Column(modifier = Modifier.padding(16.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Default.LocalShipping,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = if (isBn) "মহাজন / সরবরাহকারী হিসাব" else "Supplier Accounts",
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                                    )
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.colorScheme.surface
+                                ) {
+                                    Text(
+                                        text = if (isBn) "মোট ${suppliers.size} জন" else "${suppliers.size} Suppliers",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surface,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(14.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column {
+                                        Text(
+                                            text = if (isBn) "মহাজনদের মোট দেনা (Payable)" else "Total Outstanding Payable",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            text = "₹${String.format(Locale.US, "%.2f", totalPayable)}",
+                                            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = if (totalPayable > 0) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen
+                                        )
+                                    }
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
+                                        modifier = Modifier.size(40.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Default.ArrowOutward,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Search Bar & Add Button
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .adaptiveMaxControlWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("supplier_search_input"),
+                            placeholder = { Text(if (isBn) "মহাজনের নাম বা ফোন নম্বর..." else "Search supplier or phone...") },
+                            leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Search") },
+                            trailingIcon = {
+                                if (searchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { searchQuery = "" }) {
+                                        Icon(Icons.Default.Clear, contentDescription = "Clear")
+                                    }
+                                }
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(12.dp)
+                        )
+
+                        Button(
+                            onClick = {
+                                supplierToEdit = null
+                                showAddEditDialog = true
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = BrandGreen),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("add_supplier_button")
+                        ) {
+                            Icon(Icons.Default.PersonAdd, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (isBn) "নতুন" else "Add")
+                        }
+                    }
+                }
+
+                // Suppliers List Title
+                item {
+                    Text(
+                        text = if (isBn) "সরবরাহকারী তালিকা (${filteredSuppliers.size})" else "Suppliers List (${filteredSuppliers.size})",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                    )
+                }
+
+                if (filteredSuppliers.isEmpty()) {
+                    item {
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 24.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(28.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.People,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(48.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = if (searchQuery.isBlank())
+                                        (if (isBn) "কোনো মহাজন যুক্ত করা হয়নি" else "No suppliers added yet")
+                                    else
+                                        (if (isBn) "খুঁজে পাওয়া যায়নি" else "No matching suppliers found"),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    items(filteredSuppliers, key = { it.id }) { supplier ->
+                        SupplierItemCard(
+                            supplier = supplier,
+                            isBn = isBn,
+                            isSelected = isExpanded && effectiveSelectedSupplier?.id == supplier.id,
+                            onSelect = if (isExpanded) {
+                                { selectedSupplierId = supplier.id }
+                            } else null,
+                            onPay = { supplierForPayment = supplier },
+                            onViewLedger = {
+                                if (isExpanded) {
+                                    selectedSupplierId = supplier.id
+                                } else {
+                                    supplierForLedger = supplier
+                                }
+                            },
+                            onEdit = {
+                                supplierToEdit = supplier
+                                showAddEditDialog = true
+                            },
+                            onDelete = { supplierToDelete = supplier }
+                        )
+                    }
+                }
+
+                item { Spacer(modifier = Modifier.height(72.dp)) }
+            }
+        }
+    }
+
+    if (isExpanded) {
+        Row(modifier = Modifier.fillMaxSize()) {
+            listPane(
+                Modifier
+                    .weight(0.48f)
+                    .fillMaxHeight()
+            )
+            VerticalDivider(thickness = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
+            SupplierTabletDetailPane(
+                supplier = effectiveSelectedSupplier,
+                allEntries = ledgerEntries,
+                isBn = isBn,
+                onPay = { sup -> supplierForPayment = sup },
+                onEdit = { sup ->
+                    supplierToEdit = sup
+                    showAddEditDialog = true
+                },
+                onDelete = { sup -> supplierToDelete = sup },
+                onAddSupplier = {
+                    supplierToEdit = null
+                    showAddEditDialog = true
+                },
+                modifier = Modifier
+                    .weight(0.52f)
+                    .fillMaxHeight()
+                    .testTag("supplier_tablet_detail_pane")
+            )
+        }
+    } else {
+        listPane(Modifier.fillMaxSize())
+    }
+
+    // Add / Edit Supplier Dialog
+    if (showAddEditDialog) {
+        AddEditSupplierDialog(
+            supplier = supplierToEdit,
+            isBn = isBn,
+            onDismiss = { showAddEditDialog = false },
+            onSave = { savedSupplier, openingBal ->
+                viewModel.saveSupplier(savedSupplier) {
+                    if (supplierToEdit == null && openingBal > 0.0) {
+                        // Insert opening balance entry
+                        val openingEntry = LedgerEntry(
+                            id = UUID.randomUUID().toString(),
+                            partyType = "SUPPLIER",
+                            partyId = savedSupplier.id,
+                            partyName = savedSupplier.name,
+                            type = "OPENING_BALANCE",
+                            amount = openingBal,
+                            datetime = System.currentTimeMillis(),
+                            note = if (isBn) "মহাজনের প্রারম্ভিক বাকি" else "Supplier Opening Due",
+                            referenceId = "OPENING",
+                            needsSync = true
+                        )
+                        viewModel.addLedgerEntry(openingEntry)
+                    }
+                }
+                showAddEditDialog = false
+            }
+        )
+    }
+
+    // Record Payment to Supplier Dialog
+    if (supplierForPayment != null) {
+        val sup = supplierForPayment!!
+        RecordSupplierPaymentDialog(
+            supplier = sup,
+            isBn = isBn,
+            onDismiss = { supplierForPayment = null },
+            onConfirm = { amount, paidVia, note ->
+                viewModel.recordSupplierPayment(
+                    supplierId = sup.id,
+                    amount = amount,
+                    paidVia = paidVia,
+                    note = note
+                )
+                supplierForPayment = null
+            }
+        )
+    }
+
+    // View Supplier Ledger Dialog
+    if (supplierForLedger != null) {
+        val sup = supplierForLedger!!
+        val supplierEntries = remember(ledgerEntries, sup.id) {
+            ledgerEntries.filter {
+                it.partyId == sup.id && (it.partyType.equals("SUPPLIER", ignoreCase = true) || it.partyType.isBlank())
+            }.sortedByDescending { it.datetime }
+        }
+
+        SupplierLedgerHistoryDialog(
+            supplier = sup,
+            entries = supplierEntries,
+            isBn = isBn,
+            onDismiss = { supplierForLedger = null },
+            onAddPayment = {
+                supplierForLedger = null
+                supplierForPayment = sup
+            }
+        )
+    }
+
+    // Delete Supplier Confirmation
+    if (supplierToDelete != null) {
+        val sup = supplierToDelete!!
+        AlertDialog(
+            onDismissRequest = { supplierToDelete = null },
+            title = { Text(if (isBn) "সরবরাহকারী মুছে ফেলবেন?" else "Delete Supplier?") },
+            text = {
+                Text(
+                    if (isBn)
+                        "আপনি কি নিশ্চিত যে '${sup.name}' মহাজনকে মুছে ফেলতে চান?"
+                    else
+                        "Are you sure you want to delete supplier '${sup.name}'?"
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deleteSupplier(sup.id)
+                        supplierToDelete = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text(if (isBn) "মুছে ফেলুন" else "Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { supplierToDelete = null }) {
+                    Text(if (isBn) "বাতিল" else "Cancel")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+fun SupplierItemCard(
+    supplier: Supplier,
+    isBn: Boolean,
+    isSelected: Boolean = false,
+    onSelect: (() -> Unit)? = null,
+    onPay: () -> Unit,
+    onViewLedger: () -> Unit,
+    onEdit: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val isTablet = isTabletWidth()
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(
+                if (onSelect != null) {
+                    Modifier.clickable(onClick = onSelect)
+                } else {
+                    Modifier
+                }
+            )
+            .testTag("supplier_card_${supplier.id}"),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isSelected) MaterialTheme.appColors.successGreen.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surface
+        ),
+        border = if (isSelected) BorderStroke(2.dp, MaterialTheme.appColors.successGreen) else null,
+        elevation = CardDefaults.cardElevation(if (isSelected) 3.dp else 1.dp)
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                // Avatar
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.appColors.lightGreenTint,
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = supplier.name.take(1).uppercase(),
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.appColors.successGreen
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(12.dp))
+
+                // Name & Phone
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = supplier.name,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                    )
+                    if (supplier.phone.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Phone,
+                                contentDescription = null,
+                                modifier = Modifier.size(12.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = supplier.phone,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                // Balance Badge
+                Column(horizontalAlignment = Alignment.End) {
+                    when {
+                        supplier.balance > 0 -> {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
+                            ) {
+                                Text(
+                                    text = if (isBn) "দেনা: ₹${String.format(Locale.US, "%.2f", supplier.balance)}" else "Due: ₹${String.format(Locale.US, "%.2f", supplier.balance)}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                        supplier.balance < 0 -> {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                            ) {
+                                Text(
+                                    text = if (isBn) "অগ্রিম: ₹${String.format(Locale.US, "%.2f", -supplier.balance)}" else "Adv: ₹${String.format(Locale.US, "%.2f", -supplier.balance)}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                        else -> {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = MaterialTheme.appColors.lightGreenTint
+                            ) {
+                                Text(
+                                    text = if (isBn) "পরিশোধিত" else "Settled",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.appColors.successGreen,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Extra Info (Address / GSTIN / Notes)
+            if (supplier.address.isNotBlank() || supplier.gstin.isNotBlank() || supplier.notes.isNotBlank()) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (supplier.address.isNotBlank()) {
+                        Text(
+                            text = "📍 ${supplier.address}",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                    if (supplier.gstin.isNotBlank()) {
+                        Text(
+                            text = "GST: ${supplier.gstin}",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Action Buttons
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    // Pay Button
+                    FilledTonalButton(
+                        onClick = onPay,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = if (isTablet) 48.dp else 34.dp)
+                            .testTag("pay_supplier_${supplier.id}")
+                    ) {
+                        Icon(Icons.Default.Payment, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(if (isBn) "টাকা দিন" else "Pay", fontSize = if (isTablet) 14.sp else 12.sp)
+                    }
+
+                    // Ledger History Button
+                    OutlinedButton(
+                        onClick = onViewLedger,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = if (isTablet) 48.dp else 34.dp)
+                            .testTag("ledger_supplier_${supplier.id}")
+                    ) {
+                        Icon(Icons.Default.ReceiptLong, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(if (isBn) "হিসাব / লেজার" else "Ledger", fontSize = if (isTablet) 14.sp else 12.sp)
+                    }
+                }
+
+                Row {
+                    IconButton(
+                        onClick = onEdit,
+                        modifier = Modifier.size(if (isTablet) 48.dp else 32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Edit,
+                            contentDescription = "Edit",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(if (isTablet) 20.dp else 16.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = onDelete,
+                        modifier = Modifier.size(if (isTablet) 48.dp else 32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Delete,
+                            contentDescription = "Delete",
+                            tint = MaterialTheme.colorScheme.error.copy(alpha = 0.7f),
+                            modifier = Modifier.size(if (isTablet) 20.dp else 16.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AddEditSupplierDialog(
+    supplier: Supplier?,
+    isBn: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (Supplier, Double) -> Unit
+) {
+    var name by remember { mutableStateOf(supplier?.name ?: "") }
+    var phone by remember { mutableStateOf(supplier?.phone ?: "") }
+    var address by remember { mutableStateOf(supplier?.address ?: "") }
+    var gstin by remember { mutableStateOf(supplier?.gstin ?: "") }
+    var notes by remember { mutableStateOf(supplier?.notes ?: "") }
+    var openingBalanceText by remember { mutableStateOf(if (supplier != null) "" else "0") }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = if (supplier == null)
+                    (if (isBn) "নতুন মহাজন / সরবরাহকারী যুক্ত করুন" else "Add New Supplier")
+                else
+                    (if (isBn) "মহাজনের তথ্য পরিবর্তন করুন" else "Edit Supplier Details"),
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text(if (isBn) "মহাজন / কোম্পানির নাম *" else "Supplier / Company Name *") },
+                    modifier = Modifier.fillMaxWidth().testTag("supplier_name_input"),
+                    singleLine = true
+                )
+
+                OutlinedTextField(
+                    value = phone,
+                    onValueChange = { phone = it },
+                    label = { Text(if (isBn) "মোবাইল নম্বর" else "Phone Number") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                    modifier = Modifier.fillMaxWidth().testTag("supplier_phone_input"),
+                    singleLine = true
+                )
+
+                OutlinedTextField(
+                    value = address,
+                    onValueChange = { address = it },
+                    label = { Text(if (isBn) "ঠিকানা / মার্কেট" else "Address / Location") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+
+                OutlinedTextField(
+                    value = gstin,
+                    onValueChange = { gstin = it },
+                    label = { Text("GSTIN (ঐচ্ছিক / Optional)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+
+                if (supplier == null) {
+                    OutlinedTextField(
+                        value = openingBalanceText,
+                        onValueChange = {
+                            if (it.isEmpty() || it.matches(Regex("^\\d*\\.?\\d{0,2}$"))) {
+                                openingBalanceText = it
+                            }
+                        },
+                        label = { Text(if (isBn) "প্রারম্ভিক দেনা / বাকি (₹)" else "Opening Balance Due (₹)") },
+                        leadingIcon = { Text("₹", fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 12.dp)) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier.fillMaxWidth().testTag("supplier_opening_balance_input"),
+                        singleLine = true
+                    )
+                }
+
+                OutlinedTextField(
+                    value = notes,
+                    onValueChange = { notes = it },
+                    label = { Text(if (isBn) "মন্তব্য / নোট (ঐচ্ছিক)" else "Notes (Optional)") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+
+                if (errorMessage != null) {
+                    Text(
+                        text = errorMessage!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (name.isBlank()) {
+                        errorMessage = if (isBn) "অনুগ্রহ করে মহাজনের নাম লিখুন" else "Please enter supplier name"
+                        return@Button
+                    }
+                    val openingBal = openingBalanceText.toDoubleOrNull() ?: 0.0
+                    val resultSupplier = Supplier(
+                        id = supplier?.id ?: UUID.randomUUID().toString(),
+                        name = name.trim(),
+                        phone = phone.trim(),
+                        balance = supplier?.balance ?: openingBal,
+                        address = address.trim(),
+                        gstin = gstin.trim().uppercase(),
+                        notes = notes.trim(),
+                        photoUri = supplier?.photoUri ?: "",
+                        needsSync = true
+                    )
+                    onSave(resultSupplier, openingBal)
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = BrandGreen),
+                modifier = Modifier.testTag("save_supplier_button")
+            ) {
+                Text(if (isBn) "সংরক্ষণ করুন" else "Save")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(if (isBn) "বাতিল" else "Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+fun RecordSupplierPaymentDialog(
+    supplier: Supplier,
+    isBn: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (amount: Double, paidVia: String, note: String) -> Unit
+) {
+    var amountText by remember { mutableStateOf(if (supplier.balance > 0) String.format(Locale.US, "%.2f", supplier.balance) else "") }
+    var selectedPaidVia by remember { mutableStateOf("CASH") } // CASH, UPI, BANK
+    var note by remember { mutableStateOf("") }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = if (isBn) "মহাজনকে টাকা পরিশোধ" else "Pay Supplier",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = supplier.name,
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                        )
+                        Text(
+                            text = if (isBn) "বর্তমান বাকি: ₹${String.format(Locale.US, "%.2f", supplier.balance)}" else "Current Balance Due: ₹${String.format(Locale.US, "%.2f", supplier.balance)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+
+                OutlinedTextField(
+                    value = amountText,
+                    onValueChange = {
+                        if (it.isEmpty() || it.matches(Regex("^\\d*\\.?\\d{0,2}$"))) {
+                            amountText = it
+                        }
+                    },
+                    label = { Text(if (isBn) "পরিশোধের পরিমাণ (₹) *" else "Payment Amount (₹) *") },
+                    leadingIcon = { Text("₹", fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 12.dp)) },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth().testTag("supplier_pay_amount_input"),
+                    singleLine = true
+                )
+
+                // Paid Via Chips
+                Column {
+                    Text(
+                        text = if (isBn) "পরিশোধের মাধ্যম" else "Paid Via",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(
+                            "CASH" to (if (isBn) "নগদ (Cash)" else "Cash"),
+                            "UPI" to (if (isBn) "ইউপিআই (UPI)" else "UPI"),
+                            "BANK" to (if (isBn) "ব্যাংক (Bank)" else "Bank")
+                        ).forEach { (mode, label) ->
+                            FilterChip(
+                                selected = selectedPaidVia == mode,
+                                onClick = { selectedPaidVia = mode },
+                                label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = note,
+                    onValueChange = { note = it },
+                    label = { Text(if (isBn) "নোট / রেফারেন্স (ঐচ্ছিক)" else "Note / Reference (Optional)") },
+                    placeholder = { Text(if (isBn) "যেমন: চেক নম্বর / চালান শোধ..." else "e.g. Cheque # / Bill settlement...") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true
+                )
+
+                if (errorMessage != null) {
+                    Text(
+                        text = errorMessage!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val amount = amountText.toDoubleOrNull()
+                    if (amount == null || amount <= 0.0) {
+                        errorMessage = if (isBn) "অনুগ্রহ করে সঠিক টাকার পরিমাণ লিখুন" else "Please enter a valid amount"
+                        return@Button
+                    }
+                    onConfirm(amount, selectedPaidVia, note.trim())
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = BrandGreen),
+                modifier = Modifier.testTag("confirm_supplier_payment_button")
+            ) {
+                Text(if (isBn) "পরিশোধ নিশ্চিত করুন" else "Confirm Payment")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(if (isBn) "বাতিল" else "Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+fun SupplierLedgerHistoryDialog(
+    supplier: Supplier,
+    entries: List<LedgerEntry>,
+    isBn: Boolean,
+    onDismiss: () -> Unit,
+    onAddPayment: () -> Unit
+) {
+    val liveBalance = remember(supplier.id, entries) {
+        LedgerCalculator.calculateSupplierBalance(supplier.id, entries)
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        AdaptiveDialogContainer {
+            Surface(
+                modifier = Modifier
+                    .adaptiveDialogSurface(compactFillFraction = 0.95f)
+                    .fillMaxHeight(0.85f)
+                    .testTag("supplier_ledger_dialog"),
+                shape = RoundedCornerShape(20.dp),
+                color = MaterialTheme.colorScheme.surface,
+                tonalElevation = 6.dp
+            ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(16.dp)
+            ) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = supplier.name,
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                        )
+                        Text(
+                            text = if (isBn) "মহাজন খাতা / হিসাবের খতিয়ান" else "Supplier Ledger History",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Close")
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                // Balance Card
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = if (liveBalance > 0) MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f) else MaterialTheme.appColors.lightGreenTint
+                    )
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = if (isBn) "বর্তমান বাকি / দেনা (Balance Due)" else "Net Balance Due to Supplier",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                            Text(
+                                text = "₹${String.format(Locale.US, "%.2f", liveBalance)}",
+                                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                                color = if (liveBalance > 0) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen
+                            )
+                        }
+
+                        Button(
+                            onClick = onAddPayment,
+                            colors = ButtonDefaults.buttonColors(containerColor = BrandGreen)
+                        ) {
+                            Icon(Icons.Default.Payment, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(if (isBn) "টাকা দিন" else "Pay")
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Text(
+                    text = if (isBn) "লেনদেনের ইতিহাস (${entries.size})" else "Transaction Entries (${entries.size})",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                // Entries List
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (entries.isEmpty()) {
+                        item {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 32.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (isBn) "কোনো লেনদেনের হিসাব নেই" else "No ledger transactions recorded",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    } else {
+                        items(entries, key = { it.id }) { entry ->
+                            val isDue = entry.type.uppercase() in listOf(
+                                "PURCHASE_CREDIT", "CREDIT_TAKEN", "PURCHASE_DUE", "DUE",
+                                "OPENING_BALANCE", "INITIAL_DUE", "OPENING_DUE", "OPENING_CREDIT"
+                            )
+                            val sdf = remember { SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()) }
+                            val dateStr = remember(entry.datetime) { sdf.format(Date(entry.datetime)) }
+
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(8.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = if (isDue) MaterialTheme.colorScheme.errorContainer else MaterialTheme.appColors.lightGreenTint,
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = if (isDue) Icons.Default.Add else Icons.Default.Remove,
+                                                contentDescription = null,
+                                                tint = if (isDue) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.width(10.dp))
+
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (isDue)
+                                                (if (isBn) "মাল ক্রয় / বাকি বৃদ্ধি" else "Purchase Due / Added")
+                                            else
+                                                (if (isBn) "টাকা পরিশোধ" else "Payment Made"),
+                                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold)
+                                        )
+                                        if (entry.note.isNotBlank()) {
+                                            Text(
+                                                text = entry.note,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Text(
+                                            text = dateStr,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
+                                        )
+                                    }
+
+                                    Text(
+                                        text = (if (isDue) "+" else "-") + "₹${String.format(Locale.US, "%.2f", entry.amount)}",
+                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = if (isDue) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+
+@Composable
+private fun SupplierTabletDetailPane(
+    supplier: Supplier?,
+    allEntries: List<LedgerEntry>,
+    isBn: Boolean,
+    onPay: (Supplier) -> Unit,
+    onEdit: (Supplier) -> Unit,
+    onDelete: (Supplier) -> Unit,
+    onAddSupplier: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (supplier == null) {
+        Box(
+            modifier = modifier.padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.People,
+                    contentDescription = null,
+                    modifier = Modifier.size(52.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = if (isBn) "হিসাব দেখতে একজন সরবরাহকারী নির্বাচন করুন" else "Select a supplier to inspect details & ledger",
+                    style = MaterialTheme.typography.bodyLarge
+                )
+                Button(
+                    onClick = onAddSupplier,
+                    colors = ButtonDefaults.buttonColors(containerColor = BrandGreen),
+                    modifier = Modifier
+                        .adaptiveMaxControlWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                ) {
+                    Icon(Icons.Default.PersonAdd, contentDescription = null)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(if (isBn) "নতুন সরবরাহকারী" else "Add New Supplier", fontSize = 14.sp)
+                }
+            }
+        }
+        return
+    }
+
+    val supplierEntries = remember(allEntries, supplier.id) {
+        allEntries.filter {
+            it.partyId == supplier.id && (it.partyType.equals("SUPPLIER", ignoreCase = true) || it.partyType.isBlank())
+        }.sortedByDescending { it.datetime }
+    }
+    val liveBalance = remember(supplier.id, supplierEntries) {
+        LedgerCalculator.calculateSupplierBalance(supplier.id, supplierEntries)
+    }
+
+    Column(
+        modifier = modifier.padding(18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            elevation = CardDefaults.cardElevation(2.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.appColors.lightGreenTint,
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = supplier.name.take(1).uppercase(),
+                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.appColors.successGreen
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = supplier.name,
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                        )
+                        if (supplier.phone.isNotBlank()) {
+                            Text(
+                                text = "📞 ${supplier.phone}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+
+                if (supplier.address.isNotBlank()) {
+                    Text(
+                        text = "📍 ${supplier.address}",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (supplier.gstin.isNotBlank()) {
+                    Text(
+                        text = "GSTIN: ${supplier.gstin}",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (supplier.notes.isNotBlank()) {
+                    Text(
+                        text = supplier.notes,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = if (isBn) "বর্তমান বাকি / দেনা" else "Net Balance Due",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "₹${String.format(Locale.US, "%.2f", liveBalance)}",
+                            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                            color = if (liveBalance > 0) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen
+                        )
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { onPay(supplier) },
+                            colors = ButtonDefaults.buttonColors(containerColor = BrandGreen),
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                        ) {
+                            Icon(Icons.Default.Payment, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (isBn) "টাকা দিন" else "Pay", fontSize = 14.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { onEdit(supplier) },
+                            modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                        ) {
+                            Icon(Icons.Outlined.Edit, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(if (isBn) "সম্পাদনা" else "Edit", fontSize = 14.sp)
+                        }
+                        IconButton(
+                            onClick = { onDelete(supplier) },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Delete,
+                                contentDescription = "Delete",
+                                tint = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        Text(
+            text = if (isBn) "লেনদেনের খতিয়ান (${supplierEntries.size})" else "Ledger Entries (${supplierEntries.size})",
+            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+        )
+
+        LazyColumn(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (supplierEntries.isEmpty()) {
+                item {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f))
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (isBn) "কোনো লেনদেনের হিসাব নেই" else "No ledger transactions recorded",
+                                fontSize = 14.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            } else {
+                items(supplierEntries, key = { it.id }) { entry ->
+                    val isDue = entry.type.uppercase() in listOf(
+                        "PURCHASE_CREDIT", "CREDIT_TAKEN", "PURCHASE_DUE", "DUE",
+                        "OPENING_BALANCE", "INITIAL_DUE", "OPENING_DUE", "OPENING_CREDIT"
+                    )
+                    val sdf = remember { SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()) }
+                    val dateStr = remember(entry.datetime) { sdf.format(Date(entry.datetime)) }
+
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = if (isDue) MaterialTheme.colorScheme.errorContainer else MaterialTheme.appColors.lightGreenTint,
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (isDue) Icons.Default.Add else Icons.Default.Remove,
+                                        contentDescription = null,
+                                        tint = if (isDue) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isDue)
+                                        (if (isBn) "মাল ক্রয় / বাকি বৃদ্ধি" else "Purchase Due / Added")
+                                    else
+                                        (if (isBn) "টাকা পরিশোধ" else "Payment Made"),
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                if (entry.note.isNotBlank()) {
+                                    Text(
+                                        text = entry.note,
+                                        fontSize = 14.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Text(
+                                    text = dateStr,
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                                )
+                            }
+                            Text(
+                                text = (if (isDue) "+" else "-") + "₹${String.format(Locale.US, "%.2f", entry.amount)}",
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isDue) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
