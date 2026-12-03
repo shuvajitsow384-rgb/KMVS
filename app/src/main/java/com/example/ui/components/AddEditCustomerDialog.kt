@@ -144,9 +144,6 @@ fun AddEditCustomerDialog(
                         .padding(vertical = 4.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    val customerBitmap = remember(photoUri) {
-                        if (photoUri.isNotBlank()) com.example.util.PhotoCompressor.base64ToBitmap(photoUri) else null
-                    }
                     Box(
                         modifier = Modifier
                             .size(72.dp)
@@ -161,12 +158,29 @@ fun AddEditCustomerDialog(
                             },
                         contentAlignment = Alignment.Center
                     ) {
-                        if (customerBitmap != null) {
-                            androidx.compose.foundation.Image(
-                                bitmap = customerBitmap.asImageBitmap(),
+                        if (photoUri.isNotBlank()) {
+                            SafeBase64OrAsyncImage(
+                                imageData = photoUri,
                                 contentDescription = "Customer Photo",
                                 modifier = Modifier.fillMaxSize(),
-                                contentScale = androidx.compose.ui.layout.ContentScale.Crop
+                                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                                maxDimensionPx = 256,
+                                preferRgb565 = true,
+                                fallbackContent = {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Icon(
+                                            Icons.Default.CameraAlt,
+                                            contentDescription = "Add Photo",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(24.dp)
+                                        )
+                                        Text(
+                                            text = if (isBn) "ছবি" else "Photo",
+                                            fontSize = 10.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
                             )
                         } else {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {

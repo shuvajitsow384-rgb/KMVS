@@ -247,7 +247,9 @@ object PosCartLogic {
      */
     fun shouldOpenQuantityPopup(product: Product): Boolean {
         val hasSecondaryUnit = product.secondaryUnitType.isNotBlank() && product.secondaryUnitRatio > 1.0
-        val hasBulkPricing = (product.bulkQuantity > 0.0 && product.bulkPrice > 0.0) || product.bulkUnitType.isNotBlank()
+        val hasBulkPricing = (product.bulkQuantity > 0.0 && product.bulkPrice > 0.0) ||
+            product.bulkUnitType.isNotBlank() ||
+            ProductVariantParser.parseExtraBulkTiers(product).isNotEmpty()
         val hasWeightOrVolume = isWeightOrVolumeUnit(product.unitType) || isWeightOrVolumeUnit(product.secondaryUnitType)
         return hasSecondaryUnit || hasBulkPricing || hasWeightOrVolume
     }
@@ -322,13 +324,94 @@ object PosCartLogic {
     }
 
     /**
-     * How many base units (`product.unitType`) equal 1.0 of `unitType`.
+     * Resolves a configured Bulk / Pack Tier (primary or extra) matching [variantBarcode] or [unitType].
+     */
+    fun resolveBulkTier(
+        product: Product,
+        unitType: String = "",
+        variantBarcode: String = ""
+    ): ProductVariantRecord? {
+        val tiers = ProductVariantParser.parseBulkTiers(product)
+        if (tiers.isEmpty()) return null
+        val cleanCode = variantBarcode.trim()
+        if (cleanCode.isNotEmpty()) {
+            tiers.firstOrNull { it.barcode.equals(cleanCode, ignoreCase = true) }?.let { return it }
+        }
+        val cleanUnit = unitType.trim()
+        if (cleanUnit.isEmpty()) return null
+        // 1. Exact key match (`packet (0.5 kg)`) takes priority when multiple tiers share a unit label
+        tiers.firstOrNull { tier ->
+            ProductVariantParser.formatBulkTierUnitKey(tier, product.unitType).equals(cleanUnit, ignoreCase = true)
+        }?.let { return it }
+        // 2. Direct unitLabel or display name match
+        return tiers.firstOrNull { tier ->
+            tier.unitLabel.equals(cleanUnit, ignoreCase = true) ||
+                tier.name.equals(cleanUnit, ignoreCase = true)
+        }
+    }
+
+    /**
+     * Returns true when [unitType] corresponds to either the primary or any extra bulk/pack tier.
+     */
+    fun isBulkTierUnit(product: Product, unitType: String): Boolean {
+        if (unitType.isBlank()) return false
+        return resolveBulkTier(product, unitType = unitType) != null
+    }
+
+    /**
+     * Resolves the selectable unit string for a given [tier] consistent with [getSelectableUnits].
+     */
+    fun resolveSelectableUnitForBulkTier(product: Product, tier: ProductVariantRecord): String {
+        val primary = product.unitType.trim().ifBlank { "piece" }
+        val tierUnit = tier.unitLabel.trim().ifBlank { tier.name.trim() }
+        if (tier.isPrimaryBulk && product.bulkUnitType.isNotBlank()) {
+            return product.bulkUnitType.trim()
+        }
+        val baseUnits = mutableSetOf<String>()
+        baseUnits.add(primary.lowercase())
+        if (primary.equals("box", ignoreCase = true)) baseUnits.add("piece")
+        if (product.secondaryUnitType.isNotBlank() && product.secondaryUnitRatio > 1.0) {
+            baseUnits.add(product.secondaryUnitType.trim().lowercase())
+        }
+        if (product.piecesPerBox > 0 && product.boxPrice > 0.0) baseUnits.add("box")
+        if (product.bulkUnitType.isNotBlank() && product.bulkQuantity > 0.0 && product.bulkPrice > 0.0) {
+            baseUnits.add(product.bulkUnitType.trim().lowercase())
+        }
+        val extras = ProductVariantParser.parseExtraBulkTiers(product)
+        for (extra in extras) {
+            val u = extra.unitLabel.trim().ifBlank { extra.name.trim() }
+            val chosen = if (u.isNotBlank() && baseUnits.add(u.lowercase())) {
+                u
+            } else {
+                ProductVariantParser.formatBulkTierUnitKey(extra, primary)
+            }
+            if (extra == tier ||
+                (extra.barcode.isNotBlank() && extra.barcode.equals(tier.barcode, ignoreCase = true)) ||
+                (extra.unitLabel.equals(tier.unitLabel, ignoreCase = true) &&
+                    kotlin.math.abs(extra.effectivePackQty() - tier.effectivePackQty()) < 1e-4)
+            ) {
+                return chosen
+            }
+        }
+        return tierUnit.ifBlank { primary }
+    }
+
+    /**
+     * How many base units (`product.unitType`) equal 1.0 of `unitType` (or scanned [variantBarcode]).
      * - Converting qty in `unitType` to base unit: qty * toBaseMultiplier
      * - Converting baseQty back to `unitType`: baseQty / toBaseMultiplier
      *   - Bulk unit: baseQty / bulkQuantity
+     *   - Barcode variant with `packQty` (e.g., 0.5 kg pouch on a kg product): deducts `qty * 0.5` kg
      *   - Gram or ml on a kg or L product: baseQty / (1 / secondaryRatio) == baseQty * secondaryRatio
      */
-    fun toBaseMultiplier(product: Product, unitType: String): Double {
+    fun toBaseMultiplier(product: Product, unitType: String, variantBarcode: String = ""): Double {
+        val cleanCode = variantBarcode.trim()
+        if (cleanCode.isNotEmpty()) {
+            ProductVariantParser.findMatchingRecord(product, variantBarcode = cleanCode)?.let { rec ->
+                return rec.effectivePackQty()
+            }
+        }
+
         val unit = unitType.trim()
         val primary = product.unitType.trim()
         if (unit.isEmpty() || unit.equals(primary, ignoreCase = true)) {
@@ -362,6 +445,12 @@ object PosCartLogic {
             return product.bulkQuantity
         }
 
+        // Extra bulk / pack tiers (e.g., "packet (0.5 kg)", "sack", "tin")
+        resolveBulkTier(product, unitType = unit)?.let { tier ->
+            val q = tier.effectivePackQty()
+            if (q > 0.0) return q
+        }
+
         if (unitLower == "box") {
             if (product.secondaryUnitType.trim().equals("box", ignoreCase = true) && product.secondaryUnitRatio > 0.0) {
                 return product.secondaryUnitRatio
@@ -382,16 +471,23 @@ object PosCartLogic {
             return 1.0 / product.piecesPerBox.toDouble()
         }
 
+        // Fallback: match barcode variant record by unitLabel or name
+        ProductVariantParser.findMatchingRecord(product, unitType = unit)?.let { rec ->
+            return rec.effectivePackQty()
+        }
+
         return 1.0
     }
 
     fun getSelectableUnits(product: Product): List<String> {
         val result = mutableListOf<String>()
-        fun addUnique(u: String) {
+        fun addUnique(u: String): Boolean {
             val trimmed = u.trim()
             if (trimmed.isNotBlank() && result.none { it.equals(trimmed, ignoreCase = true) }) {
                 result.add(trimmed)
+                return true
             }
+            return false
         }
 
         val primary = product.unitType.trim().ifBlank { "piece" }
@@ -408,6 +504,13 @@ object PosCartLogic {
         if (product.bulkUnitType.isNotBlank() && product.bulkQuantity > 0.0 && product.bulkPrice > 0.0) {
             addUnique(product.bulkUnitType)
         }
+        // Extra bulk / pack tiers stored in barcodeVariantsJson
+        for (tier in ProductVariantParser.parseExtraBulkTiers(product)) {
+            val tierUnit = tier.unitLabel.trim().ifBlank { tier.name.trim() }
+            if (!addUnique(tierUnit)) {
+                addUnique(ProductVariantParser.formatBulkTierUnitKey(tier, primary))
+            }
+        }
         return result
     }
 
@@ -422,6 +525,10 @@ object PosCartLogic {
             product.bulkPrice > 0.0
         ) {
             return product.bulkPrice
+        }
+
+        resolveBulkTier(product, unitType = unit)?.let { tier ->
+            if (tier.unitPrice > 0.0) return tier.unitPrice
         }
 
         if (unitLower == "box" && product.boxPrice > 0.0) {
@@ -516,17 +623,28 @@ object PosCartLogic {
     ): CartItem {
         val cleanVariant = variantBarcode.trim()
         val cleanExact = exactSubtotal?.takeIf { it.isFinite() && it > 0.0 }?.let { BillDiscountCalculator.round2(it) }
-        val existingIdx = if (cleanVariant.isNotBlank()) {
-            cartItems.indexOfFirst {
-                it.product.id == product.id &&
-                    it.variantBarcode.equals(cleanVariant, ignoreCase = true) &&
-                    !isFreeGiftLine(it)
+        val existingIdx = when {
+            cleanVariant.isNotBlank() -> {
+                cartItems.indexOfFirst {
+                    it.product.id == product.id &&
+                        it.variantBarcode.equals(cleanVariant, ignoreCase = true) &&
+                        !isFreeGiftLine(it)
+                }
             }
-        } else {
-            cartItems.indexOfFirst {
-                it.product.id == product.id &&
-                    it.variantBarcode.isBlank() &&
-                    !isFreeGiftLine(it)
+            variantUnitPrice != null -> {
+                cartItems.indexOfFirst {
+                    it.product.id == product.id &&
+                        it.variantBarcode.isBlank() &&
+                        it.unitType.equals(unitType, ignoreCase = true) &&
+                        !isFreeGiftLine(it)
+                }
+            }
+            else -> {
+                cartItems.indexOfFirst {
+                    it.product.id == product.id &&
+                        it.variantBarcode.isBlank() &&
+                        !isFreeGiftLine(it)
+                }
             }
         }
 
@@ -572,6 +690,10 @@ object PosCartLogic {
             cartItems[existingIdx] = updated
             return updated
         } else {
+            val matchedVariant = if (cleanVariant.isNotBlank()) {
+                ProductVariantParser.findMatchingRecord(product, variantBarcode = cleanVariant)
+            } else null
+            val matchedBulk = resolveBulkTier(product, unitType = unitType, variantBarcode = cleanVariant)
             val wholesaleApplied = cleanVariant.isBlank() && isGlobalWholesaleMode && product.wholesalePrice > 0.0
             val resolvedPrice = if (cleanVariant.isNotBlank() && variantUnitPrice != null) {
                 variantUnitPrice
@@ -594,9 +716,14 @@ object PosCartLogic {
             }
             val resolvedMrp = when {
                 mrpOverride != null && mrpOverride > 0.0 -> mrpOverride
+                matchedVariant != null && matchedVariant.mrp > 0.0 -> matchedVariant.mrp
+                matchedBulk != null && matchedBulk.mrp > 0.0 -> matchedBulk.mrp
                 unitType.equals("box", ignoreCase = true) && product.boxMrp > 0.0 -> product.boxMrp
                 else -> product.mrp
             }
+            val isBulkApplied = (matchedBulk != null && matchedBulk.unitPrice > 0.0) ||
+                (cleanVariant.isBlank() && product.bulkUnitType.isNotBlank() &&
+                    unitType.equals(product.bulkUnitType.trim(), ignoreCase = true) && product.bulkPrice > 0.0)
             val created = CartItem(
                 id = UUID.randomUUID().toString(),
                 product = product,
@@ -608,8 +735,7 @@ object PosCartLogic {
                 variantBarcode = cleanVariant,
                 isWholesaleApplied = wholesaleApplied,
                 isBoxApplied = cleanVariant.isBlank() && unitType.equals("box", ignoreCase = true) && product.boxPrice > 0.0,
-                isBulkApplied = cleanVariant.isBlank() && product.bulkUnitType.isNotBlank() &&
-                    unitType.equals(product.bulkUnitType.trim(), ignoreCase = true) && product.bulkPrice > 0.0,
+                isBulkApplied = isBulkApplied,
                 exactSubtotal = if (allowExactAmount) cleanExact else null
             )
             cartItems.add(created)
@@ -646,7 +772,7 @@ object PosCartLogic {
             val product = productMap[productId] ?: lines.first().product
             val neededBase = roundClean(
                 lines.sumOf { line ->
-                    val factor = toBaseMultiplier(product, line.unitType)
+                    val factor = toBaseMultiplier(product, line.unitType, line.variantBarcode)
                     line.quantity * factor
                 },
                 3

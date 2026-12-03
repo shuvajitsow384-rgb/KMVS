@@ -26,8 +26,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import android.content.Intent
+import android.widget.Toast
+import androidx.compose.ui.platform.LocalContext
 import com.example.data.model.LedgerEntry
 import com.example.data.model.Supplier
+import com.example.ui.components.SupplierKhataHistoryDialog
+import com.example.ui.components.SupplierPurchaseBillDialog
 import com.example.ui.theme.AdaptiveDialogContainer
 import com.example.ui.theme.BrandGreen
 import com.example.ui.theme.adaptiveBodySize
@@ -46,8 +51,12 @@ fun SuppliersTab(
     viewModel: StoreViewModel,
     isBn: Boolean
 ) {
+    val context = LocalContext.current
     val suppliers by viewModel.suppliers.collectAsState()
     val ledgerEntries by viewModel.ledgerEntries.collectAsState()
+    val purchases by viewModel.purchases.collectAsState()
+    val allPurchaseItems by viewModel.allPurchaseItems.collectAsState()
+    val products by viewModel.products.collectAsState()
     val isExpanded = isExpandedTabletWidth()
     val isTablet = isTabletWidth()
 
@@ -57,6 +66,7 @@ fun SuppliersTab(
     var supplierToEdit by remember { mutableStateOf<Supplier?>(null) }
     var supplierForPayment by remember { mutableStateOf<Supplier?>(null) }
     var supplierForLedger by remember { mutableStateOf<Supplier?>(null) }
+    var supplierForPurchaseBill by remember { mutableStateOf<Supplier?>(null) }
     var supplierToDelete by remember { mutableStateOf<Supplier?>(null) }
 
     // Reconcile live balances for each supplier
@@ -278,16 +288,16 @@ fun SuppliersTab(
                             supplier = supplier,
                             isBn = isBn,
                             isSelected = isExpanded && effectiveSelectedSupplier?.id == supplier.id,
-                            onSelect = if (isExpanded) {
-                                { selectedSupplierId = supplier.id }
-                            } else null,
-                            onPay = { supplierForPayment = supplier },
-                            onViewLedger = {
+                            onSelect = {
                                 if (isExpanded) {
                                     selectedSupplierId = supplier.id
                                 } else {
                                     supplierForLedger = supplier
                                 }
+                            },
+                            onPay = { supplierForPayment = supplier },
+                            onViewLedger = {
+                                supplierForLedger = supplier
                             },
                             onEdit = {
                                 supplierToEdit = supplier
@@ -384,23 +394,57 @@ fun SuppliersTab(
         )
     }
 
-    // View Supplier Ledger Dialog
+    // View Full Supplier Khata & History Dialog (Ledger + Purchase Bills & Items)
     if (supplierForLedger != null) {
-        val sup = supplierForLedger!!
-        val supplierEntries = remember(ledgerEntries, sup.id) {
-            ledgerEntries.filter {
-                it.partyId == sup.id && (it.partyType.equals("SUPPLIER", ignoreCase = true) || it.partyType.isBlank())
-            }.sortedByDescending { it.datetime }
-        }
-
-        SupplierLedgerHistoryDialog(
+        val sup = reconciledSuppliers.find { it.id == supplierForLedger!!.id } ?: supplierForLedger!!
+        SupplierKhataHistoryDialog(
             supplier = sup,
-            entries = supplierEntries,
-            isBn = isBn,
+            allLedgerEntries = ledgerEntries,
+            purchases = purchases,
+            allPurchaseItems = allPurchaseItems,
+            initialTab = 0,
             onDismiss = { supplierForLedger = null },
-            onAddPayment = {
-                supplierForLedger = null
-                supplierForPayment = sup
+            onPayDuesClick = { targetSup ->
+                supplierForPayment = targetSup
+            },
+            onAddBillClick = { targetSup ->
+                supplierForPurchaseBill = targetSup
+            },
+            onShareStatementClick = { targetSup, statementText ->
+                val title = "Supplier Statement: ${targetSup.name}"
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, title)
+                    putExtra(Intent.EXTRA_TEXT, statementText)
+                }
+                context.startActivity(Intent.createChooser(shareIntent, title))
+            },
+            onEditSupplierClick = { targetSup ->
+                supplierToEdit = targetSup
+                showAddEditDialog = true
+            }
+        )
+    }
+
+    // Supplier Purchase Bill Dialog launched from inside Supplier Khata History
+    if (supplierForPurchaseBill != null) {
+        val targetSup = supplierForPurchaseBill!!
+        SupplierPurchaseBillDialog(
+            suppliers = reconciledSuppliers,
+            products = products,
+            initialSupplier = targetSup,
+            onDismissRequest = { supplierForPurchaseBill = null },
+            onSaveNewProduct = { newProd, onSaved ->
+                viewModel.saveProduct(newProd, onSaved)
+            },
+            onSavePurchaseBill = { purchase, items, paidAmt, priceUpdates ->
+                viewModel.recordPurchase(purchase, items, priceUpdates) {
+                    if (paidAmt > 0) {
+                        viewModel.recordSupplierPayment(purchase.supplierId, paidAmt, "CASH", "Purchase Bill Payment")
+                    }
+                    supplierForPurchaseBill = null
+                    Toast.makeText(context, "Purchase Bill Saved Successfully", Toast.LENGTH_SHORT).show()
+                }
             }
         )
     }

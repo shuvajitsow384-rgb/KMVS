@@ -250,4 +250,40 @@ class PosCreditSaleLogicTest {
         )
         assertTrue(result is PosCreditSaleLogic.PayValidationResult.EmptyCart)
     }
+
+    @Test
+    fun settlementPreview_computesChangeToReturnAndBalanceDueAccurately() {
+        // Customer tenders ₹100 for a ₹10 bill (exact screenshot scenario) -> ₹90.00 change
+        val changePreview = PosCreditSaleLogic.calculateSettlementPreview(
+            effectiveReceived = 100.0,
+            netPayable = 10.0
+        )
+        assertTrue(changePreview.hasChangeToReturn)
+        assertFalse(changePreview.hasBalanceDue)
+        assertFalse(changePreview.isExact)
+        assertEquals(90.0, changePreview.changeToReturn, 0.001)
+        assertEquals(0.0, changePreview.balanceDue, 0.001)
+
+        // Customer tenders ₹40 for a ₹100 bill -> ₹60.00 balance due
+        val duePreview = PosCreditSaleLogic.calculateSettlementPreview(
+            effectiveReceived = 40.0,
+            netPayable = 100.0
+        )
+        assertFalse(duePreview.hasChangeToReturn)
+        assertTrue(duePreview.hasBalanceDue)
+        assertFalse(duePreview.isExact)
+        assertEquals(0.0, duePreview.changeToReturn, 0.001)
+        assertEquals(60.0, duePreview.balanceDue, 0.001)
+
+        // Exact payment -> 0 change, 0 due
+        val exactPreview = PosCreditSaleLogic.calculateSettlementPreview(
+            effectiveReceived = 10.0,
+            netPayable = 10.0
+        )
+        assertFalse(exactPreview.hasChangeToReturn)
+        assertFalse(exactPreview.hasBalanceDue)
+        assertTrue(exactPreview.isExact)
+        assertEquals(0.0, exactPreview.changeToReturn, 0.001)
+        assertEquals(0.0, exactPreview.balanceDue, 0.001)
+    }
 }

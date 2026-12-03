@@ -1,0 +1,1366 @@
+package com.example.ui.components
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.NorthEast
+import androidx.compose.material.icons.filled.Payment
+import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.ReceiptLong
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.ShoppingCart
+import androidx.compose.material.icons.filled.SouthWest
+import androidx.compose.material.icons.filled.Work
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.ReceiptLong
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.TabRowDefaults
+import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.example.data.model.LedgerEntry
+import com.example.data.model.Purchase
+import com.example.data.model.PurchaseItem
+import com.example.data.model.Supplier
+import com.example.ui.i18n.LanguageManager
+import com.example.ui.theme.AdaptiveDialogContainer
+import com.example.ui.theme.TABLET_MIN_TOUCH_TARGET
+import com.example.ui.theme.adaptiveBodySize
+import com.example.ui.theme.appColors
+import com.example.ui.theme.isTabletWidth
+import com.example.util.BillPhotoHelper
+import com.example.util.SupplierKhataHelper
+import com.example.utils.LedgerBalanceSnapshot
+import com.example.utils.LedgerCalculator
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Full Supplier Khata & History Dialog:
+ * - Tab 0: Chronological Ledger History (Payments & Dues) with date filters and Before -> After running balances.
+ * - Tab 1: Purchase Bills & Items with expandable line-item details (qty, unit cost, batch, expiry) and zoomable Bill Photos.
+ * - Quick Actions: Pay Dues, + Add Bill (pre-selecting this supplier), Share Statement, and optional Edit Supplier.
+ */
+@Composable
+fun SupplierKhataHistoryDialog(
+    supplier: Supplier,
+    allLedgerEntries: List<LedgerEntry>,
+    purchases: List<Purchase>,
+    allPurchaseItems: List<PurchaseItem>,
+    initialTab: Int = 0,
+    onDismiss: () -> Unit,
+    onPayDuesClick: (Supplier) -> Unit,
+    onAddBillClick: (Supplier) -> Unit,
+    onShareStatementClick: (Supplier, String) -> Unit,
+    onEditSupplierClick: ((Supplier) -> Unit)? = null
+) {
+    val isTablet = isTabletWidth()
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        AdaptiveDialogContainer {
+            Surface(
+                modifier = if (isTablet) {
+                    Modifier
+                        .fillMaxWidth(0.92f)
+                        .widthIn(max = 720.dp)
+                        .fillMaxHeight(0.88f)
+                        .padding(vertical = 12.dp)
+                        .testTag("supplier_khata_history_dialog")
+                } else {
+                    Modifier
+                        .fillMaxWidth(0.96f)
+                        .fillMaxHeight(0.92f)
+                        .padding(vertical = 10.dp)
+                        .testTag("supplier_khata_history_dialog")
+                },
+                shape = RoundedCornerShape(22.dp),
+                color = MaterialTheme.appColors.background,
+                tonalElevation = 8.dp
+            ) {
+                SupplierKhataHistoryContent(
+                    supplier = supplier,
+                    allLedgerEntries = allLedgerEntries,
+                    purchases = purchases,
+                    allPurchaseItems = allPurchaseItems,
+                    initialTab = initialTab,
+                    onDismiss = onDismiss,
+                    onPayDuesClick = onPayDuesClick,
+                    onAddBillClick = onAddBillClick,
+                    onShareStatementClick = onShareStatementClick,
+                    onEditSupplierClick = onEditSupplierClick
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SupplierKhataHistoryContent(
+    supplier: Supplier,
+    allLedgerEntries: List<LedgerEntry>,
+    purchases: List<Purchase>,
+    allPurchaseItems: List<PurchaseItem>,
+    initialTab: Int = 0,
+    onDismiss: () -> Unit,
+    onPayDuesClick: (Supplier) -> Unit,
+    onAddBillClick: (Supplier) -> Unit,
+    onShareStatementClick: (Supplier, String) -> Unit,
+    onEditSupplierClick: ((Supplier) -> Unit)? = null
+) {
+    val isBn = LanguageManager.isBengali
+    val isTablet = isTabletWidth()
+    val appColors = MaterialTheme.appColors
+
+    var selectedTab by remember(supplier.id) { mutableIntStateOf(initialTab.coerceIn(0, 1)) }
+    LaunchedEffect(initialTab, supplier.id) {
+        selectedTab = initialTab.coerceIn(0, 1)
+    }
+
+    var selectedDateFilter by remember(supplier.id) { mutableStateOf("All Time") }
+    val expandedBillIds = remember(supplier.id) { mutableStateMapOf<String, Boolean>() }
+    var fullScreenPhotoState by remember { mutableStateOf<Pair<List<String>, Int>?>(null) }
+
+    // Supplier ledger entries & running balances
+    val supplierEntries = remember(allLedgerEntries, supplier.id, supplier.name) {
+        SupplierKhataHelper.filterLedgerEntriesForSupplier(supplier, allLedgerEntries)
+    }
+
+    val runningBalancesByEntryId = remember(allLedgerEntries, supplier.id) {
+        LedgerCalculator.calculateSupplierRunningBalances(supplier.id, allLedgerEntries)
+    }
+
+    val liveBalance = remember(supplier.id, supplier.balance, supplierEntries, allLedgerEntries) {
+        if (supplierEntries.isNotEmpty()) {
+            LedgerCalculator.calculateSupplierBalance(supplier.id, allLedgerEntries)
+        } else {
+            supplier.balance
+        }
+    }
+
+    val filteredLedgerEntries = remember(supplierEntries, selectedDateFilter) {
+        SupplierKhataHelper.filterEntriesByDateRange(supplierEntries, selectedDateFilter)
+    }
+
+    val periodTotals = remember(filteredLedgerEntries) {
+        SupplierKhataHelper.computePeriodTotals(filteredLedgerEntries)
+    }
+
+    // Supplier purchase bills & grouped items
+    val supplierPurchases = remember(purchases, supplier.id, supplier.name) {
+        SupplierKhataHelper.filterPurchasesForSupplier(supplier, purchases)
+    }
+
+    val itemsByPurchaseId = remember(allPurchaseItems, supplierPurchases) {
+        val validIds = supplierPurchases.map { it.id }.toSet()
+        allPurchaseItems
+            .filter { it.purchaseId in validIds }
+            .groupBy { it.purchaseId }
+    }
+
+    val purchaseSummary = remember(supplierPurchases, itemsByPurchaseId) {
+        SupplierKhataHelper.computePurchaseSummary(supplierPurchases, itemsByPurchaseId)
+    }
+
+    // Auto-expand the first purchase bill when opening directly on the Bills & Items tab
+    LaunchedEffect(supplierPurchases.firstOrNull()?.id, selectedTab) {
+        if (selectedTab == 1 && supplierPurchases.isNotEmpty() && expandedBillIds.isEmpty()) {
+            expandedBillIds[supplierPurchases.first().id] = true
+        }
+    }
+
+    val dateTimeFormatter = remember { SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()) }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Top Header Card: Supplier Identity + Balance Hero + Quick Actions
+        Surface(
+            color = appColors.cardSurface,
+            shadowElevation = 2.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = appColors.elevatedSurface,
+                            border = BorderStroke(1.dp, appColors.cardBorder),
+                            modifier = Modifier.size(46.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = supplier.name.trim().take(2).uppercase().ifBlank { "SP" },
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp,
+                                    color = appColors.navyPrimary
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(12.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = supplier.name,
+                                fontSize = adaptiveBodySize(16.sp, 18.sp),
+                                fontWeight = FontWeight.Bold,
+                                color = appColors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            val subMeta = buildList {
+                                if (supplier.phone.isNotBlank()) add("Ph: ${supplier.phone}")
+                                if (supplier.gstin.isNotBlank()) add("GST: ${supplier.gstin}")
+                                if (supplier.address.isNotBlank()) add(supplier.address)
+                            }.joinToString(" • ")
+                            Text(
+                                text = subMeta.ifBlank {
+                                    if (isBn) "মহাজন খাতা ও ক্রয় ইতিহাস" else "Supplier Khata & Purchase History"
+                                },
+                                fontSize = 11.sp,
+                                color = appColors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (onEditSupplierClick != null) {
+                            IconButton(
+                                onClick = { onEditSupplierClick(supplier) },
+                                modifier = Modifier
+                                    .size(if (isTablet) TABLET_MIN_TOUCH_TARGET else 38.dp)
+                                    .testTag("supplier_history_edit_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Edit,
+                                    contentDescription = "Edit Supplier",
+                                    tint = appColors.textSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier
+                                .size(if (isTablet) TABLET_MIN_TOUCH_TARGET else 38.dp)
+                                .testTag("supplier_history_close_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Close",
+                                tint = appColors.textSecondary
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Payable Balance & Quick Actions Banner
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(
+                        containerColor = when {
+                            liveBalance > 0.0 -> appColors.lightRedTint.copy(alpha = 0.65f)
+                            liveBalance < 0.0 -> appColors.infoTint.copy(alpha = 0.65f)
+                            else -> appColors.lightGreenTint.copy(alpha = 0.65f)
+                        }
+                    ),
+                    border = BorderStroke(
+                        1.dp,
+                        when {
+                            liveBalance > 0.0 -> appColors.accentMaroon.copy(alpha = 0.25f)
+                            liveBalance < 0.0 -> appColors.infoAccent.copy(alpha = 0.25f)
+                            else -> appColors.successGreen.copy(alpha = 0.25f)
+                        }
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(
+                                    text = when {
+                                        liveBalance > 0.0 -> if (isBn) "বর্তমান বাকি (Payable Due)" else "Payable Balance (Due)"
+                                        liveBalance < 0.0 -> if (isBn) "অগ্রিম জমা (Advance Paid)" else "Advance Paid to Supplier"
+                                        else -> if (isBn) "পরিশোধিত (Settled)" else "Payable Balance (Settled)"
+                                    },
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = appColors.textSecondary
+                                )
+                                Text(
+                                    text = "₹${String.format(Locale.US, "%.2f", kotlin.math.abs(liveBalance))}",
+                                    fontSize = adaptiveBodySize(20.sp, 22.sp),
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = when {
+                                        liveBalance > 0.0 -> appColors.accentMaroon
+                                        liveBalance < 0.0 -> appColors.infoAccent
+                                        else -> appColors.successGreen
+                                    }
+                                )
+                            }
+
+                            // Mini stats chips on the right
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = appColors.cardSurface
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        horizontalAlignment = Alignment.End
+                                    ) {
+                                        Text(
+                                            text = if (isBn) "মোট বিল" else "Bills",
+                                            fontSize = 9.sp,
+                                            color = appColors.textSecondary
+                                        )
+                                        Text(
+                                            text = "${purchaseSummary.billCount}",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = appColors.textPrimary
+                                        )
+                                    }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = appColors.cardSurface
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        horizontalAlignment = Alignment.End
+                                    ) {
+                                        Text(
+                                            text = if (isBn) "মোট ক্রয়" else "Purchased",
+                                            fontSize = 9.sp,
+                                            color = appColors.textSecondary
+                                        )
+                                        Text(
+                                            text = "₹${String.format(Locale.US, "%.0f", purchaseSummary.totalPurchasedAmount)}",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = appColors.textPrimary
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        // Confirmed Quick Actions: Pay Dues, + Add Bill, Share Statement
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Button(
+                                onClick = { onPayDuesClick(supplier.copy(balance = liveBalance)) },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFF15803D),
+                                    contentColor = Color.White
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .heightIn(min = if (isTablet) 48.dp else 36.dp)
+                                    .testTag("supplier_history_pay_dues_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Payment,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = if (isBn) "টাকা দিন (Pay Dues)" else "Pay Dues",
+                                    fontSize = adaptiveBodySize(11.sp, 13.sp),
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+
+                            Button(
+                                onClick = { onAddBillClick(supplier.copy(balance = liveBalance)) },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (appColors.isDark) Color(0xFF881B38) else appColors.accentMaroon,
+                                    contentColor = Color.White
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .heightIn(min = if (isTablet) 48.dp else 36.dp)
+                                    .testTag("supplier_history_add_bill_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ShoppingCart,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = if (isBn) "+ নতুন বিল (+ Add Bill)" else "+ Add Bill",
+                                    fontSize = adaptiveBodySize(11.sp, 13.sp),
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    val statementText = SupplierKhataHelper.buildShareStatementText(
+                                        supplier = supplier,
+                                        liveBalance = liveBalance,
+                                        supplierEntries = supplierEntries,
+                                        supplierPurchases = supplierPurchases,
+                                        isBn = isBn
+                                    )
+                                    onShareStatementClick(supplier, statementText)
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, appColors.cardBorder),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = appColors.cardSurface,
+                                    contentColor = appColors.navyPrimary
+                                ),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .heightIn(min = if (isTablet) 48.dp else 36.dp)
+                                    .testTag("supplier_history_share_statement_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Share,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = if (isBn) "হিসাব শেয়ার" else "Share Statement",
+                                    fontSize = adaptiveBodySize(11.sp, 13.sp),
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Two-Tab Switcher: Ledger History (Payments & Dues) vs. Purchase Bills & Items
+        TabRow(
+            selectedTabIndex = selectedTab,
+            containerColor = appColors.cardSurface,
+            contentColor = appColors.navyPrimary,
+            indicator = { tabPositions ->
+                if (selectedTab < tabPositions.size) {
+                    TabRowDefaults.SecondaryIndicator(
+                        modifier = Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
+                        height = 3.dp,
+                        color = appColors.accentMaroon
+                    )
+                }
+            }
+        ) {
+            Tab(
+                selected = selectedTab == 0,
+                onClick = { selectedTab = 0 },
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("supplier_history_tab_ledger"),
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.ReceiptLong,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (isBn) {
+                                "লেনদেন খতিয়ান (${supplierEntries.size})"
+                            } else {
+                                "Ledger History (${supplierEntries.size})"
+                            },
+                            fontWeight = FontWeight.Bold,
+                            fontSize = adaptiveBodySize(12.sp, 13.sp)
+                        )
+                    }
+                }
+            )
+
+            Tab(
+                selected = selectedTab == 1,
+                onClick = { selectedTab = 1 },
+                modifier = Modifier
+                    .heightIn(min = 48.dp)
+                    .testTag("supplier_history_tab_bills"),
+                text = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Work,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (isBn) {
+                                "বিল ও মাল (${purchaseSummary.billCount})"
+                            } else {
+                                "Bills & Items (${purchaseSummary.billCount})"
+                            },
+                            fontWeight = FontWeight.Bold,
+                            fontSize = adaptiveBodySize(12.sp, 13.sp)
+                        )
+                    }
+                }
+            )
+        }
+
+        // Main Tab Body
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+        ) {
+            when (selectedTab) {
+                0 -> SupplierLedgerHistoryTabPane(
+                    entries = filteredLedgerEntries,
+                    runningBalancesByEntryId = runningBalancesByEntryId,
+                    periodTotals = periodTotals,
+                    selectedDateFilter = selectedDateFilter,
+                    onSelectDateFilter = { selectedDateFilter = it },
+                    supplierPurchasesCount = supplierPurchases.size,
+                    onSwitchToBillsTab = { selectedTab = 1 },
+                    dateTimeFormatter = dateTimeFormatter,
+                    isBn = isBn,
+                    isTablet = isTablet
+                )
+
+                1 -> SupplierPurchaseBillsTabPane(
+                    supplierPurchases = supplierPurchases,
+                    itemsByPurchaseId = itemsByPurchaseId,
+                    purchaseSummary = purchaseSummary,
+                    expandedBillIds = expandedBillIds,
+                    onToggleExpandBill = { purchaseId ->
+                        val current = expandedBillIds[purchaseId] ?: false
+                        expandedBillIds[purchaseId] = !current
+                    },
+                    onOpenBillPhotos = { photos, startIndex ->
+                        fullScreenPhotoState = photos to startIndex
+                    },
+                    onAddBillClick = { onAddBillClick(supplier.copy(balance = liveBalance)) },
+                    dateTimeFormatter = dateTimeFormatter,
+                    isBn = isBn,
+                    isTablet = isTablet
+                )
+            }
+        }
+
+        // Bottom Close Bar
+        Surface(
+            color = appColors.cardSurface,
+            shadowElevation = 4.dp
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.End
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = if (isTablet) TABLET_MIN_TOUCH_TARGET else 42.dp)
+                ) {
+                    Text(
+                        text = if (isBn) "বন্ধ করুন" else "Close",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = adaptiveBodySize(13.sp, 14.sp)
+                    )
+                }
+            }
+        }
+    }
+
+    // Full-screen zoomable Bill Photo Viewer
+    fullScreenPhotoState?.let { (photos, startIndex) ->
+        BillPhotoViewerDialog(
+            photos = photos,
+            initialIndex = startIndex,
+            isBn = isBn,
+            onDismiss = { fullScreenPhotoState = null }
+        )
+    }
+}
+
+@Composable
+private fun SupplierLedgerHistoryTabPane(
+    entries: List<LedgerEntry>,
+    runningBalancesByEntryId: Map<String, LedgerBalanceSnapshot>,
+    periodTotals: com.example.util.SupplierPeriodTotals,
+    selectedDateFilter: String,
+    onSelectDateFilter: (String) -> Unit,
+    supplierPurchasesCount: Int,
+    onSwitchToBillsTab: () -> Unit,
+    dateTimeFormatter: SimpleDateFormat,
+    isBn: Boolean,
+    isTablet: Boolean
+) {
+    val appColors = MaterialTheme.appColors
+    val dateFilters = listOf("All Time", "Today", "Last 7 Days", "This Month")
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+    ) {
+        // Date Filter Chips
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            dateFilters.forEach { filter ->
+                val label = when (filter) {
+                    "All Time" -> if (isBn) "সব সময়" else "All Time"
+                    "Today" -> if (isBn) "আজ" else "Today"
+                    "Last 7 Days" -> if (isBn) "গত ৭ দিন" else "Last 7 Days"
+                    "This Month" -> if (isBn) "এই মাস" else "This Month"
+                    else -> filter
+                }
+                FilterChip(
+                    selected = selectedDateFilter == filter,
+                    onClick = { onSelectDateFilter(filter) },
+                    label = {
+                        Text(
+                            text = label,
+                            fontSize = adaptiveBodySize(11.sp, 12.sp),
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = appColors.primaryButtonBg,
+                        selectedLabelColor = Color.White,
+                        containerColor = appColors.cardSurface,
+                        labelColor = appColors.textSecondary
+                    )
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        // Period Summary Row: Total Billed/Credit Added vs Total Paid
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Card(
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+                border = BorderStroke(1.dp, appColors.cardBorder)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Text(
+                        text = if (isBn) "মোট বাকি / ক্রয় যোগ" else "Credit / Billed (+)",
+                        fontSize = 10.sp,
+                        color = appColors.textSecondary
+                    )
+                    Text(
+                        text = "+₹${String.format(Locale.US, "%.2f", periodTotals.totalCreditAdded)}",
+                        fontSize = adaptiveBodySize(14.sp, 15.sp),
+                        fontWeight = FontWeight.Bold,
+                        color = appColors.accentMaroon
+                    )
+                }
+            }
+
+            Card(
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+                border = BorderStroke(1.dp, appColors.cardBorder)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    Text(
+                        text = if (isBn) "মোট পরিশোধ" else "Payments Made (-)",
+                        fontSize = 10.sp,
+                        color = appColors.textSecondary
+                    )
+                    Text(
+                        text = "-₹${String.format(Locale.US, "%.2f", periodTotals.totalPaymentsMade)}",
+                        fontSize = adaptiveBodySize(14.sp, 15.sp),
+                        fontWeight = FontWeight.Bold,
+                        color = appColors.successGreen
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        if (entries.isEmpty()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+                border = BorderStroke(1.dp, appColors.cardBorder)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.ReceiptLong,
+                        contentDescription = null,
+                        tint = appColors.textMuted,
+                        modifier = Modifier.size(38.dp)
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = if (isBn) "কোনো লেনদেনের এন্ট্রি পাওয়া যায়নি" else "No ledger entries in this period",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        color = appColors.textPrimary
+                    )
+                    if (supplierPurchasesCount > 0) {
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = if (isBn) {
+                                "এই মহাজনের $supplierPurchasesCount টি ক্রয় বিল আছে — নিচে ট্যাপ করে বিল ও আইটেম দেখুন।"
+                            } else {
+                                "This supplier has $supplierPurchasesCount purchase bills — tap below to view bills & items."
+                            },
+                            fontSize = 12.sp,
+                            color = appColors.textSecondary
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = onSwitchToBillsTab,
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Default.Work, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isBn) "বিল ও মাল দেখুন ($supplierPurchasesCount)" else "View $supplierPurchasesCount Bills & Items",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                items(entries, key = { "sup_ledger_${it.id}" }) { entry ->
+                    val isDueIncrease = SupplierKhataHelper.isSupplierDueIncrease(entry)
+                    val runningSnapshot = runningBalancesByEntryId[entry.id]
+                    val formattedDate = remember(entry.datetime) {
+                        dateTimeFormatter.format(Date(entry.datetime))
+                    }
+
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+                        border = BorderStroke(1.dp, appColors.cardBorder)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (isDueIncrease) appColors.lightRedTint else appColors.lightGreenTint,
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = if (isDueIncrease) Icons.Default.NorthEast else Icons.Default.SouthWest,
+                                            contentDescription = null,
+                                            tint = if (isDueIncrease) appColors.accentMaroon else appColors.successGreen,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.width(10.dp))
+
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = when {
+                                            entry.type.equals("OPENING_BALANCE", ignoreCase = true) ->
+                                                if (isBn) "প্রারম্ভিক বাকি (Opening Due)" else "Opening Due Balance"
+                                            isDueIncrease ->
+                                                if (isBn) "মাল ক্রয় / বাকি বৃদ্ধি" else "Purchase Credit / Due Added"
+                                            else ->
+                                                if (isBn) "মহাজনকে পরিশোধ (Payment)" else "Payment Made to Supplier"
+                                        },
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = adaptiveBodySize(13.sp, 14.sp),
+                                        color = appColors.textPrimary
+                                    )
+                                    if (entry.note.isNotBlank()) {
+                                        Text(
+                                            text = entry.note,
+                                            fontSize = 11.sp,
+                                            color = appColors.textSecondary,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        text = formattedDate,
+                                        fontSize = 10.sp,
+                                        color = appColors.textMuted
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.width(8.dp))
+
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    text = "${if (isDueIncrease) "+" else "-"}₹${String.format(Locale.US, "%.2f", entry.amount)}",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = adaptiveBodySize(14.sp, 15.sp),
+                                    color = if (isDueIncrease) appColors.accentMaroon else appColors.successGreen
+                                )
+                                if (runningSnapshot != null) {
+                                    Text(
+                                        text = if (isBn) {
+                                            "ব্যালেন্স: ₹${String.format(Locale.US, "%.0f", runningSnapshot.balanceBefore)} → ₹${String.format(Locale.US, "%.0f", runningSnapshot.balanceAfter)}"
+                                        } else {
+                                            "Bal: ₹${String.format(Locale.US, "%.0f", runningSnapshot.balanceBefore)} → ₹${String.format(Locale.US, "%.0f", runningSnapshot.balanceAfter)}"
+                                        },
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = appColors.textSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SupplierPurchaseBillsTabPane(
+    supplierPurchases: List<Purchase>,
+    itemsByPurchaseId: Map<String, List<PurchaseItem>>,
+    purchaseSummary: com.example.util.SupplierPurchaseSummary,
+    expandedBillIds: Map<String, Boolean>,
+    onToggleExpandBill: (String) -> Unit,
+    onOpenBillPhotos: (List<String>, Int) -> Unit,
+    onAddBillClick: () -> Unit,
+    dateTimeFormatter: SimpleDateFormat,
+    isBn: Boolean,
+    isTablet: Boolean
+) {
+    val appColors = MaterialTheme.appColors
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 14.dp, vertical = 10.dp)
+    ) {
+        // Summary Strip: Total Bills, Total Items, Total Purchased, Total Unpaid on Bills
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Card(
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+                border = BorderStroke(1.dp, appColors.cardBorder)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                    Text(
+                        text = if (isBn) "মোট বিল ও আইটেম" else "Bills & Line Items",
+                        fontSize = 10.sp,
+                        color = appColors.textSecondary
+                    )
+                    Text(
+                        text = if (isBn) {
+                            "${purchaseSummary.billCount}টি বিল • ${purchaseSummary.totalItemsCount}টি মাল"
+                        } else {
+                            "${purchaseSummary.billCount} Bills • ${purchaseSummary.totalItemsCount} Items"
+                        },
+                        fontSize = adaptiveBodySize(13.sp, 14.sp),
+                        fontWeight = FontWeight.Bold,
+                        color = appColors.textPrimary
+                    )
+                }
+            }
+
+            Card(
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+                border = BorderStroke(1.dp, appColors.cardBorder)
+            ) {
+                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                    Text(
+                        text = if (isBn) "মোট ক্রয় মূল্য" else "Total Bill Value",
+                        fontSize = 10.sp,
+                        color = appColors.textSecondary
+                    )
+                    Text(
+                        text = "₹${String.format(Locale.US, "%.2f", purchaseSummary.totalPurchasedAmount)}",
+                        fontSize = adaptiveBodySize(13.sp, 14.sp),
+                        fontWeight = FontWeight.Bold,
+                        color = appColors.navyPrimary
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        if (supplierPurchases.isEmpty()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+                border = BorderStroke(1.dp, appColors.cardBorder)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Work,
+                        contentDescription = null,
+                        tint = appColors.textMuted,
+                        modifier = Modifier.size(38.dp)
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = if (isBn) "এই মহাজনের কোনো ক্রয় বিল নেই" else "No purchase bills recorded for this supplier",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp,
+                        color = appColors.textPrimary
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Button(
+                        onClick = onAddBillClick,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = appColors.accentMaroon,
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (isBn) "+ প্রথম ক্রয় বিল যোগ করুন" else "+ Record First Purchase Bill",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(supplierPurchases, key = { "sup_bill_${it.id}" }) { purchase ->
+                    val billItems = itemsByPurchaseId[purchase.id].orEmpty()
+                    val billPhotos = remember(purchase.billPhotosJson) {
+                        BillPhotoHelper.decodePhotosFromJson(purchase.billPhotosJson)
+                    }
+                    val isExpanded = expandedBillIds[purchase.id] == true
+                    val isCredit = purchase.dueAmount > 0.0 || purchase.paymentMode.equals("CREDIT", ignoreCase = true)
+                    val formattedDate = remember(purchase.datetime) {
+                        dateTimeFormatter.format(Date(purchase.datetime))
+                    }
+                    val compactItemsPreview = remember(billItems) {
+                        billItems.joinToString(", ") { item ->
+                            val qtyStr = if (item.quantity % 1.0 == 0.0) {
+                                item.quantity.toInt().toString()
+                            } else {
+                                item.quantity.toString()
+                            }
+                            "${item.productName} ($qtyStr)"
+                        }
+                    }
+
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
+                            .clickable { onToggleExpandBill(purchase.id) }
+                            .testTag("supplier_purchase_bill_card_${purchase.id}"),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+                        border = BorderStroke(
+                            width = if (isExpanded) 1.5.dp else 1.dp,
+                            color = if (isExpanded) appColors.navyPrimary.copy(alpha = 0.45f) else appColors.cardBorder
+                        )
+                    ) {
+                        Column(modifier = Modifier.padding(14.dp)) {
+                            // Top Row: Bill #, Credit/Paid Badge, Photo Badge, Total & Expand Chevron
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Bill #${purchase.id.takeLast(6).uppercase()}",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = adaptiveBodySize(13.sp, 14.sp),
+                                        color = appColors.textPrimary
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = if (isCredit) appColors.lightRedTint else appColors.lightGreenTint
+                                    ) {
+                                        Text(
+                                            text = if (isCredit) "CREDIT" else purchase.paymentMode.ifBlank { "PAID" }.uppercase(),
+                                            color = if (isCredit) appColors.accentMaroon else appColors.successGreen,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                    if (billPhotos.isNotEmpty()) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = appColors.infoTint,
+                                            modifier = Modifier.clickable {
+                                                onOpenBillPhotos(billPhotos, 0)
+                                            }
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.PhotoLibrary,
+                                                    contentDescription = "Bill Photos",
+                                                    tint = appColors.infoAccent,
+                                                    modifier = Modifier.size(11.dp)
+                                                )
+                                                Text(
+                                                    text = "${billPhotos.size}",
+                                                    color = appColors.infoAccent,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        Text(
+                                            text = "₹${String.format(Locale.US, "%.2f", purchase.totalAmount)}",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = adaptiveBodySize(15.sp, 16.sp),
+                                            color = appColors.textPrimary
+                                        )
+                                        Text(
+                                            text = if (isBn) "${billItems.size}টি আইটেম" else "${billItems.size} Items",
+                                            fontSize = 11.sp,
+                                            color = appColors.textSecondary
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Icon(
+                                        imageVector = if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                        contentDescription = if (isExpanded) "Collapse Bill" else "Expand Bill",
+                                        tint = appColors.textSecondary
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(4.dp))
+
+                            // Date + Paid/Due Breakdown line
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = formattedDate,
+                                    fontSize = 11.sp,
+                                    color = appColors.textSecondary
+                                )
+
+                                if (purchase.dueAmount > 0.0 || purchase.amountPaid > 0.0) {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        if (purchase.amountPaid > 0.0) {
+                                            Text(
+                                                text = "Paid: ₹${String.format(Locale.US, "%.0f", purchase.amountPaid)}",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = appColors.successGreen
+                                            )
+                                        }
+                                        if (purchase.dueAmount > 0.0) {
+                                            Text(
+                                                text = "Due: ₹${String.format(Locale.US, "%.0f", purchase.dueAmount)}",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = appColors.accentMaroon
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Collapsed 1-line preview of items
+                            if (!isExpanded && compactItemsPreview.isNotBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = compactItemsPreview,
+                                    fontSize = 12.sp,
+                                    color = appColors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            // Expandable Details: Line Items + Notes + Bill Photos Thumbnail Strip
+                            AnimatedVisibility(visible = isExpanded) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(top = 10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    HorizontalDivider(color = appColors.divider)
+
+                                    if (purchase.notes.isNotBlank()) {
+                                        Text(
+                                            text = if (isBn) "নোট / ইনভয়েস: ${purchase.notes}" else "Invoice / Note: ${purchase.notes}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = appColors.textSecondary
+                                        )
+                                    }
+
+                                    Text(
+                                        text = if (isBn) "ক্রয়কৃত পণ্যের তালিকা (${billItems.size}):" else "Purchased Items (${billItems.size}):",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = appColors.textPrimary
+                                    )
+
+                                    if (billItems.isEmpty()) {
+                                        Text(
+                                            text = if (isBn) "এই বিলের বিস্তারিত আইটেম সংরক্ষিত নেই" else "No itemized lines recorded on this bill",
+                                            fontSize = 11.sp,
+                                            color = appColors.textMuted
+                                        )
+                                    } else {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(
+                                                    color = appColors.elevatedSurface.copy(alpha = 0.6f),
+                                                    shape = RoundedCornerShape(10.dp)
+                                                )
+                                                .padding(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            billItems.forEachIndexed { idx, item ->
+                                                val qtyFormatted = if (item.quantity % 1.0 == 0.0) {
+                                                    item.quantity.toInt().toString()
+                                                } else {
+                                                    String.format(Locale.US, "%.2f", item.quantity)
+                                                }
+                                                Column(modifier = Modifier.fillMaxWidth()) {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Text(
+                                                            text = "${idx + 1}. ${item.productName}",
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = appColors.textPrimary,
+                                                            modifier = Modifier.weight(1f)
+                                                        )
+                                                        Text(
+                                                            text = "₹${String.format(Locale.US, "%.2f", item.subtotal)}",
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = appColors.textPrimary
+                                                        )
+                                                    }
+
+                                                    val metaParts = buildList {
+                                                        add("Qty: $qtyFormatted × ₹${String.format(Locale.US, "%.2f", item.unitCost)}")
+                                                        if (item.batchNumber.isNotBlank()) add("Batch: ${item.batchNumber}")
+                                                        if (item.expiryDate.isNotBlank()) add("Exp: ${item.expiryDate}")
+                                                    }
+                                                    Text(
+                                                        text = metaParts.joinToString(" • "),
+                                                        fontSize = 11.sp,
+                                                        color = appColors.textSecondary
+                                                    )
+                                                }
+                                                if (idx < billItems.lastIndex) {
+                                                    HorizontalDivider(
+                                                        color = appColors.divider.copy(alpha = 0.5f),
+                                                        modifier = Modifier.padding(top = 4.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Bill Photos Thumbnail Strip
+                                    if (billPhotos.isNotEmpty()) {
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            text = if (isBn) {
+                                                "বিলের ছবি (${billPhotos.size}) — বড় করে দেখতে ট্যাপ করুন:"
+                                            } else {
+                                                "Bill Photos (${billPhotos.size}) — tap to zoom:"
+                                            },
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = appColors.textPrimary
+                                        )
+                                        BillPhotoThumbnailStrip(
+                                            photos = billPhotos,
+                                            isBn = isBn,
+                                            thumbnailSize = 72.dp,
+                                            onPhotoClick = { photoIndex ->
+                                                onOpenBillPhotos(billPhotos, photoIndex)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

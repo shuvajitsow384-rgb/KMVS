@@ -7,10 +7,13 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.CompositionLocalProvider
@@ -23,6 +26,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.auth.AuthManager
 import com.example.data.auth.AuthUiState
@@ -30,7 +34,6 @@ import com.example.data.repository.StoreRepository
 import com.example.data.sync.SyncWorker
 import com.example.ui.screens.MainAppScreen
 import com.example.ui.screens.NavTab
-import com.example.ui.screens.auth.BackupPasswordPromptDialog
 import com.example.ui.screens.auth.LoginScreen
 import com.example.ui.screens.auth.SignInDiagnosticsDialog
 import com.example.ui.screens.auth.UnrecognizedAccountScreen
@@ -108,19 +111,23 @@ class MainActivity : ComponentActivity() {
                                 .background(MaterialTheme.colorScheme.background),
                             contentAlignment = Alignment.Center
                         ) {
-                            CircularProgressIndicator(color = BrandGreen)
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                CircularProgressIndicator(color = BrandGreen)
+                                Text(
+                                    text = "Opening store...",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     } else {
                         when (val state = authState) {
                             is AuthUiState.Authenticated -> {
                                 if (authManager.hasActiveFirebaseSession()) {
                                     key(state.user.uid) {
-                                        var showBackupPasswordPrompt by remember(state.user.uid) {
-                                            mutableStateOf(
-                                                authManager.shouldShowBackupPasswordPrompt(state.user.uid)
-                                            )
-                                        }
-
                                         MainAppScreen(
                                             currentUser = state.user,
                                             authManager = authManager,
@@ -128,18 +135,6 @@ class MainActivity : ComponentActivity() {
                                             requestedTab = requestedTabState.value,
                                             onRequestedTabHandled = { requestedTabState.value = null }
                                         )
-
-                                        if (showBackupPasswordPrompt) {
-                                            BackupPasswordPromptDialog(
-                                                user = state.user,
-                                                authManager = authManager,
-                                                onCompleted = { showBackupPasswordPrompt = false },
-                                                onSkip = {
-                                                    authManager.markBackupPasswordPromptSkipped(state.user.uid)
-                                                    showBackupPasswordPrompt = false
-                                                }
-                                            )
-                                        }
                                     }
                                 } else {
                                     LoginScreen(

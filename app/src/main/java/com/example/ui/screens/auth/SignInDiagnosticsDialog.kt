@@ -38,7 +38,11 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,11 +62,8 @@ import com.example.ui.theme.TABLET_DIALOG_MAX_WIDTH
 import com.example.ui.theme.TABLET_MIN_TOUCH_TARGET
 import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.isTabletWidth
-import android.content.pm.PackageManager
-import android.content.pm.Signature
-import android.os.Build
+import com.example.util.AppSignatureHelper
 import com.google.firebase.FirebaseApp
-import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -94,7 +95,7 @@ fun SignInDiagnosticsDialog(
     }
 
     val (sha1, sha256) = remember {
-        getAppSignatures(context)
+        AppSignatureHelper.getAppSignatures(context)
     }
 
     val oauthClientId = remember {
@@ -105,17 +106,50 @@ fun SignInDiagnosticsDialog(
         }
     }
 
+    val databaseId = remember {
+        com.example.data.firestore.FirestoreProvider.resolveDatabaseId(context)
+    }
+
+    var appCheckDiag by remember { mutableStateOf<com.example.util.AppCheckDiagnosticsResult?>(null) }
+    var tokenClaims by remember { mutableStateOf<com.example.data.auth.AuthManager.AuthTokenClaims?>(null) }
+
+    LaunchedEffect(isFirebaseInit) {
+        if (isFirebaseInit) {
+            appCheckDiag = runCatching { com.example.util.probeAppCheckDiagnostics(context) }.getOrNull()
+            tokenClaims = runCatching {
+                com.example.data.auth.AuthManager.getInstance(context).inspectCurrentTokenClaims(forceRefresh = false)
+            }.getOrNull()
+        }
+    }
+
     val timeStr = diagnostic?.timestamp?.let {
         SimpleDateFormat("HH:mm:ss dd-MMM-yyyy", Locale.getDefault()).format(Date(it))
     } ?: "N/A"
 
     val fullReportText = buildString {
-        appendLine("=== KMVS AUTH DIAGNOSTICS ===")
+        appendLine("=== KMVS AUTH & CLOUD DIAGNOSTICS ===")
         appendLine("Package: ${context.packageName}")
         appendLine("Firebase Project Target: $realProjectId")
+        appendLine("Firestore Database ID: $databaseId")
         appendLine("Firebase App ID: $realAppId")
         appendLine("OAuth Web Client ID: $oauthClientId")
         appendLine("FirebaseApp Initialized: $isFirebaseInit")
+        tokenClaims?.let { claims ->
+            if (claims.email.isNotBlank() || claims.uid.isNotBlank()) {
+                appendLine("Auth Email: ${claims.email}")
+                appendLine("Auth UID: ${claims.uid}")
+                appendLine("Email Verified Claim: ${claims.emailVerified}")
+                appendLine("Sign-In Provider: ${claims.signInProvider}")
+            }
+        }
+        appCheckDiag?.let { ac ->
+            appendLine("Build Variant: ${ac.buildVariant}")
+            appendLine("App Check Provider: ${ac.providerName}")
+            appendLine("App Check Status: ${ac.statusSummary}")
+            if (!ac.localDebugToken.isNullOrBlank()) {
+                appendLine("Local App Check Debug Token: ${ac.localDebugToken}")
+            }
+        }
         appendLine("App Signing SHA-1: $sha1")
         appendLine("App Signing SHA-256: $sha256")
         appendLine("Timestamp: $timeStr")
@@ -201,6 +235,10 @@ fun SignInDiagnosticsDialog(
                             value = realAppId
                         )
                         DiagRow(
+                            label = if (isBn) "ডাটাবেজ আইডি" else "Firestore Database",
+                            value = com.example.data.firestore.FirestoreProvider.formatDatabaseBadgeLabel(databaseId, isBn)
+                        )
+                        DiagRow(
                             label = if (isBn) "প্যাকেজ নেম" else "Package Name",
                             value = context.packageName
                         )
@@ -212,6 +250,12 @@ fun SignInDiagnosticsDialog(
                             label = if (isBn) "ফায়ারবেস স্ট্যাটাস" else "Firebase Status",
                             value = if (isFirebaseInit) "Active (Configured)" else "Missing google-services.json"
                         )
+                        appCheckDiag?.let { ac ->
+                            DiagRow(
+                                label = "App Check (${ac.buildVariant})",
+                                value = if (ac.isTokenValid) "OK" else ac.statusSummary.take(36)
+                            )
+                        }
                         DiagRow(
                             label = if (isBn) "সময়" else "Timestamp",
                             value = timeStr
@@ -324,9 +368,9 @@ fun SignInDiagnosticsDialog(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
                                 text = if (isBn) {
-                                    "Google Play Services ত্রুটি [16]: এই কি-এর SHA-1/SHA-256 ফিঙ্গারপ্রিন্ট ফায়ারবেস কনসোলে যোগ করতে হবে। প্রয়োজনে ই-মেইল ও পাসওয়ার্ড দিয়ে লগইন করুন।"
+                                    "Google Play Services ত্রুটি [16]: এই বিল্ডের SHA-1/SHA-256 ফিঙ্গারপ্রিন্ট ফায়ারবেস কনসোলে যোগ করে আবার Google Sign-In চেষ্টা করুন।"
                                 } else {
-                                    "Google Sign-In [16]: Add this build's SHA-1 & SHA-256 fingerprint in Firebase Console. You can also sign in with Email & Password."
+                                    "Google Sign-In [16]: Register this build's SHA-1 & SHA-256 fingerprint in Firebase Console, then retry Sign in with Google."
                                 },
                                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                                 color = MaterialTheme.colorScheme.onErrorContainer
@@ -440,44 +484,5 @@ private fun FingerprintRow(
                 modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
             )
         }
-    }
-}
-
-private fun getAppSignatures(context: Context): Pair<String, String> {
-    return try {
-        val pm = context.packageManager
-        val packageName = context.packageName
-        val signatures: Array<Signature>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val packageInfo = pm.getPackageInfo(packageName, PackageManager.GET_SIGNING_CERTIFICATES)
-            val signingInfo = packageInfo.signingInfo
-            if (signingInfo != null) {
-                if (signingInfo.hasMultipleSigners()) {
-                    signingInfo.apkContentsSigners
-                } else {
-                    signingInfo.signingCertificateHistory
-                }
-            } else null
-        } else {
-            @Suppress("DEPRECATION")
-            val packageInfo = pm.getPackageInfo(packageName, PackageManager.GET_SIGNATURES)
-            @Suppress("DEPRECATION")
-            packageInfo.signatures
-        }
-
-        val sig = signatures?.firstOrNull()
-        if (sig != null) {
-            val bytes = sig.toByteArray()
-            val mdSha1 = MessageDigest.getInstance("SHA-1")
-            val sha1 = mdSha1.digest(bytes).joinToString(":") { "%02X".format(it) }
-
-            val mdSha256 = MessageDigest.getInstance("SHA-256")
-            val sha256 = mdSha256.digest(bytes).joinToString(":") { "%02X".format(it) }
-
-            Pair(sha1, sha256)
-        } else {
-            Pair("Not Available", "Not Available")
-        }
-    } catch (e: Exception) {
-        Pair("Unavailable (${e.localizedMessage ?: "error"})", "Unavailable (${e.localizedMessage ?: "error"})")
     }
 }

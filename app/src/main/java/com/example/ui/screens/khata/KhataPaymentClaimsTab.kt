@@ -1,10 +1,7 @@
 package com.example.ui.screens.khata
 
-import android.graphics.BitmapFactory
-import android.util.Base64
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -25,6 +22,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -65,7 +63,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -75,9 +72,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import coil.compose.AsyncImage
 import com.example.data.auth.AuthUser
 import com.example.data.model.PaymentClaim
+import com.example.ui.components.SafeBase64OrAsyncImage
 import com.example.ui.i18n.LanguageManager
 import com.example.ui.theme.TABLET_MIN_TOUCH_TARGET
 import com.example.ui.theme.adaptiveBodySize
@@ -87,17 +84,21 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-@Composable
-fun KhataPaymentClaimsTab(
-    claims: List<PaymentClaim>,
-    currentUser: AuthUser?,
-    isTablet: Boolean,
-    onApproveClaim: (PaymentClaim, String) -> Unit,
-    onRejectClaim: (PaymentClaim, String, String) -> Unit
+class KhataPaymentClaimsState(
+    val dateFormat: SimpleDateFormat
 ) {
-    val isBn = LanguageManager.isBengali
-    val dateFormat = remember { SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()) }
+    var pendingClaims by mutableStateOf<List<PaymentClaim>>(emptyList())
+    var historyClaims by mutableStateOf<List<PaymentClaim>>(emptyList())
+    var totalPendingAmount by mutableStateOf(0.0)
+    var historyExpanded by mutableStateOf(false)
+    var selectedClaimForApprove by mutableStateOf<PaymentClaim?>(null)
+    var selectedClaimForReject by mutableStateOf<PaymentClaim?>(null)
+    var zoomedScreenshot by mutableStateOf<PaymentClaim?>(null)
+}
 
+@Composable
+fun rememberKhataPaymentClaimsState(claims: List<PaymentClaim>): KhataPaymentClaimsState {
+    val dateFormat = remember { SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()) }
     val pendingClaims = remember(claims) {
         claims.filter { KhataLinkHelper.isClaimPending(it.status) }
             .sortedByDescending { it.timestamp }
@@ -109,11 +110,23 @@ fun KhataPaymentClaimsTab(
     val totalPendingAmount = remember(pendingClaims) {
         pendingClaims.sumOf { it.claimedAmount }
     }
+    val state = remember(dateFormat) { KhataPaymentClaimsState(dateFormat) }
+    state.pendingClaims = pendingClaims
+    state.historyClaims = historyClaims
+    state.totalPendingAmount = totalPendingAmount
+    return state
+}
 
-    var historyExpanded by rememberSaveable { mutableStateOf(false) }
-    var selectedClaimForApprove by remember { mutableStateOf<PaymentClaim?>(null) }
-    var selectedClaimForReject by remember { mutableStateOf<PaymentClaim?>(null) }
-    var zoomedScreenshot by remember { mutableStateOf<PaymentClaim?>(null) }
+@Composable
+fun KhataPaymentClaimsTab(
+    claims: List<PaymentClaim>,
+    currentUser: AuthUser?,
+    isTablet: Boolean,
+    onApproveClaim: (PaymentClaim, String) -> Unit,
+    onRejectClaim: (PaymentClaim, String, String) -> Unit
+) {
+    val isBn = LanguageManager.isBengali
+    val state = rememberKhataPaymentClaimsState(claims)
 
     Box(
         modifier = Modifier
@@ -123,13 +136,48 @@ fun KhataPaymentClaimsTab(
     ) {
         LazyColumn(
             modifier = Modifier
-                .then(if (isTablet) Modifier.widthIn(max = 900.dp).fillMaxWidth() else Modifier.fillMaxWidth())
+                .fillMaxWidth()
                 .testTag("khata_payment_claims_list"),
-            contentPadding = PaddingValues(14.dp),
+            contentPadding = PaddingValues(vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // 1. Self-Reported UPI Claims Header Card
-            item {
+            khataPaymentClaimsItems(
+                state = state,
+                isBn = isBn,
+                isTablet = isTablet
+            )
+        }
+    }
+
+    KhataPaymentClaimsDialogs(
+        state = state,
+        currentUser = currentUser,
+        isBn = isBn,
+        onApproveClaim = onApproveClaim,
+        onRejectClaim = onRejectClaim
+    )
+}
+
+fun LazyListScope.khataPaymentClaimsItems(
+    state: KhataPaymentClaimsState,
+    isBn: Boolean,
+    isTablet: Boolean
+) {
+    val pendingClaims = state.pendingClaims
+    val historyClaims = state.historyClaims
+    val totalPendingAmount = state.totalPendingAmount
+    val dateFormat = state.dateFormat
+    val tabletContentModifier = if (isTablet) Modifier.widthIn(max = 900.dp).fillMaxWidth() else Modifier.fillMaxWidth()
+
+    // 1. Self-Reported UPI Claims Header Card
+    item(key = "claims_header_card") {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Box(modifier = tabletContentModifier) {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -223,10 +271,19 @@ fun KhataPaymentClaimsTab(
                     }
                 }
             }
+        }
+    }
 
-            // 2. Pending List or Empty State
-            if (pendingClaims.isEmpty()) {
-                item {
+    // 2. Pending List or Empty State
+    if (pendingClaims.isEmpty()) {
+        item(key = "claims_empty_card") {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                Box(modifier = tabletContentModifier) {
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -267,22 +324,40 @@ fun KhataPaymentClaimsTab(
                         }
                     }
                 }
-            } else {
-                items(pendingClaims, key = { it.id }) { claim ->
+            }
+        }
+    } else {
+        items(pendingClaims, key = { "claim_${it.id}" }) { claim ->
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                Box(modifier = tabletContentModifier) {
                     InlinePaymentClaimCard(
                         claim = claim,
                         isBn = isBn,
                         isTablet = isTablet,
                         dateFormat = dateFormat,
-                        onZoomScreenshot = { zoomedScreenshot = claim },
-                        onConfirm = { selectedClaimForApprove = claim },
-                        onReject = { selectedClaimForReject = claim }
+                        onZoomScreenshot = { state.zoomedScreenshot = claim },
+                        onConfirm = { state.selectedClaimForApprove = claim },
+                        onReject = { state.selectedClaimForReject = claim }
                     )
                 }
             }
+        }
+    }
 
-            // 3. Expandable Claims History & Audit (n)
-            item {
+    // 3. Expandable Claims History & Audit (n)
+    item(key = "claims_history_audit") {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Box(modifier = tabletContentModifier) {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -295,7 +370,7 @@ fun KhataPaymentClaimsTab(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clickable { historyExpanded = !historyExpanded }
+                                .clickable { state.historyExpanded = !state.historyExpanded }
                                 .padding(horizontal = 14.dp, vertical = 14.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
@@ -316,13 +391,13 @@ fun KhataPaymentClaimsTab(
                                 )
                             }
                             Icon(
-                                imageVector = if (historyExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                                contentDescription = if (historyExpanded) "Collapse" else "Expand",
+                                imageVector = if (state.historyExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                contentDescription = if (state.historyExpanded) "Collapse" else "Expand",
                                 tint = MaterialTheme.appColors.textSecondary
                             )
                         }
 
-                        AnimatedVisibility(visible = historyExpanded) {
+                        AnimatedVisibility(visible = state.historyExpanded) {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -344,7 +419,7 @@ fun KhataPaymentClaimsTab(
                                             isBn = isBn,
                                             isTablet = isTablet,
                                             dateFormat = dateFormat,
-                                            onZoomScreenshot = { zoomedScreenshot = claim },
+                                            onZoomScreenshot = { state.zoomedScreenshot = claim },
                                             onConfirm = {},
                                             onReject = {}
                                         )
@@ -357,12 +432,21 @@ fun KhataPaymentClaimsTab(
             }
         }
     }
+}
 
+@Composable
+fun KhataPaymentClaimsDialogs(
+    state: KhataPaymentClaimsState,
+    currentUser: AuthUser?,
+    isBn: Boolean,
+    onApproveClaim: (PaymentClaim, String) -> Unit,
+    onRejectClaim: (PaymentClaim, String, String) -> Unit
+) {
     // Confirm Claim AlertDialog
-    if (selectedClaimForApprove != null) {
-        val claim = selectedClaimForApprove!!
+    if (state.selectedClaimForApprove != null) {
+        val claim = state.selectedClaimForApprove!!
         AlertDialog(
-            onDismissRequest = { selectedClaimForApprove = null },
+            onDismissRequest = { state.selectedClaimForApprove = null },
             title = {
                 Text(if (isBn) "পেমেন্ট অনুমোদন করবেন?" else "Confirm Payment Claim?")
             },
@@ -380,7 +464,7 @@ fun KhataPaymentClaimsTab(
                     onClick = {
                         val confirmer = currentUser?.displayName?.ifBlank { currentUser.email } ?: "Owner"
                         onApproveClaim(claim, confirmer)
-                        selectedClaimForApprove = null
+                        state.selectedClaimForApprove = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF15803D), contentColor = Color.White)
                 ) {
@@ -388,7 +472,7 @@ fun KhataPaymentClaimsTab(
                 }
             },
             dismissButton = {
-                OutlinedButton(onClick = { selectedClaimForApprove = null }) {
+                OutlinedButton(onClick = { state.selectedClaimForApprove = null }) {
                     Text(if (isBn) "বাতিল" else "Cancel")
                 }
             }
@@ -396,12 +480,12 @@ fun KhataPaymentClaimsTab(
     }
 
     // Reject Claim AlertDialog (reason is optional)
-    if (selectedClaimForReject != null) {
-        val claim = selectedClaimForReject!!
+    if (state.selectedClaimForReject != null) {
+        val claim = state.selectedClaimForReject!!
         var rejectionReason by remember { mutableStateOf("") }
 
         AlertDialog(
-            onDismissRequest = { selectedClaimForReject = null },
+            onDismissRequest = { state.selectedClaimForReject = null },
             title = {
                 Text(if (isBn) "পেমেন্ট দাবি প্রত্যাখ্যান" else "Reject Payment Claim")
             },
@@ -444,7 +528,7 @@ fun KhataPaymentClaimsTab(
                     onClick = {
                         val rejecter = currentUser?.displayName?.ifBlank { currentUser.email } ?: "Owner"
                         onRejectClaim(claim, rejectionReason.trim(), rejecter)
-                        selectedClaimForReject = null
+                        state.selectedClaimForReject = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626), contentColor = Color.White),
                     modifier = Modifier.testTag("confirm_reject_claim_button")
@@ -453,7 +537,7 @@ fun KhataPaymentClaimsTab(
                 }
             },
             dismissButton = {
-                OutlinedButton(onClick = { selectedClaimForReject = null }) {
+                OutlinedButton(onClick = { state.selectedClaimForReject = null }) {
                     Text(if (isBn) "বাতিল" else "Cancel")
                 }
             }
@@ -461,13 +545,13 @@ fun KhataPaymentClaimsTab(
     }
 
     // Full-Screen Pinch-Zoomable Screenshot Viewer
-    if (zoomedScreenshot != null) {
-        val claim = zoomedScreenshot!!
+    if (state.zoomedScreenshot != null) {
+        val claim = state.zoomedScreenshot!!
         var scale by remember(claim.id) { mutableFloatStateOf(1f) }
         var offset by remember(claim.id) { mutableStateOf(Offset.Zero) }
 
         Dialog(
-            onDismissRequest = { zoomedScreenshot = null },
+            onDismissRequest = { state.zoomedScreenshot = null },
             properties = DialogProperties(usePlatformDefaultWidth = false)
         ) {
             Box(
@@ -515,35 +599,21 @@ fun KhataPaymentClaimsTab(
                             translationY = offset.y
                         )
 
-                    if (claim.screenshotData.isNotBlank()) {
-                        val bitmap = remember(claim.screenshotData) {
-                            try {
-                                val cleanData = claim.screenshotData.substringAfter("base64,")
-                                val decoded = Base64.decode(cleanData, Base64.DEFAULT)
-                                BitmapFactory.decodeByteArray(decoded, 0, decoded.size)
-                            } catch (_: Exception) {
-                                null
-                            }
-                        }
-                        if (bitmap != null) {
-                            Image(
-                                bitmap = bitmap.asImageBitmap(),
-                                contentDescription = "Payment Screenshot Full Screen",
-                                modifier = zoomModifier,
-                                contentScale = ContentScale.Fit
-                            )
-                        } else {
-                            Text(
-                                text = if (isBn) "স্ক্রিনশট লোড করা যায়নি" else "Unable to render screenshot image",
-                                color = Color.White
-                            )
-                        }
-                    } else if (claim.screenshotUrl.isNotBlank()) {
-                        AsyncImage(
-                            model = claim.screenshotUrl,
+                    val screenshotModel = claim.screenshotData.ifBlank { claim.screenshotUrl }
+                    if (screenshotModel.isNotBlank()) {
+                        SafeBase64OrAsyncImage(
+                            imageData = screenshotModel,
                             contentDescription = "Payment Screenshot Full Screen",
+                            contentScale = ContentScale.Fit,
+                            maxDimensionPx = 1080,
+                            preferRgb565 = false,
                             modifier = zoomModifier,
-                            contentScale = ContentScale.Fit
+                            fallbackContent = {
+                                Text(
+                                    text = if (isBn) "স্ক্রিনশট লোড করা যায়নি" else "Unable to render screenshot image",
+                                    color = Color.White
+                                )
+                            }
                         )
                     }
                 }
@@ -587,7 +657,7 @@ fun KhataPaymentClaimsTab(
                         }
                     }
                     IconButton(
-                        onClick = { zoomedScreenshot = null },
+                        onClick = { state.zoomedScreenshot = null },
                         modifier = Modifier
                             .minimumInteractiveComponentSize()
                             .testTag("close_fullscreen_screenshot_button")

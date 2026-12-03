@@ -118,6 +118,15 @@ fun SettingsScreen(
     val sales by viewModel.sales.collectAsState()
     val allSaleItems by viewModel.allSaleItems.collectAsState()
     val expenses by viewModel.expenses.collectAsState()
+    val onlineOrders by viewModel.onlineOrders.collectAsState()
+    val isWipingStoreData by viewModel.isWipingStoreData.collectAsState()
+    val wipeProgressMessage by viewModel.wipeProgressMessage.collectAsState()
+    val migrationState by viewModel.migrationState.collectAsState()
+    val legacyConfig by viewModel.legacyConfig.collectAsState()
+    val legacySignedInAccount by viewModel.legacySignedInAccount.collectAsState()
+    val legacyServiceAccount by viewModel.legacyServiceAccount.collectAsState()
+    val isRepairingProducts by viewModel.isRepairingProducts.collectAsState()
+    val recoverableProductsCount by viewModel.recoverableProductsCount.collectAsState()
 
     val employees by viewModel.employees.collectAsState()
     val attendance by viewModel.attendance.collectAsState()
@@ -283,8 +292,12 @@ fun SettingsScreen(
                     val isPublishingCatalog by viewModel.isPublishingCatalog.collectAsState()
                     val publishCatalogProgress by viewModel.publishCatalogProgress.collectAsState()
                     val lastCatalogPublishedTs by viewModel.lastCatalogPublishedTimestamp.collectAsState()
+                    val lastCatalogPublishResult by viewModel.lastCatalogPublishResult.collectAsState()
                     val visibleCatalogCount = remember(products) {
                         com.example.util.OnlineCatalogPublisher.countVisibleProducts(products)
+                    }
+                    val hiddenCatalogProductNames = remember(products) {
+                        com.example.util.OnlineCatalogPublisher.findHiddenProductNames(products)
                     }
                     val webReadyPhotosCount = remember(products) {
                         com.example.util.OnlineCatalogPublisher.countWebReadyPhotos(products)
@@ -310,6 +323,8 @@ fun SettingsScreen(
                         totalCatalogProductsCount = products.size,
                         webReadyPhotosCount = webReadyPhotosCount,
                         photosNeedingUpgradeCount = photosNeedingUpgradeCount,
+                        hiddenCatalogProductNames = hiddenCatalogProductNames,
+                        lastCatalogPublishResult = lastCatalogPublishResult,
                         lastCatalogPublishedTimestamp = lastCatalogPublishedTs,
                         isPublishingCatalog = isPublishingCatalog,
                         publishCatalogProgress = publishCatalogProgress,
@@ -317,17 +332,34 @@ fun SettingsScreen(
                             viewModel.publishOnlineCatalog { result ->
                                 if (result.isSuccess) {
                                     val summary = result.getOrThrow()
-                                    val msg = com.example.util.OnlineCatalogPublisher.formatPublishResultWithPhotosMessage(
+                                    val msg = com.example.util.OnlineCatalogPublisher.formatCloudVerifiedToastMessage(
                                         result = summary,
                                         isBn = isBn
                                     )
                                     recordLog(
-                                        "Published ${summary.publishedCount} products (${summary.photosSyncedCount} with photos) to online catalog"
+                                        "Published ${summary.publishedCount} products (${summary.photosSyncedCount} with photos; cloud live ${summary.cloudVisibleCount}) to online catalog"
                                     )
                                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                                 } else {
                                     val errMsg = result.exceptionOrNull()?.message
                                         ?: if (isBn) "অনলাইন ক্যাটালগ প্রকাশ করা যায়নি" else "Failed to publish online catalog"
+                                    Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        },
+                        onShowAllHiddenOnlineClick = {
+                            viewModel.makeAllProductsVisibleOnline { result ->
+                                if (result.isSuccess) {
+                                    val summary = result.getOrThrow()
+                                    val msg = com.example.util.OnlineCatalogPublisher.formatCloudVerifiedToastMessage(
+                                        result = summary,
+                                        isBn = isBn
+                                    )
+                                    recordLog("Enabled online visibility for all products (${summary.cloudVisibleCount} live)")
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                } else {
+                                    val errMsg = result.exceptionOrNull()?.message
+                                        ?: if (isBn) "অনলাইন দৃশ্যমানতা আপডেট ব্যর্থ" else "Failed to enable online visibility"
                                     Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
                                 }
                             }
@@ -448,6 +480,7 @@ fun SettingsScreen(
                 }
 
                 SettingsSubTab.CLOUD_BACKUP -> {
+                    val isDirectionalSyncBusy by viewModel.isDirectionalCloudSyncRunning.collectAsState()
                     CloudBackupTab(
                         isBn = isBn,
                         storeName = storeName,
@@ -480,9 +513,64 @@ fun SettingsScreen(
                         onFetchCloudSnapshots = { viewModel.fetchCloudBackupSnapshots() },
                         onRestoreBackup = { data ->
                             viewModel.restoreBackup(data)
-                            recordLog("Restored backup (${data.products.size} products, ${data.customers.size} customers)")
+                            recordLog("Restored backup (${data.products.size} products, ${data.productBatches.size} batches, ${data.customers.size} customers, ${data.sales.size} bills)")
                         },
-                        onRecordActivity = { action -> recordLog(action) }
+                        onRecordActivity = { action -> recordLog(action) },
+                        isOwnerProfile = isOwnerProfile,
+                        onlineOrdersCount = onlineOrders.size,
+                        isWipingStoreData = isWipingStoreData,
+                        wipeProgressMessage = wipeProgressMessage,
+                        onWipeAllStoreData = { onResult ->
+                            viewModel.wipeAllBusinessData(isBn = isBn, onResult = onResult)
+                        },
+                        onWipeLocalDeviceOnly = { onResult ->
+                            viewModel.wipeLocalDeviceDataOnly(isBn = isBn, onResult = onResult)
+                        },
+                        onClearCacheAndPullCloud = { onResult ->
+                            viewModel.clearPhoneCacheAndPullFromCloud(onResult = onResult)
+                        },
+                        onForceUploadToCloud = { onResult ->
+                            viewModel.forceUploadLocalDataToCloud(onResult = onResult)
+                        },
+                        onPullFromCloud = { onResult ->
+                            viewModel.pullAllDataFromCloud(onResult = onResult)
+                        },
+                        isDirectionalSyncBusy = isDirectionalSyncBusy,
+                        onBuildFullBackupJson = { viewModel.buildFullBackupJson(storeName) },
+                        migrationState = migrationState,
+                        legacyConfig = legacyConfig,
+                        legacySignedInAccount = legacySignedInAccount,
+                        legacyServiceAccount = legacyServiceAccount,
+                        onUpdateLegacyConfig = { cfg -> viewModel.updateLegacyConfig(cfg) },
+                        onLoadGoogleServicesJson = { raw, onRes ->
+                            viewModel.loadLegacyGoogleServicesJson(raw, onRes)
+                        },
+                        onLoadServiceAccountJson = { raw, onRes ->
+                            viewModel.loadLegacyServiceAccountJson(raw, onRes)
+                        },
+                        onClearServiceAccount = { viewModel.clearLegacyServiceAccount() },
+                        onSignInToLegacyFirebase = { onRes ->
+                            viewModel.signInToLegacyFirebase(context, onRes)
+                        },
+                        onFetchLegacyFirebasePreview = { scopeSel ->
+                            viewModel.fetchLegacyFirebasePreview(context, scopeSel)
+                        },
+                        onLoadBackupJsonForTransfer = { rawJson ->
+                            viewModel.loadBackupJsonForTransfer(rawJson)
+                        },
+                        onExecuteTransfer = { scopeSel, policy ->
+                            viewModel.executeStoreDataTransfer(scopeSel, policy)
+                        },
+                        onFinishTransferLocally = {
+                            viewModel.finishTransferLocallyAndSyncLater()
+                        },
+                        onClearTransferPreview = { viewModel.clearMigrationPreviewToIdle() },
+                        onResetTransferWizard = { viewModel.resetMigrationWizard(context) },
+                        isRepairingProducts = isRepairingProducts,
+                        recoverableProductsCount = recoverableProductsCount,
+                        onRepairBlankOrZeroProducts = { onRes ->
+                            viewModel.repairBlankAndZeroStockProducts(onRes)
+                        }
                     )
                 }
 
@@ -741,12 +829,43 @@ fun SettingsScreen(
     }
 
     if (showOfflineSyncDetailsDialog) {
+        val cloudDiagnosticsState by viewModel.cloudDiagnosticsState.collectAsState()
+        val isDirectionalSyncBusy by viewModel.isDirectionalCloudSyncRunning.collectAsState()
         OfflineLocalModeDialog(
             syncStatus = syncStatus,
             currentUser = currentUser,
             lastSyncTimestamp = lastSyncTime ?: 0L,
             onSyncNow = { viewModel.triggerManualSync() },
-            onDismissRequest = { showOfflineSyncDetailsDialog = false }
+            onDismissRequest = { showOfflineSyncDetailsDialog = false },
+            lastError = lastError,
+            diagnosticsState = cloudDiagnosticsState,
+            onVerifyCloud = { viewModel.verifyCloudServerCounts(force = true, bypassQuotaPause = true) },
+            onResumeFromQuotaPause = { viewModel.resumeFromQuotaPauseAndSync() },
+            onForceUploadToCloud = {
+                viewModel.forceUploadLocalDataToCloud { res ->
+                    val msg = res.fold(
+                        onSuccess = { it },
+                        onFailure = { it.message ?: if (isBn) "আপলোড ব্যর্থ হয়েছে" else "Upload failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onPullFromCloud = {
+                viewModel.pullAllDataFromCloud { res ->
+                    val msg = res.fold(
+                        onSuccess = { s ->
+                            if (isBn) {
+                                "ক্লাউড থেকে আনা হয়েছে: ${s.products} পণ্য, ${s.batches} ব্যাচ, ${s.customers} গ্রাহক, ${s.sales} বিল"
+                            } else {
+                                "Pulled from cloud: ${s.products} products, ${s.batches} batches, ${s.customers} customers, ${s.sales} bills"
+                            }
+                        },
+                        onFailure = { it.message ?: if (isBn) "ডাউনলোড ব্যর্থ হয়েছে" else "Pull from cloud failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            isDirectionalSyncBusy = isDirectionalSyncBusy
         )
     }
 }

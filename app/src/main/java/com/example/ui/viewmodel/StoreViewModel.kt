@@ -34,6 +34,7 @@ import com.example.data.sync.SyncWorker
 import com.example.util.PnlSnapshot
 import com.example.util.PnlTimeRange
 import com.example.util.StockOutPlan
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,6 +42,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -51,11 +53,52 @@ import com.example.ui.model.CartItem
 import com.example.ui.screens.SavedAiAnalysis
 import com.example.ui.screens.StaffActivityLog
 import com.example.ui.screens.StorePreferences
+import android.content.Context
+import com.example.data.firestore.FirestoreServiceAccountReader
+import com.example.data.firestore.LegacyAuthAccount
+import com.example.data.firestore.LegacyFirebaseConfig
+import com.example.data.firestore.LegacyFirebaseReader
+import com.example.data.firestore.ServiceAccountCredentials
+import com.example.data.firestore.ServiceAccountSummary
+import com.example.util.BackupExporter
 import com.example.util.BillDiscountCalculator
+import com.example.util.CategoryDeleteResult
+import com.example.util.CategoryPolicy
+import com.example.util.CategoryRenameResult
+import com.example.util.CsvTransferImporter
+import com.example.util.FullStoreTransferBundle
+import com.example.util.MergeConflictPolicy
+import com.example.util.MergeSummaryReport
 import com.example.util.PosCreditSaleLogic
+import com.example.util.QuotaResetCalculator
 import com.example.util.SaleCostCalculator
 import com.example.util.StaffAccessEngine
+import com.example.util.TransferCloudCancelHandle
+import com.example.util.TransferScopeSelection
+import kotlinx.coroutines.flow.combine
 import java.util.UUID
+
+sealed class StoreMigrationUiState {
+    data object Idle : StoreMigrationUiState()
+    data class ConnectingAndReading(val stageLabel: String, val fetchedCount: Int = 0) : StoreMigrationUiState()
+    data class PreviewReady(val bundle: FullStoreTransferBundle, val isFirebaseSource: Boolean) : StoreMigrationUiState()
+    data class MergingAndSyncing(
+        val stageLabel: String,
+        val step: Int,
+        val totalSteps: Int,
+        val processedCount: Int = 0,
+        val totalCount: Int = 0,
+        val currentBatch: Int = 0,
+        val totalBatches: Int = 0,
+        val canFinishLocally: Boolean = false
+    ) : StoreMigrationUiState()
+    data class Completed(val summary: MergeSummaryReport) : StoreMigrationUiState()
+    data class Error(
+        val message: String,
+        val showJsonFallbackHint: Boolean = true,
+        val isQuotaExhausted: Boolean = false
+    ) : StoreMigrationUiState()
+}
 
 class StoreViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -85,6 +128,11 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         if (com.example.data.auth.AuthManager.getInstance(application).isAuthorizedStaff()) {
             SyncWorker.schedulePeriodicSync(application)
         }
+        viewModelScope.launch {
+            repository.remoteWipeAppliedEvents.collect {
+                clearTransientUiSession()
+            }
+        }
     }
 
     // Sync Telemetry
@@ -94,9 +142,23 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     val lastError: StateFlow<String?> = DataSyncManager.lastError
     val syncLogs: StateFlow<List<SyncLog>> = DataSyncManager.logs
 
-    // Reactive Room data flows
+    // Reactive Room data flows (share a single products StateFlow so Room never runs duplicate SELECT * FROM products queries)
     val products: StateFlow<List<Product>> = repository.products
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val managedCategories: StateFlow<List<String>> = combine(
+        products,
+        com.example.data.store.StoreInfoManager.state
+    ) { productList, storeInfo ->
+        CategoryPolicy.resolveAvailableCategories(
+            configuredCategories = storeInfo.productCategories,
+            categoriesCustomized = storeInfo.categoriesCustomized,
+            products = productList
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CategoryPolicy.DEFAULT_CATEGORIES)
+
+    private val _isUpdatingCategories = MutableStateFlow(false)
+    val isUpdatingCategories: StateFlow<Boolean> = _isUpdatingCategories.asStateFlow()
 
     val customers: StateFlow<List<Customer>> = repository.customers
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -131,14 +193,33 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     val ledgerEntries: StateFlow<List<LedgerEntry>> = repository.ledgerEntries
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val lowStockProducts: StateFlow<List<Product>> = repository.lowStockProducts
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val lowStockProducts: StateFlow<List<Product>> = combine(products) { (productList) ->
+        productList.filter { it.currentStock <= it.lowStockThreshold }.sortedBy { it.currentStock }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val allBatches: StateFlow<List<ProductBatch>> = repository.allBatches
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val stockOutEntries: StateFlow<List<StockOutEntry>> = repository.stockOutEntries
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val recoverableProductsCount: StateFlow<Int> = combine(
+        products,
+        allBatches,
+        allPurchaseItems,
+        allSaleItems,
+        stockOutEntries
+    ) { prodList, batchList, purchItemList, saleItemList, stockOutList ->
+        com.example.util.ProductRecoveryEngine.previewRecoverableCount(
+            products = prodList,
+            batches = batchList,
+            purchaseItems = purchItemList,
+            saleItems = saleItemList,
+            stockOutEntries = stockOutList
+        )
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     val paymentClaims: StateFlow<List<PaymentClaim>> = repository.paymentClaims
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -228,6 +309,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
 
     val onlineOrders: StateFlow<List<OnlineOrder>> = repository.onlineOrders
     val newPendingOrderAlerts: SharedFlow<OnlineOrder> = repository.newPendingOrderAlerts
+    val remoteWipeAppliedEvents: SharedFlow<Long> = repository.remoteWipeAppliedEvents
 
     private val _openOrdersDialogRequested = MutableStateFlow(false)
     val openOrdersDialogRequested: StateFlow<Boolean> = _openOrdersDialogRequested.asStateFlow()
@@ -263,6 +345,41 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         StorePreferences.getLastCatalogPublishedTimestamp(application)
     )
     val lastCatalogPublishedTimestamp: StateFlow<Long> = _lastCatalogPublishedTimestamp.asStateFlow()
+
+    private val _lastCatalogPublishResult = MutableStateFlow<com.example.util.PublishCatalogResult?>(null)
+    val lastCatalogPublishResult: StateFlow<com.example.util.PublishCatalogResult?> = _lastCatalogPublishResult.asStateFlow()
+
+    private val _isWipingStoreData = MutableStateFlow(false)
+    val isWipingStoreData: StateFlow<Boolean> = _isWipingStoreData.asStateFlow()
+
+    private val _wipeProgressMessage = MutableStateFlow("")
+    val wipeProgressMessage: StateFlow<String> = _wipeProgressMessage.asStateFlow()
+
+    private val _migrationState = MutableStateFlow<StoreMigrationUiState>(StoreMigrationUiState.Idle)
+    val migrationState: StateFlow<StoreMigrationUiState> = _migrationState.asStateFlow()
+
+    private val _isRepairingProducts = MutableStateFlow(false)
+    val isRepairingProducts: StateFlow<Boolean> = _isRepairingProducts.asStateFlow()
+
+    private val _cloudDiagnosticsState = MutableStateFlow<com.example.util.CloudDiagnosticsUiState>(
+        com.example.util.CloudDiagnosticsUiState.Idle
+    )
+    val cloudDiagnosticsState: StateFlow<com.example.util.CloudDiagnosticsUiState> =
+        _cloudDiagnosticsState.asStateFlow()
+    private var cloudDiagnosticsJob: Job? = null
+
+    private val _legacyConfig = MutableStateFlow(LegacyFirebaseConfig())
+    val legacyConfig: StateFlow<LegacyFirebaseConfig> = _legacyConfig.asStateFlow()
+
+    private val _legacySignedInAccount = MutableStateFlow<LegacyAuthAccount?>(null)
+    val legacySignedInAccount: StateFlow<LegacyAuthAccount?> = _legacySignedInAccount.asStateFlow()
+
+    private var legacyServiceAccountCreds: ServiceAccountCredentials? = null
+    private val _legacyServiceAccount = MutableStateFlow<ServiceAccountSummary?>(null)
+    val legacyServiceAccount: StateFlow<ServiceAccountSummary?> = _legacyServiceAccount.asStateFlow()
+
+    private var migrationFetchJob: Job? = null
+    private var migrationMergeJob: Job? = null
 
     fun analyzeBusinessWithAi(snapshot: PnlSnapshot, period: PnlTimeRange, isBn: Boolean) {
         aiAdvisorJob?.cancel()
@@ -309,7 +426,97 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteProduct(id: String, onResult: (Result<Unit>) -> Unit = {}) {
         viewModelScope.launch {
             val res = repository.deleteProduct(id)
+            if (res.isSuccess) {
+                posCartItems.removeAll { it.product.id == id }
+            }
             onResult(res)
+        }
+    }
+
+    fun addProductCategory(rawName: String, onResult: (Result<String>) -> Unit = {}) {
+        if (_isUpdatingCategories.value) return
+        _isUpdatingCategories.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.addProductCategory(rawName)
+                res.onSuccess { added ->
+                    logStaffActivity("Added product category '$added'", category = "OPERATIONS")
+                }
+                onResult(res)
+            } finally {
+                _isUpdatingCategories.value = false
+            }
+        }
+    }
+
+    fun renameProductCategory(
+        oldName: String,
+        newName: String,
+        onResult: (Result<CategoryRenameResult>) -> Unit = {}
+    ) {
+        if (_isUpdatingCategories.value) return
+        _isUpdatingCategories.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.renameProductCategory(oldName, newName)
+                res.onSuccess { outcome ->
+                    if (posSelectedCategory.value.equals(outcome.oldName, ignoreCase = true)) {
+                        posSelectedCategory.value = outcome.newName
+                    }
+                    logStaffActivity(
+                        "Renamed category '${outcome.oldName}' to '${outcome.newName}' (${outcome.updatedProductsCount} products updated)",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _isUpdatingCategories.value = false
+            }
+        }
+    }
+
+    fun deleteProductCategory(
+        targetName: String,
+        replacementName: String?,
+        onResult: (Result<CategoryDeleteResult>) -> Unit = {}
+    ) {
+        if (_isUpdatingCategories.value) return
+        _isUpdatingCategories.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.deleteProductCategory(targetName, replacementName)
+                res.onSuccess { outcome ->
+                    if (posSelectedCategory.value.equals(outcome.deletedName, ignoreCase = true)) {
+                        posSelectedCategory.value = "All Items"
+                    }
+                    val reassignNote = if (outcome.reassignedProductsCount > 0 && !outcome.replacementName.isNullOrBlank()) {
+                        " (${outcome.reassignedProductsCount} moved to '${outcome.replacementName}')"
+                    } else ""
+                    logStaffActivity(
+                        "Deleted category '${outcome.deletedName}'$reassignNote",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _isUpdatingCategories.value = false
+            }
+        }
+    }
+
+    fun restoreDefaultCategories(onResult: (Result<List<String>>) -> Unit = {}) {
+        if (_isUpdatingCategories.value) return
+        _isUpdatingCategories.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.restoreDefaultCategories()
+                res.onSuccess {
+                    logStaffActivity("Restored default product categories", category = "OPERATIONS")
+                }
+                onResult(res)
+            } finally {
+                _isUpdatingCategories.value = false
+            }
         }
     }
 
@@ -879,6 +1086,76 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun resumeFromQuotaPauseAndSync() {
+        viewModelScope.launch {
+            repository.resumeFromQuotaPauseAndSync()
+        }
+    }
+
+    private val _isDirectionalCloudSyncRunning = MutableStateFlow(false)
+    val isDirectionalCloudSyncRunning: StateFlow<Boolean> = _isDirectionalCloudSyncRunning.asStateFlow()
+
+    fun verifyCloudServerCounts(force: Boolean = false, bypassQuotaPause: Boolean = false) {
+        if (!force && cloudDiagnosticsJob?.isActive == true) return
+        cloudDiagnosticsJob?.cancel()
+        cloudDiagnosticsJob = viewModelScope.launch {
+            _cloudDiagnosticsState.value = com.example.util.CloudDiagnosticsUiState.Checking
+            try {
+                val diag = repository.verifyCloudServerCounts(bypassQuotaPause = bypassQuotaPause)
+                _cloudDiagnosticsState.value = com.example.util.CloudDiagnosticsUiState.Loaded(diag)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val friendly = com.example.util.FirestoreSyncErrorHelper.classify(e)
+                _cloudDiagnosticsState.value = com.example.util.CloudDiagnosticsUiState.Error(
+                    message = friendly.messageEn,
+                    projectId = repository.getConnectedProjectId()
+                )
+            }
+        }
+    }
+
+    fun forceUploadLocalDataToCloud(
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        if (_isDirectionalCloudSyncRunning.value) return
+        viewModelScope.launch {
+            _isDirectionalCloudSyncRunning.value = true
+            try {
+                val res = repository.forceUploadLocalDataToCloud()
+                res.onSuccess { msg ->
+                    logStaffActivity("Force uploaded local data to cloud: $msg", category = "OPERATIONS")
+                }
+                onResult(res)
+                verifyCloudServerCounts(force = true)
+            } finally {
+                _isDirectionalCloudSyncRunning.value = false
+            }
+        }
+    }
+
+    fun pullAllDataFromCloud(
+        onResult: (Result<StoreRepository.CloudPullSummary>) -> Unit = {}
+    ) {
+        if (_isDirectionalCloudSyncRunning.value) return
+        viewModelScope.launch {
+            _isDirectionalCloudSyncRunning.value = true
+            try {
+                val res = repository.pullAllDataFromCloud()
+                res.onSuccess { summary ->
+                    logStaffActivity(
+                        "Pulled cloud data (${summary.products} products, ${summary.batches} batches, ${summary.customers} customers, ${summary.sales} POS bills)",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+                verifyCloudServerCounts(force = true)
+            } finally {
+                _isDirectionalCloudSyncRunning.value = false
+            }
+        }
+    }
+
     suspend fun backfillPublicKhataHistory(): Result<com.example.data.firestore.BackfillResult> {
         return repository.backfillPublicKhataHistory()
     }
@@ -895,7 +1172,32 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                     _publishCatalogProgress.value = done to total
                 }
                 if (res.isSuccess) {
-                    _lastCatalogPublishedTimestamp.value = res.getOrThrow().publishedAtMs
+                    val summary = res.getOrThrow()
+                    _lastCatalogPublishedTimestamp.value = summary.publishedAtMs
+                    _lastCatalogPublishResult.value = summary
+                }
+                onResult(res)
+            } finally {
+                _isPublishingCatalog.value = false
+            }
+        }
+    }
+
+    fun makeAllProductsVisibleOnline(
+        onResult: (Result<com.example.util.PublishCatalogResult>) -> Unit = {}
+    ) {
+        if (_isPublishingCatalog.value) return
+        _isPublishingCatalog.value = true
+        _publishCatalogProgress.value = 0 to products.value.size
+        viewModelScope.launch {
+            try {
+                val res = repository.makeAllProductsVisibleOnline { done, total ->
+                    _publishCatalogProgress.value = done to total
+                }
+                if (res.isSuccess) {
+                    val summary = res.getOrThrow()
+                    _lastCatalogPublishedTimestamp.value = summary.publishedAtMs
+                    _lastCatalogPublishResult.value = summary
                 }
                 onResult(res)
             } finally {
@@ -959,6 +1261,400 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                 staffName = staffName
             )
             onResult(res)
+        }
+    }
+
+    fun wipeAllBusinessData(
+        isBn: Boolean,
+        onResult: (Result<com.example.data.repository.StoreRepository.WipeStoreDataResult>) -> Unit
+    ) {
+        if (_isWipingStoreData.value) return
+        _isWipingStoreData.value = true
+        _wipeProgressMessage.value = if (isBn) {
+            "ক্লাউড সিঙ্ক বিরতি দেওয়া হচ্ছে এবং ডেটা মুছে ফেলা হচ্ছে..."
+        } else {
+            "Pausing cloud sync & preparing reset..."
+        }
+        viewModelScope.launch {
+            try {
+                val res = repository.wipeAllBusinessData { stage, deletedCount ->
+                    _wipeProgressMessage.value = when (stage) {
+                        "local_database" -> if (isBn) {
+                            "ফোনের লোকাল ডেটাবেস পরিষ্কার করা হচ্ছে..."
+                        } else {
+                            "Clearing local phone database..."
+                        }
+                        else -> if (isBn) {
+                            "ফায়ারবেস ক্লাউড থেকে মুছে ফেলা হচ্ছে (${deletedCount}টি রেকর্ড)..."
+                        } else {
+                            "Deleting cloud records ($stage • $deletedCount removed)..."
+                        }
+                    }
+                }
+                if (res.isSuccess) {
+                    clearTransientUiSession()
+                    val summary = res.getOrThrow()
+                    logStaffActivity(
+                        "Wiped all store business data (${summary.cloudDeletedDocs} cloud records cleared)",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _isWipingStoreData.value = false
+                _wipeProgressMessage.value = ""
+            }
+        }
+    }
+
+    fun wipeLocalDeviceDataOnly(
+        isBn: Boolean,
+        onResult: (Result<com.example.data.repository.StoreRepository.WipeStoreDataResult>) -> Unit
+    ) {
+        if (_isWipingStoreData.value) return
+        _isWipingStoreData.value = true
+        _wipeProgressMessage.value = if (isBn) {
+            "শুধু এই ফোনের লোকাল ডেটা পরিষ্কার করা হচ্ছে..."
+        } else {
+            "Clearing local phone data only..."
+        }
+        viewModelScope.launch {
+            try {
+                val res = repository.wipeLocalDeviceDataOnly(restartCloudListeners = false)
+                if (res.isSuccess) {
+                    clearTransientUiSession()
+                    logStaffActivity(
+                        "Cleared local phone store data (cloud untouched)",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _isWipingStoreData.value = false
+                _wipeProgressMessage.value = ""
+            }
+        }
+    }
+
+    fun clearPhoneCacheAndPullFromCloud(
+        onResult: (Result<Int>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.clearPhoneCacheAndPullFromCloud()
+            if (res.isSuccess) {
+                clearTransientUiSession()
+                logStaffActivity(
+                    "Cleared phone cache & pulled ${res.getOrDefault(0)} cloud products",
+                    category = "OPERATIONS"
+                )
+            }
+            onResult(res)
+        }
+    }
+
+    fun clearTransientUiSession() {
+        posCartItems.clear()
+        posSelectedTab.intValue = 0
+        posSearchQuery.value = ""
+        posSelectedCategory.value = "All Items"
+        posIsGlobalWholesaleMode.value = false
+        posSelectedCustomer.value = null
+        posSelectedPaymentMode.value = PosCreditSaleLogic.PAYMENT_MODE_CASH
+        posCashReceivedInput.value = ""
+        posDiscountInput.value = "0"
+        posIsPercentDiscount.value = false
+        posIsRoundOffEnabled.value = false
+        posIsCompletingSale.value = false
+        posHighlightCustomerError.value = false
+        posPendingCreditLimitWarning.value = null
+        _lastCatalogPublishResult.value = null
+        _lastCatalogPublishedTimestamp.value = 0L
+        _savedAiAnalyses.value = emptyMap()
+        resetAiAdvisorState()
+    }
+
+    suspend fun buildFullBackupJson(storeName: String): String {
+        val bundle = repository.buildFullStoreExportBundle(storeName)
+        return BackupExporter.buildFullBackupV2Json(storeName = storeName, bundle = bundle)
+    }
+
+    fun updateLegacyConfig(config: LegacyFirebaseConfig) {
+        _legacyConfig.value = config
+        _legacySignedInAccount.value = LegacyFirebaseReader.getCurrentSignedInAccount(getApplication(), config)
+    }
+
+    fun loadLegacyGoogleServicesJson(
+        rawJson: String,
+        onResult: (Result<LegacyFirebaseConfig>) -> Unit = {}
+    ) {
+        if (FirestoreServiceAccountReader.isServiceAccountJson(rawJson)) {
+            val saRes = FirestoreServiceAccountReader.parseServiceAccountJson(rawJson)
+            saRes.onSuccess { creds ->
+                legacyServiceAccountCreds = creds
+                _legacyServiceAccount.value = creds.toSummary()
+                val updated = _legacyConfig.value.copy(projectId = creds.projectId)
+                _legacyConfig.value = updated
+                if (_migrationState.value is StoreMigrationUiState.Error) {
+                    _migrationState.value = StoreMigrationUiState.Idle
+                }
+                onResult(Result.success(updated))
+            }.onFailure { err ->
+                onResult(Result.failure(err))
+            }
+            return
+        }
+
+        val parsed = LegacyFirebaseReader.parseGoogleServicesJson(
+            rawJson = rawJson,
+            databaseIdOverride = _legacyConfig.value.databaseId
+        )
+        parsed.onSuccess { cfg ->
+            _legacyConfig.value = cfg
+            _legacySignedInAccount.value = LegacyFirebaseReader.getCurrentSignedInAccount(getApplication(), cfg)
+            if (_migrationState.value is StoreMigrationUiState.Error) {
+                _migrationState.value = StoreMigrationUiState.Idle
+            }
+        }
+        onResult(parsed)
+    }
+
+    fun loadLegacyServiceAccountJson(
+        rawJson: String,
+        onResult: (Result<ServiceAccountSummary>) -> Unit = {}
+    ) {
+        val parsed = FirestoreServiceAccountReader.parseServiceAccountJson(rawJson)
+        if (parsed.isFailure) {
+            // If user picked google-services.json here by mistake, still auto-fill project config & explain clearly
+            val gsAttempt = LegacyFirebaseReader.parseGoogleServicesJson(
+                rawJson = rawJson,
+                databaseIdOverride = _legacyConfig.value.databaseId
+            )
+            if (gsAttempt.isSuccess) {
+                val cfg = gsAttempt.getOrThrow()
+                _legacyConfig.value = cfg
+                _legacySignedInAccount.value = LegacyFirebaseReader.getCurrentSignedInAccount(getApplication(), cfg)
+                onResult(
+                    Result.failure(
+                        IllegalArgumentException(
+                            "Loaded '${cfg.projectId}' into Project Config, but that file is google-services.json—not a Service Account key. Download a Service Account private key JSON from Firebase Console → Project Settings → Service Accounts."
+                        )
+                    )
+                )
+                return
+            }
+            onResult(Result.failure(parsed.exceptionOrNull()!!))
+            return
+        }
+
+        val creds = parsed.getOrThrow()
+        legacyServiceAccountCreds = creds
+        val summary = creds.toSummary()
+        _legacyServiceAccount.value = summary
+        _legacyConfig.value = _legacyConfig.value.copy(projectId = creds.projectId)
+        if (_migrationState.value is StoreMigrationUiState.Error) {
+            _migrationState.value = StoreMigrationUiState.Idle
+        }
+        onResult(Result.success(summary))
+    }
+
+    fun clearLegacyServiceAccount() {
+        legacyServiceAccountCreds = null
+        _legacyServiceAccount.value = null
+    }
+
+    fun signInToLegacyFirebase(
+        context: Context,
+        onResult: (Result<LegacyAuthAccount>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = LegacyFirebaseReader.signInWithGoogle(context, _legacyConfig.value)
+            res.onSuccess { account ->
+                _legacySignedInAccount.value = account
+                if (_migrationState.value is StoreMigrationUiState.Error) {
+                    _migrationState.value = StoreMigrationUiState.Idle
+                }
+            }
+            onResult(res)
+        }
+    }
+
+    fun fetchLegacyFirebasePreview(
+        context: Context,
+        scopeSelection: TransferScopeSelection = TransferScopeSelection()
+    ) {
+        migrationFetchJob?.cancel()
+        migrationFetchJob = viewModelScope.launch {
+            _migrationState.value = StoreMigrationUiState.ConnectingAndReading("connecting", 0)
+            val serviceCreds = legacyServiceAccountCreds
+            val res = if (serviceCreds != null) {
+                FirestoreServiceAccountReader.fetchStoreBundle(
+                    creds = serviceCreds,
+                    databaseIdOverride = _legacyConfig.value.databaseId,
+                    scope = scopeSelection,
+                    onProgress = { stage, count ->
+                        _migrationState.value = StoreMigrationUiState.ConnectingAndReading(stage, count)
+                    }
+                )
+            } else {
+                LegacyFirebaseReader.fetchStoreBundle(
+                    context = context,
+                    config = _legacyConfig.value,
+                    scope = scopeSelection,
+                    onProgress = { stage, count ->
+                        _migrationState.value = StoreMigrationUiState.ConnectingAndReading(stage, count)
+                    }
+                )
+            }
+            _migrationState.value = res.fold(
+                onSuccess = { bundle ->
+                    if (bundle.totalRecordsCount == 0 && bundle.productCategories.isEmpty()) {
+                        StoreMigrationUiState.Error(
+                            message = "Connected to '${_legacyConfig.value.projectId}', but no store records were found. Verify Database ID or switch to Backup JSON.",
+                            showJsonFallbackHint = true
+                        )
+                    } else {
+                        StoreMigrationUiState.PreviewReady(bundle = bundle, isFirebaseSource = true)
+                    }
+                },
+                onFailure = { err ->
+                    val errMsg = err.message ?: "Failed to read data from previous Firebase project."
+                    StoreMigrationUiState.Error(
+                        message = errMsg,
+                        showJsonFallbackHint = true,
+                        isQuotaExhausted = QuotaResetCalculator.isQuotaOrServerExhaustedError(errMsg)
+                    )
+                }
+            )
+        }
+    }
+
+    fun loadBackupJsonForTransfer(jsonOrCsvText: String) {
+        val res = CsvTransferImporter.parseAuto(jsonOrCsvText)
+        _migrationState.value = res.fold(
+            onSuccess = { bundle ->
+                if (bundle.totalRecordsCount == 0 && bundle.productCategories.isEmpty()) {
+                    StoreMigrationUiState.Error(
+                        message = "The selected file or pasted text contains 0 records.",
+                        showJsonFallbackHint = false
+                    )
+                } else {
+                    StoreMigrationUiState.PreviewReady(bundle = bundle, isFirebaseSource = false)
+                }
+            },
+            onFailure = { err ->
+                StoreMigrationUiState.Error(
+                    message = err.message ?: "Invalid Amar Dukan JSON or CSV/TSV data.",
+                    showJsonFallbackHint = false
+                )
+            }
+        )
+    }
+
+    private var activeTransferCloudCancelHandle: TransferCloudCancelHandle? = null
+
+    fun finishTransferLocallyAndSyncLater() {
+        activeTransferCloudCancelHandle?.requestFinishLocally()
+    }
+
+    fun executeStoreDataTransfer(
+        scopeSelection: TransferScopeSelection,
+        policy: MergeConflictPolicy
+    ) {
+        val currentPreview = _migrationState.value as? StoreMigrationUiState.PreviewReady ?: return
+        if (migrationMergeJob?.isActive == true) return
+        val cancelHandle = TransferCloudCancelHandle()
+        activeTransferCloudCancelHandle = cancelHandle
+        migrationMergeJob = viewModelScope.launch {
+            try {
+                _migrationState.value = StoreMigrationUiState.MergingAndSyncing("snapshot", 1, 5)
+                val res = repository.mergeAndSyncTransferredData(
+                    bundle = currentPreview.bundle,
+                    scopeSelection = scopeSelection,
+                    policy = policy,
+                    cancelHandle = cancelHandle,
+                    onProgress = { progress ->
+                        _migrationState.value = StoreMigrationUiState.MergingAndSyncing(
+                            stageLabel = progress.stage,
+                            step = progress.completedSteps,
+                            totalSteps = progress.totalSteps,
+                            processedCount = progress.processedCount,
+                            totalCount = progress.totalCount,
+                            currentBatch = progress.currentBatch,
+                            totalBatches = progress.totalBatches,
+                            canFinishLocally = progress.canFinishLocally
+                        )
+                    }
+                )
+                _migrationState.value = res.fold(
+                    onSuccess = { summary ->
+                        val syncNote = if (summary.cloudSyncSucceeded) {
+                            "${summary.cloudDocsUploaded} cloud docs synced"
+                        } else {
+                            "${summary.cloudDocsUploaded}/${summary.cloudDocsTotal} cloud docs synced, remaining queued"
+                        }
+                        logStaffActivity(
+                            "Transferred data from ${summary.sourceLabel}: +${summary.totalAdded} added, ${summary.totalUpdated} updated ($syncNote)",
+                            category = "OPERATIONS"
+                        )
+                        StoreMigrationUiState.Completed(summary)
+                    },
+                    onFailure = { err ->
+                        StoreMigrationUiState.Error(
+                            message = err.message ?: "Failed to merge and sync store data.",
+                            showJsonFallbackHint = false
+                        )
+                    }
+                )
+            } finally {
+                if (activeTransferCloudCancelHandle === cancelHandle) {
+                    activeTransferCloudCancelHandle = null
+                }
+            }
+        }
+    }
+
+    fun clearMigrationPreviewToIdle() {
+        migrationFetchJob?.cancel()
+        if (migrationMergeJob?.isActive == true) return
+        _migrationState.value = StoreMigrationUiState.Idle
+    }
+
+    fun resetMigrationWizard(context: Context) {
+        migrationFetchJob?.cancel()
+        if (migrationMergeJob?.isActive == true) return
+        LegacyFirebaseReader.cleanup(context)
+        legacyServiceAccountCreds = null
+        _legacyServiceAccount.value = null
+        _legacySignedInAccount.value = null
+        _migrationState.value = StoreMigrationUiState.Idle
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        legacyServiceAccountCreds = null
+        _legacyServiceAccount.value = null
+    }
+
+    fun repairBlankAndZeroStockProducts(
+        onResult: (Result<com.example.util.ProductRecoveryReport>) -> Unit = {}
+    ) {
+        if (_isRepairingProducts.value) return
+        viewModelScope.launch {
+            _isRepairingProducts.value = true
+            try {
+                val res = repository.repairBlankAndZeroStockProducts()
+                res.onSuccess { report ->
+                    if (report.repairedProductsCount > 0) {
+                        logStaffActivity(
+                            "Repaired ${report.repairedProductsCount} restored products (names: ${report.namesRecovered}, stock: ${report.stockRecovered}, cost: ${report.costsRecovered}, price: ${report.pricesRecovered})",
+                            category = "INVENTORY"
+                        )
+                    }
+                }
+                onResult(res)
+            } finally {
+                _isRepairingProducts.value = false
+            }
         }
     }
 

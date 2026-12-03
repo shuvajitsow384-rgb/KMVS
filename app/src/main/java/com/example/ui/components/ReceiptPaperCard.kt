@@ -346,6 +346,8 @@ fun ReceiptPaperCard(
                     ReceiptTotalRow(
                         label = BengaliReceiptTranslator.changeLabel(isBn),
                         value = BengaliReceiptTranslator.formatCurrency(totals.change, isBn),
+                        isBold = true,
+                        fontSize = 13.5.sp,
                         valueColor = Color(0xFF15803D)
                     )
                 }

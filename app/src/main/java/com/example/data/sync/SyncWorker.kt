@@ -11,6 +11,7 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.data.auth.AuthManager
 import com.example.data.repository.StoreRepository
+import com.example.util.QuotaCircuitBreaker
 import java.util.concurrent.TimeUnit
 
 class SyncWorker(
@@ -21,13 +22,31 @@ class SyncWorker(
     override suspend fun doWork(): Result {
         Log.i(TAG, "SyncWorker started execution")
         return try {
+            QuotaCircuitBreaker.init(applicationContext)
+            if (QuotaCircuitBreaker.isQuotaPaused(applicationContext)) {
+                Log.i(TAG, "SyncWorker skipped: Firebase Spark daily quota circuit breaker is paused until reset.")
+                return Result.success()
+            }
+            if (QuotaCircuitBreaker.remainingDailyBackgroundWrites(applicationContext) <= 0) {
+                Log.i(TAG, "SyncWorker skipped: daily background write budget already completed for today.")
+                return Result.success()
+            }
+            val repository = StoreRepository.getInstance(applicationContext)
+            if (repository.countPendingLocalChanges() == 0) {
+                Log.i(TAG, "SyncWorker skipped: 0 pending local changes (0 Firestore reads used).")
+                return Result.success()
+            }
             val authManager = AuthManager.getInstance(applicationContext)
             if (!authManager.verifyAuthorizedStaff()) {
                 Log.i(TAG, "SyncWorker skipped: user is not signed in or not authorized staff.")
                 return Result.success()
             }
-            val repository = StoreRepository.getInstance(applicationContext)
             val success = repository.pushPendingLocalChanges()
+            if (QuotaCircuitBreaker.isQuotaPaused(applicationContext)) {
+                // Do not trigger WorkManager exponential retry storm once quota is exhausted
+                Log.w(TAG, "SyncWorker paused cleanly because Firebase daily quota was exceeded.")
+                return Result.success()
+            }
             if (success) {
                 Log.i(TAG, "SyncWorker finished successfully")
                 Result.success()
@@ -51,13 +70,13 @@ class SyncWorker(
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()
 
-            val request = PeriodicWorkRequestBuilder<SyncWorker>(15, TimeUnit.MINUTES)
+            val request = PeriodicWorkRequestBuilder<SyncWorker>(60, TimeUnit.MINUTES)
                 .setConstraints(constraints)
                 .build()
 
             WorkManager.getInstance(context).enqueueUniquePeriodicWork(
                 WORK_NAME,
-                ExistingPeriodicWorkPolicy.KEEP,
+                ExistingPeriodicWorkPolicy.UPDATE,
                 request
             )
         }

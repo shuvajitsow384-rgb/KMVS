@@ -101,10 +101,13 @@ fun StoreStaffTab(
     totalCatalogProductsCount: Int,
     webReadyPhotosCount: Int,
     photosNeedingUpgradeCount: Int,
+    hiddenCatalogProductNames: List<String> = emptyList(),
+    lastCatalogPublishResult: com.example.util.PublishCatalogResult? = null,
     lastCatalogPublishedTimestamp: Long,
     isPublishingCatalog: Boolean,
     publishCatalogProgress: Pair<Int, Int>,
     onPublishOnlineCatalogClick: () -> Unit,
+    onShowAllHiddenOnlineClick: () -> Unit = {},
     onEditStoreClick: () -> Unit,
     onSaveUpiId: (String) -> Unit,
     onCopyStoreLinkClick: () -> Unit,
@@ -1121,6 +1124,143 @@ fun StoreStaffTab(
                                     color = SettingsPalette.TextPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            if (lastCatalogPublishResult?.cloudVerified == true) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("online_catalog_cloud_verified_row"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = Icons.Default.CheckCircle,
+                                            contentDescription = null,
+                                            tint = SettingsPalette.Green,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = if (isBn) "ক্লাউডে যাচাইকৃত" else "Verified in cloud",
+                                            fontSize = 12.5.sp,
+                                            color = SettingsPalette.TextSecondary
+                                        )
+                                    }
+                                    Text(
+                                        text = if (isBn) {
+                                            "${lastCatalogPublishResult.cloudVisibleCount} দৃশ্যমান • ${lastCatalogPublishResult.cloudPhotoCount} ছবি লাইভ"
+                                        } else {
+                                            "${lastCatalogPublishResult.cloudVisibleCount} live • ${lastCatalogPublishResult.cloudPhotoCount} photos"
+                                        },
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SettingsPalette.Green,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (hiddenCatalogProductNames.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        val previewNames = hiddenCatalogProductNames.take(3).joinToString(", ")
+                        val extraHidden = hiddenCatalogProductNames.size - 3
+                        val namesSummary = if (extraHidden > 0) "$previewNames (+$extraHidden)" else previewNames
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = SettingsPalette.AmberBg,
+                            border = BorderStroke(1.dp, SettingsPalette.AmberText.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("hidden_catalog_products_banner")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Default.WarningAmber,
+                                        contentDescription = null,
+                                        tint = SettingsPalette.AmberText,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = if (isBn) {
+                                            "ওয়েব শপে লুকানো: $namesSummary"
+                                        } else {
+                                            "Hidden from web shop: $namesSummary"
+                                        },
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = SettingsPalette.AmberText
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = onShowAllHiddenOnlineClick,
+                                    enabled = !isPublishingCatalog,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, SettingsPalette.AmberText.copy(alpha = 0.55f)),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("show_all_hidden_online_button")
+                                ) {
+                                    Text(
+                                        text = if (isBn) {
+                                            "সব লুকানো পণ্য অনলাইনে দেখান (${hiddenCatalogProductNames.size})"
+                                        } else {
+                                            "Make All Visible Online (${hiddenCatalogProductNames.size})"
+                                        },
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SettingsPalette.AmberText
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    val failedPhotoNames = lastCatalogPublishResult?.unreadablePhotoProductNames.orEmpty()
+                    if (failedPhotoNames.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        val photoNamesSummary = failedPhotoNames.take(3).joinToString(", ") +
+                            if (failedPhotoNames.size > 3) " (+${failedPhotoNames.size - 3})" else ""
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = SettingsPalette.AmberBg,
+                            border = BorderStroke(1.dp, SettingsPalette.AmberText.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("unreadable_catalog_photos_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.WarningAmber,
+                                    contentDescription = null,
+                                    tint = SettingsPalette.AmberText,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (isBn) {
+                                        "স্টক থেকে ছবি পুনরায় নির্বাচন করুন: $photoNamesSummary"
+                                    } else {
+                                        "Photo permission expired — re-pick in Stock: $photoNamesSummary"
+                                    },
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = SettingsPalette.AmberText
                                 )
                             }
                         }

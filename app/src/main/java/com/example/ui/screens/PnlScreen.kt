@@ -218,6 +218,8 @@ fun PnlScreen(
 
     // Dialogs
     if (showSyncDialog) {
+        val cloudDiagnosticsState by viewModel.cloudDiagnosticsState.collectAsState()
+        val isDirectionalSyncBusy by viewModel.isDirectionalCloudSyncRunning.collectAsState()
         OfflineLocalModeDialog(
             syncStatus = syncStatus,
             currentUser = currentUser,
@@ -230,7 +232,35 @@ fun PnlScreen(
                     Toast.LENGTH_SHORT
                 ).show()
             },
-            onDismissRequest = { showSyncDialog = false }
+            onDismissRequest = { showSyncDialog = false },
+            diagnosticsState = cloudDiagnosticsState,
+            onVerifyCloud = { viewModel.verifyCloudServerCounts(force = true, bypassQuotaPause = true) },
+            onResumeFromQuotaPause = { viewModel.resumeFromQuotaPauseAndSync() },
+            onForceUploadToCloud = {
+                viewModel.forceUploadLocalDataToCloud { res ->
+                    val msg = res.fold(
+                        onSuccess = { it },
+                        onFailure = { it.message ?: if (isBn) "আপলোড ব্যর্থ হয়েছে" else "Upload failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onPullFromCloud = {
+                viewModel.pullAllDataFromCloud { res ->
+                    val msg = res.fold(
+                        onSuccess = { s ->
+                            if (isBn) {
+                                "ক্লাউড থেকে আনা হয়েছে: ${s.products} পণ্য, ${s.batches} ব্যাচ, ${s.customers} গ্রাহক, ${s.sales} বিল"
+                            } else {
+                                "Pulled from cloud: ${s.products} products, ${s.batches} batches, ${s.customers} customers, ${s.sales} bills"
+                            }
+                        },
+                        onFailure = { it.message ?: if (isBn) "ডাউনলোড ব্যর্থ হয়েছে" else "Pull from cloud failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            isDirectionalSyncBusy = isDirectionalSyncBusy
         )
     }
 

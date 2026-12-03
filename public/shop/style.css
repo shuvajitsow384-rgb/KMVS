@@ -149,22 +149,22 @@ html, body {
   background: var(--md-surface-variant); overflow: hidden; display: grid; place-items: center;
 }
 .card-media.has-photo { cursor: zoom-in; }
-.product-img { width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 0.2s ease; }
+.product-img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; display: block; transition: transform 0.2s ease; }
 .card-media.has-photo:hover .product-img { transform: scale(1.03); }
 .card-media.has-photo:focus-visible { outline: 2px solid var(--md-primary); outline-offset: 2px; }
 .img-zoom-hint {
-  position: absolute; bottom: 7px; left: 7px; width: 26px; height: 26px; border-radius: 50%;
+  position: absolute; bottom: 7px; left: 7px; z-index: 2; width: 26px; height: 26px; border-radius: 50%;
   background: rgba(15, 28, 17, 0.56); color: #ffffff; display: grid; place-items: center;
   pointer-events: none; backdrop-filter: blur(2px);
 }
 .img-placeholder { color: #7e9782; display: grid; place-items: center; width: 100%; height: 100%; }
 
 .save-badge {
-  position: absolute; top: 7px; left: 7px; background: var(--md-primary); color: #ffffff;
+  position: absolute; top: 7px; left: 7px; z-index: 2; background: var(--md-primary); color: #ffffff;
   font-size: 10.5px; font-weight: 800; padding: 3px 8px; border-radius: var(--radius-pill); box-shadow: var(--shadow-sm);
 }
 .oos-badge {
-  position: absolute; bottom: 7px; right: 7px; background: rgba(33, 33, 33, 0.82); color: #ffffff;
+  position: absolute; bottom: 7px; right: 7px; z-index: 2; background: rgba(33, 33, 33, 0.82); color: #ffffff;
   font-size: 10.5px; font-weight: 700; padding: 3px 8px; border-radius: var(--radius-pill);
 }
 

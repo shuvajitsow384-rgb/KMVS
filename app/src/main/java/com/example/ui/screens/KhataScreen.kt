@@ -13,9 +13,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -25,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -106,10 +109,15 @@ import com.example.ui.components.CustomPaymentAndKhataDialog
 import com.example.ui.components.CustomerKhataCard
 import com.example.ui.components.CustomerKhataQrDialog
 import com.example.ui.components.CustomerLedgerDialog
+import com.example.ui.components.SupplierKhataHistoryDialog
 import com.example.ui.components.SupplierPurchaseBillDialog
 import com.example.ui.screens.expense.AddEditSupplierDialog
-import com.example.ui.screens.khata.KhataPaymentClaimsTab
-import com.example.ui.screens.khata.KhataTransactionHistoryTab
+import com.example.ui.screens.khata.KhataPaymentClaimsDialogs
+import com.example.ui.screens.khata.KhataTransactionHistoryDialogs
+import com.example.ui.screens.khata.khataPaymentClaimsItems
+import com.example.ui.screens.khata.khataTransactionHistoryItems
+import com.example.ui.screens.khata.rememberKhataPaymentClaimsState
+import com.example.ui.screens.khata.rememberKhataTransactionHistoryState
 import com.example.ui.i18n.LanguageManager
 import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.appColors
@@ -117,6 +125,7 @@ import com.example.ui.theme.isTabletWidth
 import com.example.ui.viewmodel.StoreViewModel
 import com.example.util.KhataLinkHelper
 import com.example.util.KhataUtils
+import com.example.util.SupplierKhataHelper
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -174,6 +183,7 @@ fun KhataScreen(
     val customers by viewModel.customers.collectAsState()
     val suppliers by viewModel.suppliers.collectAsState()
     val purchases by viewModel.purchases.collectAsState()
+    val allPurchaseItems by viewModel.allPurchaseItems.collectAsState()
     val sales by viewModel.sales.collectAsState()
     val allSaleItems by viewModel.allSaleItems.collectAsState()
     val products by viewModel.products.collectAsState()
@@ -200,6 +210,9 @@ fun KhataScreen(
     var showAddSupplierDialog by remember { mutableStateOf(false) }
     var supplierToEdit by remember { mutableStateOf<Supplier?>(null) }
     var showSupplierPurchaseBillDialog by remember { mutableStateOf(false) }
+    var purchaseBillInitialSupplier by remember { mutableStateOf<Supplier?>(null) }
+    var selectedSupplierForHistoryId by remember { mutableStateOf<String?>(null) }
+    var supplierHistoryInitialTab by remember { mutableIntStateOf(0) }
     var customerPendingLinkRegen by remember { mutableStateOf<Customer?>(null) }
     var customerForQrPopup by remember { mutableStateOf<Customer?>(null) }
     var customerPendingDelete by remember { mutableStateOf<Customer?>(null) }
@@ -350,350 +363,389 @@ fun KhataScreen(
         }
     }
 
-    Column(
+    val listState = rememberLazyListState()
+    var previousSubTab by rememberSaveable { mutableIntStateOf(activeSubTab) }
+    LaunchedEffect(activeSubTab) {
+        if (previousSubTab != activeSubTab) {
+            previousSubTab = activeSubTab
+            listState.scrollToItem(0)
+        }
+    }
+
+    val filteredCustomers = remember(customers, customerAgingMap, searchQuery, selectedFilterTag, sortByRisk) {
+        val base = customers.filter { cust ->
+            val matchesQ = cust.name.contains(searchQuery, ignoreCase = true) || cust.phone.contains(searchQuery)
+            val agingDays = customerAgingMap[cust.id]?.oldestUnpaidDays ?: 0L
+            val matchesFilter = when (selectedFilterTag) {
+                "ONLINE_LINKS" -> cust.shareToken.isNotBlank()
+                "ALL_DUES" -> cust.balance > 0.01
+                "OVERDUE_30D" -> cust.balance > 0.01 && agingDays >= 30L
+                "OVERDUE_15_29D" -> cust.balance > 0.01 && agingDays in 15L..29L
+                "HIGH_BALANCE" -> cust.balance > 0.01 && cust.balance >= 2500.0
+                "SETTLED" -> cust.balance <= 0.01
+                else -> true
+            }
+            matchesQ && matchesFilter
+        }
+        if (sortByRisk) {
+            base.sortedWith(
+                compareByDescending<Customer> {
+                    if (it.balance > 0.01) customerAgingMap[it.id]?.oldestUnpaidDays ?: 0L else -1L
+                }.thenByDescending { it.balance }
+            )
+        } else {
+            base
+        }
+    }
+    val customerTabletRows = remember(filteredCustomers) { filteredCustomers.chunked(2) }
+
+    val filteredSuppliers = remember(suppliers, searchQuery, selectedSupplierFilter) {
+        suppliers.filter { sup ->
+            val matchesSearch = searchQuery.isBlank() ||
+                sup.name.contains(searchQuery, ignoreCase = true) ||
+                sup.phone.contains(searchQuery, ignoreCase = true)
+            val matchesFilter = when (selectedSupplierFilter) {
+                "PENDING_DUES" -> sup.balance > 0.0
+                "SETTLED" -> sup.balance <= 0.0
+                else -> true
+            }
+            matchesSearch && matchesFilter
+        }
+    }
+    val supplierTabletRows = remember(filteredSuppliers) { filteredSuppliers.chunked(2) }
+
+    val claimsState = rememberKhataPaymentClaimsState(resolvedPaymentClaims)
+    val historyState = rememberKhataTransactionHistoryState(
+        ledgerEntries = allLedgerEntries,
+        customers = customers,
+        suppliers = suppliers,
+        allSaleItems = allSaleItems
+    )
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.appColors.background)
     ) {
-        // Compact Top Summary Card (To Collect / To Pay)
-        Card(
+        LazyColumn(
+            state = listState,
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            shape = RoundedCornerShape(14.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.appColors.cardSurface),
-            border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder)
+                .fillMaxSize()
+                .testTag("khata_main_list"),
+            contentPadding = PaddingValues(top = 8.dp, bottom = 96.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Left half: To Collect (পাবো)
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.appColors.lightGreenTint,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.SouthWest,
-                                contentDescription = null,
-                                tint = MaterialTheme.appColors.successGreen,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Column {
-                        Text(
-                            text = "To Collect (পাবো)",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.appColors.textSecondary
-                        )
-                        Text(
-                            text = "₹${String.format(Locale.US, "%.2f", totalToCollect)}",
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.appColors.successGreen
-                        )
-                    }
-                }
-
-                VerticalDivider(
-                    modifier = Modifier
-                        .height(36.dp)
-                        .padding(horizontal = 8.dp),
-                    color = MaterialTheme.appColors.cardBorder
-                )
-
-                // Right half: To Pay (দেবো)
-                Row(
-                    modifier = Modifier.weight(1f),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.appColors.restockAlertTint,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.NorthEast,
-                                contentDescription = null,
-                                tint = MaterialTheme.appColors.accentMaroon,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Column {
-                        Text(
-                            text = "To Pay (দেবো)",
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = MaterialTheme.appColors.textSecondary
-                        )
-                        Text(
-                            text = "₹${String.format(Locale.US, "%.2f", totalToPay)}",
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.appColors.accentMaroon
-                        )
-                    }
-                }
-            }
-        }
-
-        // Conditional Alerts Banner Row (hidden when all alert counts are 0; shows only > 0 chips)
-        AnimatedVisibility(visible = hasAnyAlerts) {
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 2.dp)
-                    .testTag("khata_alerts_banner"),
-                shape = RoundedCornerShape(10.dp),
-                color = MaterialTheme.appColors.lightRedTint,
-                border = BorderStroke(1.dp, MaterialTheme.appColors.dangerAccent.copy(alpha = 0.5f))
-            ) {
-                Row(
+            // 1. Compact Top Summary Card (To Collect / To Pay) — scrolls smoothly with page
+            item(key = "khata_top_summary") {
+                Card(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(horizontal = 14.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.appColors.cardSurface),
+                    border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder)
                 ) {
                     Row(
                         modifier = Modifier
-                            .weight(1f)
-                            .horizontalScroll(rememberScrollState()),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.Warning,
-                                contentDescription = null,
-                                tint = MaterialTheme.appColors.dangerAccent,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = if (isBn) "সতর্কতা:" else "Alerts:",
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.appColors.dangerAccent
-                            )
-                        }
-
-                        if (overdueCount30d > 0) {
-                            val isSelected = activeSubTab == 0 && selectedFilterTag == "OVERDUE_30D"
+                        // Left half: To Collect (পাবো)
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = Color(0xFFDC2626),
-                                border = if (isSelected) BorderStroke(1.5.dp, Color.White) else null,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        selectedFilterTag = if (isSelected) "ALL" else "OVERDUE_30D"
-                                        activeSubTab = 0
-                                    }
-                                    .testTag("khata_alert_30d_chip")
+                                shape = CircleShape,
+                                color = MaterialTheme.appColors.lightGreenTint,
+                                modifier = Modifier.size(34.dp)
                             ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.SouthWest,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.appColors.successGreen,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column {
                                 Text(
-                                    text = if (isBn) "$overdueCount30d মেয়াদোত্তীর্ণ 30d+" else "$overdueCount30d Overdue 30d+",
-                                    fontSize = 10.sp,
+                                    text = "To Collect (পাবো)",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.appColors.textSecondary
+                                )
+                                Text(
+                                    text = "₹${String.format(Locale.US, "%.2f", totalToCollect)}",
+                                    fontSize = 16.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    color = MaterialTheme.appColors.successGreen
                                 )
                             }
                         }
 
-                        if (overdueCount15to29 > 0) {
-                            val isSelected = activeSubTab == 0 && selectedFilterTag == "OVERDUE_15_29D"
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = Color(0xFFEA580C),
-                                border = if (isSelected) BorderStroke(1.5.dp, Color.White) else null,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        selectedFilterTag = if (isSelected) "ALL" else "OVERDUE_15_29D"
-                                        activeSubTab = 0
-                                    }
-                                    .testTag("khata_alert_15_29d_chip")
-                            ) {
-                                Text(
-                                    text = if (isBn) "$overdueCount15to29 (১৫-২৯ দিন)" else "$overdueCount15to29 15-29 Days",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
+                        VerticalDivider(
+                            modifier = Modifier
+                                .height(36.dp)
+                                .padding(horizontal = 8.dp),
+                            color = MaterialTheme.appColors.cardBorder
+                        )
 
-                        if (highBalanceCount > 0) {
-                            val isSelected = activeSubTab == 0 && selectedFilterTag == "HIGH_BALANCE"
+                        // Right half: To Pay (দেবো)
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.appColors.primaryButtonBg,
-                                border = if (isSelected) BorderStroke(1.5.dp, Color.White) else null,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable {
-                                        selectedFilterTag = if (isSelected) "ALL" else "HIGH_BALANCE"
-                                        activeSubTab = 0
-                                    }
-                                    .testTag("khata_alert_high_balance_chip")
+                                shape = CircleShape,
+                                color = MaterialTheme.appColors.restockAlertTint,
+                                modifier = Modifier.size(34.dp)
                             ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.NorthEast,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.appColors.accentMaroon,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Column {
                                 Text(
-                                    text = if (isBn) "$highBalanceCount বেশি বাকি (₹2500+)" else "$highBalanceCount High Balance (₹2500+)",
-                                    fontSize = 10.sp,
+                                    text = "To Pay (দেবো)",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.appColors.textSecondary
+                                )
+                                Text(
+                                    text = "₹${String.format(Locale.US, "%.2f", totalToPay)}",
+                                    fontSize = 16.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    color = MaterialTheme.appColors.accentMaroon
                                 )
                             }
                         }
                     }
+                }
+            }
 
-                    IconButton(
-                        onClick = {
-                            activeSubTab = 0
-                            sortByRisk = true
-                            selectedFilterTag = if (dueCustomersCount > 0) "ALL_DUES" else "ALL"
-                            Toast.makeText(
-                                context,
-                                if (isBn) "ঝুঁকি অনুযায়ী গ্রাহক সাজানো হয়েছে" else "Customer Khata sorted by highest risk",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        },
+            // 2. Conditional Alerts Banner Row (hidden when all alert counts are 0; shows only > 0 chips)
+            if (hasAnyAlerts) {
+                item(key = "khata_alerts_banner") {
+                    Surface(
                         modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .size(40.dp)
-                            .testTag("khata_alerts_bell_button")
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp)
+                            .testTag("khata_alerts_banner"),
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.appColors.lightRedTint,
+                        border = BorderStroke(1.dp, MaterialTheme.appColors.dangerAccent.copy(alpha = 0.5f))
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Notifications,
-                            contentDescription = if (isBn) "ঝুঁকিপূর্ণ গ্রাহক দেখুন" else "View high-risk customers",
-                            tint = MaterialTheme.appColors.dangerAccent,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(6.dp))
-
-        // Left-aligned Sub Navigation Tabs Bar with Navy Underline
-        ScrollableTabRow(
-            selectedTabIndex = activeSubTab,
-            edgePadding = 14.dp,
-            containerColor = MaterialTheme.appColors.cardSurface,
-            contentColor = MaterialTheme.appColors.navyPrimary,
-            indicator = { tabPositions ->
-                if (activeSubTab < tabPositions.size) {
-                    TabRowDefaults.SecondaryIndicator(
-                        modifier = Modifier.tabIndicatorOffset(tabPositions[activeSubTab]),
-                        color = MaterialTheme.appColors.navyPrimary,
-                        height = 3.dp
-                    )
-                }
-            }
-        ) {
-            Tab(
-                selected = activeSubTab == 0,
-                onClick = { activeSubTab = 0 },
-                selectedContentColor = MaterialTheme.appColors.navyPrimary,
-                unselectedContentColor = MaterialTheme.appColors.textSecondary,
-                text = { Text("Customer Khata", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
-            )
-            Tab(
-                selected = activeSubTab == 1,
-                onClick = { activeSubTab = 1 },
-                selectedContentColor = MaterialTheme.appColors.navyPrimary,
-                unselectedContentColor = MaterialTheme.appColors.textSecondary,
-                text = {
-                    val claimsLabel = if (pendingClaimsCount > 0) "Payment Claims ($pendingClaimsCount)" else "Payment Claims"
-                    Text(claimsLabel, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                }
-            )
-            Tab(
-                selected = activeSubTab == 2,
-                onClick = { activeSubTab = 2 },
-                selectedContentColor = MaterialTheme.appColors.navyPrimary,
-                unselectedContentColor = MaterialTheme.appColors.textSecondary,
-                text = { Text("Supplier Dues", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
-            )
-            Tab(
-                selected = activeSubTab == 3,
-                onClick = { activeSubTab = 3 },
-                selectedContentColor = MaterialTheme.appColors.navyPrimary,
-                unselectedContentColor = MaterialTheme.appColors.textSecondary,
-                text = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Schedule,
-                            contentDescription = null,
-                            modifier = Modifier.size(15.dp)
-                        )
-                        Text("Transaction History", fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                    }
-                }
-            )
-        }
-
-        // Tab Content Body
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-        ) {
-            when (activeSubTab) {
-                0 -> {
-                    val filteredList = remember(customers, customerAgingMap, searchQuery, selectedFilterTag, sortByRisk) {
-                        val base = customers.filter { cust ->
-                            val matchesQ = cust.name.contains(searchQuery, ignoreCase = true) || cust.phone.contains(searchQuery)
-                            val agingDays = customerAgingMap[cust.id]?.oldestUnpaidDays ?: 0L
-                            val matchesFilter = when (selectedFilterTag) {
-                                "ONLINE_LINKS" -> cust.shareToken.isNotBlank()
-                                "ALL_DUES" -> cust.balance > 0.01
-                                "OVERDUE_30D" -> cust.balance > 0.01 && agingDays >= 30L
-                                "OVERDUE_15_29D" -> cust.balance > 0.01 && agingDays in 15L..29L
-                                "HIGH_BALANCE" -> cust.balance > 0.01 && cust.balance >= 2500.0
-                                "SETTLED" -> cust.balance <= 0.01
-                                else -> true
-                            }
-                            matchesQ && matchesFilter
-                        }
-                        if (sortByRisk) {
-                            base.sortedWith(
-                                compareByDescending<Customer> {
-                                    if (it.balance > 0.01) customerAgingMap[it.id]?.oldestUnpaidDays ?: 0L else -1L
-                                }.thenByDescending { it.balance }
-                            )
-                        } else {
-                            base
-                        }
-                    }
-
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        // Title Section: Customer Accounts + Link + Add Customer
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                                .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Default.Warning,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.appColors.dangerAccent,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (isBn) "সতর্কতা:" else "Alerts:",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.appColors.dangerAccent
+                                    )
+                                }
+
+                                if (overdueCount30d > 0) {
+                                    val isSelected = activeSubTab == 0 && selectedFilterTag == "OVERDUE_30D"
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = Color(0xFFDC2626),
+                                        border = if (isSelected) BorderStroke(1.5.dp, Color.White) else null,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable {
+                                                selectedFilterTag = if (isSelected) "ALL" else "OVERDUE_30D"
+                                                activeSubTab = 0
+                                            }
+                                            .testTag("khata_alert_30d_chip")
+                                    ) {
+                                        Text(
+                                            text = if (isBn) "$overdueCount30d মেয়াদোত্তীর্ণ 30d+" else "$overdueCount30d Overdue 30d+",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+
+                                if (overdueCount15to29 > 0) {
+                                    val isSelected = activeSubTab == 0 && selectedFilterTag == "OVERDUE_15_29D"
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = Color(0xFFEA580C),
+                                        border = if (isSelected) BorderStroke(1.5.dp, Color.White) else null,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable {
+                                                selectedFilterTag = if (isSelected) "ALL" else "OVERDUE_15_29D"
+                                                activeSubTab = 0
+                                            }
+                                            .testTag("khata_alert_15_29d_chip")
+                                    ) {
+                                        Text(
+                                            text = if (isBn) "$overdueCount15to29 (১৫-২৯ দিন)" else "$overdueCount15to29 15-29 Days",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+
+                                if (highBalanceCount > 0) {
+                                    val isSelected = activeSubTab == 0 && selectedFilterTag == "HIGH_BALANCE"
+                                    Surface(
+                                        shape = RoundedCornerShape(12.dp),
+                                        color = MaterialTheme.appColors.primaryButtonBg,
+                                        border = if (isSelected) BorderStroke(1.5.dp, Color.White) else null,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .clickable {
+                                                selectedFilterTag = if (isSelected) "ALL" else "HIGH_BALANCE"
+                                                activeSubTab = 0
+                                            }
+                                            .testTag("khata_alert_high_balance_chip")
+                                    ) {
+                                        Text(
+                                            text = if (isBn) "$highBalanceCount বেশি বাকি (₹2500+)" else "$highBalanceCount High Balance (₹2500+)",
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            IconButton(
+                                onClick = {
+                                    activeSubTab = 0
+                                    sortByRisk = true
+                                    selectedFilterTag = if (dueCustomersCount > 0) "ALL_DUES" else "ALL"
+                                    Toast.makeText(
+                                        context,
+                                        if (isBn) "ঝুঁকি অনুযায়ী গ্রাহক সাজানো হয়েছে" else "Customer Khata sorted by highest risk",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .size(40.dp)
+                                    .testTag("khata_alerts_bell_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Notifications,
+                                    contentDescription = if (isBn) "ঝুঁকিপূর্ণ গ্রাহক দেখুন" else "View high-risk customers",
+                                    tint = MaterialTheme.appColors.dangerAccent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Left-aligned Sub Navigation Tabs Bar with Navy Underline
+            item(key = "khata_sub_tabs") {
+                ScrollableTabRow(
+                    selectedTabIndex = activeSubTab,
+                    edgePadding = 14.dp,
+                    containerColor = MaterialTheme.appColors.cardSurface,
+                    contentColor = MaterialTheme.appColors.navyPrimary,
+                    indicator = { tabPositions ->
+                        if (activeSubTab < tabPositions.size) {
+                            TabRowDefaults.SecondaryIndicator(
+                                modifier = Modifier.tabIndicatorOffset(tabPositions[activeSubTab]),
+                                color = MaterialTheme.appColors.navyPrimary,
+                                height = 3.dp
+                            )
+                        }
+                    }
+                ) {
+                    Tab(
+                        selected = activeSubTab == 0,
+                        onClick = { activeSubTab = 0 },
+                        selectedContentColor = MaterialTheme.appColors.navyPrimary,
+                        unselectedContentColor = MaterialTheme.appColors.textSecondary,
+                        text = { Text("Customer Khata", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
+                    )
+                    Tab(
+                        selected = activeSubTab == 1,
+                        onClick = { activeSubTab = 1 },
+                        selectedContentColor = MaterialTheme.appColors.navyPrimary,
+                        unselectedContentColor = MaterialTheme.appColors.textSecondary,
+                        text = {
+                            val claimsLabel = if (pendingClaimsCount > 0) "Payment Claims ($pendingClaimsCount)" else "Payment Claims"
+                            Text(claimsLabel, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    )
+                    Tab(
+                        selected = activeSubTab == 2,
+                        onClick = { activeSubTab = 2 },
+                        selectedContentColor = MaterialTheme.appColors.navyPrimary,
+                        unselectedContentColor = MaterialTheme.appColors.textSecondary,
+                        text = { Text("Supplier Dues", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
+                    )
+                    Tab(
+                        selected = activeSubTab == 3,
+                        onClick = { activeSubTab = 3 },
+                        selectedContentColor = MaterialTheme.appColors.navyPrimary,
+                        unselectedContentColor = MaterialTheme.appColors.textSecondary,
+                        text = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Schedule,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text("Transaction History", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            }
+                        }
+                    )
+                }
+            }
+
+            // 4. Unified Sub-Tab Body Items
+            when (activeSubTab) {
+                0 -> {
+                    item(key = "cust_header_row") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -721,7 +773,12 @@ fun KhataScreen(
                                         }
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
-                                        Icon(imageVector = Icons.Default.Link, contentDescription = "Filter Online Khata Links", tint = MaterialTheme.appColors.textPrimary, modifier = Modifier.padding(6.dp).size(18.dp))
+                                        Icon(
+                                            imageVector = Icons.Default.Link,
+                                            contentDescription = "Filter Online Khata Links",
+                                            tint = MaterialTheme.appColors.textPrimary,
+                                            modifier = Modifier.padding(6.dp).size(18.dp)
+                                        )
                                     }
                                 }
 
@@ -743,12 +800,13 @@ fun KhataScreen(
                                 }
                             }
                         }
+                    }
 
-                        // Search Bar with Risk Sort Button
+                    item(key = "cust_search_row") {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 2.dp),
+                                .padding(horizontal = 14.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             OutlinedTextField(
@@ -785,10 +843,9 @@ fun KhataScreen(
                                 Text("Risk", fontSize = adaptiveBodySize(12.sp, 14.sp), fontWeight = FontWeight.Bold)
                             }
                         }
+                    }
 
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        // Filter Chips Scroll Row (selected chip is gold)
+                    item(key = "cust_filter_chips") {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -820,100 +877,120 @@ fun KhataScreen(
                                 )
                             }
                         }
+                    }
 
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            items(filteredList, key = { it.id }) { customer ->
-                                CustomerKhataCard(
-                                    customer = customer,
-                                    agingInfo = customerAgingMap[customer.id] ?: KhataUtils.CustomerAgingInfo(0L, null),
-                                    isBn = isBn,
-                                    isTablet = isTablet,
-                                    onCardClick = { selectedCustomerForLedger = customer },
-                                    onEditClick = { customerToEdit = customer },
-                                    onDeleteRequest = { customerPendingDelete = customer },
-                                    onOpenPaymentDialog = { customPaymentCustomer = customer },
-                                    onCopyKhataLink = { copyCustomerKhataLink(customer) },
-                                    onShowKhataQr = { openCustomerKhataQr(customer) },
-                                    onShareKhataLink = { shareCustomerKhataLink(customer, false) },
-                                    onRegenerateKhataLink = { customerPendingLinkRegen = customer },
-                                    onSendSmsClick = { sendCustomerReminder(customer, false) },
-                                    onSendWhatsAppClick = { sendCustomerReminder(customer, true) }
-                                )
+                    if (filteredCustomers.isEmpty()) {
+                        item(key = "customer_empty_state") {
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.appColors.cardSurface),
+                                border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder)
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Search,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.appColors.textMuted,
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        text = if (isBn) "কোনো গ্রাহক পাওয়া যায়নি" else "No matching customers found",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.appColors.textPrimary
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = if (isBn) "অনুসন্ধান বা ফিল্টার পরিবর্তন করে দেখুন" else "Try clearing search or switching filter chips",
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.appColors.textSecondary
+                                    )
+                                }
                             }
+                        }
+                    } else if (isTablet) {
+                        items(customerTabletRows, key = { "cust_row_${it.first().id}" }) { pair ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp)
+                                    .height(IntrinsicSize.Max),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                pair.forEach { customer ->
+                                    CustomerKhataCard(
+                                        customer = customer,
+                                        agingInfo = customerAgingMap[customer.id] ?: KhataUtils.CustomerAgingInfo(0L, null),
+                                        isBn = isBn,
+                                        isTablet = isTablet,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight(),
+                                        onCardClick = { selectedCustomerForLedger = customer },
+                                        onEditClick = { customerToEdit = customer },
+                                        onDeleteRequest = { customerPendingDelete = customer },
+                                        onOpenPaymentDialog = { customPaymentCustomer = customer },
+                                        onCopyKhataLink = { copyCustomerKhataLink(customer) },
+                                        onShowKhataQr = { openCustomerKhataQr(customer) },
+                                        onShareKhataLink = { shareCustomerKhataLink(customer, false) },
+                                        onRegenerateKhataLink = { customerPendingLinkRegen = customer },
+                                        onSendSmsClick = { sendCustomerReminder(customer, false) },
+                                        onSendWhatsAppClick = { sendCustomerReminder(customer, true) }
+                                    )
+                                }
+                                if (pair.size == 1) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    } else {
+                        items(filteredCustomers, key = { "cust_${it.id}" }) { customer ->
+                            CustomerKhataCard(
+                                customer = customer,
+                                agingInfo = customerAgingMap[customer.id] ?: KhataUtils.CustomerAgingInfo(0L, null),
+                                isBn = isBn,
+                                isTablet = isTablet,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp),
+                                onCardClick = { selectedCustomerForLedger = customer },
+                                onEditClick = { customerToEdit = customer },
+                                onDeleteRequest = { customerPendingDelete = customer },
+                                onOpenPaymentDialog = { customPaymentCustomer = customer },
+                                onCopyKhataLink = { copyCustomerKhataLink(customer) },
+                                onShowKhataQr = { openCustomerKhataQr(customer) },
+                                onShareKhataLink = { shareCustomerKhataLink(customer, false) },
+                                onRegenerateKhataLink = { customerPendingLinkRegen = customer },
+                                onSendSmsClick = { sendCustomerReminder(customer, false) },
+                                onSendWhatsAppClick = { sendCustomerReminder(customer, true) }
+                            )
                         }
                     }
                 }
 
                 1 -> {
-                    KhataPaymentClaimsTab(
-                        claims = resolvedPaymentClaims,
-                        currentUser = currentUser,
-                        isTablet = isTablet,
-                        onApproveClaim = { claim, confirmedBy ->
-                            viewModel.approvePaymentClaim(claim, confirmedBy) { res ->
-                                res.onSuccess {
-                                    Toast.makeText(
-                                        context,
-                                        if (isBn) "পেমেন্ট দাবি অনুমোদিত হয়েছে" else "Claim Approved",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }.onFailure { err ->
-                                    Toast.makeText(
-                                        context,
-                                        err.message ?: if (isBn) "দাবি অনুমোদন করা যায়নি" else "Failed to approve claim",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                }
-                            }
-                        },
-                        onRejectClaim = { claim, reason, rejectedBy ->
-                            viewModel.rejectPaymentClaim(claim, reason, rejectedBy) { res ->
-                                res.onSuccess {
-                                    Toast.makeText(
-                                        context,
-                                        if (isBn) "পেমেন্ট দাবি প্রত্যাখ্যাত হয়েছে" else "Claim Rejected",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                }.onFailure { err ->
-                                    Toast.makeText(
-                                        context,
-                                        err.message ?: if (isBn) "দাবি প্রত্যাখ্যান করা যায়নি" else "Failed to reject claim",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                }
-                            }
-                        }
+                    khataPaymentClaimsItems(
+                        state = claimsState,
+                        isBn = isBn,
+                        isTablet = isTablet
                     )
                 }
 
                 2 -> {
-                    // Full-width Supplier Dues View (no side pane)
-                    val filteredSuppliers = remember(suppliers, searchQuery, selectedSupplierFilter) {
-                        suppliers.filter { sup ->
-                            val matchesSearch = searchQuery.isBlank() ||
-                                sup.name.contains(searchQuery, ignoreCase = true) ||
-                                sup.phone.contains(searchQuery, ignoreCase = true)
-                            val matchesFilter = when (selectedSupplierFilter) {
-                                "PENDING_DUES" -> sup.balance > 0.0
-                                "SETTLED" -> sup.balance <= 0.0
-                                else -> true
-                            }
-                            matchesSearch && matchesFilter
-                        }
-                    }
-
-                    Column(modifier = Modifier.fillMaxSize()) {
-                        // Header: Supplier Accounts + [Pay Dues] [Add Supplier] [New Purchase]
+                    item(key = "sup_header_row") {
                         FlowRow(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                                .padding(horizontal = 14.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
@@ -961,7 +1038,10 @@ fun KhataScreen(
                                 }
 
                                 Button(
-                                    onClick = { showSupplierPurchaseBillDialog = true },
+                                    onClick = {
+                                        purchaseBillInitialSupplier = null
+                                        showSupplierPurchaseBillDialog = true
+                                    },
                                     shape = RoundedCornerShape(10.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = if (MaterialTheme.appColors.isDark) Color(0xFF881B38) else MaterialTheme.appColors.accentMaroon,
@@ -976,8 +1056,9 @@ fun KhataScreen(
                                 }
                             }
                         }
+                    }
 
-                        // Full-width Search Supplier
+                    item(key = "sup_search_row") {
                         OutlinedTextField(
                             value = searchQuery,
                             onValueChange = { searchQuery = it },
@@ -986,7 +1067,7 @@ fun KhataScreen(
                             singleLine = true,
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 2.dp),
+                                .padding(horizontal = 14.dp),
                             shape = RoundedCornerShape(12.dp),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedContainerColor = MaterialTheme.appColors.cardSurface,
@@ -995,10 +1076,9 @@ fun KhataScreen(
                                 unfocusedBorderColor = MaterialTheme.appColors.cardBorder
                             )
                         )
+                    }
 
-                        Spacer(modifier = Modifier.height(6.dp))
-
-                        // Filter Chips: All, Pending Dues, Settled
+                    item(key = "sup_filter_chips") {
                         val supplierChipColors = FilterChipDefaults.filterChipColors(
                             selectedContainerColor = MaterialTheme.appColors.primaryButtonBg,
                             selectedLabelColor = Color.White,
@@ -1031,60 +1111,198 @@ fun KhataScreen(
                                 colors = supplierChipColors
                             )
                         }
+                    }
 
-                        Spacer(modifier = Modifier.height(8.dp))
-
-                        // Full-width Supplier List
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            items(filteredSuppliers, key = { it.id }) { supplier ->
-                                val billsCount = purchases.count {
-                                    it.supplierId == supplier.id ||
-                                        (supplier.name.isNotBlank() && it.supplierName.equals(supplier.name, ignoreCase = true))
+                    if (filteredSuppliers.isEmpty()) {
+                        item(key = "supplier_empty_state") {
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.appColors.cardSurface),
+                                border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder)
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Search,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.appColors.textMuted,
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        text = if (isBn) "কোনো মহাজন পাওয়া যায়নি" else "No matching suppliers found",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.appColors.textPrimary
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = if (isBn) "অনুসন্ধান বা ফিল্টার পরিবর্তন করে দেখুন" else "Try clearing search or switching filter chips",
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.appColors.textSecondary
+                                    )
                                 }
-                                SupplierCardItem(
-                                    supplier = supplier,
-                                    billsCount = billsCount,
-                                    isTablet = isTablet,
-                                    onShareClick = {
-                                        val title = "Supplier Account: ${supplier.name}"
-                                        val shareText = "Kali Mata Variety Store - Supplier: ${supplier.name}\nPhone: ${supplier.phone.ifBlank { "N/A" }}\nPayable Balance: Rs. ${String.format(Locale.US, "%.2f", supplier.balance)}"
-                                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/plain"
-                                            putExtra(Intent.EXTRA_SUBJECT, title)
-                                            putExtra(Intent.EXTRA_TEXT, shareText)
-                                        }
-                                        context.startActivity(Intent.createChooser(shareIntent, title))
-                                    },
-                                    onEditClick = { supplierToEdit = supplier },
-                                    onDeleteClick = {
-                                        viewModel.deleteSupplier(supplier.id) {
-                                            Toast.makeText(context, "Supplier Deleted", Toast.LENGTH_SHORT).show()
-                                        }
-                                    },
-                                    onPayClick = { customPaymentSupplier = supplier },
-                                    onAddBillClick = { showSupplierPurchaseBillDialog = true }
-                                )
                             }
+                        }
+                    } else if (isTablet) {
+                        items(supplierTabletRows, key = { "sup_row_${it.first().id}" }) { pair ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                pair.forEach { supplier ->
+                                    val billsCount = purchases.count {
+                                        SupplierKhataHelper.matchesSupplierPurchase(supplier, it)
+                                    }
+                                    SupplierCardItem(
+                                        supplier = supplier,
+                                        billsCount = billsCount,
+                                        isTablet = isTablet,
+                                        modifier = Modifier.weight(1f),
+                                        onCardClick = {
+                                            supplierHistoryInitialTab = 0
+                                            selectedSupplierForHistoryId = supplier.id
+                                        },
+                                        onBillsClick = {
+                                            supplierHistoryInitialTab = 1
+                                            selectedSupplierForHistoryId = supplier.id
+                                        },
+                                        onShareClick = {
+                                            val title = "Supplier Account: ${supplier.name}"
+                                            val shareText = "Kali Mata Variety Store - Supplier: ${supplier.name}\nPhone: ${supplier.phone.ifBlank { "N/A" }}\nPayable Balance: Rs. ${String.format(Locale.US, "%.2f", supplier.balance)}"
+                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "text/plain"
+                                                putExtra(Intent.EXTRA_SUBJECT, title)
+                                                putExtra(Intent.EXTRA_TEXT, shareText)
+                                            }
+                                            context.startActivity(Intent.createChooser(shareIntent, title))
+                                        },
+                                        onEditClick = { supplierToEdit = supplier },
+                                        onDeleteClick = {
+                                            viewModel.deleteSupplier(supplier.id) {
+                                                Toast.makeText(context, "Supplier Deleted", Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        onPayClick = { customPaymentSupplier = supplier },
+                                        onAddBillClick = {
+                                            purchaseBillInitialSupplier = supplier
+                                            showSupplierPurchaseBillDialog = true
+                                        }
+                                    )
+                                }
+                                if (pair.size == 1) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    } else {
+                        items(filteredSuppliers, key = { "sup_${it.id}" }) { supplier ->
+                            val billsCount = purchases.count {
+                                SupplierKhataHelper.matchesSupplierPurchase(supplier, it)
+                            }
+                            SupplierCardItem(
+                                supplier = supplier,
+                                billsCount = billsCount,
+                                isTablet = isTablet,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp),
+                                onCardClick = {
+                                    supplierHistoryInitialTab = 0
+                                    selectedSupplierForHistoryId = supplier.id
+                                },
+                                onBillsClick = {
+                                    supplierHistoryInitialTab = 1
+                                    selectedSupplierForHistoryId = supplier.id
+                                },
+                                onShareClick = {
+                                    val title = "Supplier Account: ${supplier.name}"
+                                    val shareText = "Kali Mata Variety Store - Supplier: ${supplier.name}\nPhone: ${supplier.phone.ifBlank { "N/A" }}\nPayable Balance: Rs. ${String.format(Locale.US, "%.2f", supplier.balance)}"
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT, title)
+                                        putExtra(Intent.EXTRA_TEXT, shareText)
+                                    }
+                                    context.startActivity(Intent.createChooser(shareIntent, title))
+                                },
+                                onEditClick = { supplierToEdit = supplier },
+                                onDeleteClick = {
+                                    viewModel.deleteSupplier(supplier.id) {
+                                        Toast.makeText(context, "Supplier Deleted", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                onPayClick = { customPaymentSupplier = supplier },
+                                onAddBillClick = {
+                                    purchaseBillInitialSupplier = supplier
+                                    showSupplierPurchaseBillDialog = true
+                                }
+                            )
                         }
                     }
                 }
 
                 3 -> {
-                    KhataTransactionHistoryTab(
-                        ledgerEntries = allLedgerEntries,
-                        customers = customers,
-                        suppliers = suppliers,
-                        allSaleItems = allSaleItems,
+                    khataTransactionHistoryItems(
+                        state = historyState,
+                        isBn = isBn,
                         isTablet = isTablet
                     )
                 }
             }
         }
     }
+
+    KhataPaymentClaimsDialogs(
+        state = claimsState,
+        currentUser = currentUser,
+        isBn = isBn,
+        onApproveClaim = { claim, confirmedBy ->
+            viewModel.approvePaymentClaim(claim, confirmedBy) { res ->
+                res.onSuccess {
+                    Toast.makeText(
+                        context,
+                        if (isBn) "পেমেন্ট দাবি অনুমোদিত হয়েছে" else "Claim Approved",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        err.message ?: if (isBn) "দাবি অনুমোদন করা যায়নি" else "Failed to approve claim",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        },
+        onRejectClaim = { claim, reason, rejectedBy ->
+            viewModel.rejectPaymentClaim(claim, reason, rejectedBy) { res ->
+                res.onSuccess {
+                    Toast.makeText(
+                        context,
+                        if (isBn) "পেমেন্ট দাবি প্রত্যাখ্যাত হয়েছে" else "Claim Rejected",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }.onFailure { err ->
+                    Toast.makeText(
+                        context,
+                        err.message ?: if (isBn) "দাবি প্রত্যাখ্যান করা যায়নি" else "Failed to reject claim",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }
+    )
+
+    KhataTransactionHistoryDialogs(state = historyState)
 
     // Modal: Custom Payment & Khata (Customer)
     if (customPaymentCustomer != null) {
@@ -1166,7 +1384,11 @@ fun KhataScreen(
         SupplierPurchaseBillDialog(
             suppliers = suppliers,
             products = products,
-            onDismissRequest = { showSupplierPurchaseBillDialog = false },
+            initialSupplier = purchaseBillInitialSupplier,
+            onDismissRequest = {
+                showSupplierPurchaseBillDialog = false
+                purchaseBillInitialSupplier = null
+            },
             onSaveNewProduct = { newProd, onSaved ->
                 viewModel.saveProduct(newProd, onSaved)
             },
@@ -1176,8 +1398,45 @@ fun KhataScreen(
                         viewModel.recordSupplierPayment(purchase.supplierId, paidAmt, "CASH", "Purchase Bill Payment")
                     }
                     showSupplierPurchaseBillDialog = false
+                    purchaseBillInitialSupplier = null
                     Toast.makeText(context, "Purchase Bill Saved Successfully", Toast.LENGTH_SHORT).show()
                 }
+            }
+        )
+    }
+
+    // Modal: Full Supplier Khata & History (Ledger + Purchase Bills & Items)
+    val activeSupplierForHistory = remember(suppliers, selectedSupplierForHistoryId) {
+        selectedSupplierForHistoryId?.let { targetId ->
+            suppliers.find { it.id == targetId }
+        }
+    }
+    if (activeSupplierForHistory != null) {
+        SupplierKhataHistoryDialog(
+            supplier = activeSupplierForHistory,
+            allLedgerEntries = allLedgerEntries,
+            purchases = purchases,
+            allPurchaseItems = allPurchaseItems,
+            initialTab = supplierHistoryInitialTab,
+            onDismiss = { selectedSupplierForHistoryId = null },
+            onPayDuesClick = { sup ->
+                customPaymentSupplier = sup
+            },
+            onAddBillClick = { sup ->
+                purchaseBillInitialSupplier = sup
+                showSupplierPurchaseBillDialog = true
+            },
+            onShareStatementClick = { sup, statementText ->
+                val title = "Supplier Statement: ${sup.name}"
+                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, title)
+                    putExtra(Intent.EXTRA_TEXT, statementText)
+                }
+                context.startActivity(Intent.createChooser(shareIntent, title))
+            },
+            onEditSupplierClick = { sup ->
+                supplierToEdit = sup
             }
         )
     }
@@ -1442,6 +1701,9 @@ private fun SupplierCardItem(
     supplier: Supplier,
     billsCount: Int,
     isTablet: Boolean = false,
+    modifier: Modifier = Modifier,
+    onCardClick: () -> Unit,
+    onBillsClick: () -> Unit,
     onShareClick: () -> Unit,
     onEditClick: () -> Unit,
     onDeleteClick: () -> Unit,
@@ -1449,7 +1711,11 @@ private fun SupplierCardItem(
     onAddBillClick: () -> Unit
 ) {
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onCardClick)
+            .testTag("khata_supplier_card_${supplier.id}"),
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.appColors.cardSurface),
         border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder)
@@ -1511,7 +1777,11 @@ private fun SupplierCardItem(
                 ) {
                     Surface(
                         shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.appColors.bottomBarSelectedPill
+                        color = MaterialTheme.appColors.bottomBarSelectedPill,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(onClick = onBillsClick)
+                            .testTag("khata_supplier_bills_chip_${supplier.id}")
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),

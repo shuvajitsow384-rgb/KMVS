@@ -63,6 +63,8 @@ import com.example.ui.i18n.AppLanguage
 import com.example.ui.i18n.LanguageState
 import com.example.ui.theme.BrandGreen
 import com.example.ui.theme.appColors
+import com.example.util.FirestoreSyncErrorHelper
+import com.google.firebase.FirebaseApp
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -212,6 +214,19 @@ fun SyncDetailsDialog(
     val timeFormatted = lastSyncTime?.let {
         SimpleDateFormat("hh:mm:ss a, dd MMM", Locale.getDefault()).format(Date(it))
     } ?: if (isBn) "এখনও হয়নি" else "Not yet synced"
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val activeProjectId = remember {
+        com.example.data.firestore.FirestoreProvider.getConnectedProjectId()
+    }
+    val activeDatabaseLabel = remember(isBn) {
+        val dbId = com.example.data.firestore.FirestoreProvider.resolveDatabaseId(context)
+        com.example.data.firestore.FirestoreProvider.formatDatabaseBadgeLabel(dbId, isBn)
+    }
+    val friendlyError = remember(lastError) {
+        lastError?.takeIf { it.isNotBlank() }?.let {
+            FirestoreSyncErrorHelper.classifyMessage(it)
+        }?.takeUnless { it.isCancellation }
+    }
 
     Dialog(onDismissRequest = onDismiss) {
         Card(
@@ -314,14 +329,14 @@ fun SyncDetailsDialog(
                             value = timeFormatted
                         )
                         DetailLine(
-                            label = if (isBn) "ডাটাবেজ" else "Database",
-                            value = "Firestore (Default)"
+                            label = if (isBn) "ফায়ারবেস প্রজেক্ট" else "Firebase Project",
+                            value = "$activeProjectId • $activeDatabaseLabel"
                         )
                     }
                 }
 
                 // Error Card if any
-                if (!lastError.isNullOrBlank()) {
+                if (friendlyError != null) {
                     Spacer(modifier = Modifier.height(14.dp))
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -345,7 +360,7 @@ fun SyncDetailsDialog(
                             }
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = lastError,
+                                text = friendlyError.message(isBn),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onErrorContainer
                             )

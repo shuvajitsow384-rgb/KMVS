@@ -85,6 +85,8 @@ fun CashCalculatorDialog(
 
     val cashReceived = inputString.toDoubleOrNull() ?: 0.0
     val returnChange = (cashReceived - netBillAmount).coerceAtLeast(0.0)
+    val balanceDue = (netBillAmount - cashReceived).coerceAtLeast(0.0)
+    val hasBalanceDue = balanceDue > 0.005
     val appColors = MaterialTheme.appColors
 
     Dialog(
@@ -207,11 +209,12 @@ fun CashCalculatorDialog(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // Return Change banner
+                // Return Change / Balance Due banner
+                val bannerAccent = if (hasBalanceDue) appColors.dangerAccent else appColors.successGreen
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = appColors.lightGreenTint,
-                    border = androidx.compose.foundation.BorderStroke(1.dp, appColors.cardBorder),
+                    color = if (hasBalanceDue) appColors.lightRedTint else appColors.lightGreenTint,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, bannerAccent.copy(alpha = 0.45f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -223,24 +226,28 @@ fun CashCalculatorDialog(
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                imageVector = Icons.Default.CheckCircle,
+                                imageVector = if (hasBalanceDue) Icons.Default.Payments else Icons.Default.CheckCircle,
                                 contentDescription = null,
-                                tint = appColors.successGreen,
+                                tint = bannerAccent,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = if (isBn) "ফেরত দিতে হবে:" else "Return Change:",
+                                text = if (hasBalanceDue) {
+                                    if (isBn) "বাকি থাকবে:" else "Balance Due:"
+                                } else {
+                                    if (isBn) "ফেরত দিতে হবে:" else "Return Change:"
+                                },
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = appColors.successGreen
+                                color = bannerAccent
                             )
                         }
                         Text(
-                            text = "₹${"%.2f".format(returnChange)}",
+                            text = "₹${"%.2f".format(if (hasBalanceDue) balanceDue else returnChange)}",
                             fontSize = 16.sp,
                             fontWeight = FontWeight.Bold,
-                            color = appColors.successGreen
+                            color = bannerAccent
                         )
                     }
                 }
@@ -425,7 +432,11 @@ fun CashCalculatorDialog(
                         Icon(imageVector = Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "${if (isBn) "প্রয়োগ ও ফেরত" else "Apply & Return"} ₹${"%.2f".format(returnChange)}",
+                            text = if (hasBalanceDue) {
+                                "${if (isBn) "প্রয়োগ ও বাকি" else "Apply (Due"} ₹${"%.2f".format(balanceDue)})"
+                            } else {
+                                "${if (isBn) "প্রয়োগ ও ফেরত" else "Apply & Return"} ₹${"%.2f".format(returnChange)}"
+                            },
                             fontWeight = FontWeight.Bold,
                             fontSize = adaptiveBodySize(13.sp)
                         )

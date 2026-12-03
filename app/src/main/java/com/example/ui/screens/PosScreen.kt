@@ -138,6 +138,7 @@ import com.example.ui.components.CashCalculatorDialog
 import com.example.ui.components.DailySalesSummaryDialog
 import com.example.ui.components.HeldBillsDialog
 import com.example.ui.components.ItemQuantityModal
+import com.example.ui.components.ManageCategoriesDialog
 import com.example.ui.components.OfflineLocalModeDialog
 import com.example.ui.components.OrdersDialog
 import com.example.ui.components.ReceiptModal
@@ -168,39 +169,26 @@ import com.example.util.PosSearchHelper
 import com.example.util.BillDiscountCalculator
 import com.example.util.BillDiscountType
 import com.example.util.PosCreditSaleLogic
+import com.example.util.ProductVariantParser
+import com.example.util.ProductVariantRecord
 import com.example.util.SaleCostCalculator
-import org.json.JSONArray
 import java.util.Calendar
 import java.util.Locale
 import java.util.UUID
 
 private fun parsePosBarcodeVariants(product: Product): List<BarcodeVariant> {
-    val jsonStr = product.barcodeVariantsJson
-    if (jsonStr.isBlank() || jsonStr == "[]") return emptyList()
-    return try {
-        val array = JSONArray(jsonStr)
-        buildList {
-            for (i in 0 until array.length()) {
-                val obj = array.optJSONObject(i) ?: continue
-                val vBarcode = obj.optString("barcode", "").trim()
-                val vName = obj.optString("name", "").trim()
-                val vPrice = obj.optDouble("unitPrice", 0.0)
-                val vCost = obj.optDouble("costPrice", 0.0)
-                val vMrp = obj.optDouble("mrp", 0.0)
-                if (vName.isBlank() && vBarcode.isBlank() && vPrice <= 0.0) continue
-                add(
-                    BarcodeVariant(
-                        barcode = vBarcode,
-                        name = vName,
-                        unitPrice = if (vPrice > 0.0) vPrice else product.sellingPrice,
-                        costPrice = if (vCost > 0.0) vCost else SaleCostCalculator.resolveUnitCost(product, vName, vBarcode),
-                        mrp = if (vMrp > 0.0) vMrp else product.mrp
-                    )
-                )
-            }
-        }
-    } catch (_: Exception) {
-        emptyList()
+    return ProductVariantParser.parseBarcodeVariants(product).map { rec ->
+        BarcodeVariant(
+            barcode = rec.barcode,
+            name = rec.name,
+            unitPrice = rec.unitPrice,
+            costPrice = rec.costPrice,
+            mrp = rec.mrp,
+            packQty = rec.effectivePackQty(),
+            unitLabel = rec.unitLabel,
+            tierType = rec.tierType,
+            isPrimaryBulk = rec.isPrimaryBulk
+        )
     }
 }
 
@@ -216,7 +204,7 @@ private fun totalPrimaryQtyInCart(
     return cartItems
         .filter { it.product.id == product.id && it.id != excludeCartItemId }
         .sumOf { item ->
-            item.quantity * PosCartLogic.toBaseMultiplier(product, item.unitType)
+            item.quantity * PosCartLogic.toBaseMultiplier(product, item.unitType, item.variantBarcode)
         }
 }
 
@@ -303,6 +291,11 @@ fun PosScreen(
 
     val snackbarHostState = remember { SnackbarHostState() }
     var barcodeToCreateProduct by remember { mutableStateOf<String?>(null) }
+    val managedCategories by viewModel.managedCategories.collectAsState()
+    val isUpdatingCategories by viewModel.isUpdatingCategories.collectAsState()
+    var showManageCategoriesDialog by remember { mutableStateOf(false) }
+    var categoryOverrideSignal by remember { mutableStateOf<Pair<Int, String>?>(null) }
+    var categoryRenameSignal by remember { mutableStateOf<Triple<Int, String, String>?>(null) }
 
     // Keep global Bluetooth/USB HID scanner capture active on POS screen,
     // while ignoring fast key capture whenever any input modal/dialog is open.
@@ -320,6 +313,7 @@ fun PosScreen(
         showSelectCustomerDialog ||
         showAddCustomerModal ||
         barcodeToCreateProduct != null ||
+        showManageCategoriesDialog ||
         showBarcodeScanner ||
         showOrdersDialog ||
         showReturnsDialog ||
@@ -1069,23 +1063,24 @@ fun PosScreen(
                                     .padding(vertical = 48.dp, horizontal = 16.dp),
                                 contentAlignment = Alignment.Center
                             ) {
-                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Icon(imageVector = Icons.Default.Inventory2, contentDescription = null, tint = Color.Gray, modifier = Modifier.size(54.dp))
-                                    Spacer(modifier = Modifier.height(10.dp))
-                                    Text(if (isBn) "কোনো পণ্য পাওয়া যায়নি" else "No items found", color = Color.Gray, fontSize = adaptiveBodySize(14.sp, 15.sp))
-                                    Spacer(modifier = Modifier.height(14.dp))
-                                    Button(
-                                        onClick = { viewModel.seedSampleProducts() },
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = MaterialTheme.colorScheme.primary,
-                                            contentColor = MaterialTheme.colorScheme.onPrimary
-                                        ),
-                                        shape = RoundedCornerShape(12.dp),
-                                        modifier = Modifier.heightIn(min = 48.dp)
-                                    ) {
-                                        Text(if (isBn) "নমুনা পণ্য লোড করুন" else "Load Sample Products", fontSize = adaptiveBodySize(14.sp, 14.sp))
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        Icon(imageVector = Icons.Default.Inventory2, contentDescription = null, tint = Color.Gray, modifier = Modifier.size(54.dp))
+                                        Spacer(modifier = Modifier.height(10.dp))
+                                        Text(
+                                            text = if (isBn) "কোনো পণ্য পাওয়া যায়নি" else "No items found",
+                                            color = Color.Gray,
+                                            fontSize = adaptiveBodySize(14.sp, 15.sp),
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        if (products.isEmpty()) {
+                                            Spacer(modifier = Modifier.height(6.dp))
+                                            Text(
+                                                text = if (isBn) "স্টক ট্যাব থেকে আপনার পণ্য যোগ করুন" else "Add products from the Stock tab to start billing",
+                                                color = Color.Gray.copy(alpha = 0.8f),
+                                                fontSize = adaptiveBodySize(12.sp, 13.sp)
+                                            )
+                                        }
                                     }
-                                }
                             }
                         }
                     } else {
@@ -1202,6 +1197,41 @@ fun PosScreen(
                                             cartItems[idx] = item.copy(quantity = nextQty, exactSubtotal = null)
                                         }
                                     }
+                                },
+                                onSelectVariantChip = { variant ->
+                                    val variantUnit = variant.name.ifBlank {
+                                        variant.unitLabel.ifBlank { product.unitType }
+                                    }
+                                    PosCartLogic.addOrMergeItem(
+                                        cartItems = cartItems,
+                                        product = product,
+                                        unitType = variantUnit,
+                                        quantity = 1.0,
+                                        variantUnitPrice = variant.unitPrice,
+                                        costPriceOverride = variant.costPrice,
+                                        mrpOverride = variant.mrp,
+                                        variantBarcode = variant.barcode,
+                                        isGlobalWholesaleMode = isGlobalWholesaleMode
+                                    )
+                                },
+                                onSelectBulkChip = { tier ->
+                                    val tierUnit = PosCartLogic.resolveSelectableUnitForBulkTier(product, tier)
+                                    val resolvedCost = if (tier.costPrice > 0.0) {
+                                        tier.costPrice
+                                    } else {
+                                        SaleCostCalculator.resolveUnitCost(product, tierUnit, tier.barcode)
+                                    }
+                                    PosCartLogic.addOrMergeItem(
+                                        cartItems = cartItems,
+                                        product = product,
+                                        unitType = tierUnit,
+                                        quantity = 1.0,
+                                        variantUnitPrice = tier.unitPrice,
+                                        costPriceOverride = resolvedCost,
+                                        mrpOverride = tier.mrp.takeIf { it > 0.0 },
+                                        variantBarcode = tier.barcode,
+                                        isGlobalWholesaleMode = isGlobalWholesaleMode
+                                    )
                                 }
                             )
                         }
@@ -1498,6 +1528,10 @@ fun PosScreen(
             ),
             isEditMode = false,
             existingProducts = products,
+            managedCategories = managedCategories,
+            externalCategorySelection = categoryOverrideSignal,
+            externalCategoryRename = categoryRenameSignal,
+            onOpenCategoryManager = { showManageCategoriesDialog = true },
             onSaveProduct = { newProduct ->
                 viewModel.saveProduct(newProduct) { res ->
                     if (res.isFailure) {
@@ -1522,6 +1556,53 @@ fun PosScreen(
                 }
             },
             onDismissRequest = { barcodeToCreateProduct = null }
+        )
+    }
+
+    if (showManageCategoriesDialog) {
+        ManageCategoriesDialog(
+            categories = managedCategories,
+            products = products,
+            isUpdating = isUpdatingCategories,
+            allowTapToSelect = true,
+            onSelectCategory = { picked ->
+                categoryOverrideSignal = ((categoryOverrideSignal?.first ?: 0) + 1) to picked
+                showManageCategoriesDialog = false
+            },
+            onAddCategory = { newCat, cb ->
+                viewModel.addProductCategory(newCat, cb)
+            },
+            onRenameCategory = { oldName, newName, cb ->
+                viewModel.renameProductCategory(oldName, newName) { res ->
+                    res.onSuccess { outcome ->
+                        categoryRenameSignal = Triple(
+                            (categoryRenameSignal?.first ?: 0) + 1,
+                            outcome.oldName,
+                            outcome.newName
+                        )
+                    }
+                    cb(res)
+                }
+            },
+            onDeleteCategory = { targetName, replacementName, cb ->
+                viewModel.deleteProductCategory(targetName, replacementName) { res ->
+                    res.onSuccess { outcome ->
+                        val fallbackCat = outcome.replacementName
+                            ?: managedCategories.firstOrNull { !it.equals(outcome.deletedName, ignoreCase = true) }
+                            ?: "Other"
+                        categoryRenameSignal = Triple(
+                            (categoryRenameSignal?.first ?: 0) + 1,
+                            outcome.deletedName,
+                            fallbackCat
+                        )
+                    }
+                    cb(res)
+                }
+            },
+            onRestoreDefaults = { cb ->
+                viewModel.restoreDefaultCategories(cb)
+            },
+            onDismissRequest = { showManageCategoriesDialog = false }
         )
     }
 
@@ -1580,14 +1661,17 @@ fun PosScreen(
             isBn = isBn,
             onDismissRequest = { selectedProductForVariants = null },
             onSelectVariant = { unitType, unitPrice, costPrice, mrp, variantBarcode ->
+                val isStandardBase = variantBarcode.isBlank() &&
+                    unitType.equals(variantProduct.unitType.trim(), ignoreCase = true) &&
+                    !PosCartLogic.isBulkTierUnit(variantProduct, unitType)
                 PosCartLogic.addOrMergeItem(
                     cartItems = cartItems,
                     product = variantProduct,
                     unitType = unitType,
                     quantity = 1.0,
-                    variantUnitPrice = if (variantBarcode.isNotBlank()) unitPrice else null,
-                    costPriceOverride = costPrice,
-                    mrpOverride = mrp,
+                    variantUnitPrice = if (isStandardBase) null else unitPrice.takeIf { it > 0.0 },
+                    costPriceOverride = costPrice.takeIf { it > 0.0 },
+                    mrpOverride = mrp.takeIf { it > 0.0 },
                     variantBarcode = variantBarcode,
                     isGlobalWholesaleMode = isGlobalWholesaleMode
                 )
@@ -1880,12 +1964,42 @@ fun PosScreen(
 
     // Dialog: Offline Local Mode (matching Screenshot 22-04-26)
     if (showOfflineSyncDialog) {
+        val cloudDiagnosticsState by viewModel.cloudDiagnosticsState.collectAsState()
+        val isDirectionalSyncBusy by viewModel.isDirectionalCloudSyncRunning.collectAsState()
         OfflineLocalModeDialog(
             syncStatus = syncStatus,
             currentUser = currentUser,
             lastSyncTimestamp = lastSyncTime ?: 0L,
             onSyncNow = { viewModel.triggerManualSync() },
-            onDismissRequest = { showOfflineSyncDialog = false }
+            onDismissRequest = { showOfflineSyncDialog = false },
+            diagnosticsState = cloudDiagnosticsState,
+            onVerifyCloud = { viewModel.verifyCloudServerCounts(force = true, bypassQuotaPause = true) },
+            onResumeFromQuotaPause = { viewModel.resumeFromQuotaPauseAndSync() },
+            onForceUploadToCloud = {
+                viewModel.forceUploadLocalDataToCloud { res ->
+                    val msg = res.fold(
+                        onSuccess = { it },
+                        onFailure = { it.message ?: if (isBn) "আপলোড ব্যর্থ হয়েছে" else "Upload failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onPullFromCloud = {
+                viewModel.pullAllDataFromCloud { res ->
+                    val msg = res.fold(
+                        onSuccess = { s ->
+                            if (isBn) {
+                                "ক্লাউড থেকে আনা হয়েছে: ${s.products} পণ্য, ${s.batches} ব্যাচ, ${s.customers} গ্রাহক, ${s.sales} বিল"
+                            } else {
+                                "Pulled from cloud: ${s.products} products, ${s.batches} batches, ${s.customers} customers, ${s.sales} bills"
+                            }
+                        },
+                        onFailure = { it.message ?: if (isBn) "ডাউনলোড ব্যর্থ হয়েছে" else "Pull from cloud failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            isDirectionalSyncBusy = isDirectionalSyncBusy
         )
     }
 
@@ -1924,7 +2038,7 @@ fun PosScreen(
                             variantBarcode = item.variantBarcode,
                             isWholesaleApplied = isWsApplied,
                             isBoxApplied = item.unitType.equals("box", ignoreCase = true) && prod.boxPrice > 0.0,
-                            isBulkApplied = prod.bulkUnitType.isNotBlank() && item.unitType.equals(prod.bulkUnitType.trim(), ignoreCase = true)
+                            isBulkApplied = PosCartLogic.isBulkTierUnit(prod, item.unitType)
                         )
                     )
                 }
@@ -2199,16 +2313,16 @@ private fun PosProductGridCard(
     onAddClick: () -> Unit,
     onPhotoClick: () -> Unit,
     onIncrement: () -> Unit,
-    onDecrement: () -> Unit
+    onDecrement: () -> Unit,
+    onSelectVariantChip: ((BarcodeVariant) -> Unit)? = null,
+    onSelectBulkChip: ((ProductVariantRecord) -> Unit)? = null
 ) {
-    val bitmap = remember(product.imageUri) {
-        if (product.imageUri.startsWith("data:image")) {
-            PhotoCompressor.base64ToBitmap(product.imageUri)
-        } else null
-    }
-    val hasPhoto = bitmap != null || product.imageUri.isNotBlank()
+    val hasPhoto = product.imageUri.isNotBlank()
     val variants = remember(product.barcodeVariantsJson, product.sellingPrice, product.costPrice, product.mrp) {
         parsePosBarcodeVariants(product)
+    }
+    val bulkTiers = remember(product.bulkUnitType, product.bulkQuantity, product.bulkPrice, product.barcodeVariantsJson) {
+        ProductVariantParser.parseBulkTiers(product)
     }
 
     val appColors = MaterialTheme.appColors
@@ -2269,19 +2383,22 @@ private fun PosProductGridCard(
                             ),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (bitmap != null) {
-                            Image(
-                                bitmap = bitmap.asImageBitmap(),
+                        if (product.imageUri.isNotBlank()) {
+                            com.example.ui.components.SafeBase64OrAsyncImage(
+                                imageData = product.imageUri,
                                 contentDescription = product.nameEn,
                                 contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        } else if (product.imageUri.isNotBlank()) {
-                            AsyncImage(
-                                model = product.imageUri,
-                                contentDescription = product.nameEn,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
+                                maxDimensionPx = 192,
+                                preferRgb565 = true,
+                                modifier = Modifier.fillMaxSize(),
+                                fallbackContent = {
+                                    Icon(
+                                        imageVector = Icons.Default.Inventory2,
+                                        contentDescription = null,
+                                        tint = appColors.textMuted,
+                                        modifier = Modifier.size(if (isCompactFiveCol) 20.dp else 24.dp)
+                                    )
+                                }
                             )
                         } else {
                             Icon(
@@ -2387,16 +2504,104 @@ private fun PosProductGridCard(
                 }
 
                 val bulkType = product.bulkUnitType.trim()
-                if (bulkType.isNotBlank() && product.bulkQuantity > 1.0 && product.bulkPrice > 0.0 && !bulkType.equals(secType, ignoreCase = true)) {
-                    Text(
-                        text = "$bulkType: ₹${formatPosStockValue(product.bulkPrice)} (${formatPosStockValue(product.bulkQuantity)} ${product.unitType}s)",
-                        fontSize = 10.5.sp,
-                        lineHeight = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = appColors.tierAccent,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                val visibleBulkTiers = remember(bulkTiers, secType, product.secondaryUnitRatio) {
+                    bulkTiers.filter { tier ->
+                        tier.packQty > 0.0 && tier.unitPrice > 0.0 &&
+                            !(secType.isNotBlank() &&
+                                tier.unitLabel.equals(secType, ignoreCase = true) &&
+                                kotlin.math.abs(tier.packQty - product.secondaryUnitRatio) < 1e-4)
+                    }
+                }
+
+                if (visibleBulkTiers.isNotEmpty() || variants.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    val maxChips = if (isCompactFiveCol) 2 else 3
+                    val totalSpecialCount = visibleBulkTiers.size + variants.size
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        var shownCount = 0
+                        visibleBulkTiers.forEachIndexed { idx, tier ->
+                            if (shownCount < maxChips) {
+                                shownCount++
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = appColors.bottomBarSelectedPill,
+                                    border = BorderStroke(1.dp, appColors.tierAccent.copy(alpha = 0.35f)),
+                                    modifier = Modifier
+                                        .clickable {
+                                            if (onSelectBulkChip != null) onSelectBulkChip(tier) else onCardClick()
+                                        }
+                                        .testTag("pos_bulk_chip_${product.id}_$idx")
+                                ) {
+                                    Text(
+                                        text = ProductVariantParser.formatChipLabel(tier, product.unitType),
+                                        fontSize = 9.5.sp,
+                                        lineHeight = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = appColors.tierAccent,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                        variants.forEachIndexed { idx, variant ->
+                            if (shownCount < maxChips) {
+                                shownCount++
+                                val variantRec = ProductVariantRecord(
+                                    barcode = variant.barcode,
+                                    name = variant.name,
+                                    unitPrice = variant.unitPrice,
+                                    costPrice = variant.costPrice,
+                                    mrp = variant.mrp,
+                                    packQty = variant.packQty,
+                                    unitLabel = variant.unitLabel,
+                                    tierType = ProductVariantParser.TIER_TYPE_VARIANT
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = appColors.elevatedSurface,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                                    modifier = Modifier
+                                        .clickable {
+                                            if (onSelectVariantChip != null) onSelectVariantChip(variant) else onCardClick()
+                                        }
+                                        .testTag("pos_variant_chip_${product.id}_$idx")
+                                ) {
+                                    Text(
+                                        text = ProductVariantParser.formatChipLabel(variantRec, product.unitType),
+                                        fontSize = 9.5.sp,
+                                        lineHeight = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                        val remaining = (totalSpecialCount - shownCount).coerceAtLeast(0)
+                        if (remaining > 0) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = appColors.elevatedSurface,
+                                border = BorderStroke(1.dp, appColors.cardBorder),
+                                modifier = Modifier.clickable { onCardClick() }
+                            ) {
+                                Text(
+                                    text = "+$remaining",
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = appColors.textSecondary,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
                 }
 
                 if (product.piecesPerBox > 0 && product.boxPrice > 0.0 &&
@@ -2619,6 +2824,10 @@ private fun BarcodeVariantSelectorDialog(
 
                     Spacer(modifier = Modifier.height(12.dp))
 
+                    val bulkTiers = remember(product.bulkUnitType, product.bulkQuantity, product.bulkPrice, product.barcodeVariantsJson) {
+                        ProductVariantParser.parseBulkTiers(product)
+                    }
+
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (product.sellingPrice > 0.0) {
                             Surface(
@@ -2636,6 +2845,7 @@ private fun BarcodeVariantSelectorDialog(
                                             ""
                                         )
                                     }
+                                    .testTag("variant_option_standard")
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -2659,20 +2869,136 @@ private fun BarcodeVariantSelectorDialog(
                                             )
                                         }
                                     }
-                                    Text(
-                                        text = "₹${"%.2f".format(product.sellingPrice)}",
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 15.sp,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        Text(
+                                            text = "₹${"%.2f".format(product.sellingPrice)}",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 15.sp,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        if (product.mrp > product.sellingPrice) {
+                                            Text(
+                                                text = "MRP ₹${"%.2f".format(product.mrp)}",
+                                                fontSize = 11.sp,
+                                                color = appColors.textSecondary,
+                                                textDecoration = TextDecoration.LineThrough
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
 
+                        if (bulkTiers.isNotEmpty()) {
+                            Text(
+                                text = if (isBn) "প্যাক ও বাল্ক টায়ার" else "Bulk & Pack Tiers",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = appColors.tierAccent,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
+                            bulkTiers.forEachIndexed { idx, tier ->
+                                val tierUnitKey = PosCartLogic.resolveSelectableUnitForBulkTier(product, tier)
+                                val tierTitle = tier.name.ifBlank {
+                                    ProductVariantParser.formatBulkTierUnitKey(tier, product.unitType)
+                                }
+                                val deductText = ProductVariantParser.formatStockMultiplierLabel(
+                                    packQty = tier.effectivePackQty(),
+                                    baseUnit = product.unitType,
+                                    isBn = isBn
+                                )
+                                val resolvedTierCost = if (tier.costPrice > 0.0) {
+                                    tier.costPrice
+                                } else {
+                                    SaleCostCalculator.resolveUnitCost(product, tierUnitKey, tier.barcode)
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = appColors.bottomBarSelectedPill.copy(alpha = 0.55f),
+                                    border = BorderStroke(1.dp, appColors.tierAccent.copy(alpha = 0.35f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            onSelectVariant(
+                                                tierUnitKey,
+                                                tier.unitPrice,
+                                                resolvedTierCost,
+                                                tier.mrp,
+                                                tier.barcode
+                                            )
+                                        }
+                                        .testTag("bulk_tier_option_$idx")
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = tierTitle,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = adaptiveBodySize(14.sp),
+                                                color = appColors.textPrimary
+                                            )
+                                            Text(
+                                                text = deductText,
+                                                fontSize = 11.5.sp,
+                                                color = appColors.tierAccent,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            if (tier.barcode.isNotBlank()) {
+                                                Text(
+                                                    text = tier.barcode,
+                                                    fontSize = 11.5.sp,
+                                                    color = appColors.textSecondary
+                                                )
+                                            }
+                                        }
+                                        Column(horizontalAlignment = Alignment.End) {
+                                            Text(
+                                                text = "₹${"%.2f".format(tier.unitPrice)}",
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = 15.sp,
+                                                color = appColors.tierAccent
+                                            )
+                                            if (tier.mrp > tier.unitPrice && tier.unitPrice > 0.0) {
+                                                Text(
+                                                    text = "MRP ₹${"%.2f".format(tier.mrp)}",
+                                                    fontSize = 11.sp,
+                                                    color = appColors.textSecondary,
+                                                    textDecoration = TextDecoration.LineThrough
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (variants.isNotEmpty()) {
+                            Text(
+                                text = if (isBn) "বারকোড ভেরিয়েন্ট" else "Barcode Variants",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.padding(top = 4.dp)
+                            )
+                        }
+
                         variants.forEachIndexed { index, variant ->
                             val variantLabel = variant.name.ifBlank {
-                                if (isBn) "ভেরিয়েন্ট ${index + 1}" else "Variant ${index + 1}"
+                                variant.unitLabel.ifBlank {
+                                    if (isBn) "ভেরিয়েন্ট ${index + 1}" else "Variant ${index + 1}"
+                                }
                             }
+                            val deductText = ProductVariantParser.formatStockMultiplierLabel(
+                                packQty = if (variant.packQty > 0.0) variant.packQty else 1.0,
+                                baseUnit = product.unitType,
+                                isBn = isBn
+                            )
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = appColors.elevatedSurface,
@@ -2698,26 +3024,62 @@ private fun BarcodeVariantSelectorDialog(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = variantLabel,
+                                                fontWeight = FontWeight.Bold,
+                                                fontSize = adaptiveBodySize(14.sp),
+                                                color = appColors.textPrimary
+                                            )
+                                            if (variant.unitLabel.isNotBlank() && !variant.unitLabel.equals(variantLabel, ignoreCase = true)) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(5.dp),
+                                                    color = appColors.cardSurface,
+                                                    border = BorderStroke(1.dp, appColors.cardBorder)
+                                                ) {
+                                                    Text(
+                                                        text = variant.unitLabel,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = appColors.textSecondary,
+                                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
                                         Text(
-                                            text = variantLabel,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = adaptiveBodySize(14.sp),
-                                            color = appColors.textPrimary
+                                            text = deductText,
+                                            fontSize = 11.5.sp,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            fontWeight = FontWeight.SemiBold
                                         )
                                         if (variant.barcode.isNotBlank()) {
                                             Text(
                                                 text = variant.barcode,
-                                                fontSize = 12.sp,
+                                                fontSize = 11.5.sp,
                                                 color = appColors.textSecondary
                                             )
                                         }
                                     }
-                                    Text(
-                                        text = "₹${"%.2f".format(variant.unitPrice)}",
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 15.sp,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        Text(
+                                            text = "₹${"%.2f".format(variant.unitPrice)}",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 15.sp,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                        if (variant.mrp > variant.unitPrice && variant.unitPrice > 0.0) {
+                                            Text(
+                                                text = "MRP ₹${"%.2f".format(variant.mrp)}",
+                                                fontSize = 11.sp,
+                                                color = appColors.textSecondary,
+                                                textDecoration = TextDecoration.LineThrough
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2747,11 +3109,6 @@ private fun ProductPhotoPreviewDialog(
 ) {
     val appColors = MaterialTheme.appColors
     val isTablet = isTabletWidth()
-    val bitmap = remember(product.imageUri) {
-        if (product.imageUri.startsWith("data:image")) {
-            PhotoCompressor.base64ToBitmap(product.imageUri)
-        } else null
-    }
     Dialog(
         onDismissRequest = onDismissRequest,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -2807,19 +3164,22 @@ private fun ProductPhotoPreviewDialog(
                             .background(appColors.elevatedSurface),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (bitmap != null) {
-                            Image(
-                                bitmap = bitmap.asImageBitmap(),
+                        if (product.imageUri.isNotBlank()) {
+                            com.example.ui.components.SafeBase64OrAsyncImage(
+                                imageData = product.imageUri,
                                 contentDescription = product.nameEn,
                                 contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        } else if (product.imageUri.isNotBlank()) {
-                            AsyncImage(
-                                model = product.imageUri,
-                                contentDescription = product.nameEn,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize()
+                                maxDimensionPx = PhotoCompressor.DEFAULT_PREVIEW_MAX_PX,
+                                preferRgb565 = false,
+                                modifier = Modifier.fillMaxSize(),
+                                fallbackContent = {
+                                    Icon(
+                                        imageVector = Icons.Default.Inventory2,
+                                        contentDescription = null,
+                                        tint = appColors.textMuted,
+                                        modifier = Modifier.size(64.dp)
+                                    )
+                                }
                             )
                         } else {
                             Icon(
@@ -3060,15 +3420,18 @@ private fun PosCartView(
                                         .background(appColors.elevatedSurface),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    val bmp = remember(item.product.imageUri) {
-                                        if (item.product.imageUri.startsWith("data:image")) {
-                                            PhotoCompressor.base64ToBitmap(item.product.imageUri)
-                                        } else null
-                                    }
-                                    if (bmp != null) {
-                                        Image(bitmap = bmp.asImageBitmap(), contentDescription = item.product.nameEn, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                                    } else if (item.product.imageUri.isNotBlank()) {
-                                        AsyncImage(model = item.product.imageUri, contentDescription = item.product.nameEn, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+                                    if (item.product.imageUri.isNotBlank()) {
+                                        com.example.ui.components.SafeBase64OrAsyncImage(
+                                            imageData = item.product.imageUri,
+                                            contentDescription = item.product.nameEn,
+                                            contentScale = ContentScale.Crop,
+                                            maxDimensionPx = 160,
+                                            preferRgb565 = true,
+                                            modifier = Modifier.fillMaxSize(),
+                                            fallbackContent = {
+                                                Icon(imageVector = Icons.Default.Inventory2, contentDescription = null, tint = appColors.textMuted, modifier = Modifier.size(20.dp))
+                                            }
+                                        )
                                     } else {
                                         Icon(imageVector = Icons.Default.Inventory2, contentDescription = null, tint = appColors.textMuted, modifier = Modifier.size(20.dp))
                                     }
@@ -3360,6 +3723,11 @@ private fun PosCartView(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
+                val settlementPreview = PosCreditSaleLogic.calculateSettlementPreview(
+                    effectiveReceived = effectiveCashReceived,
+                    netPayable = finalTotal
+                )
+
                 // Recv Cash Input Box with Calc Button + Customer + Add Customer
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -3369,7 +3737,14 @@ private fun PosCartView(
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = appColors.elevatedSurface,
-                        border = BorderStroke(1.dp, appColors.cardBorder),
+                        border = BorderStroke(
+                            1.dp,
+                            when {
+                                settlementPreview.hasChangeToReturn -> appColors.successGreen
+                                settlementPreview.hasBalanceDue -> appColors.dangerAccent
+                                else -> appColors.cardBorder
+                            }
+                        ),
                         modifier = Modifier.weight(1.5f)
                     ) {
                         Row(
@@ -3378,16 +3753,44 @@ private fun PosCartView(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                Icon(imageVector = Icons.Default.Payments, contentDescription = null, tint = appColors.successGreen, modifier = Modifier.size(15.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = "Recv: ₹${"%.2f".format(effectiveCashReceived)}",
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = appColors.textPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
+                                Icon(
+                                    imageVector = Icons.Default.Payments,
+                                    contentDescription = null,
+                                    tint = if (settlementPreview.hasBalanceDue) appColors.dangerAccent else appColors.successGreen,
+                                    modifier = Modifier.size(15.dp)
                                 )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Recv: ₹${"%.2f".format(effectiveCashReceived)}",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = appColors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (settlementPreview.hasChangeToReturn) {
+                                        Text(
+                                            text = "${if (isBn) "ফেরত:" else "Change:"} ₹${"%.2f".format(settlementPreview.changeToReturn)}",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = appColors.successGreen,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.testTag("pos_recv_inline_change")
+                                        )
+                                    } else if (settlementPreview.hasBalanceDue) {
+                                        Text(
+                                            text = "${if (isBn) "বাকি:" else "Due:"} ₹${"%.2f".format(settlementPreview.balanceDue)}",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = appColors.dangerAccent,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.testTag("pos_recv_inline_due")
+                                        )
+                                    }
+                                }
                             }
 
                             Surface(
@@ -3584,6 +3987,88 @@ private fun PosCartView(
                         fontSize = 20.sp,
                         color = MaterialTheme.colorScheme.primary
                     )
+                }
+
+                if (settlementPreview.hasChangeToReturn) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = appColors.lightGreenTint,
+                        border = BorderStroke(1.dp, appColors.successGreen.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("pos_change_to_return_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.Payments,
+                                    contentDescription = null,
+                                    tint = appColors.successGreen,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isBn) "গ্রাহককে ফেরত দিন:" else "Change to Return:",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = appColors.successGreen
+                                )
+                            }
+                            Text(
+                                text = "₹${"%.2f".format(settlementPreview.changeToReturn)}",
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 16.sp,
+                                color = appColors.successGreen
+                            )
+                        }
+                    }
+                } else if (settlementPreview.hasBalanceDue) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = appColors.lightRedTint,
+                        border = BorderStroke(1.dp, appColors.dangerAccent.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("pos_balance_due_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.Payments,
+                                    contentDescription = null,
+                                    tint = appColors.dangerAccent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isBn) "বাকি থাকবে (Balance Due):" else "Balance Due:",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = appColors.dangerAccent
+                                )
+                            }
+                            Text(
+                                text = "₹${"%.2f".format(settlementPreview.balanceDue)}",
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 16.sp,
+                                color = appColors.dangerAccent
+                            )
+                        }
+                    }
                 }
 
                 Spacer(modifier = Modifier.height(10.dp))

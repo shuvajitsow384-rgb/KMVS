@@ -117,45 +117,36 @@ fun parseSafePriceInput(input: String, fallback: Double = 0.0): Double {
 }
 
 private fun parseProductBarcodeVariants(product: Product): List<BarcodeVariant> {
-    val jsonStr = product.barcodeVariantsJson
-    if (jsonStr.isBlank() || jsonStr == "[]") return emptyList()
-    return try {
-        val array = JSONArray(jsonStr)
-        buildList {
-            for (i in 0 until array.length()) {
-                val obj = array.optJSONObject(i) ?: continue
-                val vBarcode = obj.optString("barcode", "").trim()
-                val vName = obj.optString("name", "").trim()
-                val vPrice = obj.optDouble("unitPrice", 0.0)
-                val vCost = obj.optDouble("costPrice", 0.0)
-                val vMrp = obj.optDouble("mrp", 0.0)
-                if (vName.isBlank() && vBarcode.isBlank() && vPrice <= 0.0) continue
-                add(
-                    BarcodeVariant(
-                        barcode = vBarcode,
-                        name = vName,
-                        unitPrice = if (vPrice > 0.0) vPrice else product.sellingPrice,
-                        costPrice = if (vCost > 0.0) vCost else product.costPrice,
-                        mrp = if (vMrp > 0.0) vMrp else product.mrp
-                    )
-                )
-            }
+    return com.example.util.ProductVariantParser.parseRawJson(product.barcodeVariantsJson)
+        .map { rec ->
+            BarcodeVariant(
+                barcode = rec.barcode,
+                name = rec.name.ifBlank { rec.unitLabel },
+                unitPrice = if (rec.unitPrice > 0.0) rec.unitPrice else product.sellingPrice,
+                costPrice = if (rec.costPrice > 0.0) rec.costPrice else product.costPrice,
+                mrp = if (rec.mrp > 0.0) rec.mrp else product.mrp,
+                packQty = rec.effectivePackQty(),
+                unitLabel = rec.unitLabel,
+                tierType = rec.tierType,
+                isPrimaryBulk = rec.isPrimaryBulk
+            )
         }
-    } catch (_: Exception) {
-        emptyList()
-    }
 }
 
 private fun serializeProductBarcodeVariants(variants: List<BarcodeVariant>): String {
     val array = JSONArray()
     for (v in variants) {
-        if (v.name.isBlank() && v.barcode.isBlank() && v.unitPrice <= 0.0) continue
+        if (v.name.isBlank() && v.barcode.isBlank() && v.unitPrice <= 0.0 && v.unitLabel.isBlank()) continue
         val obj = JSONObject().apply {
             put("barcode", v.barcode.trim())
             put("name", v.name.trim())
             put("unitPrice", v.unitPrice)
             put("costPrice", v.costPrice)
             put("mrp", v.mrp)
+            put("packQty", if (v.packQty.isFinite() && v.packQty > 0.0) v.packQty else 1.0)
+            if (v.unitLabel.isNotBlank()) put("unitLabel", v.unitLabel.trim())
+            put("tierType", v.tierType.ifBlank { com.example.util.ProductVariantParser.TIER_TYPE_VARIANT })
+            if (v.isPrimaryBulk) put("isPrimaryBulk", true)
         }
         array.put(obj)
     }

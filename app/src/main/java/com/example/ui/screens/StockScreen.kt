@@ -53,6 +53,7 @@ import com.example.util.ExpiryUrgency
 import com.example.util.ExpiryUtils
 import com.example.util.HardwareScannerManager
 import com.example.util.PhotoCompressor
+import com.example.util.ProductVariantParser
 import java.util.UUID
 
 @Composable
@@ -64,11 +65,9 @@ fun StockScreen(
     val isBn = LanguageManager.isBengali
 
     val products by viewModel.products.collectAsState()
+    val managedCategories by viewModel.managedCategories.collectAsState()
+    val isUpdatingCategories by viewModel.isUpdatingCategories.collectAsState()
     val allBatches by viewModel.allBatches.collectAsState()
-    val stockOutEntries by viewModel.stockOutEntries.collectAsState()
-    val purchases by viewModel.purchases.collectAsState()
-    val allPurchaseItems by viewModel.allPurchaseItems.collectAsState()
-    val suppliers by viewModel.suppliers.collectAsState()
     val syncStatus by viewModel.syncStatus.collectAsState()
     val lastSyncTime by viewModel.lastSyncTimestamp.collectAsState()
     val authCurrentUser by AuthManager.getInstance(context).currentUser.collectAsState()
@@ -97,6 +96,8 @@ fun StockScreen(
     var fixStockProduct by remember { mutableStateOf<Product?>(null) }
     var historyProduct by remember { mutableStateOf<Product?>(null) }
     var printLabelProduct by remember { mutableStateOf<Product?>(null) }
+    var managingVariantsProduct by remember { mutableStateOf<Product?>(null) }
+    var managingVariantsInitialTab by remember { mutableIntStateOf(0) }
     var showStockOutReport by remember { mutableStateOf(false) }
     var showBarcodeScanner by remember { mutableStateOf(false) }
     var productToDelete by remember { mutableStateOf<Product?>(null) }
@@ -104,6 +105,10 @@ fun StockScreen(
     var showPurchaseHistoryDialog by remember { mutableStateOf(false) }
     var showExpiryAlertDialog by remember { mutableStateOf(false) }
     var showOfflineSyncDialog by remember { mutableStateOf(false) }
+    var showManageCategoriesDialog by remember { mutableStateOf(false) }
+    var categoryManagerFromProductForm by remember { mutableStateOf(false) }
+    var categoryOverrideSignal by remember { mutableStateOf<Pair<Int, String>?>(null) }
+    var categoryRenameSignal by remember { mutableStateOf<Triple<Int, String, String>?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     var barcodeToCreateProduct by remember { mutableStateOf<String?>(null) }
@@ -126,11 +131,13 @@ fun StockScreen(
         fixStockProduct != null ||
         historyProduct != null ||
         printLabelProduct != null ||
+        managingVariantsProduct != null ||
         showStockOutReport ||
         showReorderHubDialog ||
         showPurchaseHistoryDialog ||
         showExpiryAlertDialog ||
-        showOfflineSyncDialog
+        showOfflineSyncDialog ||
+        showManageCategoriesDialog
 
     DisposableEffect(isStockModalOpen) {
         HardwareScannerManager.setOtherTextFieldFocused("STOCK_MODAL", isStockModalOpen)
@@ -224,6 +231,8 @@ fun StockScreen(
 
     // Batch & Date-Aware Expiry Calculations (30-day threshold)
     val batchesByProduct = remember(allBatches) { allBatches.groupBy { it.productId } }
+    val isRepairingProducts by viewModel.isRepairingProducts.collectAsState()
+    val recoverableProductsCount by viewModel.recoverableProductsCount.collectAsState()
     val expiryAlerts = remember(products, allBatches) {
         ExpiryUtils.collectExpiryAlerts(products, allBatches, thresholdDays = 30)
     }
@@ -302,17 +311,21 @@ fun StockScreen(
         }
     }
 
-    // Category list with product counts in alphabetical order
-    val dynamicCategories = remember(products) {
+    // Category list with product counts (populated categories A-Z, then empty managed categories A-Z)
+    val dynamicCategories = remember(managedCategories, products) {
         val catMap = mutableMapOf<String, Int>()
         products.forEach { p ->
-            val cat = p.category.trim().ifBlank { "Other" }
-            catMap[cat] = (catMap[cat] ?: 0) + 1
+            val rawCat = com.example.util.CategoryPolicy.normalizeCategoryName(p.category).ifBlank { "Other" }
+            val matchedKey = managedCategories.firstOrNull { it.equals(rawCat, ignoreCase = true) } ?: rawCat
+            catMap[matchedKey] = (catMap[matchedKey] ?: 0) + 1
         }
-        listOf("All Items" to products.size) +
-            catMap.entries
-                .sortedBy { it.key.lowercase() }
-                .map { it.key to it.value }
+        val allNames = com.example.util.CategoryPolicy.deduplicateCaseInsensitive(
+            managedCategories + catMap.keys
+        ).sortedWith(
+            compareByDescending<String> { (catMap[it] ?: 0) > 0 }
+                .thenBy { it.lowercase() }
+        )
+        listOf("All Items" to products.size) + allNames.map { it to (catMap[it] ?: 0) }
     }
 
     // Dialogs
@@ -338,6 +351,8 @@ fun StockScreen(
     }
 
     if (showPurchaseHistoryDialog) {
+        val purchases by viewModel.purchases.collectAsState()
+        val allPurchaseItems by viewModel.allPurchaseItems.collectAsState()
         PurchaseHistoryDialog(
             purchases = purchases,
             allPurchaseItems = allPurchaseItems,
@@ -347,6 +362,7 @@ fun StockScreen(
     }
 
     if (stockInProduct != null) {
+        val suppliers by viewModel.suppliers.collectAsState()
         val suppNames = suppliers.map { it.name }.filter { it.isNotBlank() }.ifEmpty { listOf("Anath Ghosh", "Dabur wholesale", "GOLAM MOSTAFA") }
         StockInDialog(
             product = stockInProduct!!,
@@ -374,6 +390,8 @@ fun StockScreen(
     }
 
     if (historyProduct != null) {
+        val purchases by viewModel.purchases.collectAsState()
+        val allPurchaseItems by viewModel.allPurchaseItems.collectAsState()
         ProductPurchaseHistoryDialog(
             product = historyProduct!!,
             purchases = purchases,
@@ -420,6 +438,13 @@ fun StockScreen(
             initialProduct = null,
             isEditMode = false,
             existingProducts = products,
+            managedCategories = managedCategories,
+            externalCategorySelection = categoryOverrideSignal,
+            externalCategoryRename = categoryRenameSignal,
+            onOpenCategoryManager = {
+                categoryManagerFromProductForm = true
+                showManageCategoriesDialog = true
+            },
             onSaveProduct = { newProduct ->
                 viewModel.saveProduct(newProduct) { res ->
                     if (res.isFailure) {
@@ -452,6 +477,13 @@ fun StockScreen(
             initialProduct = editingProduct,
             isEditMode = true,
             existingProducts = products,
+            managedCategories = managedCategories,
+            externalCategorySelection = categoryOverrideSignal,
+            externalCategoryRename = categoryRenameSignal,
+            onOpenCategoryManager = {
+                categoryManagerFromProductForm = true
+                showManageCategoriesDialog = true
+            },
             onSaveProduct = { updatedProduct ->
                 viewModel.saveProduct(updatedProduct) { res ->
                     if (res.isFailure) {
@@ -537,12 +569,42 @@ fun StockScreen(
     }
 
     if (showOfflineSyncDialog) {
+        val cloudDiagnosticsState by viewModel.cloudDiagnosticsState.collectAsState()
+        val isDirectionalSyncBusy by viewModel.isDirectionalCloudSyncRunning.collectAsState()
         OfflineLocalModeDialog(
             syncStatus = syncStatus,
             currentUser = currentUser,
             lastSyncTimestamp = lastSyncTime ?: 0L,
             onSyncNow = { viewModel.triggerManualSync() },
-            onDismissRequest = { showOfflineSyncDialog = false }
+            onDismissRequest = { showOfflineSyncDialog = false },
+            diagnosticsState = cloudDiagnosticsState,
+            onVerifyCloud = { viewModel.verifyCloudServerCounts(force = true, bypassQuotaPause = true) },
+            onResumeFromQuotaPause = { viewModel.resumeFromQuotaPauseAndSync() },
+            onForceUploadToCloud = {
+                viewModel.forceUploadLocalDataToCloud { res ->
+                    val msg = res.fold(
+                        onSuccess = { it },
+                        onFailure = { it.message ?: if (isBn) "আপলোড ব্যর্থ হয়েছে" else "Upload failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onPullFromCloud = {
+                viewModel.pullAllDataFromCloud { res ->
+                    val msg = res.fold(
+                        onSuccess = { s ->
+                            if (isBn) {
+                                "ক্লাউড থেকে আনা হয়েছে: ${s.products} পণ্য, ${s.batches} ব্যাচ, ${s.customers} গ্রাহক, ${s.sales} বিল"
+                            } else {
+                                "Pulled from cloud: ${s.products} products, ${s.batches} batches, ${s.customers} customers, ${s.sales} bills"
+                            }
+                        },
+                        onFailure = { it.message ?: if (isBn) "ডাউনলোড ব্যর্থ হয়েছে" else "Pull from cloud failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            isDirectionalSyncBusy = isDirectionalSyncBusy
         )
     }
 
@@ -557,7 +619,26 @@ fun StockScreen(
         )
     }
 
+    if (managingVariantsProduct != null) {
+        QuickManageVariantsDialog(
+            product = managingVariantsProduct!!,
+            existingProducts = products,
+            initialTab = managingVariantsInitialTab,
+            onSaveProduct = { updatedProduct ->
+                viewModel.saveProduct(updatedProduct)
+                Toast.makeText(
+                    context,
+                    if (isBn) "ভেরিয়েন্ট ও প্যাক টায়ার সংরক্ষিত হয়েছে" else "Variants & pack tiers saved",
+                    Toast.LENGTH_SHORT
+                ).show()
+                managingVariantsProduct = null
+            },
+            onDismissRequest = { managingVariantsProduct = null }
+        )
+    }
+
     if (showStockOutReport) {
+        val stockOutEntries by viewModel.stockOutEntries.collectAsState()
         StockOutReportDialog(
             entries = stockOutEntries,
             onDismissRequest = { showStockOutReport = false }
@@ -579,7 +660,13 @@ fun StockScreen(
                     onClick = {
                         productToDelete?.let { prod ->
                             viewModel.deleteProduct(prod.id) { res ->
-                                if (res.isFailure) {
+                                if (res.isSuccess) {
+                                    Toast.makeText(
+                                        context,
+                                        if (isBn) "'${prod.nameEn}' মুছে ফেলা হয়েছে" else "Deleted '${prod.nameEn}'",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
                                     Toast.makeText(
                                         context,
                                         res.exceptionOrNull()?.message ?: if (isBn) "পণ্য মুছে ফেলা যায়নি" else "Failed to delete product",
@@ -611,6 +698,13 @@ fun StockScreen(
             ),
             isEditMode = false,
             existingProducts = products,
+            managedCategories = managedCategories,
+            externalCategorySelection = categoryOverrideSignal,
+            externalCategoryRename = categoryRenameSignal,
+            onOpenCategoryManager = {
+                categoryManagerFromProductForm = true
+                showManageCategoriesDialog = true
+            },
             onSaveProduct = { newProduct ->
                 viewModel.saveProduct(newProduct) { res ->
                     if (res.isFailure) {
@@ -635,6 +729,64 @@ fun StockScreen(
                 }
             },
             onDismissRequest = { barcodeToCreateProduct = null }
+        )
+    }
+
+    if (showManageCategoriesDialog) {
+        ManageCategoriesDialog(
+            categories = managedCategories,
+            products = products,
+            isUpdating = isUpdatingCategories,
+            activeSelectedCategory = if (categoryManagerFromProductForm) null else selectedCategory,
+            allowTapToSelect = categoryManagerFromProductForm,
+            onSelectCategory = if (categoryManagerFromProductForm) {
+                { picked ->
+                    categoryOverrideSignal = ((categoryOverrideSignal?.first ?: 0) + 1) to picked
+                    showManageCategoriesDialog = false
+                }
+            } else {
+                null
+            },
+            onAddCategory = { newCat, cb ->
+                viewModel.addProductCategory(newCat, cb)
+            },
+            onRenameCategory = { oldName, newName, cb ->
+                viewModel.renameProductCategory(oldName, newName) { res ->
+                    res.onSuccess { outcome ->
+                        if (selectedCategory.equals(outcome.oldName, ignoreCase = true)) {
+                            selectedCategory = outcome.newName
+                        }
+                        categoryRenameSignal = Triple(
+                            (categoryRenameSignal?.first ?: 0) + 1,
+                            outcome.oldName,
+                            outcome.newName
+                        )
+                    }
+                    cb(res)
+                }
+            },
+            onDeleteCategory = { targetName, replacementName, cb ->
+                viewModel.deleteProductCategory(targetName, replacementName) { res ->
+                    res.onSuccess { outcome ->
+                        if (selectedCategory.equals(outcome.deletedName, ignoreCase = true)) {
+                            selectedCategory = "All Items"
+                        }
+                        val fallbackCat = outcome.replacementName
+                            ?: managedCategories.firstOrNull { !it.equals(outcome.deletedName, ignoreCase = true) }
+                            ?: "Other"
+                        categoryRenameSignal = Triple(
+                            (categoryRenameSignal?.first ?: 0) + 1,
+                            outcome.deletedName,
+                            fallbackCat
+                        )
+                    }
+                    cb(res)
+                }
+            },
+            onRestoreDefaults = { cb ->
+                viewModel.restoreDefaultCategories(cb)
+            },
+            onDismissRequest = { showManageCategoriesDialog = false }
         )
     }
 
@@ -887,6 +1039,103 @@ fun StockScreen(
                 contentPadding = PaddingValues(bottom = 96.dp)
             ) {
                 item { Spacer(modifier = Modifier.height(4.dp)) }
+
+                if (recoverableProductsCount > 0) {
+                    item {
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 4.dp)
+                                .testTag("stock_repair_products_card"),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.appColors.lightGoldTint),
+                            border = BorderStroke(1.dp, MaterialTheme.appColors.accentGold.copy(alpha = 0.65f))
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = MaterialTheme.appColors.accentGold.copy(alpha = 0.22f),
+                                    modifier = Modifier.size(40.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Default.Sync,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.appColors.navyPrimary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (isBn) {
+                                            "$recoverableProductsCount টি পণ্যের নাম/স্টক/দাম পুনরুদ্ধারযোগ্য"
+                                        } else {
+                                            "$recoverableProductsCount Products Missing Name, Stock or Price"
+                                        },
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.appColors.navyPrimary
+                                    )
+                                    Text(
+                                        text = if (isBn) {
+                                            "রিস্টোর করা ${allBatches.size}টি ব্যাচ ও বিল থেকে স্বয়ংক্রিয়ভাবে পূরণ করুন।"
+                                        } else {
+                                            "Restore missing names, stock & prices from your ${allBatches.size} batches & bills."
+                                        },
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.appColors.textSecondary
+                                    )
+                                }
+                                Button(
+                                    onClick = {
+                                        viewModel.repairBlankAndZeroStockProducts { res ->
+                                            res.onSuccess { report ->
+                                                Toast.makeText(
+                                                    context,
+                                                    report.toSummaryText(isBn),
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            }.onFailure { err ->
+                                                Toast.makeText(
+                                                    context,
+                                                    err.message ?: "Repair failed",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            }
+                                        }
+                                    },
+                                    enabled = !isRepairingProducts,
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = MaterialTheme.appColors.navyPrimary,
+                                        contentColor = Color.White
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("stock_repair_products_button")
+                                ) {
+                                    Text(
+                                        text = if (isRepairingProducts) {
+                                            if (isBn) "মেরামত..." else "Repairing..."
+                                        } else {
+                                            if (isBn) "মেরামত করুন" else "Repair Now"
+                                        },
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
 
                 // Section 1: Low Stock & Restock Alert Card (Shown only when low-stock or out-of-stock items exist)
                 if (lowStockCount > 0) {
@@ -1360,15 +1609,40 @@ fun StockScreen(
 
                         Spacer(modifier = Modifier.width(8.dp))
 
-                        // 3 Action Icon Buttons (Sort, Purchase History, Loss Report)
+                        // 4 Action Icon Buttons (Manage Categories, Sort, Purchase History, Loss Report)
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            // 0. Manage Categories Button
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.appColors.bottomBarSelectedPill,
+                                border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder),
+                                modifier = Modifier
+                                    .size(if (isTablet) 48.dp else 40.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        categoryManagerFromProductForm = false
+                                        showManageCategoriesDialog = true
+                                    }
+                                    .testTag("manage_categories_button")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        Icons.Outlined.Category,
+                                        contentDescription = if (isBn) "বিভাগ পরিচালনা করুন" else "Manage Categories",
+                                        tint = MaterialTheme.appColors.navyPrimary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+
                             // 1. Sort Button
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
                                 color = MaterialTheme.appColors.bottomBarSelectedPill,
                                 border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder),
                                 modifier = Modifier
-                                    .size(if (isTablet) 48.dp else 38.dp)
+                                    .size(if (isTablet) 48.dp else 40.dp)
+                                    .clip(RoundedCornerShape(10.dp))
                                     .clickable {
                                         sortMode = when (sortMode) {
                                             "Default" -> "Stock Low-High"
@@ -1390,7 +1664,8 @@ fun StockScreen(
                                 color = MaterialTheme.appColors.bottomBarSelectedPill,
                                 border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder),
                                 modifier = Modifier
-                                    .size(if (isTablet) 48.dp else 38.dp)
+                                    .size(if (isTablet) 48.dp else 40.dp)
+                                    .clip(RoundedCornerShape(10.dp))
                                     .clickable { showPurchaseHistoryDialog = true }
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
@@ -1404,7 +1679,8 @@ fun StockScreen(
                                 color = MaterialTheme.appColors.bottomBarSelectedPill,
                                 border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder),
                                 modifier = Modifier
-                                    .size(if (isTablet) 48.dp else 38.dp)
+                                    .size(if (isTablet) 48.dp else 40.dp)
+                                    .clip(RoundedCornerShape(10.dp))
                                     .clickable { showStockOutReport = true }
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
@@ -1433,16 +1709,13 @@ fun StockScreen(
                                     color = MaterialTheme.appColors.textSecondary,
                                     fontWeight = FontWeight.Medium
                                 )
-                                Spacer(modifier = Modifier.height(8.dp))
-                                Button(
-                                    onClick = { viewModel.seedSampleProducts() },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = MaterialTheme.appColors.primaryButtonBg,
-                                        contentColor = Color.White
-                                    ),
-                                    shape = RoundedCornerShape(12.dp)
-                                ) {
-                                    Text(if (isBn) "নমুনা পণ্য লোড করুন" else "Load Sample Products")
+                                if (products.isEmpty()) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = if (isBn) "নতুন পণ্য যোগ করতে + বোতামে ট্যাপ করুন" else "Tap + Add Product to start adding inventory",
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.appColors.textSecondary.copy(alpha = 0.8f)
+                                    )
                                 }
                             }
                         }
@@ -1459,6 +1732,10 @@ fun StockScreen(
                             onStockIn = { stockInProduct = product },
                             onStockOut = { stockOutProduct = product },
                             onManageBatches = { managingBatchesProduct = product },
+                            onManageVariants = { initialTab ->
+                                managingVariantsInitialTab = initialTab
+                                managingVariantsProduct = product
+                            },
                             onViewHistory = { historyProduct = product },
                             onPrintLabel = { printLabelProduct = product },
                             onFixStock = { fixStockProduct = product },
@@ -1504,6 +1781,7 @@ private fun ProductStockCard(
     onStockIn: () -> Unit,
     onStockOut: () -> Unit,
     onManageBatches: () -> Unit,
+    onManageVariants: (initialTab: Int) -> Unit,
     onViewHistory: () -> Unit,
     onPrintLabel: () -> Unit,
     onFixStock: () -> Unit,
@@ -1514,6 +1792,12 @@ private fun ProductStockCard(
     val profitAmount = (product.sellingPrice - product.costPrice).coerceAtLeast(0.0)
     val profitPercent = if (product.costPrice > 0) Math.round((profitAmount / product.costPrice) * 100) else 0
     val displayName = product.nameBn.ifBlank { product.nameEn }
+    val parsedBulkTiers = remember(product.bulkUnitType, product.bulkQuantity, product.bulkPrice, product.barcodeVariantsJson) {
+        ProductVariantParser.parseBulkTiers(product)
+    }
+    val parsedVariants = remember(product.barcodeVariantsJson, product.sellingPrice, product.costPrice, product.mrp) {
+        ProductVariantParser.parseBarcodeVariants(product)
+    }
 
     Card(
         modifier = Modifier
@@ -1543,24 +1827,19 @@ private fun ProductStockCard(
                         modifier = Modifier.fillMaxSize()
                     ) {
                         if (product.imageUri.isNotBlank()) {
-                            val bitmap = remember(product.imageUri) {
-                                if (product.imageUri.startsWith("data:image")) PhotoCompressor.base64ToBitmap(product.imageUri) else null
-                            }
-                            if (bitmap != null) {
-                                Image(
-                                    bitmap = bitmap.asImageBitmap(),
-                                    contentDescription = displayName,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            } else {
-                                AsyncImage(
-                                    model = product.imageUri,
-                                    contentDescription = displayName,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
+                            com.example.ui.components.SafeBase64OrAsyncImage(
+                                imageData = product.imageUri,
+                                contentDescription = displayName,
+                                contentScale = ContentScale.Crop,
+                                maxDimensionPx = 220,
+                                preferRgb565 = true,
+                                modifier = Modifier.fillMaxSize(),
+                                fallbackContent = {
+                                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                        Icon(Icons.Default.Inventory2, contentDescription = null, tint = MaterialTheme.appColors.textMuted)
+                                    }
+                                }
+                            )
                         } else {
                             Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
                                 Icon(Icons.Default.Inventory2, contentDescription = null, tint = MaterialTheme.appColors.textMuted)
@@ -1674,6 +1953,23 @@ private fun ProductStockCard(
                         }
                     }
 
+                    if (!product.isOnlineVisible) {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.appColors.lightGoldTint,
+                            modifier = Modifier.testTag("stock_hidden_online_badge_${product.id}")
+                        ) {
+                            Text(
+                                text = "Hidden Online",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.appColors.warningAccent,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+
                     if (product.mrp > product.sellingPrice && product.sellingPrice > 0) {
                         val savings = product.mrp - product.sellingPrice
                         val savePct = Math.round((savings / product.mrp) * 100)
@@ -1767,17 +2063,71 @@ private fun ProductStockCard(
                 }
             }
 
-            // Bulk Pricing row if present
-            if (product.bulkPrice > 0 && product.bulkQuantity > 0) {
-                Spacer(modifier = Modifier.height(4.dp))
-                val bulkQtyStr = if (product.bulkQuantity % 1.0 == 0.0) product.bulkQuantity.toInt().toString() else product.bulkQuantity.toString()
-                val mainUnitLabel = if (product.unitType.equals("piece", ignoreCase = true)) "pcs" else product.unitType
-                Text(
-                    text = "Bulk: ₹${"%.2f".format(product.bulkPrice)} ($bulkQtyStr $mainUnitLabel / ${product.bulkUnitType.ifBlank { "packet" }})",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.appColors.navyPrimary
-                )
+            // Bulk Pack Tiers & Barcode Variant Chips (tappable to open quick Variants & Packs modal)
+            if (parsedBulkTiers.isNotEmpty() || parsedVariants.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                val maxVisibleChips = 4
+                val combinedRecords = remember(parsedBulkTiers, parsedVariants) {
+                    parsedBulkTiers + parsedVariants
+                }
+                val visibleRecords = combinedRecords.take(maxVisibleChips)
+                val overflowCount = (combinedRecords.size - visibleRecords.size).coerceAtLeast(0)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    visibleRecords.forEachIndexed { idx, record ->
+                        val isBulk = record.isBulkTier
+                        val chipBg = if (isBulk) MaterialTheme.appColors.bottomBarSelectedPill else MaterialTheme.appColors.elevatedSurface
+                        val chipBorder = if (isBulk) MaterialTheme.appColors.navyPrimary.copy(alpha = 0.25f) else MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                        val chipTextColor = if (isBulk) MaterialTheme.appColors.navyPrimary else MaterialTheme.colorScheme.primary
+                        val label = ProductVariantParser.formatChipLabel(record, product.unitType)
+                        Surface(
+                            onClick = { onManageVariants(if (isBulk) 1 else 0) },
+                            shape = RoundedCornerShape(8.dp),
+                            color = chipBg,
+                            border = BorderStroke(1.dp, chipBorder),
+                            modifier = Modifier.testTag("stock_pack_variant_chip_${product.id}_$idx")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isBulk) Icons.Default.Inventory2 else Icons.Default.QrCode2,
+                                    contentDescription = null,
+                                    tint = chipTextColor,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                                Text(
+                                    text = label,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = chipTextColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                    if (overflowCount > 0) {
+                        Surface(
+                            onClick = { onManageVariants(0) },
+                            shape = RoundedCornerShape(8.dp),
+                            color = MaterialTheme.appColors.elevatedSurface,
+                            border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder)
+                        ) {
+                            Text(
+                                text = "+$overflowCount more",
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.appColors.textSecondary,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(8.dp))
@@ -1889,6 +2239,18 @@ private fun ProductStockCard(
                         isTablet = isTablet,
                         onClick = onManageBatches
                     )
+                    val variantsBadgeCount = parsedVariants.size + parsedBulkTiers.size
+                    CompactCardActionChip(
+                        icon = Icons.Default.QrCode2,
+                        label = if (variantsBadgeCount > 0) "Variants ($variantsBadgeCount)" else "Variants",
+                        tint = MaterialTheme.colorScheme.primary,
+                        isTablet = isTablet,
+                        modifier = Modifier.testTag("stock_variants_button_${product.id}"),
+                        onClick = {
+                            val defaultTab = if (parsedVariants.isEmpty() && parsedBulkTiers.isNotEmpty()) 1 else 0
+                            onManageVariants(defaultTab)
+                        }
+                    )
                     CompactCardActionChip(
                         icon = Icons.Default.History,
                         label = "History",
@@ -1954,6 +2316,7 @@ private fun CompactCardActionChip(
     label: String,
     tint: Color,
     isTablet: Boolean,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit
 ) {
     Surface(
@@ -1961,7 +2324,7 @@ private fun CompactCardActionChip(
         shape = RoundedCornerShape(8.dp),
         color = MaterialTheme.appColors.cardSurface,
         border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder),
-        modifier = Modifier.heightIn(min = if (isTablet) 40.dp else 32.dp)
+        modifier = modifier.heightIn(min = if (isTablet) 40.dp else 32.dp)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = if (isTablet) 10.dp else 8.dp, vertical = 6.dp),
@@ -1993,11 +2356,6 @@ private fun StockPhotoPreviewDialog(
 ) {
     val isTablet = isTabletWidth()
     val displayName = product.nameBn.ifBlank { product.nameEn }
-    val bitmap = remember(product.imageUri) {
-        if (product.imageUri.startsWith("data:image")) {
-            PhotoCompressor.base64ToBitmap(product.imageUri)
-        } else null
-    }
     Dialog(
         onDismissRequest = onDismissRequest,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -2052,19 +2410,22 @@ private fun StockPhotoPreviewDialog(
                             .background(MaterialTheme.appColors.bottomBarSelectedPill),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (bitmap != null) {
-                            Image(
-                                bitmap = bitmap.asImageBitmap(),
+                        if (product.imageUri.isNotBlank()) {
+                            com.example.ui.components.SafeBase64OrAsyncImage(
+                                imageData = product.imageUri,
                                 contentDescription = displayName,
                                 contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                        } else if (product.imageUri.isNotBlank()) {
-                            AsyncImage(
-                                model = product.imageUri,
-                                contentDescription = displayName,
-                                contentScale = ContentScale.Fit,
-                                modifier = Modifier.fillMaxSize()
+                                maxDimensionPx = PhotoCompressor.DEFAULT_PREVIEW_MAX_PX,
+                                preferRgb565 = false,
+                                modifier = Modifier.fillMaxSize(),
+                                fallbackContent = {
+                                    Icon(
+                                        imageVector = Icons.Default.Inventory2,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.appColors.textMuted,
+                                        modifier = Modifier.size(64.dp)
+                                    )
+                                }
                             )
                         } else {
                             Icon(

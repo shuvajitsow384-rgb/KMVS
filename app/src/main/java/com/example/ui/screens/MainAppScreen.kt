@@ -144,10 +144,6 @@ fun MainAppScreen(
     val lastError by storeViewModel.lastError.collectAsState()
     val syncLogs by storeViewModel.syncLogs.collectAsState()
 
-    val products by storeViewModel.products.collectAsState()
-    val customers by storeViewModel.customers.collectAsState()
-    val sales by storeViewModel.sales.collectAsState()
-    val expenses by storeViewModel.expenses.collectAsState()
     val paymentClaims by storeViewModel.paymentClaims.collectAsState()
     val pendingClaimsCount = remember(paymentClaims) {
         paymentClaims.count { KhataLinkHelper.isClaimPending(it.status) }
@@ -252,6 +248,18 @@ fun MainAppScreen(
                 selectedTab = NavTab.POS_BILL
                 storeViewModel.requestOpenOrdersDialog()
             }
+        }
+    }
+
+    // Notify staff/other devices cleanly when the Store Owner resets store data remotely
+    LaunchedEffect(storeViewModel, isBn) {
+        storeViewModel.remoteWipeAppliedEvents.collect {
+            val msg = if (isBn) {
+                "মালিকের স্টোর ডেটা রিসেট এই ডিভাইসে সিঙ্ক হয়েছে"
+            } else {
+                "Store data reset synced from Owner"
+            }
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
         }
     }
 

@@ -701,24 +701,12 @@ internal fun BillPhotoImage(
     contentScale: ContentScale,
     modifier: Modifier = Modifier
 ) {
-    val bitmap = remember(photoData) {
-        if (photoData.startsWith("data:image")) {
-            PhotoCompressor.base64ToBitmap(photoData)
-        } else null
-    }
-    if (bitmap != null) {
-        Image(
-            bitmap = bitmap.asImageBitmap(),
-            contentDescription = contentDescription,
-            contentScale = contentScale,
-            modifier = modifier
-        )
-    } else {
-        AsyncImage(
-            model = photoData,
-            contentDescription = contentDescription,
-            contentScale = contentScale,
-            modifier = modifier
-        )
-    }
+    SafeBase64OrAsyncImage(
+        imageData = photoData,
+        contentDescription = contentDescription,
+        contentScale = contentScale,
+        maxDimensionPx = if (contentScale == ContentScale.Fit) 900 else 320,
+        preferRgb565 = contentScale != ContentScale.Fit,
+        modifier = modifier
+    )
 }

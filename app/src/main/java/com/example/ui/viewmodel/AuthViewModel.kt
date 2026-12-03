@@ -36,19 +36,17 @@ class AuthViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun signInWithEmail(email: String, pass: String) {
-        viewModelScope.launch {
-            authManager.signInWithEmail(email, pass)
-        }
-    }
-
-    fun registerWithEmail(email: String, pass: String, name: String) {
-        viewModelScope.launch {
-            authManager.registerWithEmail(email, pass, name)
-        }
-    }
-
     fun isFirebaseInitialized(): Boolean = authManager.isFirebaseInitialized()
+
+    fun hasActiveFirebaseSession(): Boolean = authManager.hasActiveFirebaseSession()
+
+    fun activeSessionEmail(): String = authManager.getActiveSessionEmail()
+
+    fun retryAuthorization() {
+        viewModelScope.launch {
+            authManager.refreshCurrentRole()
+        }
+    }
 
     fun reportValidationError(message: String) {
         authManager.reportUiError(message)

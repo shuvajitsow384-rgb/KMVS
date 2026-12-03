@@ -15,8 +15,6 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import com.squareup.moshi.Moshi
-import com.squareup.moshi.Types
 
 data class ScannedProductMatch(
     val product: Product,
@@ -121,12 +119,6 @@ object HardwareScannerManager {
 
     private val activeCaptureScreens = mutableSetOf<String>()
     private val focusedOtherTextFields = mutableSetOf<String>()
-
-    private val variantListAdapter by lazy {
-        val mapType = Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
-        val listType = Types.newParameterizedType(List::class.java, mapType)
-        Moshi.Builder().build().adapter<List<Map<String, Any?>>>(listType)
-    }
 
     fun init(context: Context) {
         isEnabled = StorePreferences.isExternalScannerEnabled(context)
@@ -297,48 +289,37 @@ object HardwareScannerManager {
             )
         }
 
-        // 2. Check barcodeVariantsJson across all products (covers packs/boxes/variants)
+        // 2. Check barcodeVariantsJson across all products (covers variants AND bulk/pack tiers)
         for (product in products) {
-            val jsonStr = product.barcodeVariantsJson
-            if (jsonStr.isNotBlank() && jsonStr != "[]") {
-                try {
-                    val entries = variantListAdapter.fromJson(jsonStr).orEmpty()
-                    for (obj in entries) {
-                        val vBarcode = obj["barcode"]?.toString()?.trim().orEmpty()
-                        if (vBarcode.equals(cleanCode, ignoreCase = true)) {
-                            val vPrice = parseDoubleField(obj["unitPrice"]) ?: product.sellingPrice
-                            val vCost = parseDoubleField(obj["costPrice"]) ?: 0.0
-                            val vMrp = parseDoubleField(obj["mrp"]) ?: 0.0
-                            val vName = obj["name"]?.toString()?.trim().orEmpty()
-                            val unit = if (vName.isNotBlank()) vName else product.unitType
-                            val resolvedCost = if (!vCost.isNaN() && vCost > 0.0) {
-                                vCost
-                            } else {
-                                SaleCostCalculator.resolveUnitCost(product, unit, vBarcode)
-                            }
-                            val resolvedMrp = if (!vMrp.isNaN() && vMrp > 0.0) vMrp else product.mrp
-                            return ScannedProductMatch(
-                                product = product,
-                                unitPrice = if (!vPrice.isNaN() && vPrice > 0.0) vPrice else product.sellingPrice,
-                                unitType = unit,
-                                variantBarcode = vBarcode,
-                                costPrice = resolvedCost,
-                                mrp = resolvedMrp
-                            )
-                        }
-                    }
-                } catch (_: Exception) {
-                    // Ignore json parsing error
+            val matched = ProductVariantParser.findMatchingRecord(product, variantBarcode = cleanCode)
+            if (matched != null) {
+                val unit = if (matched.isBulkTier) {
+                    PosCartLogic.resolveSelectableUnitForBulkTier(product, matched)
+                } else {
+                    matched.name.trim().ifBlank { matched.effectiveUnitType(product.unitType) }
                 }
+                val resolvedPrice = when {
+                    matched.unitPrice > 0.0 -> matched.unitPrice
+                    matched.isBulkTier && matched.isPrimaryBulk && product.bulkPrice > 0.0 -> product.bulkPrice
+                    else -> product.sellingPrice
+                }
+                val resolvedCost = when {
+                    matched.costPrice > 0.0 -> matched.costPrice
+                    product.costPrice > 0.0 -> PosCartLogic.roundClean(product.costPrice * matched.effectivePackQty(), 4)
+                    else -> SaleCostCalculator.resolveUnitCost(product, unit, matched.barcode)
+                }
+                val resolvedMrp = if (matched.mrp > 0.0) matched.mrp else product.mrp
+                return ScannedProductMatch(
+                    product = product,
+                    unitPrice = resolvedPrice,
+                    unitType = unit,
+                    variantBarcode = matched.barcode,
+                    costPrice = resolvedCost,
+                    mrp = resolvedMrp
+                )
             }
         }
 
         return null
-    }
-
-    private fun parseDoubleField(value: Any?): Double? = when (value) {
-        is Number -> value.toDouble()
-        is String -> value.trim().toDoubleOrNull()
-        else -> null
     }
 }

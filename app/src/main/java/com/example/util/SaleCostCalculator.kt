@@ -2,96 +2,26 @@ package com.example.util
 
 import com.example.data.model.Product
 import com.example.data.model.SaleItem
-import org.json.JSONArray
 import kotlin.math.abs
 
 object SaleCostCalculator {
 
-    private val KG_UNITS = setOf("kg", "kilogram", "kilograms")
-    private val GRAM_UNITS = setOf("g", "gm", "gms", "gram", "grams")
-    private val LITER_UNITS = setOf("ltr", "liter", "liters", "litre", "litres", "l")
-    private val ML_UNITS = setOf("ml", "milliliter", "milliliters", "millilitre", "millilitres")
-
-    fun resolveUnitConversionFactor(product: Product, soldUnitType: String): Double {
-        val unit = soldUnitType.trim()
-        val primary = product.unitType.trim()
-        if (unit.isEmpty() || unit.equals(primary, ignoreCase = true)) {
-            return 1.0
-        }
-
-        val primaryLower = primary.lowercase()
-        val unitLower = unit.lowercase()
-        if (primaryLower in KG_UNITS && unitLower in GRAM_UNITS) {
-            val ratio = if (product.secondaryUnitType.trim().lowercase() in GRAM_UNITS && product.secondaryUnitRatio > 1.0) {
-                product.secondaryUnitRatio
-            } else 1000.0
-            return 1.0 / ratio
-        }
-        if (primaryLower in GRAM_UNITS && unitLower in KG_UNITS) return 1000.0
-        if (primaryLower in LITER_UNITS && unitLower in ML_UNITS) {
-            val ratio = if (product.secondaryUnitType.trim().lowercase() in ML_UNITS && product.secondaryUnitRatio > 1.0) {
-                product.secondaryUnitRatio
-            } else 1000.0
-            return 1.0 / ratio
-        }
-        if (primaryLower in ML_UNITS && unitLower in LITER_UNITS) return 1000.0
-
-        if (product.bulkUnitType.isNotBlank() &&
-            unit.equals(product.bulkUnitType.trim(), ignoreCase = true) &&
-            product.bulkQuantity > 0.0
-        ) {
-            return product.bulkQuantity
-        }
-
-        if (unit.equals("box", ignoreCase = true)) {
-            if (product.secondaryUnitType.trim().equals("box", ignoreCase = true) && product.secondaryUnitRatio > 0.0) {
-                return product.secondaryUnitRatio
-            }
-            if (product.piecesPerBox > 0) {
-                return product.piecesPerBox.toDouble()
-            }
-        }
-
-        if (product.secondaryUnitType.isNotBlank() &&
-            unit.equals(product.secondaryUnitType.trim(), ignoreCase = true)
-        ) {
-            if (product.secondaryUnitRatio > 0.0) return product.secondaryUnitRatio
-            return 1.0
-        }
-
-        if (primaryLower == "box" && unitLower == "piece" && product.piecesPerBox > 0) {
-            return 1.0 / product.piecesPerBox.toDouble()
-        }
-
-        return 1.0
+    fun resolveUnitConversionFactor(
+        product: Product,
+        soldUnitType: String,
+        variantBarcode: String = ""
+    ): Double {
+        return PosCartLogic.toBaseMultiplier(product, soldUnitType, variantBarcode)
     }
 
     fun resolveVariantCostPrice(product: Product, variantBarcode: String): Double? {
         val target = variantBarcode.trim()
-        val jsonStr = product.barcodeVariantsJson
-        if (target.isEmpty() || jsonStr.isBlank() || jsonStr == "[]") return null
-
-        return try {
-            val array = JSONArray(jsonStr)
-            for (i in 0 until array.length()) {
-                val obj = array.optJSONObject(i) ?: continue
-                val vBarcode = obj.optString("barcode", "").trim()
-                if (vBarcode.equals(target, ignoreCase = true)) {
-                    val vCost = obj.optDouble("costPrice", 0.0)
-                    if (!vCost.isNaN() && vCost > 0.0) {
-                        return vCost
-                    }
-                    val vName = obj.optString("name", "").trim()
-                    if (vName.isNotBlank()) {
-                        return product.costPrice * resolveUnitConversionFactor(product, vName)
-                    }
-                    return product.costPrice
-                }
-            }
-            null
-        } catch (_: Exception) {
-            null
+        if (target.isEmpty()) return null
+        val rec = ProductVariantParser.findMatchingRecord(product, variantBarcode = target) ?: return null
+        if (rec.costPrice > 0.0 && rec.costPrice.isFinite()) {
+            return rec.costPrice
         }
+        return product.costPrice * rec.effectivePackQty()
     }
 
     fun resolveUnitCost(
@@ -102,17 +32,22 @@ object SaleCostCalculator {
         if (variantBarcode.isNotBlank()) {
             resolveVariantCostPrice(product, variantBarcode)?.let { return it }
         }
-        return product.costPrice * resolveUnitConversionFactor(product, soldUnitType)
+        PosCartLogic.resolveBulkTier(product, unitType = soldUnitType)?.let { tier ->
+            if (tier.costPrice > 0.0 && tier.costPrice.isFinite()) {
+                return tier.costPrice
+            }
+        }
+        return product.costPrice * resolveUnitConversionFactor(product, soldUnitType, variantBarcode)
     }
 
     fun normalizeSaleItem(item: SaleItem, product: Product?): SaleItem {
         val resolvedUnitCost = if (product != null) {
             val expectedUnitCost = resolveUnitCost(product, item.unitType, item.variantBarcode)
-            val factor = resolveUnitConversionFactor(product, item.unitType)
+            val factor = resolveUnitConversionFactor(product, item.unitType, item.variantBarcode)
             when {
                 item.costPrice <= 0.0 -> expectedUnitCost
                 item.variantBarcode.isBlank() &&
-                    factor > 1.0 &&
+                    abs(factor - 1.0) > 1e-4 &&
                     product.costPrice > 0.0 &&
                     abs(item.costPrice - product.costPrice) < 1e-6 -> expectedUnitCost
                 else -> item.costPrice

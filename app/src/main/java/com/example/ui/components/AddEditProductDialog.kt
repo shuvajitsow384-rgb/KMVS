@@ -45,9 +45,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ExpandLess
@@ -56,6 +58,8 @@ import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DatePicker
@@ -79,6 +83,7 @@ import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -109,17 +114,19 @@ import com.example.ui.i18n.LanguageManager
 import com.example.ui.theme.TABLET_MAX_CONTROL_WIDTH
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
+import com.example.util.BulkTierInputSnapshot
+import com.example.util.CategoryPolicy
 import com.example.util.FormSectionTarget
 import com.example.util.PhotoCompressor
 import com.example.util.ProductFormErrorField
 import com.example.util.ProductFormValidator
+import com.example.util.ProductVariantParser
+import com.example.util.ProductVariantRecord
 import com.example.util.VariantInputSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
 import java.util.Locale
 import java.util.UUID
 
@@ -128,7 +135,11 @@ data class BarcodeVariant(
     val name: String,
     val unitPrice: Double,
     val costPrice: Double = 0.0,
-    val mrp: Double = 0.0
+    val mrp: Double = 0.0,
+    val packQty: Double = 1.0,
+    val unitLabel: String = "",
+    val tierType: String = ProductVariantParser.TIER_TYPE_VARIANT,
+    val isPrimaryBulk: Boolean = false
 )
 
 @Composable
@@ -136,6 +147,10 @@ fun AddEditProductDialog(
     initialProduct: Product? = null,
     isEditMode: Boolean = initialProduct != null && (initialProduct.nameEn.isNotBlank() || initialProduct.nameBn.isNotBlank()),
     existingProducts: List<Product> = emptyList(),
+    managedCategories: List<String>? = null,
+    externalCategorySelection: Pair<Int, String>? = null,
+    externalCategoryRename: Triple<Int, String, String>? = null,
+    onOpenCategoryManager: (() -> Unit)? = null,
     onSaveProduct: (Product) -> Unit,
     onSaveAndAddAnother: ((Product) -> Unit)? = null,
     onDismissRequest: () -> Unit
@@ -149,17 +164,27 @@ fun AddEditProductDialog(
         val latestInitialProduct by rememberUpdatedState(initialProduct)
         val latestIsEditMode by rememberUpdatedState(isEditMode)
         val latestExistingProducts by rememberUpdatedState(existingProducts)
+        val latestManagedCategories by rememberUpdatedState(managedCategories)
+        val latestExternalCategorySelection by rememberUpdatedState(externalCategorySelection)
+        val latestExternalCategoryRename by rememberUpdatedState(externalCategoryRename)
+        val latestOnOpenCategoryManager by rememberUpdatedState(onOpenCategoryManager)
         val latestOnSave by rememberUpdatedState(onSaveProduct)
         val latestOnSaveAndAddAnother by rememberUpdatedState(onSaveAndAddAnother)
         val latestOnDismiss by rememberUpdatedState(onDismissRequest)
 
         DisposableEffect(overlayHost, overlayToken) {
             overlayHost.show(overlayToken) {
-                BackHandler(enabled = true) { latestOnDismiss() }
+                var dismissRequestSignal by remember { mutableIntStateOf(0) }
+                BackHandler(enabled = true) { dismissRequestSignal++ }
                 AddEditProductModalBackdrop(
                     initialProduct = latestInitialProduct,
                     isEditMode = latestIsEditMode,
                     existingProducts = latestExistingProducts,
+                    managedCategories = latestManagedCategories,
+                    externalCategorySelection = latestExternalCategorySelection,
+                    externalCategoryRename = latestExternalCategoryRename,
+                    onOpenCategoryManager = latestOnOpenCategoryManager,
+                    dismissRequestSignal = dismissRequestSignal,
                     onSaveProduct = { latestOnSave(it) },
                     onSaveAndAddAnother = latestOnSaveAndAddAnother,
                     onDismissRequest = { latestOnDismiss() }
@@ -170,11 +195,14 @@ fun AddEditProductDialog(
             }
         }
     } else {
+        var dismissRequestSignal by remember { mutableIntStateOf(0) }
         Dialog(
-            onDismissRequest = onDismissRequest,
+            onDismissRequest = { dismissRequestSignal++ },
             properties = DialogProperties(
                 usePlatformDefaultWidth = false,
-                decorFitsSystemWindows = true
+                decorFitsSystemWindows = true,
+                dismissOnBackPress = true,
+                dismissOnClickOutside = false
             )
         ) {
             val view = LocalView.current
@@ -194,6 +222,11 @@ fun AddEditProductDialog(
                 initialProduct = initialProduct,
                 isEditMode = isEditMode,
                 existingProducts = existingProducts,
+                managedCategories = managedCategories,
+                externalCategorySelection = externalCategorySelection,
+                externalCategoryRename = externalCategoryRename,
+                onOpenCategoryManager = onOpenCategoryManager,
+                dismissRequestSignal = dismissRequestSignal,
                 onSaveProduct = onSaveProduct,
                 onSaveAndAddAnother = onSaveAndAddAnother,
                 onDismissRequest = onDismissRequest
@@ -207,6 +240,11 @@ private fun AddEditProductModalBackdrop(
     initialProduct: Product?,
     isEditMode: Boolean,
     existingProducts: List<Product>,
+    managedCategories: List<String>?,
+    externalCategorySelection: Pair<Int, String>?,
+    externalCategoryRename: Triple<Int, String, String>?,
+    onOpenCategoryManager: (() -> Unit)?,
+    dismissRequestSignal: Int = 0,
     onSaveProduct: (Product) -> Unit,
     onSaveAndAddAnother: ((Product) -> Unit)?,
     onDismissRequest: () -> Unit
@@ -224,7 +262,7 @@ private fun AddEditProductModalBackdrop(
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                onClick = onDismissRequest
+                onClick = {} // Intentionally disabled: prevent accidental dismissal on backdrop tap
             )
             .windowInsetsPadding(safeModalInsets)
             .imePadding()
@@ -253,7 +291,12 @@ private fun AddEditProductModalBackdrop(
                 initialProduct = initialProduct,
                 isEditMode = isEditMode,
                 existingProducts = existingProducts,
+                managedCategories = managedCategories,
+                externalCategorySelection = externalCategorySelection,
+                externalCategoryRename = externalCategoryRename,
+                onOpenCategoryManager = onOpenCategoryManager,
                 isEmbeddedPane = false,
+                dismissRequestSignal = dismissRequestSignal,
                 onSaveProduct = onSaveProduct,
                 onSaveAndAddAnother = onSaveAndAddAnother,
                 onCancelOrClose = onDismissRequest
@@ -262,13 +305,50 @@ private fun AddEditProductModalBackdrop(
     }
 }
 
+private data class ProductFormDirtySnapshot(
+    val nameEn: String,
+    val nameBn: String,
+    val category: String,
+    val unitType: String,
+    val costPrice: String,
+    val sellingPrice: String,
+    val mrp: String,
+    val currentStock: String,
+    val lowStockThreshold: String,
+    val barcode: String,
+    val imageUri: String,
+    val expiryDate: String,
+    val secondaryUnitType: String,
+    val secondaryUnitRatio: String,
+    val secondaryPackPrice: String,
+    val wholesalePrice: String,
+    val piecesPerBox: String,
+    val boxPrice: String,
+    val boxMrp: String,
+    val bulkUnitType: String,
+    val bulkQuantity: String,
+    val bulkPrice: String,
+    val bulkMrp: String,
+    val bulkBarcode: String,
+    val extraBulkTiers: List<EditableBulkTier>,
+    val isOnlineVisible: Boolean,
+    val onlineMinOrderQty: String,
+    val onlineMaxOrderQty: String,
+    val variants: List<EditableBarcodeVariant>
+)
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun AddEditProductFormContent(
     initialProduct: Product? = null,
     isEditMode: Boolean = initialProduct != null && (initialProduct.nameEn.isNotBlank() || initialProduct.nameBn.isNotBlank()),
     existingProducts: List<Product> = emptyList(),
+    managedCategories: List<String>? = null,
+    externalCategorySelection: Pair<Int, String>? = null,
+    externalCategoryRename: Triple<Int, String, String>? = null,
+    onOpenCategoryManager: (() -> Unit)? = null,
     isEmbeddedPane: Boolean = false,
+    dismissRequestSignal: Int = 0,
     onSaveProduct: (Product) -> Unit,
     onSaveAndAddAnother: ((Product) -> Unit)? = null,
     onCancelOrClose: () -> Unit
@@ -297,7 +377,30 @@ fun AddEditProductFormContent(
     var nameEn by remember { mutableStateOf(initialProduct?.nameEn ?: "") }
     var nameBn by remember { mutableStateOf(initialProduct?.nameBn ?: "") }
     var hasUserEditedNameBn by remember { mutableStateOf(!initialProduct?.nameBn.isNullOrBlank()) }
-    var category by remember { mutableStateOf(initialProduct?.category?.ifBlank { "Staples" } ?: "Staples") }
+    val defaultCategory = remember(managedCategories) {
+        val list = managedCategories.orEmpty()
+        list.firstOrNull { it.equals("Staples", ignoreCase = true) }
+            ?: list.firstOrNull()
+            ?: "Staples"
+    }
+    var category by remember {
+        mutableStateOf(
+            initialProduct?.category?.trim()?.ifBlank { defaultCategory } ?: defaultCategory
+        )
+    }
+
+    LaunchedEffect(externalCategorySelection) {
+        externalCategorySelection?.let { (_, picked) ->
+            if (picked.isNotBlank()) category = picked
+        }
+    }
+    LaunchedEffect(externalCategoryRename) {
+        externalCategoryRename?.let { (_, oldName, replacementOrNewName) ->
+            if (category.trim().equals(oldName, ignoreCase = true) && replacementOrNewName.isNotBlank()) {
+                category = replacementOrNewName
+            }
+        }
+    }
     var unitType by remember { mutableStateOf(initialProduct?.unitType?.ifBlank { "piece" } ?: "piece") }
     var costPrice by remember { mutableStateOf(ProductFormValidator.formatCleanNumber(initialProduct?.costPrice ?: 0.0)) }
     var sellingPrice by remember { mutableStateOf(ProductFormValidator.formatCleanNumber(initialProduct?.sellingPrice ?: 0.0)) }
@@ -326,7 +429,7 @@ fun AddEditProductFormContent(
     var secondaryUnitRatio by remember { mutableStateOf(ProductFormValidator.formatCleanNumber(initialProduct?.secondaryUnitRatio ?: 0.0)) }
     var secondaryPackPrice by remember { mutableStateOf(initialSecondaryAndBox.first) }
     var wholesalePrice by remember { mutableStateOf(ProductFormValidator.formatCleanNumber(initialProduct?.wholesalePrice ?: 0.0)) }
-    var wholesaleMinQty by remember { mutableStateOf(ProductFormValidator.formatCleanNumber(initialProduct?.wholesaleMinQty ?: 0.0)) }
+    var wholesaleMinQty by remember { mutableStateOf("") }
     var piecesPerBox by remember {
         mutableStateOf(
             if ((initialProduct?.piecesPerBox ?: 0) > 0) initialProduct!!.piecesPerBox.toString() else ""
@@ -334,70 +437,159 @@ fun AddEditProductFormContent(
     }
     var boxPrice by remember { mutableStateOf(initialSecondaryAndBox.second) }
     var boxMrp by remember { mutableStateOf(ProductFormValidator.formatCleanNumber(initialProduct?.boxMrp ?: 0.0)) }
+    val initialParsedBulkTiers = remember(initialProduct) {
+        initialProduct?.let { ProductVariantParser.parseBulkTiers(it) }.orEmpty()
+    }
+    val initialPrimaryBulkMeta = remember(initialParsedBulkTiers) {
+        initialParsedBulkTiers.firstOrNull { it.isPrimaryBulk }
+    }
     var bulkUnitType by remember { mutableStateOf(initialProduct?.bulkUnitType ?: "") }
     var bulkQuantity by remember { mutableStateOf(ProductFormValidator.formatCleanNumber(initialProduct?.bulkQuantity ?: 0.0)) }
     var bulkPrice by remember { mutableStateOf(ProductFormValidator.formatCleanNumber(initialProduct?.bulkPrice ?: 0.0)) }
+    var bulkMrp by remember {
+        mutableStateOf(ProductFormValidator.formatCleanNumber(initialPrimaryBulkMeta?.mrp ?: 0.0))
+    }
+    var bulkBarcode by remember {
+        mutableStateOf(initialPrimaryBulkMeta?.barcode.orEmpty())
+    }
+    val extraBulkTiers = remember {
+        mutableStateListOf<EditableBulkTier>().apply {
+            initialParsedBulkTiers.filter { !it.isPrimaryBulk }.forEach { tier ->
+                add(
+                    EditableBulkTier(
+                        unitType = tier.unitLabel.ifBlank { tier.name },
+                        quantityText = ProductFormValidator.formatCleanNumber(tier.effectivePackQty()),
+                        priceText = ProductFormValidator.formatCleanNumber(tier.unitPrice),
+                        mrpText = ProductFormValidator.formatCleanNumber(tier.mrp),
+                        barcode = tier.barcode
+                    )
+                )
+            }
+        }
+    }
 
-    // Default "Show in Online Store" to OFF for new products
+    // Default "Show in Online Store" to ON for new products
     var isOnlineVisible by remember {
-        mutableStateOf(if (isEditMode) (initialProduct?.isOnlineVisible ?: false) else false)
+        mutableStateOf(if (isEditMode) (initialProduct?.isOnlineVisible ?: true) else true)
     }
     var onlineMinOrderQty by remember {
         mutableStateOf(
             ProductFormValidator.formatCleanNumber(initialProduct?.onlineMinOrderQty ?: 1.0).ifBlank { "1" }
         )
     }
-    val initialStockNum = (initialProduct?.currentStock ?: 0.0).coerceAtLeast(0.0)
-    val initialRawMaxOrder = ProductFormValidator.formatCleanNumber(initialProduct?.onlineMaxOrderQty ?: 50.0).ifBlank { "50" }
-    val initialClampedMax = remember(initialProduct, isEditMode) {
-        if (isEditMode && (initialProduct?.isOnlineVisible == true)) {
-            ProductFormValidator.clampOnlineMaxOrderQty(initialRawMaxOrder, initialStockNum)
-        } else {
-            null
-        }
+    val initialOnlineMaxOrder = remember(initialProduct, isEditMode) {
+        ProductFormValidator.resolveInitialOnlineMaxOrder(initialProduct, isEditMode)
     }
     var onlineMaxOrderQty by remember {
-        mutableStateOf(initialClampedMax?.clampedText ?: initialRawMaxOrder)
+        mutableStateOf(initialOnlineMaxOrder.maxOrderText)
+    }
+    var isMaxOrderAutoSyncedToStock by remember {
+        mutableStateOf(initialOnlineMaxOrder.isAutoSynced)
     }
     var isMaxOrderClampedByStock by remember {
-        mutableStateOf(initialClampedMax?.wasClamped ?: false)
+        mutableStateOf(initialOnlineMaxOrder.wasClamped)
     }
     var expandErrorSignal by remember { mutableIntStateOf(0) }
 
     val variants = remember {
         mutableStateListOf<EditableBarcodeVariant>().apply {
-            val jsonStr = initialProduct?.barcodeVariantsJson
-            if (!jsonStr.isNullOrBlank() && jsonStr != "[]") {
-                try {
-                    val array = JSONArray(jsonStr)
-                    for (i in 0 until array.length()) {
-                        val obj = array.getJSONObject(i)
-                        add(
-                            EditableBarcodeVariant(
-                                barcode = obj.optString("barcode", ""),
-                                name = obj.optString("name", ""),
-                                sellingPriceText = ProductFormValidator.formatCleanNumber(obj.optDouble("unitPrice", 0.0)),
-                                costPriceText = ProductFormValidator.formatCleanNumber(obj.optDouble("costPrice", 0.0)),
-                                mrpText = ProductFormValidator.formatCleanNumber(obj.optDouble("mrp", 0.0))
-                            )
+            ProductVariantParser.parseRawJson(initialProduct?.barcodeVariantsJson)
+                .filter { !it.isBulkTier }
+                .forEach { rec ->
+                    add(
+                        EditableBarcodeVariant(
+                            barcode = rec.barcode,
+                            name = rec.name,
+                            sellingPriceText = ProductFormValidator.formatCleanNumber(rec.unitPrice),
+                            costPriceText = ProductFormValidator.formatCleanNumber(rec.costPrice),
+                            mrpText = ProductFormValidator.formatCleanNumber(rec.mrp),
+                            packQtyText = ProductFormValidator.formatCleanNumber(rec.effectivePackQty()).ifBlank { "1" },
+                            unitLabel = rec.unitLabel
                         )
-                    }
-                } catch (_: Exception) {
+                    )
                 }
-            }
         }
     }
 
     var showScannerForBarcode by remember { mutableStateOf(false) }
+    var showScannerForPrimaryBulk by remember { mutableStateOf(false) }
+    var showScannerForExtraBulkIndex by remember { mutableStateOf<Int?>(null) }
     var showScannerForVariantIndex by remember { mutableStateOf<Int?>(null) }
     var showExpiryDatePicker by remember { mutableStateOf(false) }
+    var showDiscardChangesDialog by remember { mutableStateOf(false) }
     var cameraPermissionNotice by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
 
-    val availableCategories = remember(existingProducts) {
-        (ProductFormValidator.PREDEFINED_CATEGORIES +
-            existingProducts.mapNotNull { it.category.trim().takeIf { c -> c.isNotEmpty() } })
-            .distinct()
+    fun captureCurrentDirtySnapshot(): ProductFormDirtySnapshot = ProductFormDirtySnapshot(
+        nameEn = nameEn.trim(),
+        nameBn = nameBn.trim(),
+        category = category.trim(),
+        unitType = unitType.trim(),
+        costPrice = costPrice.trim(),
+        sellingPrice = sellingPrice.trim(),
+        mrp = mrp.trim(),
+        currentStock = currentStock.trim(),
+        lowStockThreshold = lowStockThreshold.trim(),
+        barcode = barcode.trim(),
+        imageUri = imageUri.trim(),
+        expiryDate = expiryDate.trim(),
+        secondaryUnitType = secondaryUnitType.trim(),
+        secondaryUnitRatio = secondaryUnitRatio.trim(),
+        secondaryPackPrice = secondaryPackPrice.trim(),
+        wholesalePrice = wholesalePrice.trim(),
+        piecesPerBox = piecesPerBox.trim(),
+        boxPrice = boxPrice.trim(),
+        boxMrp = boxMrp.trim(),
+        bulkUnitType = bulkUnitType.trim(),
+        bulkQuantity = bulkQuantity.trim(),
+        bulkPrice = bulkPrice.trim(),
+        bulkMrp = bulkMrp.trim(),
+        bulkBarcode = bulkBarcode.trim(),
+        extraBulkTiers = extraBulkTiers.toList(),
+        isOnlineVisible = isOnlineVisible,
+        onlineMinOrderQty = onlineMinOrderQty.trim(),
+        onlineMaxOrderQty = onlineMaxOrderQty.trim(),
+        variants = variants.toList()
+    )
+
+    var initialDirtySnapshot by remember { mutableStateOf(captureCurrentDirtySnapshot()) }
+    val hasUnsavedChanges = captureCurrentDirtySnapshot() != initialDirtySnapshot
+
+    fun requestCloseOrDiscard() {
+        if (hasUnsavedChanges) {
+            showDiscardChangesDialog = true
+        } else {
+            onCancelOrClose()
+        }
+    }
+
+    LaunchedEffect(dismissRequestSignal) {
+        if (dismissRequestSignal > 0) {
+            requestCloseOrDiscard()
+        }
+    }
+
+    val isSubDialogOpen = showScannerForBarcode ||
+        showScannerForPrimaryBulk ||
+        showScannerForExtraBulkIndex != null ||
+        showScannerForVariantIndex != null ||
+        showExpiryDatePicker ||
+        showDiscardChangesDialog
+
+    BackHandler(enabled = !isSubDialogOpen && (!isEmbeddedPane || hasUnsavedChanges)) {
+        requestCloseOrDiscard()
+    }
+
+    val storeInfoState by com.example.data.store.StoreInfoManager.state.collectAsState()
+    val availableCategories = remember(managedCategories, storeInfoState.productCategories, storeInfoState.categoriesCustomized, existingProducts) {
+        val base = managedCategories
+            ?.let { CategoryPolicy.deduplicateCaseInsensitive(it) }
+            ?: CategoryPolicy.resolveAvailableCategories(
+                configuredCategories = storeInfoState.productCategories,
+                categoriesCustomized = storeInfoState.categoriesCustomized,
+                products = existingProducts
+            )
+        if (base.isEmpty()) CategoryPolicy.DEFAULT_CATEGORIES else base
     }
 
     // Derived live analytics
@@ -408,19 +600,17 @@ fun AddEditProductFormContent(
     val cleanBaseUnit = unitType.trim().ifBlank { "piece" }
     val pluralBaseUnit = ProductFormValidator.pluralizeUnit(cleanBaseUnit)
 
-    // Keep Max Order Qty clamped to current stock whenever stock or online visibility changes
+    // Auto-sync Max Order Qty to current stock whenever stock or online visibility changes
     LaunchedEffect(parsedStock, isOnlineVisible) {
         if (isOnlineVisible) {
-            val clamped = ProductFormValidator.clampOnlineMaxOrderQty(onlineMaxOrderQty, parsedStock)
-            if (clamped.wasClamped) {
-                onlineMaxOrderQty = clamped.clampedText
-                isMaxOrderClampedByStock = true
-            } else {
-                val parsedMax = onlineMaxOrderQty.trim().toDoubleOrNull()
-                if (parsedMax != null && parsedMax < parsedStock) {
-                    isMaxOrderClampedByStock = false
-                }
-            }
+            val synced = ProductFormValidator.syncOnlineMaxOrderWithStock(
+                currentMaxOrderText = onlineMaxOrderQty,
+                currentStock = parsedStock,
+                isAutoSynced = isMaxOrderAutoSyncedToStock
+            )
+            onlineMaxOrderQty = synced.maxOrderText
+            isMaxOrderAutoSyncedToStock = synced.isAutoSynced
+            isMaxOrderClampedByStock = synced.wasClamped
         } else {
             isMaxOrderClampedByStock = false
         }
@@ -457,17 +647,33 @@ fun AddEditProductFormContent(
             barcode = it.barcode,
             sellingPriceText = it.sellingPriceText,
             costPriceText = it.costPriceText,
-            mrpText = it.mrpText
+            mrpText = it.mrpText,
+            packQtyText = it.packQtyText,
+            unitLabel = it.unitLabel
+        )
+    }
+    val extraBulkSnapshots = extraBulkTiers.map {
+        BulkTierInputSnapshot(
+            unitType = it.unitType,
+            quantityText = it.quantityText,
+            priceText = it.priceText,
+            mrpText = it.mrpText,
+            barcode = it.barcode
         )
     }
     val variantBarcodesSnapshot = variantSnapshots.map { it.barcode }
-    val barcodeConflicts = remember(barcode, variantBarcodesSnapshot, existingProducts, editingProductId, isBn) {
+    val extraBulkBarcodesSnapshot = extraBulkSnapshots.map { it.barcode }
+    val barcodeConflicts = remember(
+        barcode, variantBarcodesSnapshot, bulkBarcode, extraBulkBarcodesSnapshot, existingProducts, editingProductId, isBn
+    ) {
         ProductFormValidator.findBarcodeConflicts(
             mainBarcode = barcode,
             variantBarcodes = variantBarcodesSnapshot,
             existingProducts = existingProducts,
             editingProductId = editingProductId,
-            isBengali = isBn
+            isBengali = isBn,
+            primaryBulkBarcode = bulkBarcode,
+            extraBulkBarcodes = extraBulkBarcodesSnapshot
         )
     }
 
@@ -495,9 +701,9 @@ fun AddEditProductFormContent(
         secondaryUnitType, secondaryUnitRatio, secondaryPackPrice,
         wholesaleMinQty, wholesalePrice,
         piecesPerBox, boxPrice, boxMrp,
-        bulkUnitType, bulkQuantity, bulkPrice,
+        bulkUnitType, bulkQuantity, bulkPrice, bulkMrp, bulkBarcode, extraBulkSnapshots,
         isOnlineVisible, onlineMinOrderQty, onlineMaxOrderQty,
-        variantSnapshots, barcodeConflicts.variantConflictMessages, isBn
+        variantSnapshots, barcodeConflicts, isBn
     ) {
         ProductFormValidator.validateMoreDetailsFields(
             unitType = unitType,
@@ -519,7 +725,12 @@ fun AddEditProductFormContent(
             onlineMaxOrderQtyText = onlineMaxOrderQty,
             variants = variantSnapshots,
             variantBarcodeConflicts = barcodeConflicts.variantConflictMessages,
-            isBengali = isBn
+            isBengali = isBn,
+            bulkMrpText = bulkMrp,
+            bulkBarcodeText = bulkBarcode,
+            bulkBarcodeConflict = barcodeConflicts.primaryBulkConflictMessage,
+            extraBulkTiers = extraBulkSnapshots,
+            extraBulkBarcodeConflicts = barcodeConflicts.extraBulkConflictMessages
         )
     }
 
@@ -534,20 +745,27 @@ fun AddEditProductFormContent(
 
     val configuredMoreSummary = remember(
         secondaryUnitType, secondaryUnitRatio, secondaryPackPrice, wholesalePrice, wholesaleMinQty,
-        piecesPerBox, boxPrice, bulkUnitType, bulkPrice, variants.size, isOnlineVisible, isBn
+        piecesPerBox, boxPrice, bulkUnitType, bulkPrice, extraBulkTiers.size, variants.size, isOnlineVisible, isBn
     ) {
         buildList {
             if (secondaryUnitType.isNotBlank() || (secondaryUnitRatio.toDoubleOrNull() ?: 0.0) > 0.0 || (secondaryPackPrice.toDoubleOrNull() ?: 0.0) > 0.0) {
                 add(if (isBn) "প্যাক" else "Secondary")
             }
-            if ((wholesalePrice.toDoubleOrNull() ?: 0.0) > 0.0 || wholesaleMinQty.isNotBlank()) {
+            if ((wholesalePrice.toDoubleOrNull() ?: 0.0) > 0.0) {
                 add(if (isBn) "পাইকারি" else "Wholesale")
             }
             if ((piecesPerBox.toIntOrNull() ?: 0) > 0 || (boxPrice.toDoubleOrNull() ?: 0.0) > 0.0) {
                 add(if (isBn) "বক্স" else "Box")
             }
-            if (bulkUnitType.isNotBlank() || (bulkPrice.toDoubleOrNull() ?: 0.0) > 0.0) {
-                add(if (isBn) "বাল্ক" else "Bulk")
+            val totalBulkCount = (if (bulkUnitType.isNotBlank() || (bulkPrice.toDoubleOrNull() ?: 0.0) > 0.0) 1 else 0) + extraBulkTiers.size
+            if (totalBulkCount > 0) {
+                add(
+                    if (totalBulkCount > 1) {
+                        if (isBn) "$totalBulkCount বাল্ক/প্যাক" else "$totalBulkCount Bulk Tiers"
+                    } else {
+                        if (isBn) "বাল্ক" else "Bulk"
+                    }
+                )
             }
             if (isOnlineVisible) {
                 add(if (isBn) "অনলাইন" else "Online")
@@ -661,7 +879,10 @@ fun AddEditProductFormContent(
             unitType = unitType,
             secondaryUnitType = secondaryUnitType,
             secondaryPackPriceText = secondaryPackPrice,
-            bulkUnitType = bulkUnitType
+            bulkUnitType = bulkUnitType,
+            bulkMrpText = bulkMrp,
+            bulkBarcodeText = bulkBarcode,
+            extraBulkTiers = extraBulkSnapshots
         )
 
         if (!validation.isValid) {
@@ -683,19 +904,72 @@ fun AddEditProductFormContent(
             return
         }
 
-        val variantsArray = JSONArray()
-        for (v in variants) {
-            val vSell = v.sellingPriceText.trim().toDoubleOrNull() ?: 0.0
-            if (v.name.isBlank() && v.barcode.isBlank() && vSell <= 0.0) continue
-            val obj = JSONObject().apply {
-                put("barcode", v.barcode.trim())
-                put("name", v.name.trim())
-                put("unitPrice", vSell)
-                put("costPrice", v.costPriceText.trim().toDoubleOrNull() ?: 0.0)
-                put("mrp", v.mrpText.trim().toDoubleOrNull() ?: 0.0)
-            }
-            variantsArray.put(obj)
+        val resolvedBaseUnit = unitType.trim().ifBlank { "piece" }
+        val resolvedBaseCost = costPrice.trim().toDoubleOrNull() ?: 0.0
+        val variantRecords = variants.map { v ->
+            val packQtyVal = v.packQtyText.trim().toDoubleOrNull()?.takeIf { it > 0.0 } ?: 1.0
+            ProductVariantRecord(
+                barcode = v.barcode.trim(),
+                name = v.name.trim(),
+                unitPrice = v.sellingPriceText.trim().toDoubleOrNull() ?: 0.0,
+                costPrice = v.costPriceText.trim().toDoubleOrNull() ?: 0.0,
+                mrp = v.mrpText.trim().toDoubleOrNull() ?: 0.0,
+                packQty = packQtyVal,
+                unitLabel = v.unitLabel.trim(),
+                tierType = ProductVariantParser.TIER_TYPE_VARIANT,
+                isPrimaryBulk = false
+            )
         }
+        val bulkRecords = buildList {
+            val hasPrimary = bulkUnitType.isNotBlank() ||
+                (bulkQuantity.trim().toDoubleOrNull() ?: 0.0) > 0.0 ||
+                (bulkPrice.trim().toDoubleOrNull() ?: 0.0) > 0.0 ||
+                (bulkMrp.trim().toDoubleOrNull() ?: 0.0) > 0.0 ||
+                bulkBarcode.isNotBlank()
+            if (hasPrimary) {
+                add(
+                    ProductVariantRecord(
+                        barcode = bulkBarcode.trim(),
+                        name = bulkUnitType.trim(),
+                        unitPrice = bulkPrice.trim().toDoubleOrNull() ?: 0.0,
+                        costPrice = 0.0,
+                        mrp = bulkMrp.trim().toDoubleOrNull() ?: 0.0,
+                        packQty = bulkQuantity.trim().toDoubleOrNull()?.takeIf { it > 0.0 } ?: 1.0,
+                        unitLabel = bulkUnitType.trim(),
+                        tierType = ProductVariantParser.TIER_TYPE_BULK,
+                        isPrimaryBulk = true
+                    )
+                )
+            }
+            extraBulkTiers.forEach { tier ->
+                val tierUsed = tier.unitType.isNotBlank() ||
+                    (tier.quantityText.trim().toDoubleOrNull() ?: 0.0) > 0.0 ||
+                    (tier.priceText.trim().toDoubleOrNull() ?: 0.0) > 0.0 ||
+                    (tier.mrpText.trim().toDoubleOrNull() ?: 0.0) > 0.0 ||
+                    tier.barcode.isNotBlank()
+                if (tierUsed) {
+                    add(
+                        ProductVariantRecord(
+                            barcode = tier.barcode.trim(),
+                            name = tier.unitType.trim(),
+                            unitPrice = tier.priceText.trim().toDoubleOrNull() ?: 0.0,
+                            costPrice = 0.0,
+                            mrp = tier.mrpText.trim().toDoubleOrNull() ?: 0.0,
+                            packQty = tier.quantityText.trim().toDoubleOrNull()?.takeIf { it > 0.0 } ?: 1.0,
+                            unitLabel = tier.unitType.trim(),
+                            tierType = ProductVariantParser.TIER_TYPE_BULK,
+                            isPrimaryBulk = false
+                        )
+                    )
+                }
+            }
+        }
+        val serializedVariantsJson = ProductVariantParser.serializeToJson(
+            variants = variantRecords,
+            bulkTiers = bulkRecords,
+            baseUnit = resolvedBaseUnit,
+            productCostPrice = resolvedBaseCost
+        )
 
         val parsedPiecesPerBox = piecesPerBox.trim().toIntOrNull() ?: 0
         val parsedBoxPrice = boxPrice.trim().toDoubleOrNull() ?: 0.0
@@ -706,9 +980,13 @@ fun AddEditProductFormContent(
             secondaryPackPrice = parsedSecondaryPackPrice
         )
         val finalMaxOrderQty = if (isOnlineVisible) {
-            ProductFormValidator.clampOnlineMaxOrderQty(onlineMaxOrderQty, parsedStock).clampedValue
+            if (onlineMaxOrderQty.isBlank() || isMaxOrderAutoSyncedToStock) {
+                parsedStock
+            } else {
+                ProductFormValidator.clampOnlineMaxOrderQty(onlineMaxOrderQty, parsedStock).clampedValue
+            }
         } else {
-            onlineMaxOrderQty.trim().toDoubleOrNull() ?: 50.0
+            onlineMaxOrderQty.trim().toDoubleOrNull() ?: parsedStock
         }
 
         val savedProduct = Product(
@@ -716,8 +994,8 @@ fun AddEditProductFormContent(
             nameEn = nameEn.trim(),
             nameBn = nameBn.trim(),
             category = category.trim().ifBlank { "Other" },
-            unitType = unitType.trim().ifBlank { "piece" },
-            costPrice = costPrice.trim().toDoubleOrNull() ?: 0.0,
+            unitType = resolvedBaseUnit,
+            costPrice = resolvedBaseCost,
             sellingPrice = sellingPrice.trim().toDoubleOrNull() ?: 0.0,
             currentStock = currentStock.trim().toDoubleOrNull() ?: 0.0,
             lowStockThreshold = lowStockThreshold.trim().toDoubleOrNull() ?: 5.0,
@@ -727,12 +1005,12 @@ fun AddEditProductFormContent(
             imageUri = imageUri.trim(),
             expiryDate = expiryDate.trim(),
             wholesalePrice = wholesalePrice.trim().toDoubleOrNull() ?: 0.0,
-            wholesaleMinQty = wholesaleMinQty.trim().toDoubleOrNull() ?: 0.0,
+            wholesaleMinQty = 0.0,
             piecesPerBox = parsedPiecesPerBox,
             boxPrice = resolvedBoxPrice,
             boxMrp = boxMrp.trim().toDoubleOrNull() ?: 0.0,
             mrp = mrp.trim().toDoubleOrNull() ?: 0.0,
-            barcodeVariantsJson = variantsArray.toString(),
+            barcodeVariantsJson = serializedVariantsJson,
             isOnlineVisible = isOnlineVisible,
             onlineMinOrderQty = onlineMinOrderQty.trim().toDoubleOrNull() ?: 1.0,
             onlineMaxOrderQty = finalMaxOrderQty,
@@ -768,9 +1046,13 @@ fun AddEditProductFormContent(
             bulkUnitType = ""
             bulkQuantity = ""
             bulkPrice = ""
-            isOnlineVisible = false
+            bulkMrp = ""
+            bulkBarcode = ""
+            extraBulkTiers.clear()
+            isOnlineVisible = true
             onlineMinOrderQty = "1"
-            onlineMaxOrderQty = "50"
+            onlineMaxOrderQty = "0"
+            isMaxOrderAutoSyncedToStock = true
             isMaxOrderClampedByStock = false
             variants.clear()
             showMoreDetails = false
@@ -778,6 +1060,7 @@ fun AddEditProductFormContent(
             errorMessage = null
             cameraPermissionNotice = null
             formResetKey++
+            initialDirtySnapshot = captureCurrentDirtySnapshot()
 
             coroutineScope.launch {
                 scrollState.animateScrollTo(0)
@@ -799,6 +1082,29 @@ fun AddEditProductFormContent(
             onBarcodeScanned = { code ->
                 barcode = code
                 showScannerForBarcode = false
+            }
+        )
+    }
+
+    if (showScannerForPrimaryBulk) {
+        BarcodeScannerDialog(
+            onDismissRequest = { showScannerForPrimaryBulk = false },
+            onBarcodeScanned = { code ->
+                bulkBarcode = code
+                showScannerForPrimaryBulk = false
+            }
+        )
+    }
+
+    if (showScannerForExtraBulkIndex != null) {
+        val targetIdx = showScannerForExtraBulkIndex!!
+        BarcodeScannerDialog(
+            onDismissRequest = { showScannerForExtraBulkIndex = null },
+            onBarcodeScanned = { code ->
+                if (targetIdx in extraBulkTiers.indices) {
+                    extraBulkTiers[targetIdx] = extraBulkTiers[targetIdx].copy(barcode = code)
+                }
+                showScannerForExtraBulkIndex = null
             }
         )
     }
@@ -844,6 +1150,72 @@ fun AddEditProductFormContent(
         ) {
             DatePicker(state = datePickerState)
         }
+    }
+
+    // Unsaved Changes Discard Confirmation Disclaimer
+    if (showDiscardChangesDialog) {
+        AlertDialog(
+            onDismissRequest = { showDiscardChangesDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.WarningAmber,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = {
+                Text(
+                    text = if (isBn) "পরিবর্তন বাতিল করবেন?" else "Discard unsaved changes?",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    text = if (isEditMode) {
+                        if (isBn) {
+                            "আপনি এই পণ্যে কিছু পরিবর্তন করেছেন যা এখনো সংরক্ষিত হয়নি। এখন বন্ধ করলে আপনার পরিবর্তনগুলো মুছে যাবে।"
+                        } else {
+                            "You have unsaved edits for this product. Closing now will discard your changes."
+                        }
+                    } else {
+                        if (isBn) {
+                            "আপনি এখনো এই নতুন পণ্যটি সংরক্ষণ করেননি। এখন বন্ধ করলে আপনার লেখা সমস্ত তথ্য মুছে যাবে।"
+                        } else {
+                            "You haven't saved this new product yet. Closing now will discard all entered details."
+                        }
+                    }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDiscardChangesDialog = false
+                        onCancelOrClose()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    ),
+                    modifier = Modifier.testTag("confirm_discard_product_button")
+                ) {
+                    Text(
+                        text = if (isBn) "হ্যাঁ, বাতিল করুন" else "Discard",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showDiscardChangesDialog = false },
+                    modifier = Modifier.testTag("keep_editing_product_button")
+                ) {
+                    Text(
+                        text = if (isBn) "লেখা চালিয়ে যান" else "Keep Editing",
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        )
     }
 
     val appColors = MaterialTheme.appColors
@@ -910,7 +1282,7 @@ fun AddEditProductFormContent(
                     }
 
                     IconButton(
-                        onClick = onCancelOrClose,
+                        onClick = { requestCloseOrDiscard() },
                         modifier = Modifier
                             .size(48.dp)
                             .testTag("close_product_dialog_button")
@@ -1030,21 +1402,66 @@ fun AddEditProductFormContent(
                         }
 
                         var categoryExpanded by remember { mutableStateOf(false) }
+                        val typedCategoryClean = CategoryPolicy.normalizeCategoryName(category)
+                        val isCustomTypedCategory = typedCategoryClean.isNotEmpty() &&
+                            !typedCategoryClean.equals(CategoryPolicy.RESERVED_ALL_ITEMS, ignoreCase = true) &&
+                            availableCategories.none { it.equals(typedCategoryClean, ignoreCase = true) }
+
                         Box(modifier = Modifier.fillMaxWidth()) {
                             CompactOutlinedTextField(
                                 value = category,
                                 onValueChange = { category = it },
                                 label = if (isBn) "বিভাগ" else "Category",
-                                helperText = if (isBn) "তালিকা থেকে বেছে নিন বা লিখুন" else "Select from list or type a custom category",
+                                helperText = if (isBn) {
+                                    "তালিকা থেকে বেছে নিন, লিখুন অথবা বিভাগ সম্পাদনা করুন"
+                                } else {
+                                    "Select, type custom, or manage categories"
+                                },
                                 trailingIcon = {
-                                    IconButton(
-                                        onClick = { categoryExpanded = true },
-                                        modifier = Modifier.size(40.dp)
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(end = 4.dp)
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Default.ArrowDropDown,
-                                            contentDescription = if (isBn) "বিভাগ তালিকা খুলুন" else "Select category"
-                                        )
+                                        if (onOpenCategoryManager != null) {
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .clickable { onOpenCategoryManager() }
+                                                    .testTag("category_field_manage_button")
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Tune,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(3.dp))
+                                                    Text(
+                                                        text = if (isBn) "পরিচালনা" else "Manage",
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                }
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = { categoryExpanded = true },
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("product_category_dropdown_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.ArrowDropDown,
+                                                contentDescription = if (isBn) "বিভাগ তালিকা খুলুন" else "Select category"
+                                            )
+                                        }
                                     }
                                 },
                                 modifier = Modifier.fillMaxWidth(),
@@ -1052,11 +1469,89 @@ fun AddEditProductFormContent(
                             )
                             DropdownMenu(
                                 expanded = categoryExpanded,
-                                onDismissRequest = { categoryExpanded = false }
+                                onDismissRequest = { categoryExpanded = false },
+                                modifier = Modifier
+                                    .heightIn(max = 280.dp)
+                                    .widthIn(min = 240.dp)
                             ) {
-                                availableCategories.forEach { cat ->
+                                if (onOpenCategoryManager != null) {
                                     DropdownMenuItem(
-                                        text = { Text(cat) },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.Tune,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        },
+                                        text = {
+                                            Text(
+                                                text = if (isBn) {
+                                                    "বিভাগ পরিচালনা করুন (যোগ / এডিট / মুছুন)"
+                                                } else {
+                                                    "Manage Categories (Add / Edit / Delete)"
+                                                },
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        },
+                                        onClick = {
+                                            categoryExpanded = false
+                                            onOpenCategoryManager()
+                                        },
+                                        modifier = Modifier.testTag("dropdown_manage_categories_item")
+                                    )
+                                    HorizontalDivider()
+                                }
+
+                                if (isCustomTypedCategory) {
+                                    DropdownMenuItem(
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.Add,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        },
+                                        text = {
+                                            Text(
+                                                text = if (isBn) {
+                                                    "\"$typedCategoryClean\" ব্যবহার করুন"
+                                                } else {
+                                                    "Use \"$typedCategoryClean\""
+                                                },
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        },
+                                        onClick = {
+                                            category = typedCategoryClean
+                                            categoryExpanded = false
+                                        }
+                                    )
+                                    HorizontalDivider()
+                                }
+
+                                availableCategories.forEach { cat ->
+                                    val isCurrent = typedCategoryClean.equals(cat, ignoreCase = true)
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = cat,
+                                                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal
+                                            )
+                                        },
+                                        trailingIcon = if (isCurrent) {
+                                            {
+                                                Icon(
+                                                    imageVector = Icons.Default.Check,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
                                         onClick = {
                                             category = cat
                                             categoryExpanded = false
@@ -1309,9 +1804,9 @@ fun AddEditProductFormContent(
                         )
                     }
 
-                    // Card 4: Product Photo
+                    // Card 4: Product Photo & Online Store Visibility
                     ProductFormSectionCard(
-                        title = if (isBn) "পণ্যের ছবি" else "Product Photo",
+                        title = if (isBn) "পণ্যের ছবি ও অনলাইন স্টোর" else "Product Photo & Online Store",
                         icon = Icons.Default.AddPhotoAlternate
                     ) {
                         ProductPhotoSection(
@@ -1325,6 +1820,27 @@ fun AddEditProductFormContent(
                                 )
                             },
                             onClearPhoto = { imageUri = "" }
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        OnlineVisibilityQuickToggleRow(
+                            isOnlineVisible = isOnlineVisible,
+                            isBn = isBn,
+                            onToggle = { visible ->
+                                isOnlineVisible = visible
+                                errorMessage = null
+                                if (visible) {
+                                    val synced = ProductFormValidator.syncOnlineMaxOrderWithStock(
+                                        currentMaxOrderText = onlineMaxOrderQty,
+                                        currentStock = parsedStock,
+                                        isAutoSynced = isMaxOrderAutoSyncedToStock
+                                    )
+                                    onlineMaxOrderQty = synced.maxOrderText
+                                    isMaxOrderAutoSyncedToStock = synced.isAutoSynced
+                                    isMaxOrderClampedByStock = synced.wasClamped
+                                } else {
+                                    isMaxOrderClampedByStock = false
+                                }
+                            }
                         )
                     }
 
@@ -1474,14 +1990,52 @@ fun AddEditProductFormContent(
                                 bulkPrice = it
                                 errorMessage = null
                             },
+                            bulkMrp = bulkMrp,
+                            onBulkMrpChange = {
+                                bulkMrp = it
+                                errorMessage = null
+                            },
+                            bulkBarcode = bulkBarcode,
+                            onBulkBarcodeChange = {
+                                bulkBarcode = it
+                                errorMessage = null
+                            },
+                            onGenerateBulkBarcode = {
+                                val excluded = (variants.map { it.barcode } + extraBulkTiers.map { it.barcode } + barcode).toSet()
+                                bulkBarcode = ProductFormValidator.generateUniqueBarcode(
+                                    existingProducts = existingProducts,
+                                    extraExcluded = excluded
+                                )
+                                errorMessage = null
+                            },
+                            onScanBulkBarcode = { showScannerForPrimaryBulk = true },
+                            extraBulkTiers = extraBulkTiers,
+                            onGenerateExtraBulkBarcode = { idx ->
+                                if (idx in extraBulkTiers.indices) {
+                                    val otherExtra = extraBulkTiers.filterIndexed { i, _ -> i != idx }.map { it.barcode }
+                                    val excluded = (variants.map { it.barcode } + otherExtra + barcode + bulkBarcode).toSet()
+                                    extraBulkTiers[idx] = extraBulkTiers[idx].copy(
+                                        barcode = ProductFormValidator.generateUniqueBarcode(
+                                            existingProducts = existingProducts,
+                                            extraExcluded = excluded
+                                        )
+                                    )
+                                }
+                            },
+                            onScanExtraBulkBarcode = { idx -> showScannerForExtraBulkIndex = idx },
                             isOnlineVisible = isOnlineVisible,
                             onOnlineVisibleChange = { visible ->
                                 isOnlineVisible = visible
                                 errorMessage = null
                                 if (visible) {
-                                    val clamped = ProductFormValidator.clampOnlineMaxOrderQty(onlineMaxOrderQty, parsedStock)
-                                    onlineMaxOrderQty = clamped.clampedText
-                                    isMaxOrderClampedByStock = clamped.wasClamped
+                                    val synced = ProductFormValidator.syncOnlineMaxOrderWithStock(
+                                        currentMaxOrderText = onlineMaxOrderQty,
+                                        currentStock = parsedStock,
+                                        isAutoSynced = isMaxOrderAutoSyncedToStock
+                                    )
+                                    onlineMaxOrderQty = synced.maxOrderText
+                                    isMaxOrderAutoSyncedToStock = synced.isAutoSynced
+                                    isMaxOrderClampedByStock = synced.wasClamped
                                 } else {
                                     isMaxOrderClampedByStock = false
                                 }
@@ -1493,12 +2047,28 @@ fun AddEditProductFormContent(
                             },
                             onlineMaxOrderQty = onlineMaxOrderQty,
                             onOnlineMaxOrderQtyChange = { newText ->
-                                val clamped = ProductFormValidator.clampOnlineMaxOrderQty(newText, parsedStock)
-                                onlineMaxOrderQty = clamped.clampedText
-                                isMaxOrderClampedByStock = clamped.wasClamped
+                                if (newText.isBlank()) {
+                                    onlineMaxOrderQty = ""
+                                    isMaxOrderClampedByStock = false
+                                    isMaxOrderAutoSyncedToStock = false
+                                } else {
+                                    val clamped = ProductFormValidator.clampOnlineMaxOrderQty(newText, parsedStock)
+                                    onlineMaxOrderQty = clamped.clampedText
+                                    isMaxOrderClampedByStock = clamped.wasClamped
+                                    val matchesStock = (parsedStock <= 0.0 && clamped.clampedValue <= 0.0) ||
+                                        (parsedStock > 0.0 && kotlin.math.abs(clamped.clampedValue - parsedStock) <= 0.0001)
+                                    isMaxOrderAutoSyncedToStock = clamped.wasClamped || matchesStock
+                                }
                                 errorMessage = null
                             },
                             isMaxOrderClampedByStock = isMaxOrderClampedByStock,
+                            isMaxOrderAutoSynced = isMaxOrderAutoSyncedToStock,
+                            onMatchStockMaxOrder = {
+                                onlineMaxOrderQty = ProductFormValidator.formatStockQuantity(parsedStock)
+                                isMaxOrderAutoSyncedToStock = true
+                                isMaxOrderClampedByStock = false
+                                errorMessage = null
+                            },
                             variants = variants,
                             fieldErrors = moreDetailsErrors,
                             expandErrorSignal = expandErrorSignal,
@@ -1508,9 +2078,10 @@ fun AddEditProductFormContent(
                                     val otherVariantCodes = variants
                                         .filterIndexed { i, _ -> i != idx }
                                         .map { it.barcode }
+                                    val extraCodes = extraBulkTiers.map { it.barcode }
                                     val newCode = ProductFormValidator.generateUniqueBarcode(
                                         existingProducts = existingProducts,
-                                        extraExcluded = (otherVariantCodes + barcode).toSet()
+                                        extraExcluded = (otherVariantCodes + extraCodes + barcode + bulkBarcode).toSet()
                                     )
                                     variants[idx] = variants[idx].copy(barcode = newCode)
                                 }
@@ -1560,7 +2131,7 @@ fun AddEditProductFormContent(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     TextButton(
-                        onClick = onCancelOrClose,
+                        onClick = { requestCloseOrDiscard() },
                         contentPadding = PaddingValues(horizontal = if (showAddAnother) 10.dp else 14.dp, vertical = 8.dp),
                         modifier = Modifier
                             .heightIn(min = 48.dp)

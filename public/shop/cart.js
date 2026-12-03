@@ -405,22 +405,39 @@ export function sanitizeHttpsUrl(raw) {
   return /^https:\/\/[^\s/$.?#].[^\s]*$/i.test(s) ? s : "";
 }
 
+function normalizeBase64Payload(rawPayload) {
+  let payload = String(rawPayload || "")
+    .replace(/%2B/gi, "+")
+    .replace(/%2F/gi, "/")
+    .replace(/%3D/gi, "=")
+    .replace(/-/g, "+")
+    .replace(/_/g, "/");
+  const mod = payload.length % 4;
+  if (mod === 2) payload += "==";
+  else if (mod === 3) payload += "=";
+  return payload;
+}
+
 export function sanitizeProductImageUrl(raw) {
   const s = String(raw || "").trim();
   if (!s) return "";
   if (/^https:\/\//i.test(s)) return sanitizeHttpsUrl(s);
   if (/^data:image\//i.test(s)) {
-    const compact = s.replace(/\s+/g, "");
+    const compact = s
+      .replace(/\s+/g, "")
+      .replace(/%2B/gi, "+")
+      .replace(/%2F/gi, "/")
+      .replace(/%3D/gi, "=");
     if (compact.length > MAX_INLINE_IMAGE_CHARS) return "";
     const match = RASTER_DATA_IMAGE_RE.exec(compact);
     if (!match || !match[2]) return "";
     const mime = match[1].toLowerCase() === "jpg" ? "jpeg" : match[1].toLowerCase();
-    const payload = match[2].replace(/-/g, "+").replace(/_/g, "/");
+    const payload = normalizeBase64Payload(match[2]);
     return `data:image/${mime};base64,${payload}`;
   }
   const compact = s.replace(/\s+/g, "");
   if (compact.length <= MAX_INLINE_IMAGE_CHARS && RAW_BASE64_RE.test(compact)) {
-    const payload = compact.replace(/-/g, "+").replace(/_/g, "/");
+    const payload = normalizeBase64Payload(compact);
     const inferredMime = payload.startsWith("/9j/")
       ? "jpeg"
       : payload.startsWith("iVBOR")

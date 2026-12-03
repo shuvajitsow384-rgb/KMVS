@@ -133,6 +133,8 @@ fun CartBottomSheet(
 
     val cashTendered = cashTenderedText.toDoubleOrNull() ?: finalTotal
     val changeAmount = (cashTendered - finalTotal).coerceAtLeast(0.0)
+    val cashBalanceDue = (finalTotal - cashTendered).coerceAtLeast(0.0)
+    val hasCashBalanceDue = cashBalanceDue > 0.005
 
     val splitReceived = splitReceivedText.toDoubleOrNull() ?: 0.0
     val splitDue = (finalTotal - splitReceived).coerceAtLeast(0.0)
@@ -540,14 +542,30 @@ fun CartBottomSheet(
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal)
                             )
+                            val cashCardAccent = if (hasCashBalanceDue) appColors.dangerAccent else appColors.successGreen
                             Card(
                                 modifier = Modifier.weight(1f),
                                 shape = RoundedCornerShape(8.dp),
-                                colors = CardDefaults.cardColors(containerColor = appColors.lightGreenTint)
+                                colors = CardDefaults.cardColors(
+                                    containerColor = if (hasCashBalanceDue) appColors.lightRedTint else appColors.lightGreenTint
+                                )
                             ) {
                                 Column(modifier = Modifier.padding(10.dp)) {
-                                    Text(if (isBn) "ফেরত দিতে হবে:" else "Change to Return:", fontSize = 10.sp, color = appColors.successGreen)
-                                    Text("₹${"%.2f".format(changeAmount)}", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = appColors.successGreen)
+                                    Text(
+                                        text = if (hasCashBalanceDue) {
+                                            if (isBn) "বাকি থাকবে:" else "Balance Due:"
+                                        } else {
+                                            if (isBn) "ফেরত দিতে হবে:" else "Change to Return:"
+                                        },
+                                        fontSize = 10.sp,
+                                        color = cashCardAccent
+                                    )
+                                    Text(
+                                        text = "₹${"%.2f".format(if (hasCashBalanceDue) cashBalanceDue else changeAmount)}",
+                                        fontSize = 16.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = cashCardAccent
+                                    )
                                 }
                             }
                         }

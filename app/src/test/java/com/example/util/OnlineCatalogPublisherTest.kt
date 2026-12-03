@@ -379,4 +379,42 @@ class OnlineCatalogPublisherTest {
             OnlineCatalogPublisher.formatPublishResultWithPhotosMessage(warnSummary, isBn = true)
         )
     }
+
+    @Test
+    fun findHiddenProductNames_andCloudVerifiedToast_reportDiagnosticsCorrectly() {
+        val visible = sampleRichProduct(id = "p1", isOnlineVisible = true).copy(nameEn = "Amul Milk")
+        val hiddenEn = sampleRichProduct(id = "p2", isOnlineVisible = false).copy(nameEn = "Nihar", nameBn = "নিহার")
+        val hiddenBnOnly = sampleRichProduct(id = "p3", isOnlineVisible = false).copy(nameEn = "", nameBn = "সরিষার তেল")
+
+        val hiddenNames = OnlineCatalogPublisher.findHiddenProductNames(listOf(visible, hiddenEn, hiddenBnOnly))
+        assertEquals(listOf("Nihar", "সরিষার তেল"), hiddenNames)
+
+        val verified = PublishCatalogResult(
+            publishedCount = 12,
+            visibleCount = 12,
+            hiddenCount = 0,
+            batchesCommitted = 1,
+            publishedAtMs = 1_700_000_000_000L,
+            photosSyncedCount = 4,
+            photosFailedCount = 0,
+            cloudVerified = true,
+            cloudTotalCount = 12,
+            cloudVisibleCount = 12,
+            cloudPhotoCount = 4
+        )
+        assertEquals(
+            "Cloud live: 12 visible • 4 photos",
+            OnlineCatalogPublisher.formatCloudVerifiedToastMessage(verified, isBn = false)
+        )
+        assertEquals(
+            "ক্লাউডে যাচাইকৃত: 12টি দৃশ্যমান • 4টি ছবি লাইভ",
+            OnlineCatalogPublisher.formatCloudVerifiedToastMessage(verified, isBn = true)
+        )
+
+        val verifiedWithUnreadable = verified.copy(photosFailedCount = 1)
+        assertEquals(
+            "Cloud live: 12 visible • 4 photos (1 unreadable)",
+            OnlineCatalogPublisher.formatCloudVerifiedToastMessage(verifiedWithUnreadable, isBn = false)
+        )
+    }
 }

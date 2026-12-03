@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8" standalone="no"?>
 <resources>
     <string name="firestore_database_id" translatable="false">ai-studio-android-kalimata-37ec5cbc-d58b-47ac-b0be-8abf5ccd71fe</string>
-    <string name="recaptcha_site_key" translatable="false">6LdjFR8uAAAAAOV3uZZNXTEQT5bJslM1mo4vwp27</string>
+    <string name="recaptcha_site_key" translatable="false">6Ldgaj0uAAAAAFNdB1YqFm2C0hHqN71cchFjztgF</string>
 </resources>

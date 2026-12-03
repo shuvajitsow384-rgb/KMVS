@@ -19,6 +19,17 @@ data class PricingMetrics(
     val customerSavingsAmount: Double = 0.0
 )
 
+data class TierProfitMetrics(
+    val perUnitRate: Double,
+    val totalCostAmount: Double?,
+    val packProfitAmount: Double?,
+    val perUnitProfitAmount: Double?,
+    val marginPercent: Double?,
+    val discountVsRetailPercent: Double?,
+    val isHigherThanRetail: Boolean,
+    val isSellingBelowCost: Boolean
+)
+
 data class TierRates(
     val boxPerPieceRate: Double?,
     val boxDiscountVsRetailPercent: Double?,
@@ -30,7 +41,21 @@ data class TierRates(
     val secondaryDiscountVsRetailPercent: Double? = null,
     val isSecondaryPackRateHigherThanRetail: Boolean = false,
     val isBoxRateHigherThanRetail: Boolean = false,
-    val isBulkRateHigherThanRetail: Boolean = false
+    val isBulkRateHigherThanRetail: Boolean = false,
+    val secondaryPackProfit: Double? = null,
+    val secondaryPerUnitProfit: Double? = null,
+    val secondaryMarginPercent: Double? = null,
+    val isSecondaryBelowCost: Boolean = false,
+    val wholesaleMarginPercent: Double? = null,
+    val isWholesaleBelowCost: Boolean = false,
+    val boxPackProfit: Double? = null,
+    val boxPerPieceProfit: Double? = null,
+    val boxMarginPercent: Double? = null,
+    val isBoxBelowCost: Boolean = false,
+    val bulkPackProfit: Double? = null,
+    val bulkPerUnitProfit: Double? = null,
+    val bulkMarginPercent: Double? = null,
+    val isBulkBelowCost: Boolean = false
 )
 
 data class ExpiryCountdownDisplay(
@@ -98,6 +123,12 @@ data class ClampedMaxOrderResult(
     val wasClamped: Boolean
 )
 
+data class SyncedMaxOrderResult(
+    val maxOrderText: String,
+    val isAutoSynced: Boolean,
+    val wasClamped: Boolean
+)
+
 data class MoreDetailsFieldErrors(
     val secondaryUnitError: String? = null,
     val secondaryRatioError: String? = null,
@@ -111,11 +142,19 @@ data class MoreDetailsFieldErrors(
     val bulkUnitError: String? = null,
     val bulkQtyError: String? = null,
     val bulkPriceError: String? = null,
+    val bulkMrpError: String? = null,
+    val bulkBarcodeError: String? = null,
+    val extraBulkUnitErrors: Map<Int, String> = emptyMap(),
+    val extraBulkQtyErrors: Map<Int, String> = emptyMap(),
+    val extraBulkPriceErrors: Map<Int, String> = emptyMap(),
+    val extraBulkMrpErrors: Map<Int, String> = emptyMap(),
+    val extraBulkBarcodeErrors: Map<Int, String> = emptyMap(),
     val onlineMinOrderError: String? = null,
     val onlineMaxOrderError: String? = null,
     val variantNameErrors: Map<Int, String> = emptyMap(),
     val variantPriceErrors: Map<Int, String> = emptyMap(),
     val variantCostMrpErrors: Map<Int, String> = emptyMap(),
+    val variantPackQtyErrors: Map<Int, String> = emptyMap(),
     val variantBarcodeErrors: Map<Int, String> = emptyMap()
 ) {
     val hasSecondaryError: Boolean
@@ -128,7 +167,16 @@ data class MoreDetailsFieldErrors(
         get() = boxUnitConflictError != null || piecesPerBoxError != null || boxPriceError != null || boxMrpError != null
 
     val hasBulkError: Boolean
-        get() = bulkUnitError != null || bulkQtyError != null || bulkPriceError != null
+        get() = bulkUnitError != null ||
+            bulkQtyError != null ||
+            bulkPriceError != null ||
+            bulkMrpError != null ||
+            bulkBarcodeError != null ||
+            extraBulkUnitErrors.isNotEmpty() ||
+            extraBulkQtyErrors.isNotEmpty() ||
+            extraBulkPriceErrors.isNotEmpty() ||
+            extraBulkMrpErrors.isNotEmpty() ||
+            extraBulkBarcodeErrors.isNotEmpty()
 
     val hasOnlineError: Boolean
         get() = onlineMinOrderError != null || onlineMaxOrderError != null
@@ -137,6 +185,7 @@ data class MoreDetailsFieldErrors(
         get() = variantNameErrors.isNotEmpty() ||
             variantPriceErrors.isNotEmpty() ||
             variantCostMrpErrors.isNotEmpty() ||
+            variantPackQtyErrors.isNotEmpty() ||
             variantBarcodeErrors.isNotEmpty()
 
     val hasAnyError: Boolean
@@ -166,20 +215,33 @@ data class MoreDetailsFieldErrors(
             ?: bulkUnitError
             ?: bulkQtyError
             ?: bulkPriceError
+            ?: bulkMrpError
+            ?: bulkBarcodeError
+            ?: extraBulkUnitErrors.entries.minByOrNull { it.key }?.value
+            ?: extraBulkQtyErrors.entries.minByOrNull { it.key }?.value
+            ?: extraBulkPriceErrors.entries.minByOrNull { it.key }?.value
+            ?: extraBulkMrpErrors.entries.minByOrNull { it.key }?.value
+            ?: extraBulkBarcodeErrors.entries.minByOrNull { it.key }?.value
             ?: onlineMinOrderError
             ?: onlineMaxOrderError
             ?: variantBarcodeErrors.entries.minByOrNull { it.key }?.value
             ?: variantNameErrors.entries.minByOrNull { it.key }?.value
             ?: variantPriceErrors.entries.minByOrNull { it.key }?.value
+            ?: variantPackQtyErrors.entries.minByOrNull { it.key }?.value
             ?: variantCostMrpErrors.entries.minByOrNull { it.key }?.value
 }
 
 data class BarcodeConflicts(
     val mainConflictMessage: String? = null,
-    val variantConflictMessages: Map<Int, String> = emptyMap()
+    val variantConflictMessages: Map<Int, String> = emptyMap(),
+    val primaryBulkConflictMessage: String? = null,
+    val extraBulkConflictMessages: Map<Int, String> = emptyMap()
 ) {
     val hasAnyConflict: Boolean
-        get() = mainConflictMessage != null || variantConflictMessages.isNotEmpty()
+        get() = mainConflictMessage != null ||
+            variantConflictMessages.isNotEmpty() ||
+            primaryBulkConflictMessage != null ||
+            extraBulkConflictMessages.isNotEmpty()
 }
 
 data class VariantInputSnapshot(
@@ -187,7 +249,17 @@ data class VariantInputSnapshot(
     val barcode: String,
     val sellingPriceText: String,
     val costPriceText: String,
-    val mrpText: String
+    val mrpText: String,
+    val packQtyText: String = "1",
+    val unitLabel: String = ""
+)
+
+data class BulkTierInputSnapshot(
+    val unitType: String = "",
+    val quantityText: String = "",
+    val priceText: String = "",
+    val mrpText: String = "",
+    val barcode: String = ""
 )
 
 enum class FormSectionTarget {
@@ -207,9 +279,12 @@ data class ProductValidationResult(
 object ProductFormValidator {
 
     val PRIMARY_UNIT_OPTIONS = listOf("piece", "packet", "bottle", "kg", "gm", "liter", "ml", "box", "strip")
-    // Strictly disjoint across Secondary, Box ("box"), and Bulk
     val SECONDARY_UNIT_OPTIONS = listOf("packet", "strip", "pack", "pouch", "sachet", "dozen")
-    val BULK_UNIT_OPTIONS = listOf("carton", "sack", "case", "bundle", "crate", "bale")
+    val BULK_UNIT_OPTIONS = listOf(
+        "packet", "pouch", "jar", "bottle", "bag",
+        "carton", "tin", "sack", "case", "bundle", "crate", "bale"
+    )
+    val VARIANT_UNIT_OPTIONS = listOf("piece", "packet", "pouch", "bottle", "jar", "box", "kg", "gm", "liter", "ml")
     val PREDEFINED_CATEGORIES = listOf(
         "Staples", "Tobacco", "Personal Care", "Snacks", "Dairy",
         "Beverages", "Spices", "Oil & Ghee", "Cleaning", "Stationery", "Other"
@@ -225,6 +300,18 @@ object ProductFormValidator {
         } else {
             String.format(Locale.US, "%.2f", value).trimEnd('0').trimEnd('.')
         }
+    }
+
+    /**
+     * Returns true when a numeric input string is non-blank and not just a zero placeholder
+     * (e.g., "0", "0.0", "0.00") so an accidental "0" in an unused optional packaging field
+     * is treated as unconfigured rather than an incomplete tier.
+     */
+    fun hasMeaningfulNumericInput(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return false
+        val parsed = trimmed.toDoubleOrNull()
+        return parsed == null || parsed != 0.0
     }
 
     fun pluralizeUnit(unit: String, count: Double = 2.0): String {
@@ -265,6 +352,82 @@ object ProductFormValidator {
             boxPrice > 0.0 || piecesPerBox > 0 -> boxPrice
             secondaryPackPrice > 0.0 -> secondaryPackPrice
             else -> 0.0
+        }
+    }
+
+    fun formatStockQuantity(currentStock: Double): String {
+        val safeStock = currentStock.coerceAtLeast(0.0)
+        return if (safeStock <= 0.0) "0" else formatCleanNumber(safeStock)
+    }
+
+    fun resolveInitialOnlineMaxOrder(
+        initialProduct: Product?,
+        isEditMode: Boolean
+    ): SyncedMaxOrderResult {
+        val safeStock = (initialProduct?.currentStock ?: 0.0).coerceAtLeast(0.0)
+        val stockText = formatStockQuantity(safeStock)
+        if (!isEditMode || initialProduct == null) {
+            return SyncedMaxOrderResult(
+                maxOrderText = stockText,
+                isAutoSynced = true,
+                wasClamped = false
+            )
+        }
+        val savedMax = initialProduct.onlineMaxOrderQty
+        return when {
+            safeStock <= 0.0 -> SyncedMaxOrderResult(
+                maxOrderText = "0",
+                isAutoSynced = true,
+                wasClamped = false
+            )
+            savedMax <= 0.0 || savedMax >= safeStock - 0.0001 -> SyncedMaxOrderResult(
+                maxOrderText = stockText,
+                isAutoSynced = true,
+                wasClamped = false
+            )
+            else -> SyncedMaxOrderResult(
+                maxOrderText = formatCleanNumber(savedMax),
+                isAutoSynced = false,
+                wasClamped = false
+            )
+        }
+    }
+
+    fun syncOnlineMaxOrderWithStock(
+        currentMaxOrderText: String,
+        currentStock: Double,
+        isAutoSynced: Boolean
+    ): SyncedMaxOrderResult {
+        val safeStock = currentStock.coerceAtLeast(0.0)
+        val stockText = formatStockQuantity(safeStock)
+        val parsedCurrent = currentMaxOrderText.trim().toDoubleOrNull()
+
+        if (isAutoSynced ||
+            currentMaxOrderText.isBlank() ||
+            (safeStock > 0.0 && (parsedCurrent == null || parsedCurrent <= 0.0))
+        ) {
+            return SyncedMaxOrderResult(
+                maxOrderText = stockText,
+                isAutoSynced = true,
+                wasClamped = false
+            )
+        }
+
+        val clamped = clampOnlineMaxOrderQty(currentMaxOrderText, safeStock)
+        return if (clamped.wasClamped) {
+            SyncedMaxOrderResult(
+                maxOrderText = clamped.clampedText,
+                isAutoSynced = true,
+                wasClamped = true
+            )
+        } else {
+            val matchesStock = (safeStock <= 0.0 && clamped.clampedValue <= 0.0) ||
+                (safeStock > 0.0 && kotlin.math.abs(clamped.clampedValue - safeStock) <= 0.0001)
+            SyncedMaxOrderResult(
+                maxOrderText = clamped.clampedText,
+                isAutoSynced = matchesStock,
+                wasClamped = false
+            )
         }
     }
 
@@ -329,6 +492,75 @@ object ProductFormValidator {
         )
     }
 
+    fun calculatePackProfitMetrics(
+        packPrice: Double,
+        packQuantity: Double,
+        baseCostPrice: Double,
+        retailSellingPrice: Double = 0.0
+    ): TierProfitMetrics? {
+        if (packPrice <= 0.0 || packQuantity <= 0.0) return null
+        val perUnitRate = packPrice / packQuantity
+        val hasCost = baseCostPrice > 0.0
+        val totalCost = if (hasCost) baseCostPrice * packQuantity else null
+        val packProfit = if (totalCost != null) packPrice - totalCost else null
+        val perUnitProfit = if (hasCost) perUnitRate - baseCostPrice else null
+        val marginPct = if (packProfit != null) (packProfit / packPrice) * 100.0 else null
+        val isBelowCost = totalCost != null && packPrice + 0.0001 < totalCost
+        val discountVsRetail = if (retailSellingPrice > 0.0 && perUnitRate < retailSellingPrice) {
+            ((retailSellingPrice - perUnitRate) / retailSellingPrice) * 100.0
+        } else null
+        val isHigherThanRetail = retailSellingPrice > 0.0 && perUnitRate > retailSellingPrice + 0.0001
+
+        return TierProfitMetrics(
+            perUnitRate = perUnitRate,
+            totalCostAmount = totalCost,
+            packProfitAmount = packProfit,
+            perUnitProfitAmount = perUnitProfit,
+            marginPercent = marginPct,
+            discountVsRetailPercent = discountVsRetail,
+            isHigherThanRetail = isHigherThanRetail,
+            isSellingBelowCost = isBelowCost
+        )
+    }
+
+    fun formatPackProfitBadgeText(
+        metrics: TierProfitMetrics,
+        packUnitLabel: String,
+        baseUnitLabel: String,
+        isBn: Boolean,
+        isSingleBaseUnit: Boolean = false
+    ): String {
+        val packProfit = metrics.packProfitAmount
+        val unitProfit = metrics.perUnitProfitAmount
+        val margin = metrics.marginPercent
+        if (packProfit == null || unitProfit == null || margin == null) {
+            return if (isBn) "লাভ দেখতে উপরে কেনা দাম ₹ দিন" else "Enter Cost ₹ above to see profit"
+        }
+        val cleanPack = packUnitLabel.trim().ifBlank { if (isBn) "প্যাক" else "pack" }
+        val cleanBase = baseUnitLabel.trim().ifBlank { if (isBn) "পিস" else "piece" }
+        val packProfStr = String.format(Locale.US, "%.2f", kotlin.math.abs(packProfit))
+        val unitProfStr = String.format(Locale.US, "%.2f", kotlin.math.abs(unitProfit))
+        val marginStr = String.format(Locale.US, "%.1f", margin)
+
+        return if (metrics.isSellingBelowCost) {
+            if (isSingleBaseUnit) {
+                if (isBn) "ক্ষতি ₹$unitProfStr/$cleanBase ($marginStr% • কেনা দামের নিচে!)"
+                else "Loss ₹$unitProfStr/$cleanBase ($marginStr% • Below cost!)"
+            } else {
+                if (isBn) "ক্ষতি ₹$packProfStr/$cleanPack • ₹$unitProfStr/$cleanBase ($marginStr% • কেনা দামের নিচে!)"
+                else "Loss ₹$packProfStr/$cleanPack • ₹$unitProfStr/$cleanBase ($marginStr% • Below cost!)"
+            }
+        } else {
+            if (isSingleBaseUnit) {
+                if (isBn) "লাভ ₹$unitProfStr/$cleanBase ($marginStr% মার্জিন)"
+                else "Profit ₹$unitProfStr/$cleanBase ($marginStr% margin)"
+            } else {
+                if (isBn) "লাভ ₹$packProfStr/$cleanPack • ₹$unitProfStr/$cleanBase ($marginStr% মার্জিন)"
+                else "Profit ₹$packProfStr/$cleanPack • ₹$unitProfStr/$cleanBase ($marginStr% margin)"
+            }
+        }
+    }
+
     fun calculateTierRates(
         sellingPrice: Double,
         costPrice: Double,
@@ -340,46 +572,57 @@ object ProductFormValidator {
         secondaryUnitRatio: Double = 0.0,
         secondaryPackPrice: Double = 0.0
     ): TierRates {
-        val boxRate = if (piecesPerBox > 0 && boxPrice > 0.0) boxPrice / piecesPerBox else null
-        val boxDiscount = if (boxRate != null && sellingPrice > 0.0 && boxRate < sellingPrice) {
-            ((sellingPrice - boxRate) / sellingPrice) * 100.0
-        } else null
-        val isBoxHigher = boxRate != null && sellingPrice > 0.0 && boxRate > sellingPrice + 0.0001
-
-        val bulkRate = if (bulkQuantity > 0.0 && bulkPrice > 0.0) bulkPrice / bulkQuantity else null
-        val bulkDiscount = if (bulkRate != null && sellingPrice > 0.0 && bulkRate < sellingPrice) {
-            ((sellingPrice - bulkRate) / sellingPrice) * 100.0
-        } else null
-        val isBulkHigher = bulkRate != null && sellingPrice > 0.0 && bulkRate > sellingPrice + 0.0001
-
-        val wholesaleDiscount = if (wholesalePrice > 0.0 && sellingPrice > 0.0 && wholesalePrice < sellingPrice) {
-            ((sellingPrice - wholesalePrice) / sellingPrice) * 100.0
-        } else null
-
-        val wholesaleProfit = if (wholesalePrice > 0.0 && costPrice > 0.0) {
-            wholesalePrice - costPrice
-        } else null
-
-        val secondaryRate = if (secondaryUnitRatio > 0.0 && secondaryPackPrice > 0.0) {
-            secondaryPackPrice / secondaryUnitRatio
-        } else null
-        val secondaryDiscount = if (secondaryRate != null && sellingPrice > 0.0 && secondaryRate < sellingPrice) {
-            ((sellingPrice - secondaryRate) / sellingPrice) * 100.0
-        } else null
-        val isSecondaryHigher = secondaryRate != null && sellingPrice > 0.0 && secondaryRate > sellingPrice + 0.0001
+        val boxMetrics = calculatePackProfitMetrics(
+            packPrice = boxPrice,
+            packQuantity = piecesPerBox.toDouble(),
+            baseCostPrice = costPrice,
+            retailSellingPrice = sellingPrice
+        )
+        val bulkMetrics = calculatePackProfitMetrics(
+            packPrice = bulkPrice,
+            packQuantity = bulkQuantity,
+            baseCostPrice = costPrice,
+            retailSellingPrice = sellingPrice
+        )
+        val secondaryMetrics = calculatePackProfitMetrics(
+            packPrice = secondaryPackPrice,
+            packQuantity = secondaryUnitRatio,
+            baseCostPrice = costPrice,
+            retailSellingPrice = sellingPrice
+        )
+        val wholesaleMetrics = calculatePackProfitMetrics(
+            packPrice = wholesalePrice,
+            packQuantity = 1.0,
+            baseCostPrice = costPrice,
+            retailSellingPrice = sellingPrice
+        )
 
         return TierRates(
-            boxPerPieceRate = boxRate,
-            boxDiscountVsRetailPercent = boxDiscount,
-            bulkPerUnitRate = bulkRate,
-            bulkDiscountVsRetailPercent = bulkDiscount,
-            wholesaleDiscountVsRetailPercent = wholesaleDiscount,
-            wholesaleProfitPerUnit = wholesaleProfit,
-            secondaryPerUnitRate = secondaryRate,
-            secondaryDiscountVsRetailPercent = secondaryDiscount,
-            isSecondaryPackRateHigherThanRetail = isSecondaryHigher,
-            isBoxRateHigherThanRetail = isBoxHigher,
-            isBulkRateHigherThanRetail = isBulkHigher
+            boxPerPieceRate = boxMetrics?.perUnitRate,
+            boxDiscountVsRetailPercent = boxMetrics?.discountVsRetailPercent,
+            bulkPerUnitRate = bulkMetrics?.perUnitRate,
+            bulkDiscountVsRetailPercent = bulkMetrics?.discountVsRetailPercent,
+            wholesaleDiscountVsRetailPercent = wholesaleMetrics?.discountVsRetailPercent,
+            wholesaleProfitPerUnit = wholesaleMetrics?.perUnitProfitAmount,
+            secondaryPerUnitRate = secondaryMetrics?.perUnitRate,
+            secondaryDiscountVsRetailPercent = secondaryMetrics?.discountVsRetailPercent,
+            isSecondaryPackRateHigherThanRetail = secondaryMetrics?.isHigherThanRetail ?: false,
+            isBoxRateHigherThanRetail = boxMetrics?.isHigherThanRetail ?: false,
+            isBulkRateHigherThanRetail = bulkMetrics?.isHigherThanRetail ?: false,
+            secondaryPackProfit = secondaryMetrics?.packProfitAmount,
+            secondaryPerUnitProfit = secondaryMetrics?.perUnitProfitAmount,
+            secondaryMarginPercent = secondaryMetrics?.marginPercent,
+            isSecondaryBelowCost = secondaryMetrics?.isSellingBelowCost ?: false,
+            wholesaleMarginPercent = wholesaleMetrics?.marginPercent,
+            isWholesaleBelowCost = wholesaleMetrics?.isSellingBelowCost ?: false,
+            boxPackProfit = boxMetrics?.packProfitAmount,
+            boxPerPieceProfit = boxMetrics?.perUnitProfitAmount,
+            boxMarginPercent = boxMetrics?.marginPercent,
+            isBoxBelowCost = boxMetrics?.isSellingBelowCost ?: false,
+            bulkPackProfit = bulkMetrics?.packProfitAmount,
+            bulkPerUnitProfit = bulkMetrics?.perUnitProfitAmount,
+            bulkMarginPercent = bulkMetrics?.marginPercent,
+            isBulkBelowCost = bulkMetrics?.isSellingBelowCost ?: false
         )
     }
 
@@ -450,22 +693,20 @@ object ProductFormValidator {
     }
 
     fun formatWholesaleSummary(
-        wholesaleMinQty: String,
+        wholesaleMinQty: String = "",
         wholesalePrice: String,
         baseUnit: String,
         isBn: Boolean
     ): String {
-        if (wholesaleMinQty.isBlank() && wholesalePrice.isBlank()) {
+        if (!hasMeaningfulNumericInput(wholesalePrice)) {
             return if (isBn) "সেট করা নেই" else "Not configured"
         }
-        val minQ = wholesaleMinQty.trim().toDoubleOrNull()
         val price = wholesalePrice.trim().toDoubleOrNull()
         val cleanBase = baseUnit.trim().ifBlank { "piece" }
-        val basePlural = pluralizeUnit(cleanBase, minQ ?: 2.0)
         return when {
-            price != null && price > 0.0 && minQ != null && minQ > 0.0 -> {
-                if (isBn) "₹${formatCleanNumber(price)}/$cleanBase (${formatCleanNumber(minQ)}+ $basePlural)"
-                else "₹${formatCleanNumber(price)}/$cleanBase for ${formatCleanNumber(minQ)}+ $basePlural"
+            price != null && price > 0.0 -> {
+                if (isBn) "₹${formatCleanNumber(price)}/$cleanBase"
+                else "₹${formatCleanNumber(price)}/$cleanBase"
             }
             else -> if (isBn) "অসম্পূর্ণ" else "Incomplete"
         }
@@ -499,19 +740,24 @@ object ProductFormValidator {
         bulkQuantity: String,
         bulkPrice: String,
         baseUnit: String,
-        isBn: Boolean
+        isBn: Boolean,
+        extraTierCount: Int = 0
     ): String {
-        if (bulkUnitType.isBlank() && bulkQuantity.isBlank() && bulkPrice.isBlank()) {
+        if (bulkUnitType.isBlank() && bulkQuantity.isBlank() && bulkPrice.isBlank() && extraTierCount <= 0) {
             return if (isBn) "সেট করা নেই" else "Not configured"
         }
         val unit = bulkUnitType.trim().ifBlank { if (isBn) "বাল্ক" else "bulk" }
         val qty = bulkQuantity.trim().toDoubleOrNull()
         val price = bulkPrice.trim().toDoubleOrNull()
         val basePlural = pluralizeUnit(baseUnit, qty ?: 2.0)
+        val extraSuffix = if (extraTierCount > 0) {
+            if (isBn) " (+$extraTierCount আরও)" else " (+$extraTierCount more)"
+        } else ""
         return when {
             qty != null && qty > 0.0 && price != null && price > 0.0 -> {
-                "$unit = ${formatCleanNumber(qty)} $basePlural, ₹${formatCleanNumber(price)}"
+                "$unit = ${formatCleanNumber(qty)} $basePlural, ₹${formatCleanNumber(price)}$extraSuffix"
             }
+            extraTierCount > 0 -> if (isBn) "$extraTierCount প্যাক স্তর" else "$extraTierCount pack tier(s)"
             else -> if (isBn) "$unit (অসম্পূর্ণ)" else "$unit (incomplete)"
         }
     }
@@ -570,18 +816,29 @@ object ProductFormValidator {
         onlineMaxOrderQtyText: String,
         variants: List<VariantInputSnapshot>,
         variantBarcodeConflicts: Map<Int, String> = emptyMap(),
-        isBengali: Boolean = false
+        isBengali: Boolean = false,
+        bulkMrpText: String = "",
+        bulkBarcodeText: String = "",
+        bulkBarcodeConflict: String? = null,
+        extraBulkTiers: List<BulkTierInputSnapshot> = emptyList(),
+        extraBulkBarcodeConflicts: Map<Int, String> = emptyMap()
     ): MoreDetailsFieldErrors {
         val primaryNorm = unitType.trim().lowercase(Locale.ROOT)
         val secondaryNorm = secondaryUnitType.trim().lowercase(Locale.ROOT)
         val bulkNorm = bulkUnitType.trim().lowercase(Locale.ROOT)
 
         val secondaryUsed = secondaryUnitType.isNotBlank() ||
-            secondaryUnitRatioText.isNotBlank() ||
-            secondaryPackPriceText.isNotBlank()
-        val wholesaleUsed = wholesaleMinQtyText.isNotBlank() || wholesalePriceText.isNotBlank()
-        val boxUsed = piecesPerBoxText.isNotBlank() || boxPriceText.isNotBlank() || boxMrpText.isNotBlank()
-        val bulkUsed = bulkUnitType.isNotBlank() || bulkQuantityText.isNotBlank() || bulkPriceText.isNotBlank()
+            hasMeaningfulNumericInput(secondaryUnitRatioText) ||
+            hasMeaningfulNumericInput(secondaryPackPriceText)
+        val wholesaleUsed = hasMeaningfulNumericInput(wholesalePriceText)
+        val boxUsed = hasMeaningfulNumericInput(piecesPerBoxText) ||
+            hasMeaningfulNumericInput(boxPriceText) ||
+            hasMeaningfulNumericInput(boxMrpText)
+        val bulkUsed = bulkUnitType.isNotBlank() ||
+            hasMeaningfulNumericInput(bulkQuantityText) ||
+            hasMeaningfulNumericInput(bulkPriceText) ||
+            hasMeaningfulNumericInput(bulkMrpText) ||
+            bulkBarcodeText.isNotBlank()
 
         var secondaryUnitError: String? = null
         var secondaryRatioError: String? = null
@@ -595,6 +852,12 @@ object ProductFormValidator {
         var bulkUnitError: String? = null
         var bulkQtyError: String? = null
         var bulkPriceError: String? = null
+        var bulkMrpError: String? = null
+        val bulkBarcodeError: String? = bulkBarcodeConflict
+        val extraBulkUnitErrors = mutableMapOf<Int, String>()
+        val extraBulkQtyErrors = mutableMapOf<Int, String>()
+        val extraBulkPriceErrors = mutableMapOf<Int, String>()
+        val extraBulkMrpErrors = mutableMapOf<Int, String>()
         var onlineMinOrderError: String? = null
         var onlineMaxOrderError: String? = null
 
@@ -626,8 +889,8 @@ object ProductFormValidator {
                 secondaryRatioError = if (isBengali) "প্রতি প্যাকের পরিমাণ দিন" else "Qty per Pack is required"
             } else {
                 val parsedRatio = secondaryUnitRatioText.trim().toDoubleOrNull()
-                if (parsedRatio == null || parsedRatio < 2.0) {
-                    secondaryRatioError = if (isBengali) "কমপক্ষে ২ হতে হবে" else "Must be at least 2"
+                if (parsedRatio == null || parsedRatio <= 0.0) {
+                    secondaryRatioError = if (isBengali) "পরিমাণ ০-এর বেশি হতে হবে (যেমন ০.৫ বা ১০)" else "Qty must be > 0 (e.g. 0.5 or 10)"
                 }
             }
 
@@ -639,30 +902,17 @@ object ProductFormValidator {
             }
         }
 
-        // 2. Wholesale Pricing Tier validation
+        // 2. Wholesale Pricing Tier validation (no Min Qty requirement — only Wholesale ₹ is validated)
         if (wholesaleUsed) {
-            if (wholesaleMinQtyText.isBlank()) {
-                wholesaleMinQtyError = if (isBengali) "ন্যূনতম পরিমাণ দিন" else "Min Qty is required"
-            } else {
-                val parsedMinQty = wholesaleMinQtyText.trim().toDoubleOrNull()
-                if (parsedMinQty == null || parsedMinQty < 2.0) {
-                    wholesaleMinQtyError = if (isBengali) "ন্যূনতম পরিমাণ কমপক্ষে ২ হতে হবে" else "Min Qty must be at least 2"
-                }
-            }
-
-            if (wholesalePriceText.isBlank()) {
-                wholesalePriceError = if (isBengali) "পাইকারি দাম দিন" else "Wholesale price is required"
-            } else {
-                val parsedWsPrice = wholesalePriceText.trim().toDoubleOrNull()
-                if (parsedWsPrice == null || parsedWsPrice <= 0.0) {
-                    wholesalePriceError = if (isBengali) "সঠিক পাইকারি দাম দিন (> ০)" else "Wholesale price must be > 0"
-                } else if (sellingPrice > 0.0 && parsedWsPrice >= sellingPrice) {
-                    val sellStr = formatCleanNumber(sellingPrice)
-                    wholesalePriceError = if (isBengali) {
-                        "বিক্রি দামের (₹$sellStr) চেয়ে কম হতে হবে"
-                    } else {
-                        "Must be less than selling price (₹$sellStr)"
-                    }
+            val parsedWsPrice = wholesalePriceText.trim().toDoubleOrNull()
+            if (parsedWsPrice == null || parsedWsPrice <= 0.0) {
+                wholesalePriceError = if (isBengali) "সঠিক পাইকারি দাম দিন (> ০)" else "Wholesale price must be > 0"
+            } else if (sellingPrice > 0.0 && parsedWsPrice >= sellingPrice) {
+                val sellStr = formatCleanNumber(sellingPrice)
+                wholesalePriceError = if (isBengali) {
+                    "বিক্রি দামের (₹$sellStr) চেয়ে কম হতে হবে"
+                } else {
+                    "Must be less than selling price (₹$sellStr)"
                 }
             }
         }
@@ -693,7 +943,7 @@ object ProductFormValidator {
                 boxPriceError = if (isBengali) "সঠিক বক্স দাম দিন (> ০)" else "Box Price must be > 0"
             }
 
-            if (boxMrpText.isNotBlank()) {
+            if (hasMeaningfulNumericInput(boxMrpText)) {
                 val parsedBoxMrp = boxMrpText.trim().toDoubleOrNull()
                 if (parsedBoxMrp == null || parsedBoxMrp < 0.0) {
                     boxMrpError = if (isBengali) "সঠিক বক্স MRP দিন" else "Enter a valid Box MRP"
@@ -708,10 +958,10 @@ object ProductFormValidator {
             }
         }
 
-        // 4. Bulk Packaging Tier validation
+        // 4. Bulk / Pack Packaging Tier validation (allows fractional quantities like 0.5 kg packet)
         if (bulkUsed) {
             if (bulkUnitType.isBlank()) {
-                bulkUnitError = if (isBengali) "বাল্ক এককের নাম দিন" else "Bulk unit is required"
+                bulkUnitError = if (isBengali) "প্যাক/বাল্ক এককের নাম দিন" else "Pack / Bulk unit is required"
             } else if (primaryNorm.isNotEmpty() && bulkNorm == primaryNorm) {
                 bulkUnitError = if (isBengali) {
                     "মূল এককের সাথে একই নাম ব্যবহার করা যাবে না"
@@ -733,20 +983,76 @@ object ProductFormValidator {
             }
 
             if (bulkQuantityText.isBlank()) {
-                bulkQtyError = if (isBengali) "বাল্ক পরিমাণ দিন" else "Bulk Qty is required"
+                bulkQtyError = if (isBengali) "প্যাক পরিমাণ দিন" else "Bulk Qty is required"
             } else {
                 val parsedBulkQty = bulkQuantityText.trim().toDoubleOrNull()
-                if (parsedBulkQty == null || parsedBulkQty < 2.0) {
-                    bulkQtyError = if (isBengali) "বাল্ক পরিমাণ কমপক্ষে ২ হতে হবে" else "Bulk Qty must be at least 2"
+                if (parsedBulkQty == null || parsedBulkQty <= 0.0) {
+                    bulkQtyError = if (isBengali) "পরিমাণ ০-এর বেশি হতে হবে (যেমন ০.৫ বা ১৫)" else "Bulk Qty must be > 0 (e.g. 0.5 or 15)"
                 }
             }
 
+            val parsedBulkPrice = bulkPriceText.trim().toDoubleOrNull()
             if (bulkPriceText.isBlank()) {
-                bulkPriceError = if (isBengali) "বাল্ক দাম দিন" else "Bulk Price is required"
-            } else {
-                val parsedBulkPrice = bulkPriceText.trim().toDoubleOrNull()
-                if (parsedBulkPrice == null || parsedBulkPrice <= 0.0) {
-                    bulkPriceError = if (isBengali) "সঠিক বাল্ক দাম দিন (> ০)" else "Bulk Price must be > 0"
+                bulkPriceError = if (isBengali) "প্যাক/বাল্ক দাম দিন" else "Bulk Price is required"
+            } else if (parsedBulkPrice == null || parsedBulkPrice <= 0.0) {
+                bulkPriceError = if (isBengali) "সঠিক বাল্ক দাম দিন (> ০)" else "Bulk Price must be > 0"
+            }
+
+            if (hasMeaningfulNumericInput(bulkMrpText)) {
+                val parsedBulkMrp = bulkMrpText.trim().toDoubleOrNull()
+                if (parsedBulkMrp == null || parsedBulkMrp < 0.0) {
+                    bulkMrpError = if (isBengali) "সঠিক প্যাক MRP দিন" else "Enter a valid Pack MRP"
+                } else if (parsedBulkPrice != null && parsedBulkPrice > 0.0 && parsedBulkMrp < parsedBulkPrice) {
+                    val bpStr = formatCleanNumber(parsedBulkPrice)
+                    bulkMrpError = if (isBengali) {
+                        "MRP দামের (₹$bpStr) চেয়ে কম হতে পারে না"
+                    } else {
+                        "MRP must be ≥ Bulk Price (₹$bpStr)"
+                    }
+                }
+            }
+        }
+
+        // 4b. Extra Bulk / Pack Tiers validation
+        extraBulkTiers.forEachIndexed { idx, tier ->
+            val hasAny = tier.unitType.isNotBlank() ||
+                hasMeaningfulNumericInput(tier.quantityText) ||
+                hasMeaningfulNumericInput(tier.priceText) ||
+                hasMeaningfulNumericInput(tier.mrpText) ||
+                tier.barcode.isNotBlank()
+            if (!hasAny) return@forEachIndexed
+
+            val tUnitNorm = tier.unitType.trim().lowercase(Locale.ROOT)
+            if (tUnitNorm.isEmpty()) {
+                extraBulkUnitErrors[idx] = if (isBengali) "এককের নাম দিন" else "Pack unit is required"
+            } else if (primaryNorm.isNotEmpty() && tUnitNorm == primaryNorm) {
+                extraBulkUnitErrors[idx] = if (isBengali) {
+                    "মূল এককের সাথে একই নাম ব্যবহার করা যাবে না"
+                } else {
+                    "Cannot match Primary Unit (${unitType.trim()})"
+                }
+            }
+
+            val tQty = tier.quantityText.trim().toDoubleOrNull()
+            if (tier.quantityText.isBlank() || tQty == null || tQty <= 0.0) {
+                extraBulkQtyErrors[idx] = if (isBengali) "সঠিক পরিমাণ দিন (> ০)" else "Qty must be > 0"
+            }
+
+            val tPrice = tier.priceText.trim().toDoubleOrNull()
+            if (tier.priceText.isBlank() || tPrice == null || tPrice <= 0.0) {
+                extraBulkPriceErrors[idx] = if (isBengali) "সঠিক দাম দিন (> ০)" else "Price must be > 0"
+            }
+
+            if (hasMeaningfulNumericInput(tier.mrpText)) {
+                val tMrp = tier.mrpText.trim().toDoubleOrNull()
+                if (tMrp == null || tMrp < 0.0) {
+                    extraBulkMrpErrors[idx] = if (isBengali) "সঠিক MRP দিন" else "Enter a valid MRP"
+                } else if (tPrice != null && tPrice > 0.0 && tMrp < tPrice) {
+                    extraBulkMrpErrors[idx] = if (isBengali) {
+                        "MRP দামের (₹${formatCleanNumber(tPrice)}) চেয়ে কম হতে পারে না"
+                    } else {
+                        "MRP must be ≥ Price (₹${formatCleanNumber(tPrice)})"
+                    }
                 }
             }
         }
@@ -789,17 +1095,23 @@ object ProductFormValidator {
         val variantNameErrors = mutableMapOf<Int, String>()
         val variantPriceErrors = mutableMapOf<Int, String>()
         val variantCostMrpErrors = mutableMapOf<Int, String>()
+        val variantPackQtyErrors = mutableMapOf<Int, String>()
 
         variants.forEachIndexed { idx, v ->
             val vSell = v.sellingPriceText.trim().toDoubleOrNull() ?: 0.0
             val vCost = v.costPriceText.trim().toDoubleOrNull() ?: 0.0
             val vMrp = v.mrpText.trim().toDoubleOrNull() ?: 0.0
+            val vPackQtyRaw = v.packQtyText.trim()
+            val vPackQty = vPackQtyRaw.toDoubleOrNull()
             val hasAnyData = v.name.isNotBlank() || v.barcode.isNotBlank() || vSell > 0.0 || vCost > 0.0 || vMrp > 0.0
             if (hasAnyData && v.name.isBlank()) {
                 variantNameErrors[idx] = if (isBengali) "ভেরিয়েন্টের নাম দিন" else "Variant name is required"
             }
             if (hasAnyData && vSell <= 0.0) {
                 variantPriceErrors[idx] = if (isBengali) "সঠিক বিক্রি দাম দিন (> ০)" else "Valid selling price (> 0) required"
+            }
+            if (hasAnyData && vPackQtyRaw.isNotEmpty() && (vPackQty == null || vPackQty <= 0.0)) {
+                variantPackQtyErrors[idx] = if (isBengali) "প্যাক পরিমাণ ০-এর বেশি হতে হবে" else "Pack qty must be > 0"
             }
             if (vCost < 0.0 || vMrp < 0.0) {
                 variantCostMrpErrors[idx] = if (isBengali) "দাম ঋণাত্মক হতে পারে না" else "Cost or MRP cannot be negative"
@@ -819,11 +1131,19 @@ object ProductFormValidator {
             bulkUnitError = bulkUnitError,
             bulkQtyError = bulkQtyError,
             bulkPriceError = bulkPriceError,
+            bulkMrpError = bulkMrpError,
+            bulkBarcodeError = bulkBarcodeError,
+            extraBulkUnitErrors = extraBulkUnitErrors,
+            extraBulkQtyErrors = extraBulkQtyErrors,
+            extraBulkPriceErrors = extraBulkPriceErrors,
+            extraBulkMrpErrors = extraBulkMrpErrors,
+            extraBulkBarcodeErrors = extraBulkBarcodeConflicts,
             onlineMinOrderError = onlineMinOrderError,
             onlineMaxOrderError = onlineMaxOrderError,
             variantNameErrors = variantNameErrors,
             variantPriceErrors = variantPriceErrors,
             variantCostMrpErrors = variantCostMrpErrors,
+            variantPackQtyErrors = variantPackQtyErrors,
             variantBarcodeErrors = variantBarcodeConflicts
         )
     }
@@ -841,7 +1161,9 @@ object ProductFormValidator {
         variantBarcodes: List<String>,
         existingProducts: List<Product>,
         editingProductId: String?,
-        isBengali: Boolean = false
+        isBengali: Boolean = false,
+        primaryBulkBarcode: String = "",
+        extraBulkBarcodes: List<String> = emptyList()
     ): BarcodeConflicts {
         val externalIndex = mutableMapOf<String, String>()
         for (prod in existingProducts) {
@@ -859,6 +1181,9 @@ object ProductFormValidator {
         val trimmedMain = mainBarcode.trim()
         val mainKey = trimmedMain.lowercase(Locale.ROOT)
         val trimmedVariants = variantBarcodes.map { it.trim() }
+        val trimmedPrimaryBulk = primaryBulkBarcode.trim()
+        val primaryBulkKey = trimmedPrimaryBulk.lowercase(Locale.ROOT)
+        val trimmedExtraBulks = extraBulkBarcodes.map { it.trim() }
 
         var mainConflict: String? = null
         if (mainKey.isNotEmpty()) {
@@ -876,6 +1201,21 @@ object ProductFormValidator {
                         "মূল বারকোড ভেরিয়েন্ট #${ownVarIdx + 1}-এর সাথে মিলে গেছে"
                     } else {
                         "Matches Variant #${ownVarIdx + 1} barcode"
+                    }
+                } else if (primaryBulkKey.isNotEmpty() && primaryBulkKey == mainKey) {
+                    mainConflict = if (isBengali) {
+                        "বাল্ক প্যাক বারকোডের সাথে মিলে গেছে"
+                    } else {
+                        "Matches Bulk Pack barcode"
+                    }
+                } else {
+                    val ownBulkIdx = trimmedExtraBulks.indexOfFirst { it.equals(trimmedMain, ignoreCase = true) }
+                    if (ownBulkIdx >= 0) {
+                        mainConflict = if (isBengali) {
+                            "বাল্ক প্যাক #${ownBulkIdx + 2}-এর সাথে মিলে গেছে"
+                        } else {
+                            "Matches Bulk Tier #${ownBulkIdx + 2} barcode"
+                        }
                     }
                 }
             }
@@ -898,15 +1238,63 @@ object ProductFormValidator {
                 } else {
                     "Matches main product barcode"
                 }
+            } else if (primaryBulkKey.isNotEmpty() && vKey == primaryBulkKey) {
+                variantConflicts[idx] = if (isBengali) {
+                    "বাল্ক প্যাক বারকোডের সাথে মিলে গেছে"
+                } else {
+                    "Matches Bulk Pack barcode"
+                }
             } else {
-                val dupIdx = trimmedVariants.indexOfFirstIndexed { otherIdx, otherCode ->
+                val dupVarIdx = trimmedVariants.indexOfFirstIndexed { otherIdx, otherCode ->
                     otherIdx != idx && otherCode.isNotEmpty() && otherCode.equals(vCode, ignoreCase = true)
                 }
-                if (dupIdx >= 0) {
+                val dupBulkIdx = trimmedExtraBulks.indexOfFirst { it.isNotEmpty() && it.equals(vCode, ignoreCase = true) }
+                if (dupVarIdx >= 0) {
                     variantConflicts[idx] = if (isBengali) {
-                        "ভেরিয়েন্ট #${dupIdx + 1}-এর সাথে মিলে গেছে"
+                        "ভেরিয়েন্ট #${dupVarIdx + 1}-এর সাথে মিলে গেছে"
                     } else {
-                        "Duplicates Variant #${dupIdx + 1}"
+                        "Duplicates Variant #${dupVarIdx + 1}"
+                    }
+                } else if (dupBulkIdx >= 0) {
+                    variantConflicts[idx] = if (isBengali) {
+                        "বাল্ক প্যাক #${dupBulkIdx + 2}-এর সাথে মিলে গেছে"
+                    } else {
+                        "Matches Bulk Tier #${dupBulkIdx + 2}"
+                    }
+                }
+            }
+        }
+
+        var primaryBulkConflict: String? = null
+        if (primaryBulkKey.isNotEmpty()) {
+            val externalMatch = externalIndex[primaryBulkKey]
+            primaryBulkConflict = when {
+                externalMatch != null -> if (isBengali) "'$externalMatch'-এ ব্যবহৃত" else "Already used by '$externalMatch'"
+                mainKey.isNotEmpty() && primaryBulkKey == mainKey -> if (isBengali) "মূল বারকোডের সাথে মিলে গেছে" else "Matches main product barcode"
+                trimmedVariants.any { it.equals(trimmedPrimaryBulk, ignoreCase = true) } ->
+                    if (isBengali) "একটি ভেরিয়েন্ট বারকোডের সাথে মিলে গেছে" else "Matches a variant barcode"
+                trimmedExtraBulks.any { it.equals(trimmedPrimaryBulk, ignoreCase = true) } ->
+                    if (isBengali) "অন্য বাল্ক প্যাকের সাথে মিলে গেছে" else "Duplicates another bulk tier"
+                else -> null
+            }
+        }
+
+        val extraBulkConflicts = mutableMapOf<Int, String>()
+        trimmedExtraBulks.forEachIndexed { idx, bCode ->
+            if (bCode.isEmpty()) return@forEachIndexed
+            val bKey = bCode.lowercase(Locale.ROOT)
+            val externalMatch = externalIndex[bKey]
+            when {
+                externalMatch != null -> extraBulkConflicts[idx] = if (isBengali) "'$externalMatch'-এ ব্যবহৃত" else "Already used by '$externalMatch'"
+                mainKey.isNotEmpty() && bKey == mainKey -> extraBulkConflicts[idx] = if (isBengali) "মূল বারকোডের সাথে মিলে গেছে" else "Matches main product barcode"
+                primaryBulkKey.isNotEmpty() && bKey == primaryBulkKey -> extraBulkConflicts[idx] = if (isBengali) "প্রথম বাল্ক প্যাকের সাথে মিলে গেছে" else "Duplicates Bulk Tier #1"
+                trimmedVariants.any { it.equals(bCode, ignoreCase = true) } -> extraBulkConflicts[idx] = if (isBengali) "ভেরিয়েন্ট বারকোডের সাথে মিলে গেছে" else "Matches a variant barcode"
+                else -> {
+                    val dupOther = trimmedExtraBulks.indexOfFirstIndexed { otherIdx, otherCode ->
+                        otherIdx != idx && otherCode.isNotEmpty() && otherCode.equals(bCode, ignoreCase = true)
+                    }
+                    if (dupOther >= 0) {
+                        extraBulkConflicts[idx] = if (isBengali) "বাল্ক প্যাক #${dupOther + 2}-এর সাথে মিলে গেছে" else "Duplicates Bulk Tier #${dupOther + 2}"
                     }
                 }
             }
@@ -914,7 +1302,9 @@ object ProductFormValidator {
 
         return BarcodeConflicts(
             mainConflictMessage = mainConflict,
-            variantConflictMessages = variantConflicts
+            variantConflictMessages = variantConflicts,
+            primaryBulkConflictMessage = primaryBulkConflict,
+            extraBulkConflictMessages = extraBulkConflicts
         )
     }
 
@@ -1103,14 +1493,19 @@ object ProductFormValidator {
         unitType: String = "piece",
         secondaryUnitType: String = "",
         secondaryPackPriceText: String = "",
-        bulkUnitType: String = ""
+        bulkUnitType: String = "",
+        bulkMrpText: String = "",
+        bulkBarcodeText: String = "",
+        extraBulkTiers: List<BulkTierInputSnapshot> = emptyList()
     ): ProductValidationResult {
         val conflicts = findBarcodeConflicts(
             mainBarcode = mainBarcode,
             variantBarcodes = variants.map { it.barcode },
             existingProducts = existingProducts,
             editingProductId = editingProductId,
-            isBengali = isBengali
+            isBengali = isBengali,
+            primaryBulkBarcode = bulkBarcodeText,
+            extraBulkBarcodes = extraBulkTiers.map { it.barcode }
         )
 
         val quickErrors = validateQuickAddFields(
@@ -1149,7 +1544,12 @@ object ProductFormValidator {
             onlineMaxOrderQtyText = onlineMaxOrderQtyText,
             variants = variants,
             variantBarcodeConflicts = conflicts.variantConflictMessages,
-            isBengali = isBengali
+            isBengali = isBengali,
+            bulkMrpText = bulkMrpText,
+            bulkBarcodeText = bulkBarcodeText,
+            bulkBarcodeConflict = conflicts.primaryBulkConflictMessage,
+            extraBulkTiers = extraBulkTiers,
+            extraBulkBarcodeConflicts = conflicts.extraBulkConflictMessages
         )
 
         if (quickErrors.hasAnyError) {

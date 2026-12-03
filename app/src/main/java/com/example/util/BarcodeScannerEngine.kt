@@ -607,11 +607,11 @@ object BarcodeScannerEngine {
             match.unitType
         }
 
-        val addBaseUnits = PosCartLogic.toBaseMultiplier(product, resolvedUnit)
+        val addBaseUnits = PosCartLogic.toBaseMultiplier(product, resolvedUnit, match.variantBarcode)
         val existingBaseUnits = cartItems
             .asSequence()
             .filter { it.product.id == product.id && !PosCartLogic.isFreeGiftLine(it) }
-            .sumOf { it.quantity * PosCartLogic.toBaseMultiplier(product, it.unitType) }
+            .sumOf { it.quantity * PosCartLogic.toBaseMultiplier(product, it.unitType, it.variantBarcode) }
         val availableStock = product.currentStock.coerceAtLeast(0.0)
 
         if (availableStock <= 1e-6 || (existingBaseUnits + addBaseUnits) > availableStock + 1e-6) {

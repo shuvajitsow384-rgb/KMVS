@@ -11,7 +11,13 @@ data class PublishCatalogResult(
     val publishedAtMs: Long,
     val photosSyncedCount: Int = 0,
     val photosUpgradedCount: Int = 0,
-    val photosFailedCount: Int = 0
+    val photosFailedCount: Int = 0,
+    val cloudVerified: Boolean = false,
+    val cloudTotalCount: Int = 0,
+    val cloudVisibleCount: Int = 0,
+    val cloudPhotoCount: Int = 0,
+    val hiddenProductNames: List<String> = emptyList(),
+    val unreadablePhotoProductNames: List<String> = emptyList()
 )
 
 enum class CatalogMutationType {
@@ -87,9 +93,52 @@ object OnlineCatalogPublisher {
     }
 
     /**
+     * Fast zero-allocation check for whether [rawUrl] is already a valid HTTPS image URL
+     * or a clean raster Base64 data URL within [MAX_INLINE_IMAGE_CHARS].
+     */
+    fun isValidPublicImageUrl(rawUrl: String?): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        val len = rawUrl.length
+        if (len > MAX_INLINE_IMAGE_CHARS) return false
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty() || trimmed.length > MAX_INLINE_IMAGE_CHARS) return false
+        if (trimmed.startsWith("https://", ignoreCase = true)) {
+            return sanitizeHttpsImageUrl(trimmed).isNotEmpty()
+        }
+        val base64MarkerIdx = findCleanRasterDataUrlPayloadStart(trimmed)
+        if (base64MarkerIdx > 0) {
+            if (base64MarkerIdx >= trimmed.length) return false
+            for (i in base64MarkerIdx until trimmed.length) {
+                if (!isBase64Char(trimmed[i])) return false
+            }
+            return true
+        }
+        return sanitizePublicImageUrl(trimmed).isNotEmpty()
+    }
+
+    private fun findCleanRasterDataUrlPayloadStart(s: String): Int {
+        return when {
+            s.startsWith("data:image/jpeg;base64,", ignoreCase = true) -> "data:image/jpeg;base64,".length
+            s.startsWith("data:image/jpg;base64,", ignoreCase = true) -> "data:image/jpg;base64,".length
+            s.startsWith("data:image/png;base64,", ignoreCase = true) -> "data:image/png;base64,".length
+            s.startsWith("data:image/webp;base64,", ignoreCase = true) -> "data:image/webp;base64,".length
+            else -> -1
+        }
+    }
+
+    private fun isStandardBase64Char(c: Char): Boolean {
+        return (c in 'A'..'Z') || (c in 'a'..'z') || (c in '0'..'9') || c == '+' || c == '/' || c == '='
+    }
+
+    private fun isBase64Char(c: Char): Boolean {
+        return isStandardBase64Char(c) || c == '-' || c == '_' || c.isWhitespace()
+    }
+
+    /**
      * Allows either a valid HTTPS image URL or a compressed raster Base64 data URL
      * (`jpeg`, `jpg`, `png`, `webp`) produced by the app's PhotoCompressor.
      * Strictly rejects SVG data URLs, javascript:, http://, content://, file://, and oversized blobs.
+     * Uses a zero-allocation fast path when [rawUrl] is already normalized.
      */
     fun sanitizePublicImageUrl(rawUrl: String?): String {
         val trimmed = rawUrl?.trim().orEmpty()
@@ -97,6 +146,28 @@ object OnlineCatalogPublisher {
         if (trimmed.startsWith("https://", ignoreCase = true)) {
             return sanitizeHttpsImageUrl(trimmed)
         }
+        if (trimmed.length > MAX_INLINE_IMAGE_CHARS + 1024) return ""
+
+        // Fast zero-allocation path for already-clean data:image/(jpeg|png|webp);base64,... strings
+        val cleanPayloadStart = when {
+            trimmed.startsWith("data:image/jpeg;base64,") -> "data:image/jpeg;base64,".length
+            trimmed.startsWith("data:image/png;base64,") -> "data:image/png;base64,".length
+            trimmed.startsWith("data:image/webp;base64,") -> "data:image/webp;base64,".length
+            else -> -1
+        }
+        if (cleanPayloadStart > 0 && trimmed.length <= MAX_INLINE_IMAGE_CHARS && trimmed.length > cleanPayloadStart) {
+            var allCleanStandardBase64 = true
+            for (i in cleanPayloadStart until trimmed.length) {
+                if (!isStandardBase64Char(trimmed[i])) {
+                    allCleanStandardBase64 = false
+                    break
+                }
+            }
+            if (allCleanStandardBase64) {
+                return trimmed
+            }
+        }
+
         if (trimmed.startsWith("data:image/", ignoreCase = true)) {
             val compact = trimmed.filterNot { it.isWhitespace() }
             if (compact.length > MAX_INLINE_IMAGE_CHARS) return ""
@@ -203,10 +274,21 @@ object OnlineCatalogPublisher {
             addPack("box", product.piecesPerBox.toDouble(), product.boxPrice)
         }
 
-        // 3. Bulk pricing tier (e.g., Dozen=12, Carton=50, Bag=25)
+        // 3. Primary bulk pricing tier (e.g., Packet=0.5, Dozen=12, Carton=50, Bag=25)
         val bulkUnit = product.bulkUnitType.trim()
         if (bulkUnit.isNotEmpty() && product.bulkQuantity > 0.0 && product.bulkPrice > 0.0) {
             addPack(bulkUnit, product.bulkQuantity, product.bulkPrice)
+        }
+
+        // 4. Additional bulk / pack tiers (public unit, qty, price only — never barcodes or private variants)
+        for (tier in ProductVariantParser.parseExtraBulkTiers(product)) {
+            val tierUnit = tier.unitLabel.trim().ifBlank { tier.name.trim() }
+            val resolvedUnit = if (tierUnit.isNotEmpty() && !seenUnits.contains(tierUnit.lowercase(Locale.ROOT))) {
+                tierUnit
+            } else {
+                ProductVariantParser.formatBulkTierUnitKey(tier, baseUnit)
+            }
+            addPack(resolvedUnit, tier.effectivePackQty(), tier.unitPrice)
         }
 
         return packs
@@ -283,7 +365,8 @@ object OnlineCatalogPublisher {
                 sanitizePublicImageUrl(existing.imageUri) != sanitizePublicImageUrl(updated.imageUri) ||
                 existing.isOnlineVisible != updated.isOnlineVisible ||
                 existing.onlineMinOrderQty != updated.onlineMinOrderQty ||
-                existing.onlineMaxOrderQty != updated.onlineMaxOrderQty
+                existing.onlineMaxOrderQty != updated.onlineMaxOrderQty ||
+                extractPacks(existing) != extractPacks(updated)
 
         if (metadataChanged) return CatalogMutationType.FULL_METADATA
 
@@ -354,7 +437,7 @@ object OnlineCatalogPublisher {
         product.imageUri.trim().isNotEmpty()
 
     fun hasWebReadyPhoto(product: Product): Boolean =
-        sanitizePublicImageUrl(product.imageUri).isNotEmpty()
+        isValidPublicImageUrl(product.imageUri)
 
     fun countProductsWithPhotos(products: List<Product>): Int =
         products.count { hasAnyProductPhoto(it) }
@@ -372,6 +455,11 @@ object OnlineCatalogPublisher {
             if (publishedCount == 1) "Published 1 product" else "Published $publishedCount products"
         }
     }
+
+    fun findHiddenProductNames(products: List<Product>): List<String> =
+        products.filter { !computeVisible(it) }
+            .map { it.nameEn.ifBlank { it.nameBn }.ifBlank { it.id }.trim() }
+            .filter { it.isNotEmpty() }
 
     fun formatPublishResultWithPhotosMessage(
         result: PublishCatalogResult,
@@ -391,6 +479,22 @@ object OnlineCatalogPublisher {
             } else {
                 "$base • ${result.photosSyncedCount} with photos"
             }
+        }
+    }
+
+    fun formatCloudVerifiedToastMessage(
+        result: PublishCatalogResult,
+        isBn: Boolean
+    ): String {
+        if (!result.cloudVerified) {
+            return formatPublishResultWithPhotosMessage(result, isBn)
+        }
+        return if (isBn) {
+            val base = "ক্লাউডে যাচাইকৃত: ${result.cloudVisibleCount}টি দৃশ্যমান • ${result.cloudPhotoCount}টি ছবি লাইভ"
+            if (result.photosFailedCount > 0) "$base (${result.photosFailedCount}টি ছবি অপাঠ্য)" else base
+        } else {
+            val base = "Cloud live: ${result.cloudVisibleCount} visible • ${result.cloudPhotoCount} photos"
+            if (result.photosFailedCount > 0) "$base (${result.photosFailedCount} unreadable)" else base
         }
     }
 }

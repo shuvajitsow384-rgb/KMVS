@@ -1,0 +1,292 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authorized store owner profile stored under users/{lowercaseEmail}.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "Firebase Auth UID" },
+        "email": { "type": "string", "format": "email", "description": "Lowercase account email" },
+        "name": { "type": "string", "description": "Display name" },
+        "role": { "type": "string", "description": "Role name (owner / ADMIN)" },
+        "active": { "type": "boolean", "description": "Active status flag" },
+        "disabled": { "type": "boolean", "description": "Disabled status flag" },
+        "isPermanentAdmin": { "type": "boolean", "description": "Permanent owner flag" },
+        "canMakeSales": { "type": "boolean" },
+        "canViewCostPrice": { "type": "boolean" },
+        "canManageInventory": { "type": "boolean" },
+        "canViewKhata": { "type": "boolean" },
+        "canManageExpenses": { "type": "boolean" },
+        "canViewReports": { "type": "boolean" },
+        "canAccessSettings": { "type": "boolean" },
+        "canGiveDiscount": { "type": "boolean" },
+        "canDeleteSales": { "type": "boolean" },
+        "createdAt": { "type": "number", "description": "Epoch milliseconds" },
+        "updatedAt": { "type": "number", "description": "Epoch milliseconds" },
+        "lastSignInAt": { "type": "number", "description": "Epoch milliseconds" }
+      }
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Store inventory item synced between Room and Firestore.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "nameEn": { "type": "string" },
+        "nameBn": { "type": "string" },
+        "category": { "type": "string" },
+        "unitType": { "type": "string" },
+        "costPrice": { "type": "number" },
+        "sellingPrice": { "type": "number" },
+        "currentStock": { "type": "number" },
+        "lowStockThreshold": { "type": "number" },
+        "barcode": { "type": "string" },
+        "imageUri": { "type": "string" },
+        "mrp": { "type": "number" },
+        "wholesalePrice": { "type": "number" },
+        "isOnlineVisible": { "type": "boolean" }
+      }
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Customer Khata account and credit balance.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "phone": { "type": "string" },
+        "balance": { "type": "number" },
+        "photoUri": { "type": "string" },
+        "creditLimit": { "type": "number" },
+        "shareToken": { "type": "string" },
+        "interestExempt": { "type": "boolean" },
+        "customInterestRate": { "type": "number" },
+        "customGracePeriodDays": { "type": "number" }
+      }
+    },
+    "LedgerEntry": {
+      "title": "LedgerEntry",
+      "description": "Khata debit, credit, interest, or payment ledger record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "partyType": { "type": "string" },
+        "partyId": { "type": "string" },
+        "partyName": { "type": "string" },
+        "type": { "type": "string" },
+        "amount": { "type": "number" },
+        "datetime": { "type": "number" },
+        "note": { "type": "string" },
+        "referenceId": { "type": "string" }
+      }
+    },
+    "PaymentClaim": {
+      "title": "PaymentClaim",
+      "description": "UPI payment claim record stored under customers/{customerId}/payment_claims.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "customerId": { "type": "string" },
+        "customerName": { "type": "string" },
+        "claimedAmount": { "type": "number" },
+        "status": { "type": "string" },
+        "timestamp": { "type": "number" },
+        "note": { "type": "string" }
+      }
+    },
+    "Sale": {
+      "title": "Sale",
+      "description": "POS sale invoice header.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "datetime": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "discount": { "type": "number" },
+        "finalAmount": { "type": "number" },
+        "paymentMode": { "type": "string" },
+        "customerId": { "type": "string" },
+        "customerName": { "type": "string" },
+        "receivedAmount": { "type": "number" },
+        "dueAmount": { "type": "number" }
+      }
+    },
+    "Supplier": {
+      "title": "Supplier",
+      "description": "Supplier Khata and payable balance record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "phone": { "type": "string" },
+        "balance": { "type": "number" },
+        "address": { "type": "string" },
+        "gstin": { "type": "string" },
+        "notes": { "type": "string" }
+      }
+    },
+    "StoreRecord": {
+      "title": "StoreRecord",
+      "description": "Owner-managed operational, payroll, purchase, return, order, backup, or settings document.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "updatedAt": { "type": "number" }
+      }
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Store owner user profile documents."
+    },
+    "/preassigned_roles/{emailId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Preassigned role documents managed by the store owner."
+    },
+    "/staff_access_requests/{emailId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Staff access request records managed by the store owner."
+    },
+    "/roles_config/{configId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Role configuration documents."
+    },
+    "/store_settings/{settingId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Store profile, UPI VPA, and wipe epoch configuration."
+    },
+    "/config/{configId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "General store configuration documents."
+    },
+    "/migration_status/{statusId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Legacy data migration audit status records."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Store inventory products."
+    },
+    "/product_batches/{batchId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Batch and expiry tracking records for products."
+    },
+    "/public_catalog/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Online catalog mirror of products."
+    },
+    "/offers/{offerId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Promotional discount and combo offers."
+    },
+    "/stock_out_entries/{entryId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Stock-out wastage, damage, and manual adjustment entries."
+    },
+    "/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/Customer" },
+      "description": "Customer Khata accounts."
+    },
+    "/customers/{customerId}/public_ledger/{entryId}": {
+      "schema": { "$ref": "#/entities/LedgerEntry" },
+      "description": "Customer ledger mirror subcollection."
+    },
+    "/customers/{customerId}/payment_claims/{claimId}": {
+      "schema": { "$ref": "#/entities/PaymentClaim" },
+      "description": "Customer UPI payment claim subcollection."
+    },
+    "/shareLinks/{tokenId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Customer Khata share token mappings."
+    },
+    "/pending_links/{linkId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Pending customer link records."
+    },
+    "/customer_accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Customer storefront account mappings."
+    },
+    "/ledger_entries/{entryId}": {
+      "schema": { "$ref": "#/entities/LedgerEntry" },
+      "description": "Master Khata ledger entries for customers and suppliers."
+    },
+    "/sales/{saleId}": {
+      "schema": { "$ref": "#/entities/Sale" },
+      "description": "POS sale headers."
+    },
+    "/sale_items/{itemId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Line items belonging to sales."
+    },
+    "/sales_returns/{returnId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Sales return and exchange headers."
+    },
+    "/return_items/{itemId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Line items belonging to sales returns."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Customer online orders."
+    },
+    "/order_refs/{orderRefId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Order reference lookup documents."
+    },
+    "/suppliers/{supplierId}": {
+      "schema": { "$ref": "#/entities/Supplier" },
+      "description": "Supplier Khata accounts."
+    },
+    "/purchases/{purchaseId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Supplier purchase bill headers."
+    },
+    "/purchase_items/{itemId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Supplier purchase line items."
+    },
+    "/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Store operating expenses."
+    },
+    "/employees/{employeeId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Employee master records."
+    },
+    "/employee_attendance/{attendanceId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Employee daily attendance records."
+    },
+    "/employee_salary_dues/{dueId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Employee accrued salary due records."
+    },
+    "/employee_salary_payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Employee salary disbursement records."
+    },
+    "/employee_advances/{advanceId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Employee salary advance records."
+    },
+    "/cloud_backups/{backupId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Cloud JSON backup snapshots."
+    },
+    "/cloud_backup_snapshots/{snapshotId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Legacy cloud backup snapshot records."
+    },
+    "/financial_reports/{reportId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Saved financial and P&L report snapshots."
+    },
+    "/payment_claims/{claimId}": {
+      "schema": { "$ref": "#/entities/PaymentClaim" },
+      "description": "Top-level payment claims collection."
+    }
+  }
+}

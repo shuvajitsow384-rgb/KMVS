@@ -87,6 +87,7 @@ object StorePreferences {
     private const val KEY_COST_PRICE_PROFIT_PROTECTION = "cost_price_profit_protection"
     private const val KEY_DELETED_SALE_IDS = "deleted_sale_ids_json"
     private const val KEY_DELETED_RETURN_IDS = "deleted_return_ids_json"
+    private const val KEY_DELETED_PRODUCT_IDS = "deleted_product_ids_json"
 
     // Cloud & Google Drive Backup Settings
     private const val KEY_BACKUP_ACCOUNT_EMAIL = "backup_account_email"
@@ -94,6 +95,8 @@ object StorePreferences {
     private const val KEY_LAST_FULL_RECONCILIATION_TS = "last_full_reconciliation_ts"
     private const val KEY_FAILED_PIN_ATTEMPTS = "failed_pin_attempts"
     private const val KEY_PIN_LOCKOUT_UNTIL = "pin_lockout_until"
+    private const val KEY_LAST_APPLIED_DATA_WIPE_EPOCH = "last_applied_data_wipe_epoch"
+    private const val KEY_ACTIVE_FIRESTORE_DATABASE_ID = "active_firestore_database_id"
 
     // App Theme & Home Screen Widget Studio
     private const val KEY_APP_THEME_MODE = "app_theme_mode"
@@ -108,6 +111,11 @@ object StorePreferences {
     // AI Business Advisor saved analysis per P&L period
     private const val KEY_AI_ADVISOR_TEXT_PREFIX = "ai_advisor_text_"
     private const val KEY_AI_ADVISOR_TS_PREFIX = "ai_advisor_ts_"
+
+    // Managed product categories
+    private const val KEY_PRODUCT_CATEGORIES_JSON = "product_categories_json"
+    private const val KEY_CATEGORIES_CUSTOMIZED = "categories_customized"
+    private const val KEY_CATEGORIES_PENDING_SYNC = "categories_pending_sync"
 
     fun isExternalScannerEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -960,6 +968,151 @@ object StorePreferences {
         }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_DELETED_RETURN_IDS, arr.toString())
+            .apply()
+    }
+
+    fun getDeletedProductIds(context: Context): Set<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_DELETED_PRODUCT_IDS, null) ?: return emptySet()
+        return try {
+            val arr = JSONArray(raw)
+            buildSet {
+                for (i in 0 until arr.length()) {
+                    val id = arr.optString(i, "").trim()
+                    if (id.isNotBlank()) add(id)
+                }
+            }
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    fun addDeletedProductId(context: Context, productId: String) {
+        val clean = productId.trim()
+        if (clean.isBlank()) return
+        val existing = getDeletedProductIds(context).toMutableList()
+        existing.remove(clean)
+        existing.add(0, clean)
+        val trimmed = existing.take(250)
+        val arr = JSONArray().apply {
+            trimmed.forEach { put(it) }
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_DELETED_PRODUCT_IDS, arr.toString())
+            .apply()
+    }
+
+    fun removeDeletedProductId(context: Context, productId: String) {
+        val clean = productId.trim()
+        if (clean.isBlank()) return
+        val existing = getDeletedProductIds(context).toMutableList()
+        if (!existing.remove(clean)) return
+        val arr = JSONArray().apply {
+            existing.forEach { put(it) }
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_DELETED_PRODUCT_IDS, arr.toString())
+            .apply()
+    }
+
+    /**
+     * Clears transient business/sync caches (tombstones, last publish/reconcile timestamps,
+     * last scanned barcode, and cached AI advisor reports) during a full store data wipe,
+     * while preserving store profile, Owner PIN, staff settings, hardware/printer setup,
+     * theme/language, and backup destination preferences.
+     */
+    fun clearOperationalBusinessCaches(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val editor = prefs.edit()
+        editor.remove(KEY_DELETED_SALE_IDS)
+        editor.remove(KEY_DELETED_RETURN_IDS)
+        editor.remove(KEY_DELETED_PRODUCT_IDS)
+        editor.remove(KEY_LAST_CATALOG_PUBLISHED_TS)
+        editor.remove(KEY_LAST_FULL_RECONCILIATION_TS)
+        editor.remove(KEY_LAST_SCANNED_BARCODE)
+        prefs.all.keys
+            .filter { it.startsWith(KEY_AI_ADVISOR_TEXT_PREFIX) || it.startsWith(KEY_AI_ADVISOR_TS_PREFIX) }
+            .forEach { editor.remove(it) }
+        editor.apply()
+    }
+
+    /**
+     * Ensures switching from `(default)` to the configured named Firestore database
+     * resets stale reconciliation timestamps from the previous database while keeping
+     * per-database wipe epochs isolated.
+     */
+    fun ensureActiveDatabaseBinding(context: Context, activeDatabaseId: String): Boolean {
+        val normalized = com.example.data.firestore.FirestoreProvider.normalizeDatabaseId(activeDatabaseId)
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val previous = prefs.getString(KEY_ACTIVE_FIRESTORE_DATABASE_ID, null)
+        if (previous == normalized) return false
+        prefs.edit()
+            .putString(KEY_ACTIVE_FIRESTORE_DATABASE_ID, normalized)
+            .remove(KEY_LAST_FULL_RECONCILIATION_TS)
+            .commit()
+        return true
+    }
+
+    fun getLastAppliedDataWipeEpoch(
+        context: Context,
+        databaseId: String = com.example.data.firestore.FirestoreProvider.resolveDatabaseId(context)
+    ): Long {
+        val key = com.example.data.firestore.FirestoreProvider.wipeEpochPrefsKey(databaseId)
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getLong(key, 0L)
+    }
+
+    fun setLastAppliedDataWipeEpoch(
+        context: Context,
+        epoch: Long,
+        databaseId: String = com.example.data.firestore.FirestoreProvider.resolveDatabaseId(context)
+    ) {
+        val key = com.example.data.firestore.FirestoreProvider.wipeEpochPrefsKey(databaseId)
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putLong(key, epoch.coerceAtLeast(0L))
+            .commit()
+    }
+
+    fun getProductCategories(context: Context): List<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PRODUCT_CATEGORIES_JSON, "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            val parsed = (0 until arr.length()).mapNotNull { i ->
+                arr.optString(i, "").trim().takeIf { it.isNotEmpty() }
+            }
+            com.example.util.CategoryPolicy.deduplicateCaseInsensitive(parsed)
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun isCategoriesCustomized(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_CATEGORIES_CUSTOMIZED, false)
+
+    fun isCategoriesPendingSync(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_CATEGORIES_PENDING_SYNC, false)
+
+    fun setCategoriesPendingSync(context: Context, pending: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_CATEGORIES_PENDING_SYNC, pending)
+            .apply()
+    }
+
+    fun saveProductCategories(
+        context: Context,
+        categories: List<String>,
+        customized: Boolean
+    ) {
+        val normalized = com.example.util.CategoryPolicy.deduplicateCaseInsensitive(categories)
+        val arr = JSONArray().apply {
+            normalized.forEach { put(it) }
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_PRODUCT_CATEGORIES_JSON, arr.toString())
+            .putBoolean(KEY_CATEGORIES_CUSTOMIZED, customized)
             .apply()
     }
 

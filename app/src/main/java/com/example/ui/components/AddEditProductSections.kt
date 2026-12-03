@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.TrendingDown
 import androidx.compose.material.icons.filled.TrendingUp
 import androidx.compose.material.icons.filled.WarningAmber
+import androidx.compose.material.icons.outlined.Storefront
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
@@ -40,6 +41,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -70,7 +73,17 @@ data class EditableBarcodeVariant(
     val name: String = "",
     val sellingPriceText: String = "",
     val costPriceText: String = "",
-    val mrpText: String = ""
+    val mrpText: String = "",
+    val packQtyText: String = "1",
+    val unitLabel: String = ""
+)
+
+data class EditableBulkTier(
+    val unitType: String = "",
+    val quantityText: String = "",
+    val priceText: String = "",
+    val mrpText: String = "",
+    val barcode: String = ""
 )
 
 /**
@@ -252,26 +265,22 @@ internal fun ProductPhotoSection(
                 contentAlignment = Alignment.Center
             ) {
                 if (imageUri.isNotBlank()) {
-                    val bitmap = remember(imageUri) {
-                        if (imageUri.startsWith("data:image")) {
-                            PhotoCompressor.base64ToBitmap(imageUri)
-                        } else null
-                    }
-                    if (bitmap != null) {
-                        Image(
-                            bitmap = bitmap.asImageBitmap(),
-                            contentDescription = if (isBn) "পণ্যের ছবি" else "Product image",
-                            modifier = Modifier.size(68.dp),
-                            contentScale = ContentScale.Crop
-                        )
-                    } else {
-                        AsyncImage(
-                            model = imageUri,
-                            contentDescription = if (isBn) "পণ্যের ছবি" else "Product image",
-                            modifier = Modifier.size(68.dp),
-                            contentScale = ContentScale.Crop
-                        )
-                    }
+                    SafeBase64OrAsyncImage(
+                        imageData = imageUri,
+                        contentDescription = if (isBn) "পণ্যের ছবি" else "Product image",
+                        modifier = Modifier.size(68.dp),
+                        contentScale = ContentScale.Crop,
+                        maxDimensionPx = 256,
+                        preferRgb565 = true,
+                        fallbackContent = {
+                            Icon(
+                                imageVector = Icons.Default.AddPhotoAlternate,
+                                contentDescription = if (isBn) "ছবি যোগ করুন" else "Add product photo",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                    )
                 } else {
                     Icon(
                         imageVector = Icons.Default.AddPhotoAlternate,
@@ -376,6 +385,106 @@ internal fun ProductPhotoSection(
                 text = cameraPermissionNotice,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error
+            )
+        }
+    }
+}
+
+@Composable
+internal fun OnlineVisibilityQuickToggleRow(
+    isOnlineVisible: Boolean,
+    isBn: Boolean,
+    onToggle: (Boolean) -> Unit
+) {
+    val appColors = MaterialTheme.appColors
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (isOnlineVisible) appColors.lightGreenTint.copy(alpha = 0.65f) else appColors.subtleSurface,
+        border = BorderStroke(
+            1.dp,
+            if (isOnlineVisible) appColors.successGreen.copy(alpha = 0.35f) else appColors.cardBorder
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable { onToggle(!isOnlineVisible) }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .minimumInteractiveComponentSize()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = if (isOnlineVisible) appColors.successGreen.copy(alpha = 0.14f) else appColors.elevatedSurface,
+                modifier = Modifier.size(34.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Outlined.Storefront,
+                        contentDescription = null,
+                        tint = if (isOnlineVisible) appColors.successGreen else appColors.textSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = if (isBn) "অনলাইন স্টোরে দেখান" else "Show in Online Store",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (isOnlineVisible) appColors.successGreen.copy(alpha = 0.15f) else appColors.lightGoldTint
+                    ) {
+                        Text(
+                            text = if (isOnlineVisible) {
+                                if (isBn) "চালু" else "LIVE ON WEB"
+                            } else {
+                                if (isBn) "লুকানো" else "HIDDEN"
+                            },
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (isOnlineVisible) appColors.successGreen else appColors.warningAccent,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = if (isOnlineVisible) {
+                        if (isBn) "গ্রাহক ওয়েব শপ থেকে অর্ডার করতে পারবেন" else "Customers can browse & order on web shop"
+                    } else {
+                        if (isBn) "ওয়েব শপে লুকানো — শুধুমাত্র POS-এ বিক্রয়ের জন্য" else "Hidden on web shop — POS only"
+                    },
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Switch(
+                checked = isOnlineVisible,
+                onCheckedChange = onToggle,
+                modifier = Modifier.testTag("quick_online_visible_switch"),
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = appColors.successGreen,
+                    checkedBorderColor = appColors.successGreen,
+                    uncheckedThumbColor = appColors.textSecondary,
+                    uncheckedTrackColor = appColors.subtleSurface,
+                    uncheckedBorderColor = appColors.cardBorder
+                )
             )
         }
     }

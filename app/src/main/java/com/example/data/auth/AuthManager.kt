@@ -29,9 +29,11 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.SetOptions
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -42,6 +44,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.PrintWriter
 import java.io.StringWriter
 
@@ -121,9 +125,13 @@ class AuthManager private constructor(private val appContext: Context) {
                     return@launch
                 }
 
-                // Verify the cached Firebase Auth session is still valid when online.
+                // Verify the cached Firebase Auth session is still valid when online (bounded timeout so slow networks never freeze startup).
                 try {
-                    currentFbUser.reload().await()
+                    withTimeout(STARTUP_AUTH_NETWORK_TIMEOUT_MS) {
+                        currentFbUser.reload().await()
+                    }
+                } catch (e: TimeoutCancellationException) {
+                    Log.w(TAG, "FirebaseUser.reload() timed out on startup; continuing with cached session.")
                 } catch (e: FirebaseAuthException) {
                     val code = e.errorCode.uppercase()
                     if (code.contains("USER_NOT_FOUND") ||
@@ -143,19 +151,45 @@ class AuthManager private constructor(private val appContext: Context) {
                         return@launch
                     }
                 } catch (e: Exception) {
-                    // Offline or transient reload failure: proceed to Firestore check (uses local cache if available).
+                    // Offline or transient reload failure: proceed to role check (uses cached session/owner fast-path).
                     Log.w(TAG, "FirebaseUser.reload() skipped (possibly offline): ${e.message}")
                 }
 
                 val verifiedFbUser = auth.currentUser
                 if (verifiedFbUser != null) {
-                    loadUserRoleAndDispatch(verifiedFbUser)
+                    // Refresh ID token in the background if slow; wait briefly so fresh claims are ready when online.
+                    try {
+                        withTimeout(STARTUP_AUTH_NETWORK_TIMEOUT_MS) {
+                            verifiedFbUser.getIdToken(true).await()
+                        }
+                    } catch (e: TimeoutCancellationException) {
+                        Log.w(TAG, "ID token force-refresh timed out on startup; refreshing in background.")
+                        scope.launch { runCatching { verifiedFbUser.getIdToken(true).await() } }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "ID token force-refresh skipped on startup: ${e.message}")
+                    }
+
+                    val resolved = withTimeoutOrNull(STARTUP_ROLE_CHECK_HARD_CAP_MS) {
+                        loadUserRoleAndDispatch(verifiedFbUser)
+                    }
+                    if (resolved == null) {
+                        Log.w(TAG, "Startup role check hit ${STARTUP_ROLE_CHECK_HARD_CAP_MS}ms safety cap.")
+                        val fallbackEmail = verifiedFbUser.email?.trim()?.lowercase().orEmpty()
+                        val cached = loadCachedUserForSession(verifiedFbUser.uid, fallbackEmail)
+                        if (cached != null) {
+                            dispatchUserRole(cached)
+                        } else {
+                            val msg = "Startup verification timed out on slow network. Tap Retry to connect."
+                            _authState.value = AuthUiState.Error(msg, "Timed out after ${STARTUP_ROLE_CHECK_HARD_CAP_MS}ms")
+                        }
+                    }
                 } else {
                     clearCachedUser()
                     _currentUser.value = null
                     _authState.value = AuthUiState.Idle
                 }
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 Log.e(TAG, "Failed during initial auth check", e)
                 val msg = parseFirebaseAuthError(e)
                 recordDiagnostic("Initial Auth Check Error", e, msg)
@@ -183,6 +217,18 @@ class AuthManager private constructor(private val appContext: Context) {
         }
     }
 
+    fun getActiveSessionEmail(): String {
+        return if (isFirebaseInitialized()) {
+            try {
+                FirebaseAuth.getInstance().currentUser?.email?.trim().orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+        } else {
+            ""
+        }
+    }
+
     fun isAuthorizedStaff(): Boolean {
         return hasActiveFirebaseSession() && _authState.value is AuthUiState.Authenticated
     }
@@ -204,52 +250,37 @@ class AuthManager private constructor(private val appContext: Context) {
         }
     }
 
-    suspend fun signInWithEmail(email: String, pass: String): Result<AuthUser> = withContext(Dispatchers.IO) {
-        if (!isFirebaseInitialized()) {
-            val err = "Firebase is not configured. Add app/google-services.json to connect."
-            recordDiagnostic("Firebase Missing Error", Exception(err))
-            _authState.value = AuthUiState.Error(err, "Missing google-services.json")
-            return@withContext Result.failure(Exception(err))
-        }
+    data class AuthTokenClaims(
+        val email: String = "",
+        val uid: String = "",
+        val emailVerified: Boolean? = null,
+        val signInProvider: String = "",
+        val tokenRefreshWarning: String? = null
+    )
 
-        _authState.value = AuthUiState.Loading
-        try {
-            val auth = FirebaseAuth.getInstance()
-            val result = auth.signInWithEmailAndPassword(email.trim(), pass).await()
-            val user = result.user ?: throw Exception("Authentication returned null user")
-            val authUser = loadUserRoleAndDispatch(user)
-            Result.success(authUser)
+    suspend fun inspectCurrentTokenClaims(forceRefresh: Boolean = false): AuthTokenClaims = withContext(Dispatchers.IO) {
+        if (!isFirebaseInitialized()) return@withContext AuthTokenClaims()
+        val fbUser = FirebaseAuth.getInstance().currentUser ?: return@withContext AuthTokenClaims()
+        var warning: String? = null
+        val tokenResult = try {
+            fbUser.getIdToken(forceRefresh).await()
         } catch (e: Exception) {
-            Log.e(TAG, "Email sign-in failed", e)
-            val detailMsg = parseFirebaseAuthError(e)
-            recordDiagnostic("Email Sign-In Error", e, detailMsg)
-            _authState.value = AuthUiState.Error(detailMsg, e.stackTraceToString(), e)
-            Result.failure(e)
+            warning = e.message
+            runCatching { fbUser.getIdToken(false).await() }.getOrNull()
         }
-    }
-
-    suspend fun registerWithEmail(email: String, pass: String, name: String): Result<AuthUser> = withContext(Dispatchers.IO) {
-        if (!isFirebaseInitialized()) {
-            val err = "Firebase is not configured. Add app/google-services.json to connect."
-            recordDiagnostic("Firebase Missing Error", Exception(err))
-            _authState.value = AuthUiState.Error(err, "Missing google-services.json")
-            return@withContext Result.failure(Exception(err))
-        }
-
-        _authState.value = AuthUiState.Loading
-        try {
-            val auth = FirebaseAuth.getInstance()
-            val result = auth.createUserWithEmailAndPassword(email.trim(), pass).await()
-            val user = result.user ?: throw Exception("User creation returned null user")
-            val authUser = loadUserRoleAndDispatch(user, customDisplayName = name)
-            Result.success(authUser)
-        } catch (e: Exception) {
-            Log.e(TAG, "Email registration failed", e)
-            val detailMsg = parseFirebaseAuthError(e)
-            recordDiagnostic("Email Registration Error", e, detailMsg)
-            _authState.value = AuthUiState.Error(detailMsg, e.stackTraceToString(), e)
-            Result.failure(e)
-        }
+        val claims = tokenResult?.claims.orEmpty()
+        val verifiedClaim = (claims["email_verified"] as? Boolean) ?: fbUser.isEmailVerified
+        val provider = tokenResult?.signInProvider
+            ?.takeIf { it.isNotBlank() }
+            ?: fbUser.providerData.firstOrNull { it.providerId != "firebase" }?.providerId
+            ?: "unknown"
+        AuthTokenClaims(
+            email = (claims["email"] as? String)?.trim()?.ifBlank { null } ?: fbUser.email?.trim().orEmpty(),
+            uid = fbUser.uid,
+            emailVerified = verifiedClaim,
+            signInProvider = provider,
+            tokenRefreshWarning = warning
+        )
     }
 
     suspend fun signInWithGoogle(context: Context, serverClientId: String = ""): Result<AuthUser> = withContext(Dispatchers.IO) {
@@ -336,19 +367,23 @@ class AuthManager private constructor(private val appContext: Context) {
             val authResult = auth.signInWithCredential(firebaseCredential).await()
             val fbUser = authResult.user ?: throw Exception("Firebase returned null user in $currentStep")
 
+            currentStep = "Refreshing Firebase ID token"
+            runCatching { fbUser.getIdToken(true).await() }
+                .onFailure { Log.w(TAG, "Post-Google-Sign-In token refresh warning: ${it.message}") }
+
             currentStep = "Verifying staff authorization"
             val authUser = loadUserRoleAndDispatch(fbUser)
             Result.success(authUser)
 
         } catch (e: GetCredentialCancellationException) {
-            Log.d(TAG, "Google sign-in cancelled by user during $currentStep")
-            val cancelMsg = "Google Sign-In was cancelled. Tap Sign in with Google to try again or use Email & Password."
+            Log.w(TAG, "Google sign-in cancelled by user during $currentStep", e)
+            val cancelMsg = "Google Sign-In was cancelled. Tap Sign in with Google to try again."
             recordDiagnostic("Google Sign-In Cancelled", e, cancelMsg)
             _authState.value = AuthUiState.Error(cancelMsg, e.message ?: "Cancelled by user", e)
             Result.failure(e)
         } catch (e: NoCredentialException) {
             Log.w(TAG, "No Google credential found during $currentStep", e)
-            val msg = "No Google account available on this device. Add a Google account in device settings or sign in with Email & Password."
+            val msg = "No Google account available on this device. Add your Store Owner Google account in Android settings and tap Sign in with Google."
             recordDiagnostic("Google Sign-In (No Account)", e, msg)
             _authState.value = AuthUiState.Error(msg, e.stackTraceToString(), e)
             Result.failure(e)
@@ -377,13 +412,8 @@ class AuthManager private constructor(private val appContext: Context) {
             .getOrDefault("")
     }
 
-    private fun currentFirebaseProjectId(): String {
-        return try {
-            FirebaseApp.getInstance().options.projectId?.ifBlank { null } ?: "amar-dukan-test"
-        } catch (_: Exception) {
-            "amar-dukan-test"
-        }
-    }
+    private fun currentFirebaseProjectId(): String =
+        com.example.data.firestore.FirestoreProvider.getConnectedProjectId()
 
     private fun formatGoogleSignInError(step: String, e: Throwable): String {
         val raw = buildString {
@@ -402,7 +432,7 @@ class AuthManager private constructor(private val appContext: Context) {
                 raw.contains("code=16") ||
                 raw.contains("Account reauth failed", ignoreCase = true) ||
                 raw.contains("Cannot find a matching credential", ignoreCase = true) ->
-                "Google Sign-In configuration error [16]: Register this app's SHA-1 & SHA-256 in Firebase project $pid, or sign in with Email & Password."
+                "Google Sign-In configuration error [16]: Register this build's SHA-1 & SHA-256 fingerprint in Firebase project $pid, then tap Sign in with Google again."
 
             raw.contains("[10]") ||
                 raw.contains("10:") ||
@@ -450,51 +480,205 @@ class AuthManager private constructor(private val appContext: Context) {
             return@withContext unauthorizedUser
         }
 
-        val db = FirebaseFirestore.getInstance()
+        val db = com.example.data.firestore.FirestoreProvider.getDatabase(appContext)
+        val isPermanentOwner = email in AuthUser.PERMANENT_ADMIN_EMAILS
+        val isVerifiedSession = fbUser.isEmailVerified ||
+            fbUser.providerData.any { it.providerId == GoogleAuthProvider.PROVIDER_ID }
+
+        if (isPermanentOwner && isVerifiedSession) {
+            val cachedOwner = loadCachedUserForSession(uid, email)
+            val initialName = cachedOwner?.displayName?.takeIf { it.isNotBlank() } ?: name
+            val ownerUser = AuthUser(
+                uid = uid,
+                email = email,
+                displayName = initialName,
+                photoUrl = photo,
+                role = UserRole.ADMIN,
+                canMakeSales = true,
+                canViewCostPrice = true,
+                canManageInventory = true,
+                canViewKhata = true,
+                canManageExpenses = true,
+                canViewReports = true,
+                canAccessSettings = true,
+                canGiveDiscount = true,
+                canDeleteSales = true
+            )
+            // Unlock the app IMMEDIATELY for the verified store owner so a slow network or
+            // backed-up Firestore write queue can NEVER freeze app launch on the loading spinner.
+            saveCachedUser(ownerUser)
+            dispatchUserRole(ownerUser)
+
+            // Sync users/{email} profile asynchronously in the background with strict timeouts.
+            scope.launch {
+                val now = System.currentTimeMillis()
+                var resolvedName = initialName
+                try {
+                    val existingOwnerDoc = withTimeout(FIRESTORE_ROLE_READ_TIMEOUT_MS) {
+                        db.collection("users").document(email).get().await()
+                    }
+                    if (existingOwnerDoc.exists()) {
+                        resolvedName = existingOwnerDoc.getString("name")?.takeIf { it.isNotBlank() } ?: initialName
+                        if (resolvedName != ownerUser.displayName && _currentUser.value?.uid == uid) {
+                            val updated = ownerUser.copy(displayName = resolvedName)
+                            saveCachedUser(updated)
+                            dispatchUserRole(updated)
+                        }
+                    }
+                    val ownerPayload = mapOf(
+                        "role" to "owner",
+                        "email" to email,
+                        "name" to resolvedName,
+                        "uid" to uid,
+                        "active" to true,
+                        "disabled" to false,
+                        "isPermanentAdmin" to true,
+                        "canMakeSales" to true,
+                        "canViewCostPrice" to true,
+                        "canManageInventory" to true,
+                        "canViewKhata" to true,
+                        "canManageExpenses" to true,
+                        "canViewReports" to true,
+                        "canAccessSettings" to true,
+                        "canGiveDiscount" to true,
+                        "canDeleteSales" to true,
+                        "updatedAt" to now,
+                        "lastSignInAt" to now
+                    )
+                    withTimeout(FIRESTORE_ROLE_WRITE_TIMEOUT_MS) {
+                        db.collection("users").document(email).set(ownerPayload, SetOptions.merge()).await()
+                    }
+                    Log.i(TAG, "Verified permanent owner profile synced in background for users/$email")
+                } catch (e: TimeoutCancellationException) {
+                    Log.w(TAG, "Background owner profile sync timed out for users/$email (app remains open)")
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    Log.w(TAG, "Background owner profile sync warning (continuing as Owner): ${e.message}")
+                    val rawErr = if (e is FirebaseFirestoreException) {
+                        "${e.code.name}: ${e.message ?: "Firestore rejected users/$email"}"
+                    } else {
+                        e.message ?: "Unknown error"
+                    }
+                    recordDiagnostic(
+                        "Owner Profile Sync Error (users/$email)",
+                        e,
+                        "Signed in as permanent store owner ($email), but Firestore users/$email returned: $rawErr"
+                    )
+                    com.example.data.sync.DataSyncManager.recordError(
+                        "users/$email: $rawErr",
+                        e.stackTraceToString(),
+                        e
+                    )
+                }
+            }
+
+            return@withContext ownerUser
+        }
+
         var userDoc: DocumentSnapshot? = null
-        var lookupNetworkError: Exception? = null
+        var lookupFirestoreError: FirebaseFirestoreException? = null
+        var lookupGenericError: Exception? = null
+        var lookupTimedOut = false
 
         // Step 1: Direct lookup users/{lowercaseEmail}
         try {
-            val direct = db.collection("users").document(email).get().await()
+            val direct = withTimeout(FIRESTORE_ROLE_READ_TIMEOUT_MS) {
+                db.collection("users").document(email).get().await()
+            }
             if (direct.exists()) {
                 userDoc = direct
             }
+        } catch (e: TimeoutCancellationException) {
+            Log.w(TAG, "users/$email lookup timed out after ${FIRESTORE_ROLE_READ_TIMEOUT_MS}ms")
+            lookupTimedOut = true
+            lookupGenericError = Exception("Firestore authorization check timed out. Check your internet connection and retry.", e)
         } catch (e: FirebaseFirestoreException) {
             Log.w(TAG, "users/$email lookup failed (${e.code}): ${e.message}")
-            if (e.code == FirebaseFirestoreException.Code.UNAVAILABLE ||
-                e.code == FirebaseFirestoreException.Code.DEADLINE_EXCEEDED
-            ) {
-                lookupNetworkError = e
-            }
+            lookupFirestoreError = e
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             Log.w(TAG, "users/$email lookup failed: ${e.message}")
-            lookupNetworkError = e
+            lookupGenericError = e
         }
 
-        // Step 2: Query users where email == lowercaseEmail (supports docs keyed by UID or auto-ID)
-        if (userDoc == null) {
-            try {
-                val querySnap = db.collection("users")
-                    .whereEqualTo("email", email)
-                    .limit(1)
-                    .get()
-                    .await()
-                userDoc = querySnap.documents.firstOrNull()
-            } catch (e: Exception) {
-                Log.w(TAG, "users whereEqualTo(email) lookup failed: ${e.message}")
-            }
-        }
-
-        // Step 3: Fallback lookup users/{uid}
-        if (userDoc == null) {
-            try {
-                val byUid = db.collection("users").document(uid).get().await()
-                if (byUid.exists()) {
-                    userDoc = byUid
+        // Step 2: Check preassigned_roles/{email} if users/{email} did not exist yet
+        if (userDoc == null && !lookupTimedOut) {
+            val preassignedDoc = try {
+                withTimeout(FIRESTORE_ROLE_READ_TIMEOUT_MS) {
+                    db.collection("preassigned_roles").document(email).get().await()
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "users/$uid lookup failed: ${e.message}")
+            } catch (e: FirebaseFirestoreException) {
+                Log.w(TAG, "preassigned_roles/$email lookup failed (${e.code}): ${e.message}")
+                if (lookupFirestoreError == null) lookupFirestoreError = e
+                null
+            } catch (_: Exception) {
+                null
+            }
+            if (preassignedDoc != null && preassignedDoc.exists()) {
+                val preRole = parseAuthorizedRole(preassignedDoc.getString("role"))
+                if (preRole == UserRole.ADMIN || preRole == UserRole.STORE_MANAGER || preRole == UserRole.EMPLOYEE) {
+                    val now = System.currentTimeMillis()
+                    val isOwnerOrAdmin = preRole == UserRole.ADMIN
+                    val isManagerOrHigher = isOwnerOrAdmin || preRole == UserRole.STORE_MANAGER
+                    val roleValue = if (preRole == UserRole.ADMIN) "owner" else preRole.name.lowercase()
+                    val canMakeSales = preassignedDoc.getBoolean("canMakeSales") ?: true
+                    val canViewCostPrice = preassignedDoc.getBoolean("canViewCostPrice") ?: isManagerOrHigher
+                    val canManageInventory = preassignedDoc.getBoolean("canManageInventory") ?: isManagerOrHigher
+                    val canViewKhata = preassignedDoc.getBoolean("canViewKhata") ?: isManagerOrHigher
+                    val canManageExpenses = preassignedDoc.getBoolean("canManageExpenses") ?: isManagerOrHigher
+                    val canViewReports = preassignedDoc.getBoolean("canViewReports") ?: isOwnerOrAdmin
+                    val canAccessSettings = preassignedDoc.getBoolean("canAccessSettings") ?: isOwnerOrAdmin
+                    val canGiveDiscount = preassignedDoc.getBoolean("canGiveDiscount") ?: isOwnerOrAdmin
+                    val canDeleteSales = preassignedDoc.getBoolean("canDeleteSales") ?: isOwnerOrAdmin
+                    try {
+                        withTimeout(FIRESTORE_ROLE_WRITE_TIMEOUT_MS) {
+                            db.collection("users").document(email).set(
+                                mapOf(
+                                    "role" to roleValue,
+                                    "email" to email,
+                                    "name" to name,
+                                    "uid" to uid,
+                                    "active" to true,
+                                    "disabled" to false,
+                                    "canMakeSales" to canMakeSales,
+                                    "canViewCostPrice" to canViewCostPrice,
+                                    "canManageInventory" to canManageInventory,
+                                    "canViewKhata" to canViewKhata,
+                                    "canManageExpenses" to canManageExpenses,
+                                    "canViewReports" to canViewReports,
+                                    "canAccessSettings" to canAccessSettings,
+                                    "canGiveDiscount" to canGiveDiscount,
+                                    "canDeleteSales" to canDeleteSales,
+                                    "createdAt" to now,
+                                    "updatedAt" to now,
+                                    "lastSignInAt" to now
+                                ),
+                                SetOptions.merge()
+                            ).await()
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Best-effort activation of preassigned staff doc users/$email warning: ${e.message}")
+                    }
+                    val promotedUser = AuthUser(
+                        uid = uid,
+                        email = email,
+                        displayName = name,
+                        photoUrl = photo,
+                        role = preRole,
+                        canMakeSales = canMakeSales,
+                        canViewCostPrice = canViewCostPrice,
+                        canManageInventory = canManageInventory,
+                        canViewKhata = canViewKhata,
+                        canManageExpenses = canManageExpenses,
+                        canViewReports = canViewReports,
+                        canAccessSettings = canAccessSettings,
+                        canGiveDiscount = canGiveDiscount,
+                        canDeleteSales = canDeleteSales
+                    )
+                    saveCachedUser(promotedUser)
+                    dispatchUserRole(promotedUser)
+                    return@withContext promotedUser
+                }
             }
         }
 
@@ -541,19 +725,24 @@ class AuthManager private constructor(private val appContext: Context) {
                 canDeleteSales = userDoc.getBoolean("canDeleteSales") ?: isOwnerOrAdmin
             )
 
-            // Best-effort touch of uid/lastSignInAt on the matched staff doc
-            try {
-                userDoc.reference.set(
-                    mapOf(
-                        "uid" to uid,
-                        "email" to email,
-                        "name" to authUser.displayName,
-                        "lastSignInAt" to System.currentTimeMillis()
-                    ),
-                    SetOptions.merge()
-                ).await()
-            } catch (e: Exception) {
-                Log.d(TAG, "Skipping non-critical lastSignInAt update: ${e.message}")
+            // Best-effort background touch of uid/lastSignInAt (never block app startup on a Firestore write)
+            val matchedDocRef = userDoc.reference
+            scope.launch {
+                try {
+                    withTimeout(FIRESTORE_ROLE_WRITE_TIMEOUT_MS) {
+                        matchedDocRef.set(
+                            mapOf(
+                                "uid" to uid,
+                                "email" to email,
+                                "name" to authUser.displayName,
+                                "lastSignInAt" to System.currentTimeMillis()
+                            ),
+                            SetOptions.merge()
+                        ).await()
+                    }
+                } catch (e: Exception) {
+                    Log.d(TAG, "Skipping non-critical lastSignInAt update: ${e.message}")
+                }
             }
 
             saveCachedUser(authUser)
@@ -561,146 +750,54 @@ class AuthManager private constructor(private val appContext: Context) {
             return@withContext authUser
         }
 
-        // User was not found in `users` collection.
-        // If lookup failed purely due to network unavailability, show a clear error rather than mislabeling.
-        if (lookupNetworkError != null) {
-            val msg = "Unable to verify staff account with Firestore (network unavailable). Please check your connection and try again."
-            recordDiagnostic("Staff Authorization Network Error", lookupNetworkError, msg)
+        // If the network timed out while checking Firestore, allow a verified cached staff session to open locally.
+        if (lookupTimedOut) {
+            val cachedStaff = loadCachedUserForSession(uid, email)
+            if (cachedStaff != null) {
+                Log.w(TAG, "Firestore role check timed out; using cached authorized session for $email")
+                dispatchUserRole(cachedStaff)
+                return@withContext cachedStaff
+            }
+        }
+
+        // If a non-permission network/server error occurred and we couldn't check the role, surface it;
+        // if it was PERMISSION_DENIED on an unapproved staff email, transition to Unassigned/Unrecognized
+        // so the user can tap "Request Store Access" cleanly instead of seeing a raw crash banner.
+        val isPermissionDeniedOnly = lookupFirestoreError?.code == FirebaseFirestoreException.Code.PERMISSION_DENIED
+        val blockingError: Exception? = if (isPermissionDeniedOnly) null else (lookupFirestoreError ?: lookupGenericError)
+        if (blockingError != null) {
+            val errMsg = if (lookupFirestoreError != null) {
+                val rawMessage = lookupFirestoreError.message?.trim().orEmpty()
+                val codePrefix = lookupFirestoreError.code.name
+                if (rawMessage.startsWith(codePrefix, ignoreCase = true)) {
+                    rawMessage
+                } else {
+                    "$codePrefix: ${rawMessage.ifBlank { "Firestore rejected authorization check." }}"
+                }
+            } else {
+                blockingError.message?.takeIf { it.isNotBlank() }
+                    ?: "Unable to verify authorization with Firestore. Please check your connection and retry."
+            }
+            recordDiagnostic("Firestore Authorization Error", blockingError, errMsg)
+            StoreRepository.stopSyncIfInitialized()
+            SyncWorker.cancelPeriodicSync(appContext)
+            clearCachedUser()
             _currentUser.value = null
-            _authState.value = AuthUiState.Error(msg, lookupNetworkError.stackTraceToString(), lookupNetworkError)
+            _authState.value = AuthUiState.Error(errMsg, blockingError.stackTraceToString(), blockingError)
             return@withContext AuthUser(uid = uid, email = email, displayName = name, photoUrl = photo, role = UserRole.UNRECOGNIZED)
         }
 
-        // Step 4: Check if the `users` collection is empty; if so, bootstrap the first signed-in user as Owner.
-        val isUsersCollectionEmpty = try {
-            db.collection("users").limit(1).get().await().isEmpty
-        } catch (e: Exception) {
-            Log.w(TAG, "Cannot list users collection for owner bootstrap: ${e.message}")
-            false
-        }
-
-        if (isUsersCollectionEmpty) {
-            val now = System.currentTimeMillis()
-            val ownerPayload = mapOf(
-                "role" to "owner",
-                "email" to email,
-                "name" to name,
-                "uid" to uid,
-                "active" to true,
-                "canMakeSales" to true,
-                "canViewCostPrice" to true,
-                "canManageInventory" to true,
-                "canViewKhata" to true,
-                "canManageExpenses" to true,
-                "canViewReports" to true,
-                "canAccessSettings" to true,
-                "canGiveDiscount" to true,
-                "canDeleteSales" to true,
-                "createdAt" to now,
-                "updatedAt" to now,
-                "lastSignInAt" to now
-            )
-            try {
-                db.collection("users").document(email).set(ownerPayload).await()
-                Log.i(TAG, "Bootstrapped first store owner document in users/$email with role=owner")
-                val ownerUser = AuthUser(
-                    uid = uid,
-                    email = email,
-                    displayName = name,
-                    photoUrl = photo,
-                    role = UserRole.ADMIN,
-                    canMakeSales = true,
-                    canViewCostPrice = true,
-                    canManageInventory = true,
-                    canViewKhata = true,
-                    canManageExpenses = true,
-                    canViewReports = true,
-                    canAccessSettings = true,
-                    canGiveDiscount = true,
-                    canDeleteSales = true
-                )
-                saveCachedUser(ownerUser)
-                dispatchUserRole(ownerUser)
-                return@withContext ownerUser
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to bootstrap first owner user document", e)
-                val msg = "Could not create initial owner profile in Firestore: ${e.message ?: "Permission denied"}"
-                recordDiagnostic("Owner Bootstrap Error", e, msg)
-                val deniedUser = AuthUser(
-                    uid = uid,
-                    email = email,
-                    displayName = name,
-                    photoUrl = photo,
-                    role = UserRole.UNRECOGNIZED
-                )
-                clearCachedUser()
-                dispatchUserRole(deniedUser)
-                return@withContext deniedUser
-            }
-        }
-
-        // Step 5: Optional check for preassigned_roles/{email} created by an admin
-        val preassignedDoc = try {
-            db.collection("preassigned_roles").document(email).get().await()
-        } catch (_: Exception) {
-            null
-        }
-        if (preassignedDoc != null && preassignedDoc.exists()) {
-            val preRole = parseAuthorizedRole(preassignedDoc.getString("role"))
-            if (preRole == UserRole.ADMIN || preRole == UserRole.STORE_MANAGER || preRole == UserRole.EMPLOYEE) {
-                val now = System.currentTimeMillis()
-                val isOwnerOrAdmin = preRole == UserRole.ADMIN
-                val isManagerOrHigher = isOwnerOrAdmin || preRole == UserRole.STORE_MANAGER
-                val roleValue = if (preRole == UserRole.ADMIN) "owner" else preRole.name.lowercase()
-                try {
-                    db.collection("users").document(email).set(
-                        mapOf(
-                            "role" to roleValue,
-                            "email" to email,
-                            "name" to name,
-                            "uid" to uid,
-                            "active" to true,
-                            "createdAt" to now,
-                            "lastSignInAt" to now
-                        ),
-                        SetOptions.merge()
-                    ).await()
-                    val promotedUser = AuthUser(
-                        uid = uid,
-                        email = email,
-                        displayName = name,
-                        photoUrl = photo,
-                        role = preRole,
-                        canMakeSales = true,
-                        canViewCostPrice = isManagerOrHigher,
-                        canManageInventory = isManagerOrHigher,
-                        canViewKhata = isManagerOrHigher,
-                        canManageExpenses = isManagerOrHigher,
-                        canViewReports = isOwnerOrAdmin,
-                        canAccessSettings = isOwnerOrAdmin,
-                        canGiveDiscount = isOwnerOrAdmin,
-                        canDeleteSales = isOwnerOrAdmin
-                    )
-                    saveCachedUser(promotedUser)
-                    dispatchUserRole(promotedUser)
-                    return@withContext promotedUser
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed activating preassigned staff doc", e)
-                }
-            }
-        }
-
-        // Not in users collection (and users collection is not empty) -> Not Authorized.
-        val unauthorizedUser = AuthUser(
+        // Not yet in users or preassigned_roles -> show UnrecognizedAccountScreen where they can Request Store Access
+        val unassignedUser = AuthUser(
             uid = uid,
             email = email,
             displayName = name,
             photoUrl = photo,
-            role = UserRole.UNRECOGNIZED
+            role = UserRole.UNASSIGNED
         )
         clearCachedUser()
-        dispatchUserRole(unauthorizedUser)
-        unauthorizedUser
+        dispatchUserRole(unassignedUser)
+        unassignedUser
     }
 
     private fun parseAuthorizedRole(rawRole: String?): UserRole {
@@ -735,11 +832,16 @@ class AuthManager private constructor(private val appContext: Context) {
     suspend fun refreshCurrentRole(): Result<AuthUser> = withContext(Dispatchers.IO) {
         val currentFbUser = if (isFirebaseInitialized()) FirebaseAuth.getInstance().currentUser else null
         if (currentFbUser != null) {
+            _authState.value = AuthUiState.Loading
             try {
+                runCatching { currentFbUser.reload().await() }
+                runCatching { currentFbUser.getIdToken(true).await() }
                 val updated = loadUserRoleAndDispatch(currentFbUser)
                 Result.success(updated)
             } catch (e: Exception) {
-                recordDiagnostic("Role Refresh Error", e)
+                val msg = e.message?.takeIf { it.isNotBlank() } ?: "Authorization retry failed."
+                recordDiagnostic("Role Refresh Error", e, msg)
+                _authState.value = AuthUiState.Error(msg, e.stackTraceToString(), e)
                 Result.failure(e)
             }
         } else {
@@ -763,7 +865,7 @@ class AuthManager private constructor(private val appContext: Context) {
         val displayName = fbUser.displayName?.trim().orEmpty().ifBlank { email.substringBefore("@") }
         val now = System.currentTimeMillis()
         return@withContext try {
-            val db = FirebaseFirestore.getInstance()
+            val db = com.example.data.firestore.FirestoreProvider.getDatabase(appContext)
             val payload = mapOf(
                 "email" to email,
                 "uid" to fbUser.uid,
@@ -787,7 +889,7 @@ class AuthManager private constructor(private val appContext: Context) {
             close()
             return@callbackFlow
         }
-        val db = FirebaseFirestore.getInstance()
+        val db = com.example.data.firestore.FirestoreProvider.getDatabase(appContext)
         val reqMap = linkedMapOf<String, StaffAccessRequest>()
         val userPendingMap = linkedMapOf<String, StaffAccessRequest>()
 
@@ -890,7 +992,7 @@ class AuthManager private constructor(private val appContext: Context) {
 
         // Best-effort mark access request doc as APPROVED and ensure active=true
         try {
-            val db = FirebaseFirestore.getInstance()
+            val db = com.example.data.firestore.FirestoreProvider.getDatabase(appContext)
             val now = System.currentTimeMillis()
             db.collection("users").document(normalized).set(
                 mapOf("active" to true, "disabled" to false),
@@ -928,7 +1030,7 @@ class AuthManager private constructor(private val appContext: Context) {
             return@withContext Result.failure(Exception("Permanent Admin account cannot be rejected."))
         }
         return@withContext try {
-            val db = FirebaseFirestore.getInstance()
+            val db = com.example.data.firestore.FirestoreProvider.getDatabase(appContext)
             val now = System.currentTimeMillis()
             db.collection("staff_access_requests").document(normalized).set(
                 mapOf(
@@ -1061,7 +1163,7 @@ class AuthManager private constructor(private val appContext: Context) {
         }
 
         return@withContext try {
-            val db = FirebaseFirestore.getInstance()
+            val db = com.example.data.firestore.FirestoreProvider.getDatabase(appContext)
             val usersSnap = db.collection("users").get().await()
             val preSnap = try {
                 db.collection("preassigned_roles").get().await()
@@ -1140,7 +1242,7 @@ class AuthManager private constructor(private val appContext: Context) {
         }
 
         return@withContext try {
-            val db = FirebaseFirestore.getInstance()
+            val db = com.example.data.firestore.FirestoreProvider.getDatabase(appContext)
             val payload = mutableMapOf<String, Any>(
                 "email" to normalized,
                 "role" to assignedRole.name,
@@ -1166,7 +1268,7 @@ class AuthManager private constructor(private val appContext: Context) {
             val email = (fbUser?.email ?: current.email).trim().lowercase()
             val uid = fbUser?.uid ?: current.uid
             try {
-                val db = FirebaseFirestore.getInstance()
+                val db = com.example.data.firestore.FirestoreProvider.getDatabase(appContext)
                 db.collection("users").document(email).set(
                     mapOf(
                         "email" to email,
@@ -1237,6 +1339,33 @@ class AuthManager private constructor(private val appContext: Context) {
             .apply()
     }
 
+    private fun loadCachedUserForSession(uid: String, email: String): AuthUser? {
+        if (uid.isBlank() || email.isBlank()) return null
+        val cachedUid = prefs.getString("uid", null)?.trim().orEmpty()
+        val cachedEmail = prefs.getString("email", null)?.trim()?.lowercase().orEmpty()
+        if (cachedUid != uid || cachedEmail != email.trim().lowercase()) return null
+        val roleName = prefs.getString("role", null) ?: return null
+        val role = runCatching { UserRole.valueOf(roleName) }.getOrNull() ?: return null
+        if (role != UserRole.ADMIN && role != UserRole.STORE_MANAGER && role != UserRole.EMPLOYEE) {
+            return null
+        }
+        return AuthUser(
+            uid = cachedUid,
+            email = cachedEmail,
+            displayName = prefs.getString("displayName", "").orEmpty().ifBlank { cachedEmail.substringBefore("@") },
+            role = role,
+            canMakeSales = prefs.getBoolean("canMakeSales", true),
+            canViewCostPrice = prefs.getBoolean("canViewCostPrice", role != UserRole.EMPLOYEE),
+            canManageInventory = prefs.getBoolean("canManageInventory", role != UserRole.EMPLOYEE),
+            canViewKhata = prefs.getBoolean("canViewKhata", role != UserRole.EMPLOYEE),
+            canManageExpenses = prefs.getBoolean("canManageExpenses", role != UserRole.EMPLOYEE),
+            canViewReports = prefs.getBoolean("canViewReports", role == UserRole.ADMIN),
+            canAccessSettings = prefs.getBoolean("canAccessSettings", role == UserRole.ADMIN),
+            canGiveDiscount = prefs.getBoolean("canGiveDiscount", role == UserRole.ADMIN),
+            canDeleteSales = prefs.getBoolean("canDeleteSales", role == UserRole.ADMIN)
+        )
+    }
+
     private fun clearCachedUser() {
         prefs.edit().clear().apply()
     }
@@ -1280,6 +1409,10 @@ class AuthManager private constructor(private val appContext: Context) {
 
     companion object {
         private const val TAG = "AmarDukanAuth"
+        private const val STARTUP_AUTH_NETWORK_TIMEOUT_MS = 3_500L
+        private const val STARTUP_ROLE_CHECK_HARD_CAP_MS = 10_000L
+        private const val FIRESTORE_ROLE_READ_TIMEOUT_MS = 6_000L
+        private const val FIRESTORE_ROLE_WRITE_TIMEOUT_MS = 8_000L
 
         @Volatile
         private var INSTANCE: AuthManager? = null

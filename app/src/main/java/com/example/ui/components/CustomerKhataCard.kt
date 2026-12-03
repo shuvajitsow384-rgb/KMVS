@@ -90,6 +90,7 @@ fun CustomerKhataCard(
     agingInfo: KhataUtils.CustomerAgingInfo,
     isBn: Boolean,
     isTablet: Boolean = false,
+    modifier: Modifier = Modifier,
     onCardClick: () -> Unit,
     onEditClick: () -> Unit,
     onDeleteRequest: () -> Unit,
@@ -131,7 +132,7 @@ fun CustomerKhataCard(
     var menuExpanded by remember { mutableStateOf(false) }
 
     Card(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
             .clickable { onCardClick() }

@@ -925,6 +925,79 @@ private fun ReceiptModalScreenContent(
                 }
             }
 
+            // Prominent Change to Return / Balance Due Banner (pinned above paper receipt)
+            if (totals.change > 0.005 || (totals.isCreditOrDue && totals.due > 0.005)) {
+                val isChangeBanner = !totals.isCreditOrDue && totals.change > 0.005
+                val bannerAccent = if (isChangeBanner) appColors.successGreen else appColors.dangerAccent
+                val bannerBg = if (isChangeBanner) appColors.lightGreenTint else appColors.lightRedTint
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .windowInsetsPadding(
+                            WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)
+                        )
+                        .padding(start = 14.dp, end = 14.dp, bottom = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = bannerBg,
+                        border = BorderStroke(1.dp, bannerAccent.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .widthIn(max = 560.dp)
+                            .testTag(if (isChangeBanner) "receipt_change_to_return_banner" else "receipt_balance_due_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isChangeBanner) {
+                                        if (receiptIsBn) "গ্রাহককে ফেরত দিন (Change to Return):" else "Change to Return to Customer:"
+                                    } else {
+                                        if (receiptIsBn) "বাকি (খাতায় যোগ হয়েছে):" else "Balance Due (Added to Khata):"
+                                    },
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 13.sp,
+                                    color = bannerAccent
+                                )
+                                Text(
+                                    text = if (isChangeBanner) {
+                                        if (receiptIsBn) {
+                                            "প্রাপ্ত: ${BengaliReceiptTranslator.formatCurrency(totals.received, true)} • বিল: ${BengaliReceiptTranslator.formatCurrency(totals.netTotal, true)}"
+                                        } else {
+                                            "Received: ${BengaliReceiptTranslator.formatCurrency(totals.received, false)} • Bill: ${BengaliReceiptTranslator.formatCurrency(totals.netTotal, false)}"
+                                        }
+                                    } else {
+                                        if (receiptIsBn) {
+                                            "প্রাপ্ত: ${BengaliReceiptTranslator.formatCurrency(totals.received, true)} • মোট বকেয়া: ${BengaliReceiptTranslator.formatCurrency(totals.totalDue, true)}"
+                                        } else {
+                                            "Received: ${BengaliReceiptTranslator.formatCurrency(totals.received, false)} • Total Khata Due: ${BengaliReceiptTranslator.formatCurrency(totals.totalDue, false)}"
+                                        }
+                                    },
+                                    fontSize = 11.sp,
+                                    color = appColors.textSecondary
+                                )
+                            }
+                            Text(
+                                text = BengaliReceiptTranslator.formatCurrency(
+                                    if (isChangeBanner) totals.change else totals.due,
+                                    receiptIsBn
+                                ),
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 18.sp,
+                                color = bannerAccent
+                            )
+                        }
+                    }
+                }
+            }
+
             // Dedicated Receipt Scroll Viewport with Slim Scrollbar & Scroll-Down Hint
             Box(
                 modifier = Modifier

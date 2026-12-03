@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -46,6 +47,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -69,6 +71,7 @@ import com.example.ui.theme.appColors
 import com.example.util.MoreDetailsFieldErrors
 import com.example.util.ProductFormErrorField
 import com.example.util.ProductFormValidator
+import com.example.util.ProductVariantParser
 import com.example.util.TierRates
 import java.util.Locale
 
@@ -394,6 +397,15 @@ internal fun MoreDetailsAccordionContent(
     onBulkQuantityChange: (String) -> Unit,
     bulkPrice: String,
     onBulkPriceChange: (String) -> Unit,
+    bulkMrp: String = "",
+    onBulkMrpChange: (String) -> Unit = {},
+    bulkBarcode: String = "",
+    onBulkBarcodeChange: (String) -> Unit = {},
+    onGenerateBulkBarcode: () -> Unit = {},
+    onScanBulkBarcode: () -> Unit = {},
+    extraBulkTiers: MutableList<EditableBulkTier> = mutableListOf(),
+    onGenerateExtraBulkBarcode: (Int) -> Unit = {},
+    onScanExtraBulkBarcode: (Int) -> Unit = {},
     isOnlineVisible: Boolean,
     onOnlineVisibleChange: (Boolean) -> Unit,
     onlineMinOrderQty: String,
@@ -401,6 +413,8 @@ internal fun MoreDetailsAccordionContent(
     onlineMaxOrderQty: String,
     onOnlineMaxOrderQtyChange: (String) -> Unit,
     isMaxOrderClampedByStock: Boolean,
+    isMaxOrderAutoSynced: Boolean = true,
+    onMatchStockMaxOrder: () -> Unit = {},
     variants: MutableList<EditableBarcodeVariant>,
     fieldErrors: MoreDetailsFieldErrors,
     expandErrorSignal: Int,
@@ -415,11 +429,18 @@ internal fun MoreDetailsAccordionContent(
     val stockDisplay = if (currentStock <= 0.0) "0" else ProductFormValidator.formatCleanNumber(currentStock)
 
     val hasSecondaryValues = secondaryUnitType.isNotBlank() ||
-        secondaryUnitRatio.isNotBlank() ||
-        secondaryPackPrice.isNotBlank()
-    val hasWholesaleValues = wholesaleMinQty.isNotBlank() || wholesalePrice.isNotBlank()
-    val hasBoxValues = piecesPerBox.isNotBlank() || boxPrice.isNotBlank() || boxMrp.isNotBlank()
-    val hasBulkValues = bulkUnitType.isNotBlank() || bulkQuantity.isNotBlank() || bulkPrice.isNotBlank()
+        ProductFormValidator.hasMeaningfulNumericInput(secondaryUnitRatio) ||
+        ProductFormValidator.hasMeaningfulNumericInput(secondaryPackPrice)
+    val hasWholesaleValues = ProductFormValidator.hasMeaningfulNumericInput(wholesalePrice)
+    val hasBoxValues = ProductFormValidator.hasMeaningfulNumericInput(piecesPerBox) ||
+        ProductFormValidator.hasMeaningfulNumericInput(boxPrice) ||
+        ProductFormValidator.hasMeaningfulNumericInput(boxMrp)
+    val hasBulkValues = bulkUnitType.isNotBlank() ||
+        ProductFormValidator.hasMeaningfulNumericInput(bulkQuantity) ||
+        ProductFormValidator.hasMeaningfulNumericInput(bulkPrice) ||
+        ProductFormValidator.hasMeaningfulNumericInput(bulkMrp) ||
+        bulkBarcode.isNotBlank() ||
+        extraBulkTiers.isNotEmpty()
     val hasOnlineValues = isOnlineVisible
     val hasVariantValues = variants.isNotEmpty()
 
@@ -484,7 +505,28 @@ internal fun MoreDetailsAccordionContent(
                 "মূল এককের ছোট প্যাকের জন্য ব্যবহার করুন (যেমন ১০ পিসের প্যাকেট)।"
             } else {
                 "Small pack of the base unit (e.g. packet of 10 pieces)."
-            }
+            },
+            headerAction = if (hasSecondaryValues || fieldErrors.hasSecondaryError) {
+                {
+                    TextButton(
+                        onClick = {
+                            onSecondaryUnitTypeChange("")
+                            onSecondaryUnitRatioChange("")
+                            onSecondaryPackPriceChange("")
+                            secondaryExpanded = false
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Text(
+                            text = if (isBn) "মুছুন" else "Clear",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            } else null
         ) {
             UnitQuickChipRow(
                 options = ProductFormValidator.SECONDARY_UNIT_OPTIONS,
@@ -535,13 +577,21 @@ internal fun MoreDetailsAccordionContent(
                     modifier = Modifier.weight(1f),
                     fieldModifier = Modifier.testTag("secondary_pack_price_input")
                 )
-                Box(
+                Column(
                     modifier = Modifier
                         .weight(1f)
-                        .padding(top = 4.dp)
+                        .padding(top = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     val perUnit = tierRates.secondaryPerUnitRate
                     val parsedRatio = secondaryUnitRatio.trim().toDoubleOrNull() ?: 0.0
+                    val parsedSecPrice = secondaryPackPrice.trim().toDoubleOrNull() ?: 0.0
+                    val secMetrics = ProductFormValidator.calculatePackProfitMetrics(
+                        packPrice = parsedSecPrice,
+                        packQuantity = parsedRatio,
+                        baseCostPrice = costPrice,
+                        retailSellingPrice = sellingPrice
+                    )
                     if (perUnit != null) {
                         val rateStr = String.format(Locale.US, "%.2f", perUnit)
                         val isHigher = tierRates.isSecondaryPackRateHigherThanRetail
@@ -553,13 +603,28 @@ internal fun MoreDetailsAccordionContent(
                                 "₹$rateStr per $cleanBaseUnit • Higher than single rate (₹$retailStr)"
                             }
                         } else {
-                            if (isBn) "₹$rateStr প্রতি $cleanBaseUnit" else "₹$rateStr per $cleanBaseUnit"
+                            val discSuffix = tierRates.secondaryDiscountVsRetailPercent?.let {
+                                " (${String.format(Locale.US, "%.1f", it)}% off)"
+                            } ?: ""
+                            if (isBn) "₹$rateStr প্রতি $cleanBaseUnit$discSuffix" else "₹$rateStr per $cleanBaseUnit$discSuffix"
                         }
                         RateHintPill(
                             text = pillText,
                             isWarning = isHigher,
                             modifier = Modifier.testTag("secondary_per_unit_preview")
                         )
+                        if (secMetrics != null) {
+                            RateHintPill(
+                                text = ProductFormValidator.formatPackProfitBadgeText(
+                                    metrics = secMetrics,
+                                    packUnitLabel = secLabel,
+                                    baseUnitLabel = cleanBaseUnit,
+                                    isBn = isBn
+                                ),
+                                isWarning = secMetrics.isSellingBelowCost,
+                                modifier = Modifier.testTag("secondary_profit_preview")
+                            )
+                        }
                     } else if (secondaryUnitType.isNotBlank() && parsedRatio >= 2.0) {
                         val cleanRatio = ProductFormValidator.formatCleanNumber(parsedRatio)
                         RateHintPill(
@@ -567,7 +632,7 @@ internal fun MoreDetailsAccordionContent(
                         )
                     } else {
                         Text(
-                            text = if (isBn) "প্যাক দাম দিলে প্রতি $cleanBaseUnit দর দেখাবে" else "Auto per-$cleanBaseUnit rate appears here",
+                            text = if (isBn) "প্যাক দাম দিলে প্রতি $cleanBaseUnit দর ও লাভ দেখাবে" else "Auto per-$cleanBaseUnit rate & profit appear here",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -576,7 +641,7 @@ internal fun MoreDetailsAccordionContent(
             }
         }
 
-        // 2. Wholesale Pricing Tier
+        // 2. Wholesale Pricing Tier (No Min Qty field — only Wholesale ₹)
         CollapsibleSectionCard(
             title = if (isBn) "পাইকারি মূল্য স্তর" else "Wholesale Pricing Tier",
             summary = ProductFormValidator.formatWholesaleSummary(
@@ -590,23 +655,33 @@ internal fun MoreDetailsAccordionContent(
             hasValues = hasWholesaleValues,
             hasError = fieldErrors.hasWholesaleError,
             headerTestTag = "section_header_wholesale",
-            modifier = sectionModifier(ProductFormErrorField.MORE_WHOLESALE)
+            modifier = sectionModifier(ProductFormErrorField.MORE_WHOLESALE),
+            headerAction = if (hasWholesaleValues || fieldErrors.hasWholesaleError) {
+                {
+                    TextButton(
+                        onClick = {
+                            onWholesaleMinQtyChange("")
+                            onWholesalePriceChange("")
+                            wholesaleExpanded = false
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Text(
+                            text = if (isBn) "মুছুন" else "Clear",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            } else null
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.Top
             ) {
-                CompactOutlinedTextField(
-                    value = wholesaleMinQty,
-                    onValueChange = onWholesaleMinQtyChange,
-                    label = if (isBn) "ন্যূনতম পরিমাণ" else "Min Qty",
-                    placeholder = "10",
-                    helperText = if (isBn) "ন্যূনতম পরিমাণ ($baseUnitPlural)" else "Min Qty in $baseUnitPlural",
-                    errorText = fieldErrors.wholesaleMinQtyError,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    modifier = Modifier.weight(1f),
-                    fieldModifier = Modifier.testTag("wholesale_min_qty_input")
-                )
                 CompactOutlinedTextField(
                     value = wholesalePrice,
                     onValueChange = onWholesalePriceChange,
@@ -618,25 +693,49 @@ internal fun MoreDetailsAccordionContent(
                     modifier = Modifier.weight(1f),
                     fieldModifier = Modifier.testTag("wholesale_price_input")
                 )
-            }
-            if (tierRates.wholesaleDiscountVsRetailPercent != null || tierRates.wholesaleProfitPerUnit != null) {
-                val parts = buildList {
-                    tierRates.wholesaleDiscountVsRetailPercent?.let {
-                        add(
-                            if (isBn) "খুচরা থেকে ${String.format(Locale.US, "%.1f", it)}% কম"
-                            else "${String.format(Locale.US, "%.1f", it)}% off retail"
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(top = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    val parsedWholesalePrice = wholesalePrice.trim().toDoubleOrNull() ?: 0.0
+                    val wholesaleMetrics = ProductFormValidator.calculatePackProfitMetrics(
+                        packPrice = parsedWholesalePrice,
+                        packQuantity = 1.0,
+                        baseCostPrice = costPrice,
+                        retailSellingPrice = sellingPrice
+                    )
+                    if (wholesaleMetrics != null) {
+                        tierRates.wholesaleDiscountVsRetailPercent?.let { disc ->
+                            RateHintPill(
+                                text = if (isBn) "খুচরা থেকে ${String.format(Locale.US, "%.1f", disc)}% কম"
+                                else "${String.format(Locale.US, "%.1f", disc)}% off retail"
+                            )
+                        }
+                        RateHintPill(
+                            text = ProductFormValidator.formatPackProfitBadgeText(
+                                metrics = wholesaleMetrics,
+                                packUnitLabel = cleanBaseUnit,
+                                baseUnitLabel = cleanBaseUnit,
+                                isBn = isBn,
+                                isSingleBaseUnit = true
+                            ),
+                            isWarning = wholesaleMetrics.isSellingBelowCost,
+                            modifier = Modifier.testTag("wholesale_profit_preview")
+                        )
+                    } else {
+                        Text(
+                            text = if (isBn) {
+                                "পাইকারি দাম দিলে ছাড় ও লাভ দেখাবে"
+                            } else {
+                                "Auto discount & profit per $cleanBaseUnit appear here"
+                            },
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    tierRates.wholesaleProfitPerUnit?.let {
-                        val pStr = String.format(Locale.US, "%.2f", it)
-                        add(if (isBn) "লাভ ₹$pStr/$cleanBaseUnit" else "Profit ₹$pStr/$cleanBaseUnit")
-                    }
-                }
-                if (parts.isNotEmpty()) {
-                    RateHintPill(
-                        text = parts.joinToString(" • "),
-                        isWarning = (tierRates.wholesaleProfitPerUnit ?: 0.0) < 0.0
-                    )
                 }
             }
         }
@@ -661,7 +760,28 @@ internal fun MoreDetailsAccordionContent(
                 "নিজস্ব দামে বিক্রি হওয়া বক্স/কেসের জন্য — প্রতি পিসের দর স্বয়ংক্রিয়ভাবে দেখাবে।"
             } else {
                 "A case sold at its own price — auto per-$cleanBaseUnit rate shown."
-            }
+            },
+            headerAction = if (hasBoxValues || fieldErrors.hasBoxError) {
+                {
+                    TextButton(
+                        onClick = {
+                            onPiecesPerBoxChange("")
+                            onBoxPriceChange("")
+                            onBoxMrpChange("")
+                            boxExpanded = false
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Text(
+                            text = if (isBn) "মুছুন" else "Clear",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            } else null
         ) {
             if (fieldErrors.boxUnitConflictError != null) {
                 Text(
@@ -714,12 +834,21 @@ internal fun MoreDetailsAccordionContent(
                     modifier = Modifier.weight(1f),
                     fieldModifier = Modifier.testTag("box_mrp_input")
                 )
-                Box(
+                Column(
                     modifier = Modifier
                         .weight(1f)
-                        .padding(top = 4.dp)
+                        .padding(top = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     val rate = tierRates.boxPerPieceRate
+                    val parsedBoxPieces = piecesPerBox.trim().toIntOrNull() ?: 0
+                    val parsedBoxPrice = boxPrice.trim().toDoubleOrNull() ?: 0.0
+                    val boxMetrics = ProductFormValidator.calculatePackProfitMetrics(
+                        packPrice = parsedBoxPrice,
+                        packQuantity = parsedBoxPieces.toDouble(),
+                        baseCostPrice = costPrice,
+                        retailSellingPrice = sellingPrice
+                    )
                     if (rate != null) {
                         val rateStr = String.format(Locale.US, "%.2f", rate)
                         val isHigher = tierRates.isBoxRateHigherThanRetail
@@ -741,9 +870,21 @@ internal fun MoreDetailsAccordionContent(
                             isWarning = isHigher,
                             modifier = Modifier.testTag("box_per_unit_preview")
                         )
+                        if (boxMetrics != null) {
+                            RateHintPill(
+                                text = ProductFormValidator.formatPackProfitBadgeText(
+                                    metrics = boxMetrics,
+                                    packUnitLabel = if (isBn) "বক্স" else "box",
+                                    baseUnitLabel = cleanBaseUnit,
+                                    isBn = isBn
+                                ),
+                                isWarning = boxMetrics.isSellingBelowCost,
+                                modifier = Modifier.testTag("box_profit_preview")
+                            )
+                        }
                     } else {
                         Text(
-                            text = if (isBn) "পিস ও দাম দিলে প্রতি $cleanBaseUnit হিসাব দেখাবে" else "Auto per-$cleanBaseUnit rate appears here",
+                            text = if (isBn) "পিস ও দাম দিলে প্রতি $cleanBaseUnit দর ও লাভ দেখাবে" else "Auto per-$cleanBaseUnit rate & profit appear here",
                             fontSize = 11.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -752,15 +893,16 @@ internal fun MoreDetailsAccordionContent(
             }
         }
 
-        // 4. Bulk Packaging Tier
+        // 4. Bulk / Pack Packaging Tiers (supports fractional qty like 0.5 kg packet + multiple tiers + optional MRP & Barcode)
         CollapsibleSectionCard(
-            title = if (isBn) "বাল্ক প্যাকেজিং স্তর" else "Bulk Packaging Tier",
+            title = if (isBn) "বাল্ক ও প্যাক স্তর" else "Bulk & Pack Tiers",
             summary = ProductFormValidator.formatBulkSummary(
                 bulkUnitType = bulkUnitType,
                 bulkQuantity = bulkQuantity,
                 bulkPrice = bulkPrice,
                 baseUnit = cleanBaseUnit,
-                isBn = isBn
+                isBn = isBn,
+                extraTierCount = extraBulkTiers.size
             ),
             expanded = bulkExpanded,
             onToggleExpand = { bulkExpanded = !bulkExpanded },
@@ -769,24 +911,54 @@ internal fun MoreDetailsAccordionContent(
             headerTestTag = "section_header_bulk",
             modifier = sectionModifier(ProductFormErrorField.MORE_BULK),
             hintText = if (isBn) {
-                "পাইকারি কার্টন, বস্তা বা বড় বান্ডিলের জন্য ব্যবহার করুন।"
+                "যেকোনো প্যাক বা বাল্ক স্তর দিন — যেমন 0.5 kg packet, 5 kg bag, 25 kg sack।"
             } else {
-                "Wholesale cartons, sacks, or large trade packs."
-            }
+                "Add fractional packs or wholesale tiers (e.g. 0.5 kg packet, 5 kg bag, 25 kg sack)."
+            },
+            headerAction = if (hasBulkValues || fieldErrors.hasBulkError) {
+                {
+                    TextButton(
+                        onClick = {
+                            onBulkUnitTypeChange("")
+                            onBulkQuantityChange("")
+                            onBulkPriceChange("")
+                            onBulkMrpChange("")
+                            onBulkBarcodeChange("")
+                            extraBulkTiers.clear()
+                            bulkExpanded = false
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.height(28.dp)
+                    ) {
+                        Text(
+                            text = if (isBn) "মুছুন" else "Clear",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            } else null
         ) {
+            Text(
+                text = if (isBn) "প্রাথমিক প্যাক / বাল্ক স্তর (#১)" else "Primary Pack / Bulk Tier (#1)",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary
+            )
             UnitQuickChipRow(
                 options = ProductFormValidator.BULK_UNIT_OPTIONS,
                 selectedUnit = bulkUnitType,
                 disabledUnits = bulkDisabledUnits,
                 onSelectUnit = onBulkUnitTypeChange
             )
-            val bulkLabel = bulkUnitType.trim().ifBlank { if (isBn) "বাল্ক" else "carton" }
+            val bulkLabel = bulkUnitType.trim().ifBlank { if (isBn) "প্যাক" else "packet" }
             CompactOutlinedTextField(
                 value = bulkUnitType,
                 onValueChange = onBulkUnitTypeChange,
-                label = if (isBn) "বাল্ক একক" else "Bulk Unit",
-                placeholder = "carton / sack / bundle",
-                helperText = if (isBn) "পাইকারি প্যাকের একক নাম" else "Wholesale unit name (e.g. carton, sack)",
+                label = if (isBn) "প্যাক / বাল্ক একক" else "Pack / Bulk Unit",
+                placeholder = "packet / pouch / bag / carton",
+                helperText = if (isBn) "প্যাক বা বাল্ক এককের নাম" else "Pack or bulk unit (e.g. packet, pouch, bag, carton)",
                 errorText = fieldErrors.bulkUnitError,
                 modifier = Modifier.fillMaxWidth(),
                 fieldModifier = Modifier.testTag("bulk_unit_input")
@@ -798,9 +970,9 @@ internal fun MoreDetailsAccordionContent(
                 CompactOutlinedTextField(
                     value = bulkQuantity,
                     onValueChange = onBulkQuantityChange,
-                    label = if (isBn) "বাল্ক পরিমাণ" else "Bulk Qty",
-                    placeholder = "24",
-                    helperText = if (isBn) "প্রতি $bulkLabel-এ $baseUnitPlural সংখ্যা" else "Qty in $baseUnitPlural per $bulkLabel",
+                    label = if (isBn) "প্যাক / বাল্ক পরিমাণ" else "Bulk Qty",
+                    placeholder = "0.5 or 24",
+                    helperText = if (isBn) "প্রতি $bulkLabel-এ $cleanBaseUnit (যেমন 0.5 বা 24)" else "Qty in $cleanBaseUnit per $bulkLabel (e.g. 0.5, 5, 24)",
                     errorText = fieldErrors.bulkQtyError,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.weight(1f),
@@ -809,13 +981,65 @@ internal fun MoreDetailsAccordionContent(
                 CompactOutlinedTextField(
                     value = bulkPrice,
                     onValueChange = onBulkPriceChange,
-                    label = if (isBn) "বাল্ক দাম ₹" else "Bulk Price ₹",
+                    label = if (isBn) "প্যাক / বাল্ক দাম ₹" else "Bulk Price ₹",
                     placeholder = "0.00",
-                    helperText = if (isBn) "প্রতি $bulkLabel-এর মোট দাম ₹" else "Bulk price ₹ per $bulkLabel",
+                    helperText = if (isBn) "প্রতি $bulkLabel-এর মোট দাম ₹" else "Price ₹ per $bulkLabel",
                     errorText = fieldErrors.bulkPriceError,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     modifier = Modifier.weight(1f),
                     fieldModifier = Modifier.testTag("bulk_price_input")
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                CompactOutlinedTextField(
+                    value = bulkMrp,
+                    onValueChange = onBulkMrpChange,
+                    label = if (isBn) "প্যাক MRP ₹" else "Pack MRP ₹",
+                    placeholder = "Optional",
+                    helperText = if (isBn) "ঐচ্ছিক MRP ₹" else "Optional MRP ₹",
+                    errorText = fieldErrors.bulkMrpError,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.weight(0.85f),
+                    fieldModifier = Modifier.testTag("bulk_mrp_input")
+                )
+                CompactOutlinedTextField(
+                    value = bulkBarcode,
+                    onValueChange = onBulkBarcodeChange,
+                    label = if (isBn) "প্যাক বারকোড" else "Pack Barcode",
+                    placeholder = "Optional",
+                    helperText = if (isBn) "স্ক্যান বা তৈরি করুন" else "Optional pack barcode",
+                    errorText = fieldErrors.bulkBarcodeError,
+                    modifier = Modifier.weight(1.35f),
+                    fieldModifier = Modifier.testTag("bulk_barcode_input"),
+                    trailingIcon = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = onGenerateBulkBarcode,
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AutoAwesome,
+                                    contentDescription = if (isBn) "প্যাক বারকোড তৈরি করুন" else "Generate pack barcode",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            IconButton(
+                                onClick = onScanBulkBarcode,
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.QrCodeScanner,
+                                    contentDescription = if (isBn) "প্যাক বারকোড স্ক্যান করুন" else "Scan pack barcode",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
                 )
             }
             tierRates.bulkPerUnitRate?.let { rate ->
@@ -838,6 +1062,224 @@ internal fun MoreDetailsAccordionContent(
                     text = pillText,
                     isWarning = isHigher,
                     modifier = Modifier.testTag("bulk_per_unit_preview")
+                )
+                val parsedBulkQty = bulkQuantity.trim().toDoubleOrNull() ?: 0.0
+                val parsedBulkPrice = bulkPrice.trim().toDoubleOrNull() ?: 0.0
+                val bulkMetrics = ProductFormValidator.calculatePackProfitMetrics(
+                    packPrice = parsedBulkPrice,
+                    packQuantity = parsedBulkQty,
+                    baseCostPrice = costPrice,
+                    retailSellingPrice = sellingPrice
+                )
+                if (bulkMetrics != null) {
+                    RateHintPill(
+                        text = ProductFormValidator.formatPackProfitBadgeText(
+                            metrics = bulkMetrics,
+                            packUnitLabel = bulkLabel,
+                            baseUnitLabel = cleanBaseUnit,
+                            isBn = isBn
+                        ),
+                        isWarning = bulkMetrics.isSellingBelowCost,
+                        modifier = Modifier.testTag("bulk_profit_preview")
+                    )
+                }
+            }
+
+            // Additional Bulk / Pack Tiers (#2, #3...)
+            extraBulkTiers.forEachIndexed { tierIdx, tier ->
+                val tUnitErr = fieldErrors.extraBulkUnitErrors[tierIdx]
+                val tQtyErr = fieldErrors.extraBulkQtyErrors[tierIdx]
+                val tPriceErr = fieldErrors.extraBulkPriceErrors[tierIdx]
+                val tMrpErr = fieldErrors.extraBulkMrpErrors[tierIdx]
+                val tBarcodeErr = fieldErrors.extraBulkBarcodeErrors[tierIdx]
+                val tierHasError = tUnitErr != null || tQtyErr != null || tPriceErr != null || tMrpErr != null || tBarcodeErr != null
+                val tierLabel = tier.unitType.trim().ifBlank { if (isBn) "প্যাক" else "pack" }
+                val parsedTierQty = tier.quantityText.trim().toDoubleOrNull() ?: 0.0
+                val parsedTierPrice = tier.priceText.trim().toDoubleOrNull() ?: 0.0
+
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                    border = BorderStroke(
+                        1.dp,
+                        if (tierHasError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outlineVariant
+                    )
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (isBn) "অতিরিক্ত প্যাক / বাল্ক স্তর #${tierIdx + 2}" else "Additional Pack / Bulk Tier #${tierIdx + 2}",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.5.sp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            IconButton(
+                                onClick = { extraBulkTiers.removeAt(tierIdx) },
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Delete,
+                                    contentDescription = if (isBn) "স্তর মুছুন" else "Delete bulk tier",
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+
+                        UnitQuickChipRow(
+                            options = ProductFormValidator.BULK_UNIT_OPTIONS,
+                            selectedUnit = tier.unitType,
+                            disabledUnits = setOf(primaryNorm),
+                            onSelectUnit = { u -> extraBulkTiers[tierIdx] = tier.copy(unitType = u) }
+                        )
+
+                        CompactOutlinedTextField(
+                            value = tier.unitType,
+                            onValueChange = { extraBulkTiers[tierIdx] = tier.copy(unitType = it) },
+                            label = if (isBn) "প্যাক / বাল্ক একক *" else "Pack / Bulk Unit *",
+                            placeholder = "bag / sack / jar / packet",
+                            errorText = tUnitErr,
+                            modifier = Modifier.fillMaxWidth(),
+                            fieldModifier = Modifier.testTag("extra_bulk_unit_input_$tierIdx")
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CompactOutlinedTextField(
+                                value = tier.quantityText,
+                                onValueChange = { extraBulkTiers[tierIdx] = tier.copy(quantityText = it) },
+                                label = if (isBn) "পরিমাণ ($cleanBaseUnit) *" else "Qty ($cleanBaseUnit) *",
+                                placeholder = "0.5 or 5",
+                                helperText = if (isBn) "প্রতি $tierLabel-এ $cleanBaseUnit" else "$cleanBaseUnit per $tierLabel",
+                                errorText = tQtyErr,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1f),
+                                fieldModifier = Modifier.testTag("extra_bulk_qty_input_$tierIdx")
+                            )
+                            CompactOutlinedTextField(
+                                value = tier.priceText,
+                                onValueChange = { extraBulkTiers[tierIdx] = tier.copy(priceText = it) },
+                                label = if (isBn) "দাম ₹ *" else "Price ₹ *",
+                                placeholder = "0.00",
+                                helperText = if (isBn) "প্রতি $tierLabel দাম ₹" else "Price ₹ per $tierLabel",
+                                errorText = tPriceErr,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(1f),
+                                fieldModifier = Modifier.testTag("extra_bulk_price_input_$tierIdx")
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CompactOutlinedTextField(
+                                value = tier.mrpText,
+                                onValueChange = { extraBulkTiers[tierIdx] = tier.copy(mrpText = it) },
+                                label = if (isBn) "প্যাক MRP ₹" else "Pack MRP ₹",
+                                placeholder = "Optional",
+                                errorText = tMrpErr,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                modifier = Modifier.weight(0.85f)
+                            )
+                            CompactOutlinedTextField(
+                                value = tier.barcode,
+                                onValueChange = { extraBulkTiers[tierIdx] = tier.copy(barcode = it) },
+                                label = if (isBn) "প্যাক বারকোড" else "Pack Barcode",
+                                placeholder = "Optional",
+                                errorText = tBarcodeErr,
+                                modifier = Modifier.weight(1.35f),
+                                trailingIcon = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        IconButton(
+                                            onClick = { onGenerateExtraBulkBarcode(tierIdx) },
+                                            modifier = Modifier.minimumInteractiveComponentSize()
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.AutoAwesome,
+                                                contentDescription = if (isBn) "বারকোড তৈরি করুন" else "Generate tier barcode",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onScanExtraBulkBarcode(tierIdx) },
+                                            modifier = Modifier.minimumInteractiveComponentSize()
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.QrCodeScanner,
+                                                contentDescription = if (isBn) "বারকোড স্ক্যান করুন" else "Scan tier barcode",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            )
+                        }
+
+                        if (parsedTierQty > 0.0 && parsedTierPrice > 0.0) {
+                            val perUnit = parsedTierPrice / parsedTierQty
+                            val rateStr = String.format(Locale.US, "%.2f", perUnit)
+                            val isHigher = sellingPrice > 0.0 && perUnit > sellingPrice + 1e-4
+                            val discSuffix = if (!isHigher && sellingPrice > 0.0 && perUnit < sellingPrice) {
+                                val pct = ((sellingPrice - perUnit) / sellingPrice) * 100.0
+                                " (${String.format(Locale.US, "%.1f", pct)}% off)"
+                            } else ""
+                            RateHintPill(
+                                text = if (isBn) "₹$rateStr প্রতি $cleanBaseUnit$discSuffix" else "₹$rateStr per $cleanBaseUnit$discSuffix",
+                                isWarning = isHigher
+                            )
+                            val extraMetrics = ProductFormValidator.calculatePackProfitMetrics(
+                                packPrice = parsedTierPrice,
+                                packQuantity = parsedTierQty,
+                                baseCostPrice = costPrice,
+                                retailSellingPrice = sellingPrice
+                            )
+                            if (extraMetrics != null) {
+                                RateHintPill(
+                                    text = ProductFormValidator.formatPackProfitBadgeText(
+                                        metrics = extraMetrics,
+                                        packUnitLabel = tierLabel,
+                                        baseUnitLabel = cleanBaseUnit,
+                                        isBn = isBn
+                                    ),
+                                    isWarning = extraMetrics.isSellingBelowCost,
+                                    modifier = Modifier.testTag("extra_bulk_profit_preview_$tierIdx")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            OutlinedButton(
+                onClick = {
+                    bulkExpanded = true
+                    extraBulkTiers.add(EditableBulkTier())
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("add_extra_bulk_tier_button"),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary)
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (isBn) "+ আরেকটি প্যাক / বাল্ক স্তর যোগ করুন" else "+ Add Another Pack / Bulk Tier",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold
                 )
             }
         }
@@ -944,7 +1386,13 @@ internal fun MoreDetailsAccordionContent(
                         value = onlineMaxOrderQty,
                         onValueChange = onOnlineMaxOrderQtyChange,
                         label = if (isBn) "সর্বোচ্চ অর্ডার" else "Max Order Qty",
-                        helperText = if (isBn) "সর্বোচ্চ অর্ডার ($baseUnitPlural, স্টক: $stockDisplay)" else "Max order in $baseUnitPlural (stock: $stockDisplay)",
+                        helperText = if (isMaxOrderAutoSynced) {
+                            if (isBn) "স্টকের সাথে স্বয়ংক্রিয় মিল ($stockDisplay $baseUnitPlural)"
+                            else "Auto-matches stock ($stockDisplay $baseUnitPlural)"
+                        } else {
+                            if (isBn) "কাস্টম সীমা (স্টক: $stockDisplay $baseUnitPlural)"
+                            else "Custom limit (stock: $stockDisplay $baseUnitPlural)"
+                        },
                         warningText = if (isMaxOrderClampedByStock) {
                             if (isBn) "স্টক দ্বারা সীমাবদ্ধ ($stockDisplay $baseUnitPlural)" else "Limited by stock ($stockDisplay $baseUnitPlural)"
                         } else null,
@@ -953,6 +1401,27 @@ internal fun MoreDetailsAccordionContent(
                         modifier = Modifier.weight(1f),
                         fieldModifier = Modifier.testTag("online_max_order_input")
                     )
+                }
+                if (!isMaxOrderAutoSynced) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(
+                            onClick = onMatchStockMaxOrder,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("match_stock_max_order_button")
+                        ) {
+                            Text(
+                                text = if (isBn) "স্টকের সমান করুন ($stockDisplay)" else "Match Stock ($stockDisplay)",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1007,7 +1476,10 @@ internal fun MoreDetailsAccordionContent(
                     val nameErr = fieldErrors.variantNameErrors[index]
                     val priceErr = fieldErrors.variantPriceErrors[index]
                     val costMrpErr = fieldErrors.variantCostMrpErrors[index]
-                    val cardHasError = conflictMsg != null || nameErr != null || priceErr != null || costMrpErr != null
+                    val packQtyErr = fieldErrors.variantPackQtyErrors[index]
+                    val cardHasError = conflictMsg != null || nameErr != null || priceErr != null || costMrpErr != null || packQtyErr != null
+                    val parsedPackQty = variant.packQtyText.trim().toDoubleOrNull()?.takeIf { it > 0.0 } ?: 1.0
+                    val variantUnitDisplay = variant.unitLabel.trim().ifBlank { cleanBaseUnit }
 
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -1054,8 +1526,8 @@ internal fun MoreDetailsAccordionContent(
                                 value = variant.name,
                                 onValueChange = { variants[index] = variant.copy(name = it) },
                                 label = if (isBn) "ভেরিয়েন্টের নাম *" else "Variant Name *",
-                                placeholder = "e.g. Masala 50g",
-                                helperText = if (isBn) "স্বাদ, ওজন বা প্যাকের নাম" else "Flavor, weight or pack label",
+                                placeholder = "e.g. 500g Pouch / Masala 50g",
+                                helperText = if (isBn) "স্বাদ, ওজন বা প্যাকের নাম" else "Flavor, weight, or pack label",
                                 errorText = nameErr,
                                 modifier = Modifier.fillMaxWidth()
                             )
@@ -1095,6 +1567,38 @@ internal fun MoreDetailsAccordionContent(
                                 }
                             )
 
+                            UnitQuickChipRow(
+                                options = ProductFormValidator.VARIANT_UNIT_OPTIONS,
+                                selectedUnit = variant.unitLabel,
+                                onSelectUnit = { u -> variants[index] = variant.copy(unitLabel = u) }
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                CompactOutlinedTextField(
+                                    value = variant.unitLabel,
+                                    onValueChange = { variants[index] = variant.copy(unitLabel = it) },
+                                    label = if (isBn) "ভেরিয়েন্ট একক" else "Variant Unit",
+                                    placeholder = cleanBaseUnit,
+                                    helperText = if (isBn) "ঐচ্ছিক (যেমন packet, pouch)" else "Optional (e.g. packet, pouch)",
+                                    modifier = Modifier.weight(1f),
+                                    fieldModifier = Modifier.testTag("variant_unit_input_$index")
+                                )
+                                CompactOutlinedTextField(
+                                    value = variant.packQtyText,
+                                    onValueChange = { variants[index] = variant.copy(packQtyText = it) },
+                                    label = if (isBn) "স্টক গুণিতক ($cleanBaseUnit)" else "Pack / Stock Qty ($cleanBaseUnit)",
+                                    placeholder = "1 or 0.5",
+                                    helperText = ProductVariantParser.formatStockMultiplierLabel(parsedPackQty, cleanBaseUnit, isBn),
+                                    errorText = packQtyErr,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    modifier = Modifier.weight(1f),
+                                    fieldModifier = Modifier.testTag("variant_pack_qty_input_$index")
+                                )
+                            }
+
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1103,7 +1607,7 @@ internal fun MoreDetailsAccordionContent(
                                     value = variant.sellingPriceText,
                                     onValueChange = { variants[index] = variant.copy(sellingPriceText = it) },
                                     label = if (isBn) "বিক্রি ₹ *" else "Sell ₹ *",
-                                    helperText = if (isBn) "বিক্রি ₹ প্রতি $cleanBaseUnit" else "Selling ₹ per $cleanBaseUnit",
+                                    helperText = if (isBn) "বিক্রি ₹ প্রতি $variantUnitDisplay" else "Selling ₹ per $variantUnitDisplay",
                                     errorText = priceErr,
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     modifier = Modifier.weight(1f)
@@ -1112,7 +1616,7 @@ internal fun MoreDetailsAccordionContent(
                                     value = variant.costPriceText,
                                     onValueChange = { variants[index] = variant.copy(costPriceText = it) },
                                     label = if (isBn) "কেনা ₹" else "Cost ₹",
-                                    helperText = if (isBn) "কেনা ₹ প্রতি $cleanBaseUnit" else "Cost ₹ per $cleanBaseUnit",
+                                    helperText = if (isBn) "কেনা ₹ প্রতি $variantUnitDisplay" else "Cost ₹ per $variantUnitDisplay",
                                     errorText = costMrpErr,
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     modifier = Modifier.weight(1f)
@@ -1128,25 +1632,47 @@ internal fun MoreDetailsAccordionContent(
                                     value = variant.mrpText,
                                     onValueChange = { variants[index] = variant.copy(mrpText = it) },
                                     label = "MRP ₹",
-                                    helperText = if (isBn) "MRP ₹ প্রতি $cleanBaseUnit" else "MRP ₹ per $cleanBaseUnit",
+                                    helperText = if (isBn) "MRP ₹ প্রতি $variantUnitDisplay" else "MRP ₹ per $variantUnitDisplay",
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     modifier = Modifier.weight(1f)
                                 )
                                 val vSell = variant.sellingPriceText.toDoubleOrNull() ?: 0.0
                                 val vCost = variant.costPriceText.toDoubleOrNull() ?: 0.0
-                                val vMrp = variant.mrpText.toDoubleOrNull() ?: 0.0
-                                Box(
+                                val effectiveBaseCost = when {
+                                    vCost > 0.0 -> vCost / parsedPackQty
+                                    costPrice > 0.0 -> costPrice
+                                    else -> 0.0
+                                }
+                                val variantProfitMetrics = ProductFormValidator.calculatePackProfitMetrics(
+                                    packPrice = vSell,
+                                    packQuantity = parsedPackQty,
+                                    baseCostPrice = effectiveBaseCost,
+                                    retailSellingPrice = sellingPrice
+                                )
+                                Column(
                                     modifier = Modifier
                                         .weight(1f)
-                                        .padding(top = 4.dp)
+                                        .padding(top = 4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
-                                    if (vSell > 0.0 && vCost > 0.0) {
-                                        val vMetrics = ProductFormValidator.calculatePricingMetrics(vSell, vCost, vMrp)
-                                        val pStr = String.format(Locale.US, "%.2f", vMetrics.profitAmount)
-                                        val mStr = String.format(Locale.US, "%.0f", vMetrics.marginPercent)
+                                    if (variantProfitMetrics != null) {
+                                        val isSingle = kotlin.math.abs(parsedPackQty - 1.0) <= 1e-4
                                         RateHintPill(
-                                            text = if (isBn) "লাভ: ₹$pStr ($mStr%)" else "Profit: ₹$pStr ($mStr%)",
-                                            isWarning = vMetrics.isSellingBelowCost
+                                            text = ProductFormValidator.formatPackProfitBadgeText(
+                                                metrics = variantProfitMetrics,
+                                                packUnitLabel = variantUnitDisplay,
+                                                baseUnitLabel = cleanBaseUnit,
+                                                isBn = isBn,
+                                                isSingleBaseUnit = isSingle
+                                            ),
+                                            isWarning = variantProfitMetrics.isSellingBelowCost,
+                                            modifier = Modifier.testTag("variant_profit_preview_$index")
+                                        )
+                                    }
+                                    val perBase = ProductVariantParser.formatRatePerBaseUnit(vSell, parsedPackQty, cleanBaseUnit)
+                                    if (perBase != null && kotlin.math.abs(parsedPackQty - 1.0) > 1e-4) {
+                                        RateHintPill(
+                                            text = "${ProductVariantParser.formatStockMultiplierLabel(parsedPackQty, cleanBaseUnit, isBn)} • $perBase"
                                         )
                                     }
                                 }

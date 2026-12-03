@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "710058333475",
+    "project_id": "kmvs-49221",
+    "storage_bucket": "kmvs-49221.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:710058333475:android:775e96ff60c2eaae2c2896",
+        "android_client_info": {
+          "package_name": "com.aistudio.kalimata.rebuild"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "710058333475-j0kkek89qr3mp5d55m6kn4nbb4he6g85.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAuQmHOYA7HHSFvmSHpxCUZ3chylMr47-8"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "710058333475-j0kkek89qr3mp5d55m6kn4nbb4he6g85.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

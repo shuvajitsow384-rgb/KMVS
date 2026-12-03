@@ -1,0 +1,488 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net: Deny all unmatched reads and writes by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Auth & Validation Helpers (Store Owners + Approved Staff)
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isGoogleSignIn() {
+      return 'firebase' in request.auth.token &&
+        request.auth.token.firebase is map &&
+        'sign_in_provider' in request.auth.token.firebase &&
+        request.auth.token.firebase.sign_in_provider == 'google.com';
+    }
+
+    function isVerifiedGoogleUser() {
+      return isSignedIn() &&
+        request.auth.token.email is string &&
+        (request.auth.token.email_verified == true || isGoogleSignIn());
+    }
+
+    function isVerifiedOwner() {
+      return isVerifiedGoogleUser() &&
+        (request.auth.token.email.lower() == 'shuvajitsow384@gmail.com' ||
+         request.auth.token.email.lower() == 'kalimthavaraitystores@gmail.com');
+    }
+
+    function isOwnEmail(emailId) {
+      return isVerifiedGoogleUser() &&
+        emailId is string &&
+        request.auth.token.email.lower() == emailId.lower();
+    }
+
+    function hasApprovedStaffDoc() {
+      return isVerifiedGoogleUser() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
+        get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.active != false &&
+        get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.disabled != true &&
+        get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.role in [
+          'owner', 'admin', 'ADMIN', 'OWNER',
+          'store_manager', 'STORE_MANAGER', 'manager', 'MANAGER',
+          'employee', 'EMPLOYEE', 'staff', 'STAFF', 'cashier', 'CASHIER'
+        ];
+    }
+
+    function hasPreassignedRoleDoc() {
+      return isVerifiedGoogleUser() &&
+        exists(/databases/$(database)/documents/preassigned_roles/$(request.auth.token.email.lower()));
+    }
+
+    function isAuthorizedStoreAccess() {
+      return isVerifiedOwner() || hasApprovedStaffDoc() || hasPreassignedRoleDoc();
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function isValidDocId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 256 &&
+        id.matches('^[a-zA-Z0-9_@.+:#\\- ]+$');
+    }
+
+    function isValidEmailDocId(id) {
+      return id is string &&
+        id.size() >= 1 &&
+        id.size() <= 254 &&
+        id.matches('^[a-zA-Z0-9_@.+\\-]+$');
+    }
+
+    function isOptionalString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, key) {
+      return !(key in data) || data[key] == null || data[key] is number;
+    }
+
+    function isOptionalBool(data, key) {
+      return !(key in data) || data[key] == null || data[key] is bool;
+    }
+
+    // -------------------------------------------------------------------------
+    // Entity Validation Blueprints (Schema, Type & Boundary Safety)
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data) {
+      return data is map &&
+        data.size() <= 40 &&
+        isOptionalString(data, 'uid', 128) &&
+        isOptionalString(data, 'email', 254) &&
+        isOptionalString(data, 'name', 200) &&
+        isOptionalString(data, 'role', 64) &&
+        isOptionalBool(data, 'active') &&
+        isOptionalBool(data, 'disabled') &&
+        isOptionalBool(data, 'isPermanentAdmin') &&
+        isOptionalNumber(data, 'createdAt') &&
+        isOptionalNumber(data, 'updatedAt') &&
+        isOptionalNumber(data, 'lastSignInAt');
+    }
+
+    function isValidProduct(data) {
+      return data is map &&
+        data.size() <= 60 &&
+        isOptionalString(data, 'id', 160) &&
+        isOptionalString(data, 'nameEn', 300) &&
+        isOptionalString(data, 'nameBn', 300) &&
+        isOptionalString(data, 'category', 160) &&
+        isOptionalString(data, 'unitType', 64) &&
+        isOptionalNumber(data, 'costPrice') &&
+        isOptionalNumber(data, 'sellingPrice') &&
+        isOptionalNumber(data, 'currentStock') &&
+        isOptionalNumber(data, 'lowStockThreshold') &&
+        isOptionalNumber(data, 'mrp') &&
+        isOptionalString(data, 'barcode', 160) &&
+        isOptionalBool(data, 'isOnlineVisible');
+    }
+
+    function isValidCustomer(data) {
+      return data is map &&
+        data.size() <= 40 &&
+        isOptionalString(data, 'id', 160) &&
+        isOptionalString(data, 'name', 200) &&
+        isOptionalString(data, 'phone', 40) &&
+        isOptionalNumber(data, 'balance') &&
+        isOptionalNumber(data, 'creditLimit') &&
+        isOptionalString(data, 'shareToken', 160) &&
+        isOptionalBool(data, 'interestExempt');
+    }
+
+    function isValidSupplier(data) {
+      return data is map &&
+        data.size() <= 40 &&
+        isOptionalString(data, 'id', 160) &&
+        isOptionalString(data, 'name', 200) &&
+        isOptionalString(data, 'phone', 40) &&
+        isOptionalNumber(data, 'balance') &&
+        isOptionalString(data, 'address', 500) &&
+        isOptionalString(data, 'gstin', 40) &&
+        isOptionalString(data, 'notes', 2000);
+    }
+
+    function isValidSale(data) {
+      return data is map &&
+        data.size() <= 50 &&
+        isOptionalString(data, 'id', 160) &&
+        isOptionalNumber(data, 'datetime') &&
+        isOptionalNumber(data, 'totalAmount') &&
+        isOptionalNumber(data, 'discount') &&
+        isOptionalNumber(data, 'finalAmount') &&
+        isOptionalNumber(data, 'receivedAmount') &&
+        isOptionalNumber(data, 'dueAmount') &&
+        isOptionalString(data, 'paymentMode', 64) &&
+        isOptionalString(data, 'customerId', 160) &&
+        isOptionalString(data, 'customerName', 200);
+    }
+
+    function isValidLedgerEntry(data) {
+      return data is map &&
+        data.size() <= 40 &&
+        isOptionalString(data, 'id', 160) &&
+        isOptionalString(data, 'partyType', 40) &&
+        isOptionalString(data, 'partyId', 160) &&
+        isOptionalString(data, 'partyName', 200) &&
+        isOptionalString(data, 'type', 64) &&
+        isOptionalNumber(data, 'amount') &&
+        isOptionalNumber(data, 'datetime') &&
+        isOptionalString(data, 'note', 2000) &&
+        isOptionalString(data, 'referenceId', 160);
+    }
+
+    function isValidPaymentClaim(data) {
+      return data is map &&
+        data.size() <= 40 &&
+        isOptionalString(data, 'id', 160) &&
+        isOptionalString(data, 'customerId', 160) &&
+        isOptionalString(data, 'customerName', 200) &&
+        isOptionalNumber(data, 'claimedAmount') &&
+        isOptionalString(data, 'status', 40) &&
+        isOptionalNumber(data, 'timestamp') &&
+        isOptionalString(data, 'note', 2000);
+    }
+
+    function isValidStoreRecord(data) {
+      return data is map && data.size() <= 80;
+    }
+
+    // -------------------------------------------------------------------------
+    // Auth, Roles & Store Configuration Collections
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if (isAuthorizedStoreAccess() || isOwnEmail(userId)) && isValidEmailDocId(userId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if (isVerifiedOwner() || (isOwnEmail(userId) && (hasApprovedStaffDoc() || hasPreassignedRoleDoc()))) && isValidEmailDocId(userId) && isValidUserProfile(incoming());
+      allow delete: if isVerifiedOwner() && isValidEmailDocId(userId);
+    }
+
+    match /preassigned_roles/{emailId} {
+      allow get: if (isAuthorizedStoreAccess() || isOwnEmail(emailId)) && isValidEmailDocId(emailId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isVerifiedOwner() && isValidEmailDocId(emailId) && isValidStoreRecord(incoming());
+      allow delete: if isVerifiedOwner() && isValidEmailDocId(emailId);
+    }
+
+    match /staff_access_requests/{emailId} {
+      allow get: if (isAuthorizedStoreAccess() || isOwnEmail(emailId)) && isValidEmailDocId(emailId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if (isVerifiedOwner() || isOwnEmail(emailId)) && isValidEmailDocId(emailId) && isValidStoreRecord(incoming());
+      allow delete: if isVerifiedOwner() && isValidEmailDocId(emailId);
+    }
+
+    match /roles_config/{configId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(configId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isVerifiedOwner() && isValidDocId(configId) && isValidStoreRecord(incoming());
+      allow delete: if isVerifiedOwner() && isValidDocId(configId);
+    }
+
+    match /store_settings/{settingId} {
+      allow get: if true;
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(settingId) && isValidStoreRecord(incoming());
+      allow delete: if isVerifiedOwner() && isValidDocId(settingId);
+    }
+
+    match /config/{configId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(configId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(configId) && isValidStoreRecord(incoming());
+      allow delete: if isVerifiedOwner() && isValidDocId(configId);
+    }
+
+    match /migration_status/{statusId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(statusId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(statusId) && isValidStoreRecord(incoming());
+      allow delete: if isVerifiedOwner() && isValidDocId(statusId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Inventory & Catalog Collections (Owners & Approved Staff)
+    // -------------------------------------------------------------------------
+    match /products/{productId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(productId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(productId) && isValidProduct(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(productId);
+    }
+
+    match /public_catalog/{productId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(productId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(productId) && isValidProduct(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(productId);
+    }
+
+    match /product_batches/{batchId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(batchId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(batchId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(batchId);
+    }
+
+    match /offers/{offerId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(offerId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(offerId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(offerId);
+    }
+
+    match /stock_out_entries/{entryId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(entryId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(entryId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(entryId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Customers, Khata, Subcollections & Collection Groups (Owners & Approved Staff)
+    // -------------------------------------------------------------------------
+    match /customers/{customerId} {
+      allow get: if true;
+      allow list: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == customerId);
+      allow create, update: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == customerId && isValidCustomer(incoming()));
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(customerId);
+
+      match /public_ledger/{entryId} {
+        allow get, list: if true;
+        allow create, update: if isAuthorizedStoreAccess() && isValidDocId(customerId) && isValidDocId(entryId) && isValidLedgerEntry(incoming());
+        allow delete: if isAuthorizedStoreAccess() && isValidDocId(customerId) && isValidDocId(entryId);
+      }
+
+      match /payment_claims/{claimId} {
+        allow get, list: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == customerId);
+        allow create: if isValidDocId(customerId) && isValidDocId(claimId) && isValidPaymentClaim(incoming());
+        allow update, delete: if isAuthorizedStoreAccess() && isValidDocId(customerId) && isValidDocId(claimId);
+      }
+    }
+
+    // Recursive collectionGroup rules required for collectionGroup("payment_claims") and collectionGroup("public_ledger")
+    match /{path=**}/payment_claims/{claimId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(claimId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(claimId) && isValidPaymentClaim(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(claimId);
+    }
+
+    match /{path=**}/public_ledger/{entryId} {
+      allow get, list: if true;
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(entryId) && isValidLedgerEntry(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(entryId);
+    }
+
+    match /shareLinks/{tokenId} {
+      allow get: if true;
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(tokenId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(tokenId);
+    }
+
+    match /pending_links/{linkId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(linkId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(linkId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(linkId);
+    }
+
+    match /customer_accounts/{accountId} {
+      allow get: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == accountId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == accountId && isValidStoreRecord(incoming()));
+      allow delete: if isAuthorizedStoreAccess();
+    }
+
+    match /ledger_entries/{entryId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(entryId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(entryId) && isValidLedgerEntry(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(entryId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Sales, Returns & Orders Collections (Owners & Approved Staff)
+    // -------------------------------------------------------------------------
+    match /sales/{saleId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(saleId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(saleId) && isValidSale(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(saleId);
+    }
+
+    match /sale_items/{itemId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(itemId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(itemId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(itemId);
+    }
+
+    match /sales_returns/{returnId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(returnId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(returnId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(returnId);
+    }
+
+    match /return_items/{itemId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(itemId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(itemId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(itemId);
+    }
+
+    match /orders/{orderId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(orderId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(orderId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(orderId);
+    }
+
+    match /order_refs/{orderRefId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(orderRefId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(orderRefId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(orderRefId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Suppliers, Purchases & Expenses Collections (Owners & Approved Staff)
+    // -------------------------------------------------------------------------
+    match /suppliers/{supplierId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(supplierId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(supplierId) && isValidSupplier(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(supplierId);
+    }
+
+    match /purchases/{purchaseId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(purchaseId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(purchaseId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(purchaseId);
+    }
+
+    match /purchase_items/{itemId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(itemId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(itemId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(itemId);
+    }
+
+    match /expenses/{expenseId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(expenseId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(expenseId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(expenseId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Employees & Payroll Collections (Owners & Approved Staff)
+    // -------------------------------------------------------------------------
+    match /employees/{employeeId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(employeeId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(employeeId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(employeeId);
+    }
+
+    match /employee_attendance/{attendanceId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(attendanceId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(attendanceId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(attendanceId);
+    }
+
+    match /employee_salary_dues/{dueId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(dueId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(dueId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(dueId);
+    }
+
+    match /employee_salary_payments/{paymentId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(paymentId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(paymentId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(paymentId);
+    }
+
+    match /employee_advances/{advanceId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(advanceId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(advanceId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(advanceId);
+    }
+
+    // -------------------------------------------------------------------------
+    // Cloud Backups & Financial Reports Collections (Owners & Approved Staff)
+    // -------------------------------------------------------------------------
+    match /cloud_backups/{backupId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(backupId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(backupId) && isValidStoreRecord(incoming());
+      allow delete: if isVerifiedOwner() && isValidDocId(backupId);
+    }
+
+    match /cloud_backup_snapshots/{snapshotId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(snapshotId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(snapshotId) && isValidStoreRecord(incoming());
+      allow delete: if isVerifiedOwner() && isValidDocId(snapshotId);
+    }
+
+    match /financial_reports/{reportId} {
+      allow get: if isAuthorizedStoreAccess() && isValidDocId(reportId);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(reportId) && isValidStoreRecord(incoming());
+      allow delete: if isVerifiedOwner() && isValidDocId(reportId);
+    }
+  }
+}

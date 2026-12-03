@@ -18,6 +18,7 @@ private val Context.onlineOrderAlertDataStore: DataStore<Preferences> by prefere
 interface OnlineOrderAlertStorage {
     suspend fun getSeenPendingOrderIds(): Set<String>
     suspend fun addSeenPendingOrderIds(orderIds: Set<String>)
+    suspend fun clearSeenPendingOrderIds() {}
 }
 
 class DataStoreOnlineOrderAlertStorage(
@@ -37,6 +38,12 @@ class DataStoreOnlineOrderAlertStorage(
         dataStore.edit { prefs ->
             val current = prefs[KEY_SEEN_PENDING_ORDER_IDS] ?: emptySet()
             prefs[KEY_SEEN_PENDING_ORDER_IDS] = current + cleanIds
+        }
+    }
+
+    override suspend fun clearSeenPendingOrderIds() {
+        dataStore.edit { prefs ->
+            prefs.remove(KEY_SEEN_PENDING_ORDER_IDS)
         }
     }
 
@@ -94,5 +101,10 @@ class OnlineOrderAlertTracker(
 
     fun resetSession() {
         hasReceivedInitialSnapshot = false
+    }
+
+    suspend fun clearAll() = mutex.withLock {
+        hasReceivedInitialSnapshot = false
+        storage.clearSeenPendingOrderIds()
     }
 }

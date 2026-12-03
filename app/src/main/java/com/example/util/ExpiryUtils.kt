@@ -62,6 +62,17 @@ object ExpiryUtils {
         "MM-yy"
     )
 
+    private fun <K, V> createJvmSafeLruMap(maxEntries: Int): MutableMap<K, V> {
+        return object : LinkedHashMap<K, V>(maxEntries + 1, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?): Boolean {
+                return size > maxEntries
+            }
+        }
+    }
+
+    private val parsedExpiryCache = createJvmSafeLruMap<String, ParsedExpiry>(2048)
+    private val unparseableDateCache = createJvmSafeLruMap<String, Boolean>(1024)
+
     fun parseExpiry(
         rawDate: String,
         thresholdDays: Int = 30,
@@ -70,7 +81,24 @@ object ExpiryUtils {
         val trimmed = rawDate.trim()
         if (trimmed.isBlank()) return null
 
-        val parsedCalendar = parseToNoonCalendar(trimmed) ?: return null
+        synchronized(unparseableDateCache) {
+            if (unparseableDateCache.get(trimmed) == true) return null
+        }
+
+        // Day bucket (~1 hour granularity around local noon) keeps cache accurate across midnight
+        val hourBucket = nowMillis / 3_600_000L
+        val cacheKey = "${trimmed}_${thresholdDays}_$hourBucket"
+        synchronized(parsedExpiryCache) {
+            parsedExpiryCache.get(cacheKey)?.let { return it }
+        }
+
+        val parsedCalendar = parseToNoonCalendar(trimmed)
+        if (parsedCalendar == null) {
+            synchronized(unparseableDateCache) {
+                unparseableDateCache.put(trimmed, true)
+            }
+            return null
+        }
         val todayNoon = Calendar.getInstance().apply {
             timeInMillis = nowMillis
             normalizeToNoon(this)
@@ -84,12 +112,16 @@ object ExpiryUtils {
         }
 
         val displayFmt = SimpleDateFormat("dd MMM yyyy", Locale.getDefault())
-        return ParsedExpiry(
+        val result = ParsedExpiry(
             timestampMillis = parsedCalendar.timeInMillis,
             daysRemaining = diffDays,
             urgency = urgency,
             formattedDate = displayFmt.format(parsedCalendar.time)
         )
+        synchronized(parsedExpiryCache) {
+            parsedExpiryCache.put(cacheKey, result)
+        }
+        return result
     }
 
     private fun parseToNoonCalendar(trimmed: String): Calendar? {

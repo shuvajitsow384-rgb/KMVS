@@ -42,7 +42,8 @@ data class AuthUser(
 
     companion object {
         val PERMANENT_ADMIN_EMAILS = listOf(
-            "shuvajitsow384@gmail.com"
+            "shuvajitsow384@gmail.com",
+            "kalimthavaraitystores@gmail.com"
         )
     }
 }

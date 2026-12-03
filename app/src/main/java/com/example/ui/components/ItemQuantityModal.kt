@@ -191,8 +191,13 @@ fun ItemQuantityModal(
         (if (existingCartItem != null) existingCartItem.isWholesaleApplied else isGlobalWholesaleMode)
 
     val isBoxUnit = !isVariantItem && activeUnit.equals("box", ignoreCase = true) && product.boxPrice > 0.0
-    val isBulkUnit = !isVariantItem && product.bulkUnitType.isNotBlank() &&
-        activeUnit.equals(product.bulkUnitType.trim(), ignoreCase = true) && product.bulkPrice > 0.0
+    val matchedBulkTier = if (!isVariantItem) PosCartLogic.resolveBulkTier(product, unitType = activeUnit) else null
+    val isBulkUnit = !isVariantItem && (
+        matchedBulkTier != null ||
+            (product.bulkUnitType.isNotBlank() &&
+                activeUnit.equals(product.bulkUnitType.trim(), ignoreCase = true) &&
+                product.bulkPrice > 0.0)
+        )
 
     val unitPrice = if (isVariantItem) {
         existingCartItem!!.unitPrice
@@ -383,13 +388,18 @@ fun ItemQuantityModal(
                                 String.format(java.util.Locale.US, "%.2f", optionPrice).trimEnd('0').trimEnd('.')
                             }
                             val baseFactor = PosCartLogic.toBaseMultiplier(product, unitOption)
+                            val isBulkOpt = PosCartLogic.isBulkTierUnit(product, unitOption)
                             val pillLabel = when {
                                 unitOption.equals(product.unitType, ignoreCase = true) -> {
                                     "$unitOption (₹$optionPriceFormatted/$unitOption)"
                                 }
-                                baseFactor > 1.0 -> {
+                                isBulkOpt || baseFactor > 1.0 -> {
                                     val baseShort = if (product.unitType.equals("piece", ignoreCase = true)) "pcs" else product.unitType
-                                    "$unitOption (₹$optionPriceFormatted • ${formatCleanQty(baseFactor)} $baseShort)"
+                                    if (unitOption.contains("(")) {
+                                        "$unitOption • ₹$optionPriceFormatted"
+                                    } else {
+                                        "$unitOption (₹$optionPriceFormatted • ${formatCleanQty(baseFactor)} $baseShort)"
+                                    }
                                 }
                                 else -> {
                                     "$unitOption (₹$optionPriceFormatted/$unitOption)"
@@ -1037,6 +1047,7 @@ fun ItemQuantityModal(
                             }
                             val resolvedMrp = when {
                                 isVariantItem -> existingCartItem!!.mrp
+                                matchedBulkTier != null && matchedBulkTier.mrp > 0.0 -> matchedBulkTier.mrp
                                 isBoxUnit && product.boxMrp > 0.0 -> product.boxMrp
                                 else -> product.mrp
                             }

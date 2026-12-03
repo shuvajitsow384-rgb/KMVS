@@ -29,7 +29,9 @@ data class StoreInfoState(
         ThermalPrintingService.PaperFeedCommandMode.ESC_J_DOTS,
     val dynamicUpiQrEnabled: Boolean = true,
     val cloudSynced: Boolean = false,
-    val dataStoreLoaded: Boolean = false
+    val dataStoreLoaded: Boolean = false,
+    val productCategories: List<String> = emptyList(),
+    val categoriesCustomized: Boolean = false
 )
 
 /**
@@ -48,6 +50,8 @@ object StoreInfoManager {
     private val KEY_FEED_COMMAND_MODE = stringPreferencesKey("feed_command_mode")
     private val KEY_DYNAMIC_UPI_QR_ENABLED = booleanPreferencesKey("dynamic_upi_qr_enabled")
     private val KEY_CLOUD_SYNCED = booleanPreferencesKey("cloud_synced")
+    private val KEY_PRODUCT_CATEGORIES_JSON = stringPreferencesKey("product_categories_json")
+    private val KEY_CATEGORIES_CUSTOMIZED = booleanPreferencesKey("categories_customized")
 
     private val _state = MutableStateFlow(StoreInfoState())
     val state: StateFlow<StoreInfoState> = _state.asStateFlow()
@@ -79,6 +83,10 @@ object StoreInfoManager {
         )
         val dynamicQr = prefs[KEY_DYNAMIC_UPI_QR_ENABLED] ?: StorePreferences.isPrintDynamicUpiQrEnabled(appCtx)
         val cloudSynced = prefs[KEY_CLOUD_SYNCED] ?: false
+        val storedCategories = prefs[KEY_PRODUCT_CATEGORIES_JSON]?.let { decodeCategoriesJson(it) }
+            ?: StorePreferences.getProductCategories(appCtx)
+        val storedCustomized = prefs[KEY_CATEGORIES_CUSTOMIZED]
+            ?: StorePreferences.isCategoriesCustomized(appCtx)
 
         val loaded = StoreInfoState(
             storeName = storedName,
@@ -90,7 +98,9 @@ object StoreInfoManager {
             feedCommandMode = feedMode,
             dynamicUpiQrEnabled = dynamicQr,
             cloudSynced = cloudSynced,
-            dataStoreLoaded = true
+            dataStoreLoaded = true,
+            productCategories = storedCategories,
+            categoriesCustomized = storedCustomized
         )
         _state.value = loaded
         syncToLegacyPrefs(appCtx, loaded)
@@ -110,6 +120,18 @@ object StoreInfoManager {
         val cleanAddress = profile.address.trim()
         val cleanPhone = profile.phone.trim()
         val cleanVpa = sanitizeVpa(profile.upiVpa)
+        val shouldApplyRemoteCategories = profile.hasCategoriesMetadata &&
+            !StorePreferences.isCategoriesPendingSync(appCtx)
+        val nextCategories = if (shouldApplyRemoteCategories) {
+            com.example.util.CategoryPolicy.deduplicateCaseInsensitive(profile.productCategories)
+        } else {
+            _state.value.productCategories
+        }
+        val nextCustomized = if (shouldApplyRemoteCategories) {
+            profile.categoriesCustomized
+        } else {
+            _state.value.categoriesCustomized
+        }
 
         appCtx.storeInfoDataStore.edit { prefs ->
             prefs[KEY_STORE_NAME] = cleanName
@@ -118,6 +140,10 @@ object StoreInfoManager {
             prefs[KEY_STORE_PHONE] = cleanPhone
             prefs[KEY_UPI_VPA] = cleanVpa
             prefs[KEY_CLOUD_SYNCED] = true
+            if (shouldApplyRemoteCategories) {
+                prefs[KEY_PRODUCT_CATEGORIES_JSON] = encodeCategoriesJson(nextCategories)
+                prefs[KEY_CATEGORIES_CUSTOMIZED] = nextCustomized
+            }
         }
 
         val updated = _state.value.copy(
@@ -126,7 +152,9 @@ object StoreInfoManager {
             address = cleanAddress,
             phone = cleanPhone,
             upiVpa = cleanVpa,
-            cloudSynced = true
+            cloudSynced = true,
+            productCategories = nextCategories,
+            categoriesCustomized = nextCustomized
         )
         _state.value = updated
         StorePreferences.saveCloudStoreProfile(
@@ -137,6 +165,30 @@ object StoreInfoManager {
             phone = cleanPhone,
             upiVpa = cleanVpa
         )
+        if (shouldApplyRemoteCategories) {
+            StorePreferences.saveProductCategories(appCtx, nextCategories, nextCustomized)
+        }
+        return updated
+    }
+
+    suspend fun saveLocalProductCategories(
+        context: Context,
+        categories: List<String>,
+        customized: Boolean
+    ): StoreInfoState {
+        val appCtx = context.applicationContext
+        val cleanList = com.example.util.CategoryPolicy.deduplicateCaseInsensitive(categories)
+        appCtx.storeInfoDataStore.edit { prefs ->
+            prefs[KEY_PRODUCT_CATEGORIES_JSON] = encodeCategoriesJson(cleanList)
+            prefs[KEY_CATEGORIES_CUSTOMIZED] = customized
+        }
+        val updated = _state.value.copy(
+            productCategories = cleanList,
+            categoriesCustomized = customized,
+            dataStoreLoaded = true
+        )
+        _state.value = updated
+        StorePreferences.saveProductCategories(appCtx, cleanList, customized)
         return updated
     }
 
@@ -272,5 +324,26 @@ object StoreInfoManager {
         StorePreferences.setPaperFeedMm(context, state.footerFeedMm)
         StorePreferences.setPaperFeedCommandMode(context, state.feedCommandMode)
         StorePreferences.setPrintDynamicUpiQrEnabled(context, state.dynamicUpiQrEnabled)
+        if (state.categoriesCustomized || state.productCategories.isNotEmpty()) {
+            StorePreferences.saveProductCategories(context, state.productCategories, state.categoriesCustomized)
+        }
+    }
+
+    private fun encodeCategoriesJson(categories: List<String>): String {
+        val arr = org.json.JSONArray()
+        categories.forEach { arr.put(it) }
+        return arr.toString()
+    }
+
+    private fun decodeCategoriesJson(raw: String): List<String> {
+        return try {
+            val arr = org.json.JSONArray(raw)
+            val parsed = (0 until arr.length()).mapNotNull { i ->
+                arr.optString(i, "").trim().takeIf { it.isNotEmpty() }
+            }
+            com.example.util.CategoryPolicy.deduplicateCaseInsensitive(parsed)
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 }

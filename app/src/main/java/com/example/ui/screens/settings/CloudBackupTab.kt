@@ -35,8 +35,11 @@ import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.WorkspacePremium
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.ManageSearch
 import androidx.compose.material.icons.outlined.PersonOutline
@@ -70,14 +73,20 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.auth.AuthManager
 import com.example.data.auth.AuthUser
+import com.example.data.auth.UserRole
 import com.example.data.firestore.BackfillResult
 import com.example.data.firestore.CloudBackupSnapshotInfo
+import com.example.data.firestore.FirestoreProvider
+import com.example.data.firestore.LegacyAuthAccount
+import com.example.data.firestore.LegacyFirebaseConfig
+import com.example.data.firestore.ServiceAccountSummary
 import com.example.data.model.Customer
 import com.example.data.model.Employee
 import com.example.data.model.Expense
 import com.example.data.model.Product
 import com.example.data.model.Sale
 import com.example.data.model.Supplier
+import com.example.data.repository.StoreRepository
 import com.example.data.sync.SyncStatus
 import com.example.ui.screens.StaffActivityLog
 import com.example.ui.screens.StorePreferences
@@ -85,10 +94,15 @@ import com.example.ui.screens.auth.SignInDiagnosticsDialog
 import com.example.ui.theme.AdaptiveTwoCardRow
 import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.adaptiveCenteredPage
-import com.example.ui.theme.adaptiveMaxControlWidth
 import com.example.ui.theme.isTabletWidth
+import com.example.ui.viewmodel.StoreMigrationUiState
 import com.example.util.BackupExporter
+import com.example.util.FirestoreSyncErrorHelper
+import com.example.util.MergeConflictPolicy
+import com.example.util.QuotaCircuitBreaker
+import com.example.util.QuotaResetCalculator
 import com.example.util.RestoredBackupData
+import com.example.util.TransferScopeSelection
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -118,7 +132,46 @@ fun CloudBackupTab(
     onUploadCloudSnapshot: suspend (backupId: String, accountEmail: String, folderName: String, json: String) -> Result<Unit>,
     onFetchCloudSnapshots: suspend () -> Result<List<CloudBackupSnapshotInfo>>,
     onRestoreBackup: (RestoredBackupData) -> Unit,
-    onRecordActivity: (String) -> Unit
+    onRecordActivity: (String) -> Unit,
+    isOwnerProfile: Boolean = true,
+    onlineOrdersCount: Int = 0,
+    isWipingStoreData: Boolean = false,
+    wipeProgressMessage: String = "",
+    onWipeAllStoreData: (onResult: (Result<StoreRepository.WipeStoreDataResult>) -> Unit) -> Unit = {},
+    onWipeLocalDeviceOnly: (onResult: (Result<StoreRepository.WipeStoreDataResult>) -> Unit) -> Unit = {},
+    onClearCacheAndPullCloud: (onResult: (Result<Int>) -> Unit) -> Unit = {},
+    onForceUploadToCloud: (onResult: (Result<String>) -> Unit) -> Unit = {},
+    onPullFromCloud: (onResult: (Result<StoreRepository.CloudPullSummary>) -> Unit) -> Unit = {},
+    isDirectionalSyncBusy: Boolean = false,
+    onBuildFullBackupJson: suspend () -> String = {
+        BackupExporter.buildFullBackupJson(
+            storeName = storeName,
+            products = products,
+            customers = customers,
+            suppliers = suppliers,
+            sales = sales,
+            expenses = expenses,
+            employees = employees
+        )
+    },
+    migrationState: StoreMigrationUiState = StoreMigrationUiState.Idle,
+    legacyConfig: LegacyFirebaseConfig = LegacyFirebaseConfig(),
+    legacySignedInAccount: LegacyAuthAccount? = null,
+    legacyServiceAccount: ServiceAccountSummary? = null,
+    onUpdateLegacyConfig: (LegacyFirebaseConfig) -> Unit = {},
+    onLoadGoogleServicesJson: (String, onResult: (Result<LegacyFirebaseConfig>) -> Unit) -> Unit = { _, _ -> },
+    onLoadServiceAccountJson: (String, onResult: (Result<ServiceAccountSummary>) -> Unit) -> Unit = { _, _ -> },
+    onClearServiceAccount: () -> Unit = {},
+    onSignInToLegacyFirebase: (onResult: (Result<LegacyAuthAccount>) -> Unit) -> Unit = {},
+    onFetchLegacyFirebasePreview: (TransferScopeSelection) -> Unit = {},
+    onLoadBackupJsonForTransfer: (String) -> Unit = {},
+    onExecuteTransfer: (TransferScopeSelection, MergeConflictPolicy) -> Unit = { _, _ -> },
+    onFinishTransferLocally: () -> Unit = {},
+    onClearTransferPreview: () -> Unit = {},
+    onResetTransferWizard: () -> Unit = {},
+    isRepairingProducts: Boolean = false,
+    recoverableProductsCount: Int = 0,
+    onRepairBlankOrZeroProducts: (onResult: (Result<com.example.util.ProductRecoveryReport>) -> Unit) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -131,6 +184,7 @@ fun CloudBackupTab(
     var showDriveConfigDialog by remember { mutableStateOf(false) }
     var showDriveBackupOptionsDialog by remember { mutableStateOf(false) }
     var showDriveRestoreOptionsDialog by remember { mutableStateOf(false) }
+    var showTransferWizardDialog by remember { mutableStateOf(false) }
     var pendingRestoreData by remember { mutableStateOf<RestoredBackupData?>(null) }
 
     var isPasswordLinked by remember(currentUser?.uid) {
@@ -150,41 +204,34 @@ fun CloudBackupTab(
 
     var isUploadingCloudSnapshot by remember { mutableStateOf(false) }
     var isLoadingCloudSnapshots by remember { mutableStateOf(false) }
+    var isRefreshingFromCloud by remember { mutableStateOf(false) }
     var cloudSnapshots by remember { mutableStateOf<List<CloudBackupSnapshotInfo>>(emptyList()) }
 
     val dateFileStamp = remember { SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date()) }
     val diagnosticReport = authManager?.lastDiagnostic?.collectAsState()?.value
 
-    fun buildBackupJson(): String = BackupExporter.buildFullBackupJson(
-        storeName = storeName,
-        products = products,
-        customers = customers,
-        suppliers = suppliers,
-        sales = sales,
-        expenses = expenses,
-        employees = employees
-    )
-
     val exportJsonLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
     ) { uri ->
         if (uri != null) {
-            try {
-                val json = buildBackupJson()
-                context.contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(json.toByteArray(Charsets.UTF_8))
+            scope.launch {
+                try {
+                    val json = onBuildFullBackupJson()
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(json.toByteArray(Charsets.UTF_8))
+                    }
+                    val now = System.currentTimeMillis()
+                    StorePreferences.setLastBackupTimestamp(context, now)
+                    lastBackupTs = now
+                    onRecordActivity("Exported full V2 local JSON backup")
+                    Toast.makeText(
+                        context,
+                        if (isBn) "ব্যাকআপ সফলভাবে সংরক্ষিত হয়েছে!" else "Local JSON backup saved!",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } catch (e: Exception) {
+                    Toast.makeText(context, "Backup failed: ${e.message}", Toast.LENGTH_LONG).show()
                 }
-                val now = System.currentTimeMillis()
-                StorePreferences.setLastBackupTimestamp(context, now)
-                lastBackupTs = now
-                onRecordActivity("Exported Drive/local JSON backup")
-                Toast.makeText(
-                    context,
-                    if (isBn) "ব্যাকআপ সফলভাবে সংরক্ষিত হয়েছে!" else "Backup saved successfully!",
-                    Toast.LENGTH_SHORT
-                ).show()
-            } catch (e: Exception) {
-                Toast.makeText(context, "Backup failed: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -257,6 +304,47 @@ fun CloudBackupTab(
 
     val isTablet = isTabletWidth()
 
+    fun saveDirectCloudSnapshot() {
+        if (isUploadingCloudSnapshot) return
+        isUploadingCloudSnapshot = true
+        scope.launch {
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val backupId = "backup_$stamp"
+            val json = onBuildFullBackupJson()
+            val res = onUploadCloudSnapshot(backupId, backupAccountEmail, driveFolderName, json)
+            isUploadingCloudSnapshot = false
+            if (res.isSuccess) {
+                val now = System.currentTimeMillis()
+                StorePreferences.setLastBackupTimestamp(context, now)
+                lastBackupTs = now
+                onRecordActivity("Saved compressed Cloud Snapshot backup ($backupId)")
+                Toast.makeText(
+                    context,
+                    if (isBn) "ক্লাউড স্ন্যাপশট সফলভাবে সংরক্ষিত হয়েছে!" else "Cloud Snapshot saved to kmvs-49221!",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                Toast.makeText(
+                    context,
+                    "Cloud snapshot failed: ${res.exceptionOrNull()?.message}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
+
+    fun openCloudSnapshotPicker() {
+        showDriveRestoreOptionsDialog = true
+        isLoadingCloudSnapshots = true
+        scope.launch {
+            val res = onFetchCloudSnapshots()
+            isLoadingCloudSnapshots = false
+            if (res.isSuccess) {
+                cloudSnapshots = res.getOrDefault(emptyList())
+            }
+        }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -271,738 +359,1095 @@ fun CloudBackupTab(
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // 1. Sign-In Diagnostics Card
+            // 1. Account & Live Cloud Sync Controls (2 columns on Tablet)
             item {
-                SettingsCardContainer(modifier = Modifier.testTag("sign_in_diagnostics_card")) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = SettingsPalette.SubtleSurface,
-                        modifier = Modifier.size(40.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.BugReport,
-                                contentDescription = null,
-                                tint = SettingsPalette.TextPrimary,
-                                modifier = Modifier.size(20.dp)
-                            )
+                val userDisplayName = currentUser?.displayName?.ifBlank { null }
+                    ?: if (isBn) "স্টোর মালিক" else "Store Owner"
+                val userEmail = currentUser?.email?.ifBlank { null } ?: "Not signed in"
+                val userRoleName = currentUser?.role?.name ?: "ADMIN"
+
+                AdaptiveTwoCardRow(
+                    spacing = 14.dp,
+                    first = {
+                        val isLive = syncStatus == SyncStatus.LIVE_ACTIVE
+                        val statusColor = when (syncStatus) {
+                            SyncStatus.LIVE_ACTIVE -> SettingsPalette.Green
+                            SyncStatus.SYNCING -> SettingsPalette.Blue
+                            SyncStatus.OFFLINE -> SettingsPalette.AmberText
+                            SyncStatus.ERROR -> Color(0xFFDC2626)
                         }
-                    }
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column {
-                        Text(
-                            text = if (isBn) "সাইন-ইন ডায়াগনস্টিক" else "Sign-In Diagnostics",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = SettingsPalette.TextPrimary
-                        )
-                        Text(
-                            text = if (isBn) "প্যাকেজ, SHA-1/SHA-256 সার্টিফিকেট ও OAuth ক্লায়েন্ট আইডি" else "Package, SHA-1/SHA-256 Certificates & OAuth Client ID",
-                            fontSize = 12.sp,
-                            color = SettingsPalette.TextSecondary
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                OutlinedButton(
-                    onClick = { showDiagnosticsDialog = true },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, SettingsPalette.CardBorder),
-                    modifier = Modifier
-                        .adaptiveMaxControlWidth()
-                        .fillMaxWidth()
-                        .heightIn(min = if (isTablet) 48.dp else 44.dp)
-                        .testTag("view_sign_in_diagnostics_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.ManageSearch,
-                        contentDescription = null,
-                        tint = SettingsPalette.TextPrimary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (isBn) "সাইন-ইন ডায়াগনস্টিক দেখুন" else "View Sign-In Diagnostics",
-                        fontSize = adaptiveBodySize(13.sp, 14.sp),
-                        fontWeight = FontWeight.SemiBold,
-                        color = SettingsPalette.TextPrimary
-                    )
-                }
-            }
-        }
-
-        // 2 & 3. Account & Admin Controls + Firestore Cloud Synchronization (2 columns on Expanded tablet)
-        item {
-            val userDisplayName = currentUser?.displayName?.ifBlank { null }
-                ?: if (isBn) "স্টোর মালিক" else "Store Owner"
-            val userEmail = currentUser?.email?.ifBlank { null } ?: "Not signed in"
-            val userRoleName = currentUser?.role?.name ?: "ADMIN"
-            val uidPreview = currentUser?.uid?.takeIf { it.isNotBlank() }?.let {
-                if (it.length > 6) "${it.take(6)}..." else it
-            } ?: "Local"
-
-            AdaptiveTwoCardRow(
-                spacing = 14.dp,
-                first = {
-
-            SettingsCardContainer(modifier = Modifier.testTag("cloud_account_card")) {
-                // Header row with Logout
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    SettingsLeadingBadge(
-                        icon = Icons.Outlined.PersonOutline,
-                        bgColor = SettingsPalette.GreenSoftBg,
-                        iconTint = SettingsPalette.Green
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = userDisplayName,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = SettingsPalette.TextPrimary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = userEmail,
-                            fontSize = 12.sp,
-                            color = SettingsPalette.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(8.dp))
-                    OutlinedButton(
-                        onClick = {
-                            if (authManager != null) {
-                                authManager.signOut()
-                                onRecordActivity("Signed out of Cloud account")
-                            }
-                        },
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, Color(0xFFD1D5DB)),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        modifier = Modifier
-                            .heightIn(min = if (isTablet) 48.dp else 38.dp)
-                            .testTag("cloud_logout_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Outlined.Logout,
-                            contentDescription = "Logout",
-                            tint = SettingsPalette.TextPrimary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (isBn) "লগআউট" else "Logout",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = SettingsPalette.TextPrimary
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
-
-                // Role + UID Strip
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = SettingsPalette.SubtleSurface,
-                    border = BorderStroke(1.dp, SettingsPalette.CardBorder),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.weight(1f)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.CloudDone,
-                                contentDescription = null,
-                                tint = SettingsPalette.Green,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Role: $userRoleName • UID: $uidPreview",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = SettingsPalette.TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                        val statusLabel = when (syncStatus) {
+                            SyncStatus.LIVE_ACTIVE -> if (isBn) "লাইভ ক্লাউড সিঙ্ক সক্রিয়" else "Live Cloud Sync Active"
+                            SyncStatus.SYNCING -> if (isBn) "ক্লাউড ডেটা সিঙ্ক হচ্ছে..." else "Syncing Cloud Data..."
+                            SyncStatus.OFFLINE -> if (isBn) "অফলাইন মোড ($pendingCount অপেক্ষমান)" else "Offline Mode • $pendingCount pending"
+                            SyncStatus.ERROR -> if (isBn) "সিঙ্ক স্ট্যাটাস দেখুন" else "Tap to check Cloud Sync"
                         }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = SettingsPalette.AmberBg
-                        ) {
+
+                        SettingsCardContainer(modifier = Modifier.testTag("sync_settings_card")) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onOpenSyncDetails() },
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.WorkspacePremium,
-                                    contentDescription = null,
-                                    tint = SettingsPalette.AmberText,
-                                    modifier = Modifier.size(13.dp)
+                                SettingsLeadingBadge(
+                                    icon = Icons.Default.CloudSync,
+                                    bgColor = if (isLive) SettingsPalette.GreenSoftBg else SettingsPalette.AmberBg,
+                                    iconTint = statusColor
                                 )
-                                Spacer(modifier = Modifier.width(4.dp))
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (isBn) "লাইভ ক্লাউড সিঙ্ক" else "Live Cloud Sync",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SettingsPalette.TextPrimary
+                                    )
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(8.dp)
+                                                .clip(CircleShape)
+                                                .background(statusColor)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = statusLabel,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (isLive) SettingsPalette.Green else statusColor
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            Text(
+                                text = if (isBn) {
+                                    "পণ্য, স্টক ব্যাচ, গ্রাহক খাতা এবং সাম্প্রতিক ৩০ দিনের বিল রিয়েল-টাইমে সব ডিভাইসে সিঙ্ক হয়।"
+                                } else {
+                                    "Products, stock batches, customers, and recent 30-day POS bills sync live in real time across devices."
+                                },
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                color = SettingsPalette.TextSecondary
+                            )
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            val quotaState by QuotaCircuitBreaker.state.collectAsState()
+                            val activeProjectId = remember { FirestoreProvider.getConnectedProjectId() }
+
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = SettingsPalette.SubtleSurface,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = if (isBn) "ফায়ারবেস প্রজেক্ট:" else "Firebase Project:",
+                                            fontSize = 12.sp,
+                                            color = SettingsPalette.TextSecondary
+                                        )
+                                        Text(
+                                            text = activeProjectId,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = SettingsPalette.TextPrimary
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = if (isBn) "সর্বশেষ সিঙ্ক:" else "Last Synced:",
+                                            fontSize = 12.sp,
+                                            color = SettingsPalette.TextSecondary
+                                        )
+                                        Text(
+                                            text = StorePreferences.formatReconciliationTimestamp(effectiveReconciliationTs),
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = SettingsPalette.TextPrimary
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (quotaState.isQuotaPaused) {
+                                val countdown = remember(quotaState.pausedUntilMillis) {
+                                    QuotaResetCalculator.computeNextReset()
+                                }
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = SettingsPalette.AmberBg,
+                                    border = BorderStroke(1.dp, SettingsPalette.AmberText.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("settings_quota_paused_card")
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = if (isBn) {
+                                                "দৈনিক কোটা বিরতি (${countdown.formattedHms} পর রিসেট)"
+                                            } else {
+                                                "Daily Quota Pause (resets in ${countdown.formattedHms})"
+                                            },
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = SettingsPalette.AmberText
+                                        )
+                                        OutlinedButton(
+                                            onClick = {
+                                                exportJsonLauncher.launch("kmvs_backup_$dateFileStamp.json")
+                                            },
+                                            shape = RoundedCornerShape(8.dp),
+                                            border = BorderStroke(1.dp, SettingsPalette.AmberText.copy(alpha = 0.6f)),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 44.dp)
+                                                .testTag("quota_export_json_button")
+                                        ) {
+                                            Text(
+                                                text = if (isBn) "Backup JSON এক্সপোর্ট (০ কোটা)" else "Export Backup JSON (0 Quota)",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = SettingsPalette.AmberText
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            val friendlyErr = remember(lastError, isBn) {
+                                lastError?.takeIf { it.isNotBlank() }?.let {
+                                    FirestoreSyncErrorHelper.classifyMessage(it)
+                                }?.takeUnless { it.isCancellation }?.message(isBn)
+                            }
+                            if (!friendlyErr.isNullOrBlank() && !quotaState.isQuotaPaused) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = SettingsPalette.MaroonSoftBg,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = friendlyErr,
+                                            fontSize = 11.5.sp,
+                                            lineHeight = 16.sp,
+                                            color = SettingsPalette.Maroon,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(onClick = onClearSyncError) {
+                                            Text(if (isBn) "পরিষ্কার" else "Dismiss", fontSize = 11.sp)
+                                        }
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            // Primary Sync Now Button
+                            Button(
+                                onClick = {
+                                    if (quotaState.isQuotaPaused) {
+                                        QuotaCircuitBreaker.clearQuotaPause(context)
+                                    }
+                                    onSyncNow()
+                                    onRecordActivity("Triggered manual cloud sync")
+                                },
+                                enabled = syncStatus != SyncStatus.SYNCING && !isRefreshingFromCloud && !isDirectionalSyncBusy,
+                                colors = ButtonDefaults.buttonColors(containerColor = SettingsPalette.Navy),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("settings_sync_now_button")
+                            ) {
+                                if (syncStatus == SyncStatus.SYNCING) {
+                                    CircularProgressIndicator(
+                                        color = Color.White,
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                } else {
+                                    Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                }
                                 Text(
-                                    text = userRoleName,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = SettingsPalette.AmberText
+                                    text = if (isBn) "এখনই সিঙ্ক করুন" else "Sync Now",
+                                    fontSize = adaptiveBodySize(13.sp, 14.sp),
+                                    fontWeight = FontWeight.Bold
                                 )
+                            }
+
+                            Spacer(modifier = Modifier.height(8.dp))
+
+                            // Direct Upload to Cloud & Pull from Cloud Row
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        onForceUploadToCloud { res ->
+                                            val msg = res.fold(
+                                                onSuccess = { it },
+                                                onFailure = { it.message ?: "Upload failed" }
+                                            )
+                                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                        }
+                                    },
+                                    enabled = syncStatus != SyncStatus.SYNCING && !isRefreshingFromCloud && !isDirectionalSyncBusy,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, SettingsPalette.Navy.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("settings_force_upload_button")
+                                ) {
+                                    if (isDirectionalSyncBusy) {
+                                        CircularProgressIndicator(
+                                            color = SettingsPalette.Navy,
+                                            modifier = Modifier.size(15.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Default.CloudUpload,
+                                            contentDescription = null,
+                                            tint = SettingsPalette.Navy,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isBn) "ক্লাউডে আপলোড" else "Upload to Cloud",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SettingsPalette.Navy,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        isRefreshingFromCloud = true
+                                        onPullFromCloud { res ->
+                                            isRefreshingFromCloud = false
+                                            res.onSuccess { s ->
+                                                val msg = if (isBn) {
+                                                    "ক্লাউড থেকে লোড হয়েছে: ${s.products} পণ্য, ${s.batches} ব্যাচ, ${s.customers} গ্রাহক"
+                                                } else {
+                                                    "Pulled from cloud: ${s.products} products, ${s.batches} batches, ${s.customers} customers"
+                                                }
+                                                onRecordActivity(msg)
+                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                            }.onFailure { err ->
+                                                Toast.makeText(
+                                                    context,
+                                                    err.message ?: "Pull from cloud failed",
+                                                    Toast.LENGTH_LONG
+                                                ).show()
+                                            }
+                                        }
+                                    },
+                                    enabled = syncStatus != SyncStatus.SYNCING && !isRefreshingFromCloud && !isDirectionalSyncBusy,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, SettingsPalette.Blue.copy(alpha = 0.45f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(containerColor = SettingsPalette.BlueSoftBg),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("clear_phone_cache_pull_cloud_button")
+                                ) {
+                                    if (isRefreshingFromCloud) {
+                                        CircularProgressIndicator(
+                                            color = SettingsPalette.Blue,
+                                            modifier = Modifier.size(15.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Default.CloudDownload,
+                                            contentDescription = null,
+                                            tint = SettingsPalette.Blue,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isBn) "ক্লাউড থেকে আনুন" else "Pull from Cloud",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SettingsPalette.Blue,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    second = {
+                        SettingsCardContainer(modifier = Modifier.testTag("cloud_account_card")) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                SettingsLeadingBadge(
+                                    icon = Icons.Outlined.PersonOutline,
+                                    bgColor = SettingsPalette.GreenSoftBg,
+                                    iconTint = SettingsPalette.Green
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = userDisplayName,
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SettingsPalette.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = userEmail,
+                                        fontSize = 12.sp,
+                                        color = SettingsPalette.TextSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        if (authManager != null) {
+                                            authManager.signOut()
+                                            onRecordActivity("Signed out of Cloud account")
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, Color(0xFFD1D5DB)),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = if (isTablet) 48.dp else 38.dp)
+                                        .testTag("cloud_logout_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Outlined.Logout,
+                                        contentDescription = "Logout",
+                                        tint = SettingsPalette.TextPrimary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isBn) "লগআউট" else "Logout",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = SettingsPalette.TextPrimary
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = SettingsPalette.SubtleSurface,
+                                border = BorderStroke(1.dp, SettingsPalette.CardBorder),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Icon(
+                                            imageVector = Icons.Default.CloudDone,
+                                            contentDescription = null,
+                                            tint = SettingsPalette.Green,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = if (isBn) "গুগল সাইন-ইন সক্রিয়" else "Google Sign-In Active",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = SettingsPalette.TextPrimary
+                                        )
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = SettingsPalette.AmberBg
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.WorkspacePremium,
+                                                contentDescription = null,
+                                                tint = SettingsPalette.AmberText,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                text = userRoleName,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = SettingsPalette.AmberText
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            // Email + Password Status Strip
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isPasswordLinked) SettingsPalette.GreenSoftBg else SettingsPalette.AmberBg,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isPasswordLinked) SettingsPalette.Green.copy(alpha = 0.35f) else SettingsPalette.AmberText.copy(alpha = 0.35f)
+                                ),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Lock,
+                                        contentDescription = null,
+                                        tint = if (isPasswordLinked) SettingsPalette.Green else SettingsPalette.AmberText,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (isPasswordLinked) {
+                                                if (isBn) "ইমেইল + পাসওয়ার্ড: সক্রিয়" else "Email + Password: Active"
+                                            } else {
+                                                if (isBn) "ইমেইল + পাসওয়ার্ড: সেট নেই" else "Email + Password: Not Set"
+                                            },
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (isPasswordLinked) SettingsPalette.Green else SettingsPalette.AmberText
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Button(
+                                        onClick = { showChangePasswordDialog = true },
+                                        colors = ButtonDefaults.buttonColors(containerColor = SettingsPalette.Navy),
+                                        shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = if (isTablet) 44.dp else 36.dp)
+                                            .testTag("change_password_button")
+                                    ) {
+                                        Text(
+                                            text = if (isPasswordLinked) {
+                                                if (isBn) "পরিবর্তন" else "Change"
+                                            } else {
+                                                if (isBn) "সেট" else "Set"
+                                            },
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = Color.White
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { showAdminPrivilegesDialog = true },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, Color(0xFFD1D5DB)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 44.dp)
+                                        .testTag("admin_privileges_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.AdminPanelSettings,
+                                        contentDescription = null,
+                                        tint = SettingsPalette.TextPrimary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isBn) "অ্যাডমিন ও পিন" else "Admin & PIN",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = SettingsPalette.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                OutlinedButton(
+                                    onClick = { showAllUsersAuditDialog = true },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, SettingsPalette.Blue.copy(alpha = 0.45f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(containerColor = SettingsPalette.BlueSoftBg),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 44.dp)
+                                        .testTag("all_app_users_audit_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Group,
+                                        contentDescription = null,
+                                        tint = SettingsPalette.Blue,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isBn) "ইউজার অডিট" else "App Users",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = SettingsPalette.Blue,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                     }
-                }
+                )
+            }
 
-                Spacer(modifier = Modifier.height(10.dp))
+            // 2. One-Tap Cloud Snapshot Backup & One-Tap Local JSON Backup (0 Quota)
+            item {
+                AdaptiveTwoCardRow(
+                    spacing = 14.dp,
+                    first = {
+                        SettingsCardContainer(modifier = Modifier.testTag("cloud_snapshot_backup_card")) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                SettingsLeadingBadge(
+                                    icon = Icons.Default.CloudDone,
+                                    bgColor = SettingsPalette.GreenSoftBg,
+                                    iconTint = SettingsPalette.Green
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column {
+                                    Text(
+                                        text = if (isBn) "ওয়ান-ট্যাপ ক্লাউড স্ন্যাপশট ব্যাকআপ" else "One-Tap Cloud Snapshot Backup",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SettingsPalette.TextPrimary
+                                    )
+                                    Text(
+                                        text = if (isBn) "সব পণ্য, ব্যাচ, খাতা ও পুরনো বিলের পূর্ণাঙ্গ ক্লাউড ব্যাকআপ" else "Full store history compressed in kmvs-49221",
+                                        fontSize = 12.sp,
+                                        color = SettingsPalette.TextSecondary
+                                    )
+                                }
+                            }
 
-                // Email + Password Status Strip
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (isPasswordLinked) SettingsPalette.GreenSoftBg else SettingsPalette.AmberBg,
-                    border = BorderStroke(
-                        1.dp,
-                        if (isPasswordLinked) SettingsPalette.Green.copy(alpha = 0.35f) else SettingsPalette.AmberText.copy(alpha = 0.35f)
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Lock,
-                            contentDescription = null,
-                            tint = if (isPasswordLinked) SettingsPalette.Green else SettingsPalette.AmberText,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Column(modifier = Modifier.weight(1f)) {
+                            Spacer(modifier = Modifier.height(10.dp))
+
                             Text(
-                                text = if (isPasswordLinked) {
-                                    if (isBn) "ইমেইল + পাসওয়ার্ড: সক্রিয়" else "Email + Password: Set & Active"
+                                text = if (isBn) {
+                                    "এক ট্যাপে আপনার পুরো স্টোরের সব ডেটা (${products.size} পণ্য, ${customers.size} গ্রাহক, ${sales.size} বিল) ফায়ারবেস ক্লাউডে সংকুচিত স্ন্যাপশট হিসেবে সেভ বা রিস্টোর করুন।"
                                 } else {
-                                    if (isBn) "ইমেইল + পাসওয়ার্ড: সেট করা নেই" else "Email + Password: Not Linked"
+                                    "Save or restore your entire store history (${products.size} products, ${customers.size} customers, ${sales.size} bills) as a single compressed cloud snapshot using minimal quota."
                                 },
                                 fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                color = SettingsPalette.TextSecondary
+                            )
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = SettingsPalette.SubtleSurface,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Schedule,
+                                        contentDescription = null,
+                                        tint = SettingsPalette.Green,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = if (isBn) {
+                                            "সর্বশেষ ব্যাকআপ: ${StorePreferences.formatTimestamp(lastBackupTs)}"
+                                        } else {
+                                            "Last Backup: ${StorePreferences.formatTimestamp(lastBackupTs)}"
+                                        },
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = SettingsPalette.TextPrimary
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Button(
+                                    onClick = { saveDirectCloudSnapshot() },
+                                    enabled = !isUploadingCloudSnapshot,
+                                    colors = ButtonDefaults.buttonColors(containerColor = SettingsPalette.Navy),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("upload_cloud_snapshot_direct_button")
+                                ) {
+                                    if (isUploadingCloudSnapshot) {
+                                        CircularProgressIndicator(
+                                            color = Color.White,
+                                            modifier = Modifier.size(15.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isBn) "ক্লাউড ব্যাকআপ" else "Save Snapshot",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                OutlinedButton(
+                                    onClick = { openCloudSnapshotPicker() },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, SettingsPalette.Navy.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("restore_cloud_snapshot_direct_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.CloudDownload,
+                                        contentDescription = null,
+                                        tint = SettingsPalette.Navy,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isBn) "ক্লাউড রিস্টোর" else "Restore Snapshot",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SettingsPalette.Navy,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    second = {
+                        SettingsCardContainer(modifier = Modifier.testTag("google_drive_backup_card")) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                SettingsLeadingBadge(
+                                    icon = Icons.Default.Folder,
+                                    bgColor = SettingsPalette.AmberBg,
+                                    iconTint = Color(0xFFD97706)
+                                )
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column {
+                                    Text(
+                                        text = if (isBn) "লোকাল JSON ব্যাকআপ (০ কোটা)" else "Local JSON Backup (0 Quota)",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SettingsPalette.TextPrimary
+                                    )
+                                    Text(
+                                        text = if (isBn) "ফোন ও ট্যাবলেটের মধ্যে ০ ফায়ারবেস কোটায় ডেটা স্থানান্তর" else "Instant full-store file transfer with 0 Firebase quota",
+                                        fontSize = 12.sp,
+                                        color = SettingsPalette.TextSecondary
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            Text(
+                                text = if (isBn) {
+                                    "ফোন বা গুগল ড্রাইভে .json ফাইল হিসেবে সম্পূর্ণ স্টোর ব্যাকআপ সেভ করুন অথবা যেকোনো .json ব্যাকআপ ফাইল থেকে এক ট্যাপে রিস্টোর করুন।"
+                                } else {
+                                    "Export a complete .json backup file to device storage or Google Drive, or restore from any .json backup file with zero cloud reads or writes."
+                                },
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                color = SettingsPalette.TextSecondary
+                            )
+
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        exportJsonLauncher.launch("kmvs_backup_$dateFileStamp.json")
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = SettingsPalette.Maroon),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("export_json_backup_button")
+                                ) {
+                                    Icon(Icons.Default.Folder, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isBn) "JSON সেভ করুন" else "Export JSON",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        restoreJsonLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, Color(0xFF9CA3AF)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("restore_json_backup_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.CloudDownload,
+                                        contentDescription = null,
+                                        tint = SettingsPalette.TextPrimary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isBn) "JSON রিস্টোর" else "Restore JSON",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SettingsPalette.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(8.dp))
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        exportInventoryCsvLauncher.launch("inventory_$dateFileStamp.csv")
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 40.dp)
+                                ) {
+                                    Icon(Icons.Outlined.Description, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Stock CSV", fontSize = 11.sp)
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        exportKhataCsvLauncher.launch("khata_dues_$dateFileStamp.csv")
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 40.dp)
+                                ) {
+                                    Icon(Icons.Outlined.Description, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Khata CSV", fontSize = 11.sp)
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        scope.launch {
+                                            val json = onBuildFullBackupJson()
+                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                type = "text/plain"
+                                                putExtra(Intent.EXTRA_SUBJECT, "$storeName Backup ($dateFileStamp)")
+                                                putExtra(Intent.EXTRA_TEXT, json)
+                                            }
+                                            context.startActivity(Intent.createChooser(shareIntent, "Share Backup JSON"))
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 40.dp)
+                                ) {
+                                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(if (isBn) "শেয়ার" else "Share", fontSize = 11.sp)
+                                }
+                            }
+
+                            if (recoverableProductsCount > 0) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        onRepairBlankOrZeroProducts { res ->
+                                            res.onSuccess { report ->
+                                                val msg = if (report.repairedProductsCount == 0) {
+                                                    if (isBn) "সব পণ্যের নাম, দাম ও স্টক সঠিক আছে।" else "All products already have names, prices, and stock."
+                                                } else if (isBn) {
+                                                    "মেরামত সম্পন্ন (${report.repairedProductsCount}টি): নাম ${report.namesRecovered}, স্টক ${report.stockRecovered}, ক্রয়মূল্য ${report.costsRecovered}, বিক্রয়মূল্য ${report.pricesRecovered}"
+                                                } else {
+                                                    "Repaired ${report.repairedProductsCount}: ${report.namesRecovered} names, ${report.stockRecovered} stocks, ${report.costsRecovered} costs, ${report.pricesRecovered} prices"
+                                                }
+                                                onRecordActivity(msg)
+                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                            }.onFailure { err ->
+                                                Toast.makeText(context, err.message ?: "Repair failed", Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    },
+                                    enabled = !isRepairingProducts,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, SettingsPalette.AmberText.copy(alpha = 0.5f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(containerColor = SettingsPalette.AmberBg),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 44.dp)
+                                        .testTag("repair_restored_products_button")
+                                ) {
+                                    if (isRepairingProducts) {
+                                        CircularProgressIndicator(
+                                            color = SettingsPalette.AmberText,
+                                            modifier = Modifier.size(15.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Default.Sync,
+                                            contentDescription = null,
+                                            tint = SettingsPalette.AmberText,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                    }
+                                    Text(
+                                        text = if (isBn) {
+                                            "পণ্য ডেটা মেরামত করুন ($recoverableProductsCount)"
+                                        } else {
+                                            "Repair Restored Products ($recoverableProductsCount)"
+                                        },
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SettingsPalette.AmberText
+                                    )
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+
+            // 3. Migration & Advanced Utilities Card (Compact single card for Transfer Wizard, Khata Backfill & Sign-In Diagnostics)
+            item {
+                val canTransferData = currentUser?.role == UserRole.ADMIN && isOwnerProfile
+                SettingsCardContainer(modifier = Modifier.testTag("transfer_previous_data_card")) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        SettingsLeadingBadge(
+                            icon = Icons.Default.SwapHoriz,
+                            bgColor = SettingsPalette.BlueSoftBg,
+                            iconTint = SettingsPalette.Blue
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isBn) "ডেটা মাইগ্রেশন ও অ্যাডভান্সড টুলস" else "Data Migration & Advanced Tools",
+                                fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = if (isPasswordLinked) SettingsPalette.Green else SettingsPalette.AmberText
+                                color = SettingsPalette.TextPrimary
                             )
                             Text(
-                                text = if (isBn) "যেকোনো সময় Google বা ইমেইল+পাসওয়ার্ডে লগইন করুন" else "Log in with Google or Email+Password anytime",
-                                fontSize = 11.sp,
+                                text = if (isBn) {
+                                    "পুরনো প্রজেক্ট ট্রান্সফার, পাবলিক খাতা ব্যাকফিল এবং সাইন-ইন যাচাই"
+                                } else {
+                                    "Transfer from previous project, backfill public Khata, or inspect Google Sign-In"
+                                },
+                                fontSize = 12.sp,
                                 color = SettingsPalette.TextSecondary
                             )
                         }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Button(
-                            onClick = { showChangePasswordDialog = true },
-                            colors = ButtonDefaults.buttonColors(containerColor = SettingsPalette.Navy),
+                    }
+
+                    if (lastBackfillSummary != null) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Surface(
                             shape = RoundedCornerShape(8.dp),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                            modifier = Modifier
-                                .heightIn(min = if (isTablet) 48.dp else 36.dp)
-                                .testTag("change_password_button")
+                            color = SettingsPalette.AmberBg,
+                            border = BorderStroke(1.dp, SettingsPalette.AmberText.copy(alpha = 0.35f)),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = if (isPasswordLinked) {
-                                    if (isBn) "পরিবর্তন" else "Change"
-                                } else {
-                                    if (isBn) "সেট" else "Set"
-                                },
-                                fontSize = adaptiveBodySize(12.sp, 14.sp),
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White
+                                text = lastBackfillSummary!!,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = SettingsPalette.AmberText,
+                                modifier = Modifier.padding(10.dp)
                             )
                         }
                     }
-                }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
 
-                // Admin Privileges & Lockout Recovery button
-                OutlinedButton(
-                    onClick = { showAdminPrivilegesDialog = true },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, Color(0xFFD1D5DB)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = if (isTablet) 48.dp else 44.dp)
-                        .testTag("admin_privileges_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.AdminPanelSettings,
-                        contentDescription = null,
-                        tint = SettingsPalette.TextPrimary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (isBn) "অ্যাডমিন অধিকার ও লকআউট পুনরুদ্ধার" else "Admin Privileges & Lockout Recovery",
-                        fontSize = adaptiveBodySize(13.sp, 14.sp),
-                        fontWeight = FontWeight.SemiBold,
-                        color = SettingsPalette.TextPrimary
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                // All App Users & Sign-In Audit button
-                OutlinedButton(
-                    onClick = { showAllUsersAuditDialog = true },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, SettingsPalette.Blue.copy(alpha = 0.45f)),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = SettingsPalette.BlueSoftBg
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = if (isTablet) 48.dp else 44.dp)
-                        .testTag("all_app_users_audit_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Group,
-                        contentDescription = null,
-                        tint = SettingsPalette.Blue,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (isBn) "সকল অ্যাপ ব্যবহারকারী ও সাইন-ইন অডিট" else "All App Users & Sign-In Audit",
-                        fontSize = adaptiveBodySize(13.sp, 14.sp),
-                        fontWeight = FontWeight.SemiBold,
-                        color = SettingsPalette.Blue
-                    )
-                }
-            }
-                },
-                second = {
-            val isLive = syncStatus == SyncStatus.LIVE_ACTIVE
-            val statusColor = when (syncStatus) {
-                SyncStatus.LIVE_ACTIVE -> SettingsPalette.Green
-                SyncStatus.SYNCING -> SettingsPalette.Blue
-                SyncStatus.OFFLINE -> SettingsPalette.AmberText
-                SyncStatus.ERROR -> Color(0xFFDC2626)
-            }
-            val statusLabel = when (syncStatus) {
-                SyncStatus.LIVE_ACTIVE -> if (isBn) "লাইভ রিয়েল-টাইম মাল্টি-ডিভাইস সিঙ্ক সক্রিয়" else "Live Real-Time Multi-Device Sync Active"
-                SyncStatus.SYNCING -> if (isBn) "ক্লাউড ডেটা সিঙ্ক হচ্ছে..." else "Synchronizing Cloud Records..."
-                SyncStatus.OFFLINE -> if (isBn) "অফলাইন মোড ($pendingCount অপেক্ষমান)" else "Offline Mode • $pendingCount pending"
-                SyncStatus.ERROR -> if (isBn) "সিঙ্ক সতর্কতা (ট্যাপ করে দেখুন)" else "Sync Attention Needed (Tap for details)"
-            }
-
-            SettingsCardContainer(modifier = Modifier.testTag("sync_settings_card")) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onOpenSyncDetails() },
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    SettingsLeadingBadge(
-                        icon = Icons.Default.CloudSync,
-                        bgColor = SettingsPalette.GreenSoftBg,
-                        iconTint = SettingsPalette.Green
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (isBn) "ফায়ারস্টোর ক্লাউড সিনক্রোনাইজেশন" else "Firestore Cloud Synchronization",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = SettingsPalette.TextPrimary
-                        )
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(statusColor)
-                            )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { showTransferWizardDialog = true },
+                            enabled = canTransferData,
+                            colors = ButtonDefaults.buttonColors(containerColor = SettingsPalette.Navy),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 46.dp)
+                                .testTag("open_data_transfer_wizard_button")
+                        ) {
+                            Icon(Icons.Default.SwapHoriz, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = statusLabel,
+                                text = if (isBn) "ট্রান্সফার উইজার্ড" else "Transfer Wizard",
                                 fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (isLive) SettingsPalette.Green else statusColor
-                            )
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Text(
-                    text = if (isBn) {
-                        "সমস্ত ইনভেন্টরি, বিক্রি, খাতা লেজার এবং কর্মী ডেটা ফায়ারস্টোর স্ন্যাপশট লিসেনারের মাধ্যমে সব ডিভাইসে স্বয়ংক্রিয়ভাবে সিঙ্ক হয়।"
-                    } else {
-                        "All inventory, sales, khata ledgers, and staff data synchronize automatically in real-time across all connected devices via Firestore snapshot listeners."
-                    },
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp,
-                    color = SettingsPalette.TextSecondary
-                )
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = SettingsPalette.SubtleSurface,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Text(
-                            text = if (isBn) "সর্বশেষ পূর্ণাঙ্গ সমন্বয়:" else "Last Full Reconciliation:",
-                            fontSize = 12.sp,
-                            color = SettingsPalette.TextSecondary
-                        )
-                        Spacer(modifier = Modifier.height(3.dp))
-                        Text(
-                            text = StorePreferences.formatReconciliationTimestamp(effectiveReconciliationTs),
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = SettingsPalette.TextPrimary
-                        )
-                    }
-                }
-
-                if (!lastError.isNullOrBlank()) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = SettingsPalette.MaroonSoftBg,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = lastError,
-                                fontSize = 11.sp,
-                                color = SettingsPalette.Maroon,
-                                modifier = Modifier.weight(1f)
-                            )
-                            TextButton(onClick = onClearSyncError) {
-                                Text(if (isBn) "পরিষ্কার" else "Dismiss", fontSize = 11.sp)
-                            }
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Button(
-                    onClick = {
-                        onSyncNow()
-                        onRecordActivity("Triggered Force Resync")
-                    },
-                    enabled = syncStatus != SyncStatus.SYNCING,
-                    colors = ButtonDefaults.buttonColors(containerColor = SettingsPalette.Navy),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = if (isTablet) 48.dp else 44.dp)
-                        .testTag("settings_sync_now_button")
-                ) {
-                    if (syncStatus == SyncStatus.SYNCING) {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                    } else {
-                        Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                    }
-                    Text(
-                        text = if (isBn) "ফোর্স রিসিঙ্ক করুন" else "Force Resync",
-                        fontSize = adaptiveBodySize(13.sp, 14.sp),
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-                }
-            )
-        }
-
-        // 4 & 5. Backfill Public Khata History + Google Drive Cloud Backup (2 columns on Expanded tablet)
-        item {
-            AdaptiveTwoCardRow(
-                spacing = 14.dp,
-                first = {
-            SettingsCardContainer(modifier = Modifier.testTag("backfill_public_khata_card")) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    SettingsLeadingBadge(
-                        icon = Icons.Outlined.ReceiptLong,
-                        bgColor = SettingsPalette.AmberBg,
-                        iconTint = Color(0xFFD97706)
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column {
-                        Text(
-                            text = if (isBn) "পাবলিক খাতা ইতিহাস ব্যাকফিল" else "Backfill Public Khata History",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = SettingsPalette.TextPrimary
-                        )
-                        Text(
-                            text = if (isBn) "এককালীন অ্যাডমিন মাইগ্রেশন" else "One-Time Admin Migration",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFFD97706)
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Text(
-                    text = if (isBn) {
-                        "গ্রাহকদের পূর্ববর্তী সমস্ত লেজার এন্ট্রি প্রতিটি গ্রাহকের পৃথক public_ledger সাবকালেকশনে নিরাপদ ব্যাচে কপি করে। মূল লেজার এন্ট্রি অপরিবর্তিত থাকে।"
-                    } else {
-                        "Copies all past customer ledger entries into each customer's individual public_ledger subcollection in safe batches. Original ledger entries remain untouched."
-                    },
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp,
-                    color = SettingsPalette.TextSecondary
-                )
-
-                if (lastBackfillSummary != null) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = SettingsPalette.AmberBg,
-                        border = BorderStroke(1.dp, SettingsPalette.AmberText.copy(alpha = 0.35f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = lastBackfillSummary!!,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = SettingsPalette.AmberText,
-                            modifier = Modifier.padding(10.dp)
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Button(
-                    onClick = { showBackfillConfirmDialog = true },
-                    enabled = !isBackfilling,
-                    colors = ButtonDefaults.buttonColors(containerColor = SettingsPalette.GoldButton),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = if (isTablet) 48.dp else 44.dp)
-                        .testTag("backfill_khata_button")
-                ) {
-                    if (isBackfilling) {
-                        CircularProgressIndicator(
-                            color = Color.White,
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                    } else {
-                        Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                    }
-                    Text(
-                        text = if (isBn) "পাবলিক খাতা ইতিহাস ব্যাকফিল করুন" else "Backfill Public Khata History",
-                        fontSize = adaptiveBodySize(13.sp, 14.sp),
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
-                    )
-                }
-            }
-                },
-                second = {
-            SettingsCardContainer(modifier = Modifier.testTag("google_drive_backup_card")) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    SettingsLeadingBadge(
-                        icon = Icons.Default.CloudSync,
-                        bgColor = SettingsPalette.GreenSoftBg,
-                        iconTint = SettingsPalette.Green
-                    )
-                    Spacer(modifier = Modifier.width(12.dp))
-                    Column {
-                        Text(
-                            text = if (isBn) "গুগল ড্রাইভ ক্লাউড ব্যাকআপ" else "Google Drive Cloud Backup",
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = SettingsPalette.TextPrimary
-                        )
-                        Text(
-                            text = if (isBn) "গুগল ড্রাইভে নিবেদিত অফ-সাইট ব্যাকআপ" else "Dedicated off-site backups in Google Drive",
-                            fontSize = 12.sp,
-                            color = SettingsPalette.TextSecondary
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = SettingsPalette.SubtleSurface,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.AccountCircle,
-                                contentDescription = null,
-                                tint = SettingsPalette.TextPrimary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = backupAccountEmail,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = SettingsPalette.TextPrimary,
-                                modifier = Modifier.weight(1f),
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                        }
+
+                        OutlinedButton(
+                            onClick = { showBackfillConfirmDialog = true },
+                            enabled = !isBackfilling,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, SettingsPalette.GoldButton.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 46.dp)
+                                .testTag("backfill_khata_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.ReceiptLong,
+                                contentDescription = null,
+                                tint = SettingsPalette.GoldButton,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
-                                text = if (isBn) "পরিবর্তন" else "Change",
+                                text = if (isBn) "খাতা ব্যাকফিল" else "Khata Backfill",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = SettingsPalette.TextPrimary,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .clickable { showDriveConfigDialog = true }
-                                    .padding(horizontal = 6.dp, vertical = 2.dp)
-                                    .testTag("change_drive_account_button")
-                            )
-                        }
-
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.Folder,
-                                contentDescription = null,
-                                tint = Color(0xFFEAB308),
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Drive Folder: $driveFolderName",
-                                fontSize = 12.sp,
-                                color = Color(0xFF374151)
-                            )
-                        }
-
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Outlined.Schedule,
-                                contentDescription = null,
-                                tint = SettingsPalette.Green,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Last backed up: ${StorePreferences.formatTimestamp(lastBackupTs)}",
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = SettingsPalette.TextPrimary
+                                color = SettingsPalette.GoldButton,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         }
                     }
-                }
 
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Button(
-                        onClick = { showDriveBackupOptionsDialog = true },
-                        colors = ButtonDefaults.buttonColors(containerColor = SettingsPalette.Maroon),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = if (isTablet) 48.dp else 44.dp)
-                            .testTag("export_json_backup_button")
-                    ) {
-                        Icon(Icons.Default.CloudUpload, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (isBn) "ব্যাকআপ নিন" else "Backup Now",
-                            fontSize = adaptiveBodySize(12.sp, 14.sp),
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
+                    Spacer(modifier = Modifier.height(8.dp))
 
                     OutlinedButton(
-                        onClick = {
-                            showDriveRestoreOptionsDialog = true
-                            isLoadingCloudSnapshots = true
-                            scope.launch {
-                                val res = onFetchCloudSnapshots()
-                                isLoadingCloudSnapshots = false
-                                if (res.isSuccess) {
-                                    cloudSnapshots = res.getOrDefault(emptyList())
-                                }
-                            }
-                        },
+                        onClick = { showDiagnosticsDialog = true },
                         shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, Color(0xFF9CA3AF)),
+                        border = BorderStroke(1.dp, SettingsPalette.CardBorder),
                         modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = if (isTablet) 48.dp else 44.dp)
-                            .testTag("restore_json_backup_button")
+                            .fillMaxWidth()
+                            .heightIn(min = 44.dp)
+                            .testTag("view_sign_in_diagnostics_button")
                     ) {
                         Icon(
-                            imageVector = Icons.Default.CloudDownload,
+                            imageVector = Icons.Outlined.ManageSearch,
                             contentDescription = null,
                             tint = SettingsPalette.TextPrimary,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (isBn) "রিস্টোর" else "Restore Backup",
-                            fontSize = adaptiveBodySize(12.sp, 14.sp),
-                            fontWeight = FontWeight.Bold,
+                            text = if (isBn) "সাইন-ইন সার্টিফিকেট (SHA-1) দেখুন" else "View Sign-In & SHA-1 Certificate Info",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
                             color = SettingsPalette.TextPrimary
                         )
                     }
                 }
             }
-                }
-            )
-        }
 
-        item { Spacer(modifier = Modifier.height(24.dp)) }
+            // 4. Danger Zone: Reset Store Data
+            item {
+                DangerZoneStoreResetCard(
+                    isBn = isBn,
+                    currentUser = currentUser,
+                    isOwnerProfile = isOwnerProfile,
+                    productsCount = products.size,
+                    customersCount = customers.size,
+                    suppliersCount = suppliers.size,
+                    salesCount = sales.size,
+                    expensesCount = expenses.size,
+                    onlineOrdersCount = onlineOrdersCount,
+                    isWipingStoreData = isWipingStoreData,
+                    wipeProgressMessage = wipeProgressMessage,
+                    onWipeAllStoreData = onWipeAllStoreData,
+                    onWipeLocalDeviceOnly = onWipeLocalDeviceOnly,
+                    onFailedPinAttempt = { msg -> onRecordActivity(msg) }
+                )
+            }
+
+            item { Spacer(modifier = Modifier.height(24.dp)) }
         }
     }
 
@@ -1067,9 +1512,9 @@ fun CloudBackupTab(
             text = {
                 Text(
                     text = if (isBn) {
-                        "এটি প্রতিটি গ্রাহকের public_ledger সাবকালেকশনে সমস্ত পূর্ববর্তী খাতা এন্ট্রি কপি করবে। মূল লেজার এন্ট্রি অক্ষত থাকবে।"
+                        "এটি প্রতিটি গ্রাহকের public_ledger সাবকালেকশনে সমস্ত পূর্ববর্তী খাতা এন্ট্রি কপি করবে।"
                     } else {
-                        "This copies all historical customer ledger entries into each customer's public_ledger subcollection in Firestore in safe batches of 400."
+                        "This copies historical customer ledger entries into each customer's public_ledger subcollection in safe batches."
                     },
                     fontSize = 13.sp
                 )
@@ -1136,43 +1581,22 @@ fun CloudBackupTab(
             folderName = driveFolderName,
             isUploadingCloud = isUploadingCloudSnapshot,
             onSaveToDriveFile = {
-                exportJsonLauncher.launch("amar_dukan_backup_$dateFileStamp.json")
+                exportJsonLauncher.launch("kmvs_backup_$dateFileStamp.json")
             },
             onUploadCloudSnapshot = {
-                isUploadingCloudSnapshot = true
-                scope.launch {
-                    val backupId = "backup_$dateFileStamp"
-                    val json = buildBackupJson()
-                    val res = onUploadCloudSnapshot(backupId, backupAccountEmail, driveFolderName, json)
-                    isUploadingCloudSnapshot = false
-                    if (res.isSuccess) {
-                        val now = System.currentTimeMillis()
-                        StorePreferences.setLastBackupTimestamp(context, now)
-                        lastBackupTs = now
-                        showDriveBackupOptionsDialog = false
-                        onRecordActivity("Uploaded off-site cloud backup snapshot")
-                        Toast.makeText(
-                            context,
-                            if (isBn) "ক্লাউড স্ন্যাপশট সফলভাবে আপলোড হয়েছে!" else "Off-site cloud snapshot uploaded!",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    } else {
-                        Toast.makeText(
-                            context,
-                            "Cloud snapshot failed: ${res.exceptionOrNull()?.message}",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                }
+                saveDirectCloudSnapshot()
+                showDriveBackupOptionsDialog = false
             },
             onShareSnapshot = {
-                val json = buildBackupJson()
-                val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                    type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, "$storeName Backup ($dateFileStamp)")
-                    putExtra(Intent.EXTRA_TEXT, json)
+                scope.launch {
+                    val json = onBuildFullBackupJson()
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, "$storeName Backup ($dateFileStamp)")
+                        putExtra(Intent.EXTRA_TEXT, json)
+                    }
+                    context.startActivity(Intent.createChooser(shareIntent, "Send Backup to Google Drive"))
                 }
-                context.startActivity(Intent.createChooser(shareIntent, "Send Backup to Google Drive"))
             },
             onExportInventoryCsv = {
                 exportInventoryCsvLauncher.launch("inventory_$dateFileStamp.csv")
@@ -1212,13 +1636,13 @@ fun CloudBackupTab(
         val data = pendingRestoreData!!
         AlertDialog(
             onDismissRequest = { pendingRestoreData = null },
-            title = { Text(if (isBn) "ব্যাকআপ রিস্টোর নিশ্চিত করুন" else "Confirm Backup Restore") },
+            title = { Text(if (isBn) "ব্যাকআপ রিস্টোর নিশ্চিত করুন" else "Confirm Full Store Restore") },
             text = {
                 Text(
                     if (isBn) {
-                        "${data.products.size}টি পণ্য, ${data.customers.size}জন গ্রাহক, ${data.suppliers.size}জন সাপ্লায়ার, ${data.expenses.size}টি খরচ এবং ${data.employees.size}জন কর্মচারী ইম্পোর্ট করা হবে।"
+                        "${data.products.size}টি পণ্য, ${data.productBatches.size}টি স্টক ব্যাচ, ${data.customers.size}জন গ্রাহক, ${data.sales.size}টি বিল, ${data.purchases.size}টি পারচেজ এবং ${data.expenses.size}টি খরচ রিস্টোর করা হবে।"
                     } else {
-                        "Import ${data.products.size} products, ${data.customers.size} customers, ${data.suppliers.size} suppliers, ${data.expenses.size} expenses, and ${data.employees.size} staff profiles into your store?"
+                        "Restore ${data.products.size} products, ${data.productBatches.size} stock batches, ${data.customers.size} customers, ${data.sales.size} POS bills, ${data.purchases.size} purchases, and ${data.expenses.size} expenses into your store?"
                     }
                 )
             },
@@ -1229,7 +1653,7 @@ fun CloudBackupTab(
                         pendingRestoreData = null
                         Toast.makeText(
                             context,
-                            if (isBn) "ব্যাকআপ সফলভাবে রিস্টোর হয়েছে" else "Backup restored & queued for sync",
+                            if (isBn) "সম্পূর্ণ ব্যাকআপ সফলভাবে রিস্টোর হয়েছে!" else "Full store backup restored!",
                             Toast.LENGTH_SHORT
                         ).show()
                     },
@@ -1243,6 +1667,32 @@ fun CloudBackupTab(
                     Text(if (isBn) "বাতিল" else "Cancel")
                 }
             }
+        )
+    }
+
+    if (showTransferWizardDialog) {
+        DataTransferWizardDialog(
+            isBn = isBn,
+            migrationState = migrationState,
+            legacyConfig = legacyConfig,
+            legacySignedInAccount = legacySignedInAccount,
+            legacyServiceAccount = legacyServiceAccount,
+            onUpdateLegacyConfig = onUpdateLegacyConfig,
+            onLoadGoogleServicesJson = onLoadGoogleServicesJson,
+            onLoadServiceAccountJson = onLoadServiceAccountJson,
+            onClearServiceAccount = onClearServiceAccount,
+            onSignInToLegacyFirebase = onSignInToLegacyFirebase,
+            onFetchLegacyFirebasePreview = onFetchLegacyFirebasePreview,
+            onLoadBackupJsonForTransfer = onLoadBackupJsonForTransfer,
+            onExecuteTransfer = onExecuteTransfer,
+            onFinishLocallyAndSyncLater = onFinishTransferLocally,
+            onClearPreviewToIdle = onClearTransferPreview,
+            onResetAndClose = {
+                showTransferWizardDialog = false
+                onResetTransferWizard()
+            },
+            onBuildSafetyBackupJson = onBuildFullBackupJson,
+            onRecordActivity = onRecordActivity
         )
     }
 }

@@ -1,6 +1,20 @@
 {
+  "firestore": [
+    {
+      "database": "ai-studio-android-kalimata-37ec5cbc-d58b-47ac-b0be-8abf5ccd71fe",
+      "rules": "firestore.rules"
+    }
+  ],
+  "emulators": {
+    "firestore": {
+      "host": "127.0.0.1",
+      "port": 8085
+    },
+    "ui": {
+      "enabled": false
+    }
+  },
   "hosting": {
-    "site": "kalimatastore",
     "public": "public",
     "ignore": [
       "firebase.json",

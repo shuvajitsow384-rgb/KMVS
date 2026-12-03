@@ -67,8 +67,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
-import coil.compose.AsyncImage
 import com.example.data.model.Expense
+import com.example.ui.components.SafeBase64OrAsyncImage
 import com.example.ui.screens.ExpenseCategory
 import com.example.ui.theme.AdaptiveDialogContainer
 import com.example.ui.theme.TABLET_DIALOG_MAX_WIDTH
@@ -557,26 +557,14 @@ fun ExpensePhotoThumbnail(
     photoData: String,
     modifier: Modifier = Modifier
 ) {
-    val bitmap = remember(photoData) {
-        if (photoData.startsWith("data:image")) {
-            PhotoCompressor.base64ToBitmap(photoData)
-        } else null
-    }
-    if (bitmap != null) {
-        Image(
-            bitmap = bitmap.asImageBitmap(),
-            contentDescription = "Receipt Photo",
-            modifier = modifier,
-            contentScale = ContentScale.Crop
-        )
-    } else {
-        AsyncImage(
-            model = photoData,
-            contentDescription = "Receipt Photo",
-            modifier = modifier,
-            contentScale = ContentScale.Crop
-        )
-    }
+    SafeBase64OrAsyncImage(
+        imageData = photoData,
+        contentDescription = "Receipt Photo",
+        contentScale = ContentScale.Crop,
+        maxDimensionPx = 256,
+        preferRgb565 = true,
+        modifier = modifier
+    )
 }
 
 @Composable
@@ -626,26 +614,14 @@ fun ReceiptPhotoViewerDialog(
                         .background(viewerColors.elevatedSurface),
                     contentAlignment = Alignment.Center
                 ) {
-                    val bitmap = remember(expense.billPhotoUri) {
-                        if (expense.billPhotoUri.startsWith("data:image")) {
-                            PhotoCompressor.base64ToBitmap(expense.billPhotoUri)
-                        } else null
-                    }
-                    if (bitmap != null) {
-                        Image(
-                            bitmap = bitmap.asImageBitmap(),
-                            contentDescription = "Receipt Photo",
-                            modifier = Modifier.fillMaxWidth(),
-                            contentScale = ContentScale.Fit
-                        )
-                    } else {
-                        AsyncImage(
-                            model = expense.billPhotoUri,
-                            contentDescription = "Receipt Photo",
-                            modifier = Modifier.fillMaxWidth(),
-                            contentScale = ContentScale.Fit
-                        )
-                    }
+                    SafeBase64OrAsyncImage(
+                        imageData = expense.billPhotoUri,
+                        contentDescription = "Receipt Photo",
+                        contentScale = ContentScale.Fit,
+                        maxDimensionPx = 900,
+                        preferRgb565 = false,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
                 if (expense.note.isNotBlank()) {
                     Spacer(modifier = Modifier.height(10.dp))

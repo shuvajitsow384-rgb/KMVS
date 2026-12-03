@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -101,31 +102,42 @@ private val ENTRY_OPTIONS = listOf(
     "Credit Sales / Invoices"
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+class KhataTransactionHistoryState(
+    val dateTimeFormat: SimpleDateFormat,
+    val shortDateFormat: SimpleDateFormat
+) {
+    var searchQuery by mutableStateOf("")
+    var selectedPeriod by mutableStateOf("All Time")
+    var selectedPartyFilter by mutableStateOf("All Parties")
+    var selectedEntryFilter by mutableStateOf("All Entries")
+    var customStartMillis by mutableStateOf<Long?>(null)
+    var customEndMillis by mutableStateOf<Long?>(null)
+    var showStartDatePicker by mutableStateOf(false)
+    var showEndDatePicker by mutableStateOf(false)
+    val expandedItemsMap = mutableStateMapOf<String, Boolean>()
+
+    var customerNameMap by mutableStateOf<Map<String, String>>(emptyMap())
+    var supplierNameMap by mutableStateOf<Map<String, String>>(emptyMap())
+    var saleItemsBySaleId by mutableStateOf<Map<String, List<SaleItem>>>(emptyMap())
+    var runningBalancesByEntryId by mutableStateOf<Map<String, LedgerBalanceSnapshot>>(emptyMap())
+    var filteredEntries by mutableStateOf<List<LedgerEntry>>(emptyList())
+    var paymentsInTotal by mutableStateOf(0.0)
+    var creditGivenTotal by mutableStateOf(0.0)
+    var supplierPaidTotal by mutableStateOf(0.0)
+}
+
 @Composable
-fun KhataTransactionHistoryTab(
+fun rememberKhataTransactionHistoryState(
     ledgerEntries: List<LedgerEntry>,
     customers: List<Customer>,
     suppliers: List<Supplier>,
-    allSaleItems: List<SaleItem>,
-    isTablet: Boolean
-) {
-    val isBn = LanguageManager.isBengali
-
-    var searchQuery by rememberSaveable { mutableStateOf("") }
-    var selectedPeriod by rememberSaveable { mutableStateOf("All Time") }
-    var selectedPartyFilter by rememberSaveable { mutableStateOf("All Parties") }
-    var selectedEntryFilter by rememberSaveable { mutableStateOf("All Entries") }
-
-    var customStartMillis by rememberSaveable { mutableStateOf<Long?>(null) }
-    var customEndMillis by rememberSaveable { mutableStateOf<Long?>(null) }
-    var showStartDatePicker by remember { mutableStateOf(false) }
-    var showEndDatePicker by remember { mutableStateOf(false) }
-
-    val expandedItemsMap = remember { mutableStateMapOf<String, Boolean>() }
-
+    allSaleItems: List<SaleItem>
+): KhataTransactionHistoryState {
     val dateTimeFormat = remember { SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()) }
     val shortDateFormat = remember { SimpleDateFormat("dd MMM yyyy", Locale.getDefault()) }
+    val state = remember(dateTimeFormat, shortDateFormat) {
+        KhataTransactionHistoryState(dateTimeFormat, shortDateFormat)
+    }
 
     val customerNameMap = remember(customers) { customers.associate { it.id to it.name } }
     val supplierNameMap = remember(suppliers) { suppliers.associate { it.id to it.name } }
@@ -138,12 +150,12 @@ fun KhataTransactionHistoryTab(
 
     val filteredEntries = remember(
         ledgerEntries,
-        searchQuery,
-        selectedPeriod,
-        customStartMillis,
-        customEndMillis,
-        selectedPartyFilter,
-        selectedEntryFilter,
+        state.searchQuery,
+        state.selectedPeriod,
+        state.customStartMillis,
+        state.customEndMillis,
+        state.selectedPartyFilter,
+        state.selectedEntryFilter,
         customerNameMap,
         supplierNameMap
     ) {
@@ -156,7 +168,7 @@ fun KhataTransactionHistoryTab(
         val startOfToday = cal.timeInMillis
         val dayMs = 24L * 60 * 60 * 1000L
 
-        val (rangeStart, rangeEnd) = when (selectedPeriod) {
+        val (rangeStart, rangeEnd) = when (state.selectedPeriod) {
             "Today" -> startOfToday to (startOfToday + dayMs - 1L)
             "Yesterday" -> (startOfToday - dayMs) to (startOfToday - 1L)
             "Last 7 Days" -> (startOfToday - 6L * dayMs) to Long.MAX_VALUE
@@ -171,20 +183,20 @@ fun KhataTransactionHistoryTab(
                 monthCal.timeInMillis to Long.MAX_VALUE
             }
             "Custom Range" -> {
-                val s = customStartMillis?.let { startOfDayMillis(it) } ?: Long.MIN_VALUE
-                val e = customEndMillis?.let { endOfDayMillis(it) } ?: Long.MAX_VALUE
+                val s = state.customStartMillis?.let { startOfDayMillis(it) } ?: Long.MIN_VALUE
+                val e = state.customEndMillis?.let { endOfDayMillis(it) } ?: Long.MAX_VALUE
                 s to e
             }
             else -> Long.MIN_VALUE to Long.MAX_VALUE
         }
 
-        val query = searchQuery.trim()
+        val query = state.searchQuery.trim()
         ledgerEntries.filter { entry ->
             val inPeriod = entry.datetime in rangeStart..rangeEnd
             if (!inPeriod) return@filter false
 
             val isSupp = KhataUtils.isSupplierParty(entry)
-            val matchesParty = when (selectedPartyFilter) {
+            val matchesParty = when (state.selectedPartyFilter) {
                 "Customers" -> !isSupp
                 "Suppliers" -> isSupp
                 else -> true
@@ -192,7 +204,7 @@ fun KhataTransactionHistoryTab(
             if (!matchesParty) return@filter false
 
             val isPayment = KhataUtils.isPaymentEntry(entry)
-            val matchesEntry = when (selectedEntryFilter) {
+            val matchesEntry = when (state.selectedEntryFilter) {
                 "Payments In/Out" -> isPayment
                 "Credit Sales / Invoices" -> !isPayment
                 else -> true
@@ -225,11 +237,33 @@ fun KhataTransactionHistoryTab(
             .sumOf { it.amount }
     }
 
-    val chipColors = FilterChipDefaults.filterChipColors(
-        selectedContainerColor = MaterialTheme.appColors.primaryButtonBg,
-        selectedLabelColor = Color.White,
-        containerColor = MaterialTheme.appColors.cardSurface,
-        labelColor = MaterialTheme.appColors.textSecondary
+    state.customerNameMap = customerNameMap
+    state.supplierNameMap = supplierNameMap
+    state.saleItemsBySaleId = saleItemsBySaleId
+    state.runningBalancesByEntryId = runningBalancesByEntryId
+    state.filteredEntries = filteredEntries
+    state.paymentsInTotal = paymentsInTotal
+    state.creditGivenTotal = creditGivenTotal
+    state.supplierPaidTotal = supplierPaidTotal
+
+    return state
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun KhataTransactionHistoryTab(
+    ledgerEntries: List<LedgerEntry>,
+    customers: List<Customer>,
+    suppliers: List<Supplier>,
+    allSaleItems: List<SaleItem>,
+    isTablet: Boolean
+) {
+    val isBn = LanguageManager.isBengali
+    val state = rememberKhataTransactionHistoryState(
+        ledgerEntries = ledgerEntries,
+        customers = customers,
+        suppliers = suppliers,
+        allSaleItems = allSaleItems
     )
 
     Box(
@@ -240,16 +274,41 @@ fun KhataTransactionHistoryTab(
     ) {
         LazyColumn(
             modifier = Modifier
-                .then(if (isTablet) Modifier.widthIn(max = 980.dp).fillMaxWidth() else Modifier.fillMaxWidth())
+                .fillMaxWidth()
                 .testTag("khata_transaction_history_list"),
-            contentPadding = PaddingValues(14.dp),
+            contentPadding = PaddingValues(vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            // Search Field
-            item {
+            khataTransactionHistoryItems(
+                state = state,
+                isBn = isBn,
+                isTablet = isTablet
+            )
+        }
+    }
+
+    KhataTransactionHistoryDialogs(state = state)
+}
+
+fun LazyListScope.khataTransactionHistoryItems(
+    state: KhataTransactionHistoryState,
+    isBn: Boolean,
+    isTablet: Boolean
+) {
+    val tabletContentModifier = if (isTablet) Modifier.widthIn(max = 980.dp).fillMaxWidth() else Modifier.fillMaxWidth()
+
+    // Search Field
+    item(key = "history_search_field") {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Box(modifier = tabletContentModifier) {
                 OutlinedTextField(
-                    value = searchQuery,
-                    onValueChange = { searchQuery = it },
+                    value = state.searchQuery,
+                    onValueChange = { state.searchQuery = it },
                     placeholder = {
                         Text(
                             text = if (isBn) "নাম, নোট বা ইনভয়েস দিয়ে খুঁজুন..." else "Search by party name, note, or invoice...",
@@ -263,9 +322,9 @@ fun KhataTransactionHistoryTab(
                             modifier = Modifier.size(18.dp)
                         )
                     },
-                    trailingIcon = if (searchQuery.isNotBlank()) {
+                    trailingIcon = if (state.searchQuery.isNotBlank()) {
                         {
-                            IconButton(onClick = { searchQuery = "" }) {
+                            IconButton(onClick = { state.searchQuery = "" }) {
                                 Icon(
                                     imageVector = Icons.Default.Clear,
                                     contentDescription = "Clear search",
@@ -287,9 +346,24 @@ fun KhataTransactionHistoryTab(
                     )
                 )
             }
+        }
+    }
 
-            // Period Chips Row
-            item {
+    // Period Chips Row
+    item(key = "history_period_chips") {
+        val chipColors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = MaterialTheme.appColors.primaryButtonBg,
+            selectedLabelColor = Color.White,
+            containerColor = MaterialTheme.appColors.cardSurface,
+            labelColor = MaterialTheme.appColors.textSecondary
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Box(modifier = tabletContentModifier) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -299,13 +373,13 @@ fun KhataTransactionHistoryTab(
                 ) {
                     PERIOD_OPTIONS.forEach { period ->
                         FilterChip(
-                            selected = selectedPeriod == period,
+                            selected = state.selectedPeriod == period,
                             onClick = {
-                                selectedPeriod = period
-                                if (period == "Custom Range" && customStartMillis == null) {
+                                state.selectedPeriod = period
+                                if (period == "Custom Range" && state.customStartMillis == null) {
                                     val now = System.currentTimeMillis()
-                                    customStartMillis = now - 7L * 24L * 60L * 60L * 1000L
-                                    customEndMillis = now
+                                    state.customStartMillis = now - 7L * 24L * 60L * 60L * 1000L
+                                    state.customEndMillis = now
                                 }
                             },
                             label = {
@@ -318,17 +392,26 @@ fun KhataTransactionHistoryTab(
                             colors = chipColors,
                             border = FilterChipDefaults.filterChipBorder(
                                 enabled = true,
-                                selected = selectedPeriod == period,
+                                selected = state.selectedPeriod == period,
                                 borderColor = MaterialTheme.appColors.cardBorder
                             )
                         )
                     }
                 }
             }
+        }
+    }
 
-            // Custom Range Date Selectors
-            if (selectedPeriod == "Custom Range") {
-                item {
+    // Custom Range Date Selectors
+    if (state.selectedPeriod == "Custom Range") {
+        item(key = "history_custom_dates") {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                Box(modifier = tabletContentModifier) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -341,7 +424,7 @@ fun KhataTransactionHistoryTab(
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = if (isTablet) 48.dp else 40.dp)
-                                .clickable { showStartDatePicker = true }
+                                .clickable { state.showStartDatePicker = true }
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -355,7 +438,7 @@ fun KhataTransactionHistoryTab(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "From: ${customStartMillis?.let { shortDateFormat.format(Date(it)) } ?: "Select"}",
+                                    text = "From: ${state.customStartMillis?.let { state.shortDateFormat.format(Date(it)) } ?: "Select"}",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = MaterialTheme.appColors.textPrimary
@@ -370,7 +453,7 @@ fun KhataTransactionHistoryTab(
                             modifier = Modifier
                                 .weight(1f)
                                 .heightIn(min = if (isTablet) 48.dp else 40.dp)
-                                .clickable { showEndDatePicker = true }
+                                .clickable { state.showEndDatePicker = true }
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
@@ -384,7 +467,7 @@ fun KhataTransactionHistoryTab(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "To: ${customEndMillis?.let { shortDateFormat.format(Date(it)) } ?: "Select"}",
+                                    text = "To: ${state.customEndMillis?.let { state.shortDateFormat.format(Date(it)) } ?: "Select"}",
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = MaterialTheme.appColors.textPrimary
@@ -394,9 +477,24 @@ fun KhataTransactionHistoryTab(
                     }
                 }
             }
+        }
+    }
 
-            // Party Chips Row
-            item {
+    // Party Chips Row
+    item(key = "history_party_chips") {
+        val chipColors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = MaterialTheme.appColors.primaryButtonBg,
+            selectedLabelColor = Color.White,
+            containerColor = MaterialTheme.appColors.cardSurface,
+            labelColor = MaterialTheme.appColors.textSecondary
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Box(modifier = tabletContentModifier) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -406,8 +504,8 @@ fun KhataTransactionHistoryTab(
                 ) {
                     PARTY_OPTIONS.forEach { party ->
                         FilterChip(
-                            selected = selectedPartyFilter == party,
-                            onClick = { selectedPartyFilter = party },
+                            selected = state.selectedPartyFilter == party,
+                            onClick = { state.selectedPartyFilter = party },
                             label = {
                                 Text(
                                     text = party,
@@ -418,16 +516,31 @@ fun KhataTransactionHistoryTab(
                             colors = chipColors,
                             border = FilterChipDefaults.filterChipBorder(
                                 enabled = true,
-                                selected = selectedPartyFilter == party,
+                                selected = state.selectedPartyFilter == party,
                                 borderColor = MaterialTheme.appColors.cardBorder
                             )
                         )
                     }
                 }
             }
+        }
+    }
 
-            // Entry Type Chips Row
-            item {
+    // Entry Type Chips Row
+    item(key = "history_entry_chips") {
+        val chipColors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = MaterialTheme.appColors.primaryButtonBg,
+            selectedLabelColor = Color.White,
+            containerColor = MaterialTheme.appColors.cardSurface,
+            labelColor = MaterialTheme.appColors.textSecondary
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Box(modifier = tabletContentModifier) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -437,8 +550,8 @@ fun KhataTransactionHistoryTab(
                 ) {
                     ENTRY_OPTIONS.forEach { entryFilter ->
                         FilterChip(
-                            selected = selectedEntryFilter == entryFilter,
-                            onClick = { selectedEntryFilter = entryFilter },
+                            selected = state.selectedEntryFilter == entryFilter,
+                            onClick = { state.selectedEntryFilter = entryFilter },
                             label = {
                                 Text(
                                     text = entryFilter,
@@ -449,16 +562,25 @@ fun KhataTransactionHistoryTab(
                             colors = chipColors,
                             border = FilterChipDefaults.filterChipBorder(
                                 enabled = true,
-                                selected = selectedEntryFilter == entryFilter,
+                                selected = state.selectedEntryFilter == entryFilter,
                                 borderColor = MaterialTheme.appColors.cardBorder
                             )
                         )
                     }
                 }
             }
+        }
+    }
 
-            // Period Ledger Summary Card
-            item {
+    // Period Ledger Summary Card
+    item(key = "history_summary_card") {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp),
+            contentAlignment = Alignment.TopCenter
+        ) {
+            Box(modifier = tabletContentModifier) {
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -489,7 +611,7 @@ fun KhataTransactionHistoryTab(
                                 color = MaterialTheme.appColors.bottomBarSelectedPill
                             ) {
                                 Text(
-                                    text = "${filteredEntries.size} Entries",
+                                    text = "${state.filteredEntries.size} Entries",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.appColors.navyPrimary,
@@ -506,21 +628,21 @@ fun KhataTransactionHistoryTab(
                         ) {
                             SummaryMetricBox(
                                 label = "Payments In",
-                                amount = paymentsInTotal,
+                                amount = state.paymentsInTotal,
                                 valueColor = MaterialTheme.appColors.successGreen,
                                 tintColor = MaterialTheme.appColors.lightGreenTint,
                                 modifier = Modifier.weight(1f)
                             )
                             SummaryMetricBox(
                                 label = "Credit Given",
-                                amount = creditGivenTotal,
+                                amount = state.creditGivenTotal,
                                 valueColor = MaterialTheme.appColors.dangerAccent,
                                 tintColor = MaterialTheme.appColors.lightRedTint,
                                 modifier = Modifier.weight(1f)
                             )
                             SummaryMetricBox(
                                 label = "Supplier Paid",
-                                amount = supplierPaidTotal,
+                                amount = state.supplierPaidTotal,
                                 valueColor = MaterialTheme.appColors.accentMaroon,
                                 tintColor = MaterialTheme.appColors.restockAlertTint,
                                 modifier = Modifier.weight(1f)
@@ -529,10 +651,19 @@ fun KhataTransactionHistoryTab(
                     }
                 }
             }
+        }
+    }
 
-            // Ledger Entries List (Newest First)
-            if (filteredEntries.isEmpty()) {
-                item {
+    // Ledger Entries List (Newest First)
+    if (state.filteredEntries.isEmpty()) {
+        item(key = "history_empty_card") {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                Box(modifier = tabletContentModifier) {
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(14.dp),
@@ -566,76 +697,89 @@ fun KhataTransactionHistoryTab(
                         }
                     }
                 }
+            }
+        }
+    } else {
+        items(state.filteredEntries, key = { "ledger_${it.id}" }) { entry ->
+            val isSupp = KhataUtils.isSupplierParty(entry)
+            val partyName = entry.partyName.ifBlank {
+                if (isSupp) state.supplierNameMap[entry.partyId] ?: "Supplier"
+                else state.customerNameMap[entry.partyId] ?: "Customer"
+            }
+            val isPayment = KhataUtils.isPaymentEntry(entry)
+            val isCreditSale = !isSupp && !isPayment && entry.referenceId.isNotBlank()
+            val saleItemsForEntry = if (isCreditSale || (!isSupp && entry.referenceId.isNotBlank())) {
+                state.saleItemsBySaleId[entry.referenceId].orEmpty()
             } else {
-                items(filteredEntries, key = { it.id }) { entry ->
-                    val isSupp = KhataUtils.isSupplierParty(entry)
-                    val partyName = entry.partyName.ifBlank {
-                        if (isSupp) supplierNameMap[entry.partyId] ?: "Supplier"
-                        else customerNameMap[entry.partyId] ?: "Customer"
-                    }
-                    val isPayment = KhataUtils.isPaymentEntry(entry)
-                    val isCreditSale = !isSupp && !isPayment && entry.referenceId.isNotBlank()
-                    val saleItemsForEntry = if (isCreditSale || (!isSupp && entry.referenceId.isNotBlank())) {
-                        saleItemsBySaleId[entry.referenceId].orEmpty()
-                    } else {
-                        emptyList()
-                    }
-                    val isExpanded = expandedItemsMap[entry.id] == true
+                emptyList()
+            }
+            val isExpanded = state.expandedItemsMap[entry.id] == true
 
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp),
+                contentAlignment = Alignment.TopCenter
+            ) {
+                Box(modifier = tabletContentModifier) {
                     LedgerTransactionRowCard(
                         entry = entry,
                         partyName = partyName,
                         isSupplier = isSupp,
                         isPayment = isPayment,
                         isBn = isBn,
-                        dateText = dateTimeFormat.format(Date(entry.datetime)),
-                        balanceSnapshot = runningBalancesByEntryId[entry.id],
+                        dateText = state.dateTimeFormat.format(Date(entry.datetime)),
+                        balanceSnapshot = state.runningBalancesByEntryId[entry.id],
                         saleItems = saleItemsForEntry,
                         isExpanded = isExpanded,
-                        onToggleExpand = { expandedItemsMap[entry.id] = !isExpanded }
+                        onToggleExpand = { state.expandedItemsMap[entry.id] = !isExpanded }
                     )
                 }
             }
         }
     }
+}
 
-    if (showStartDatePicker) {
-        val state = rememberDatePickerState(initialSelectedDateMillis = customStartMillis ?: System.currentTimeMillis())
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun KhataTransactionHistoryDialogs(state: KhataTransactionHistoryState) {
+    if (state.showStartDatePicker) {
+        val datePickerState = rememberDatePickerState(initialSelectedDateMillis = state.customStartMillis ?: System.currentTimeMillis())
         DatePickerDialog(
-            onDismissRequest = { showStartDatePicker = false },
+            onDismissRequest = { state.showStartDatePicker = false },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        customStartMillis = state.selectedDateMillis
-                        showStartDatePicker = false
+                        state.customStartMillis = datePickerState.selectedDateMillis
+                        state.showStartDatePicker = false
                     }
                 ) { Text("Apply") }
             },
             dismissButton = {
-                TextButton(onClick = { showStartDatePicker = false }) { Text("Cancel") }
+                TextButton(onClick = { state.showStartDatePicker = false }) { Text("Cancel") }
             }
         ) {
-            DatePicker(state = state)
+            DatePicker(state = datePickerState)
         }
     }
 
-    if (showEndDatePicker) {
-        val state = rememberDatePickerState(initialSelectedDateMillis = customEndMillis ?: System.currentTimeMillis())
+    if (state.showEndDatePicker) {
+        val datePickerState = rememberDatePickerState(initialSelectedDateMillis = state.customEndMillis ?: System.currentTimeMillis())
         DatePickerDialog(
-            onDismissRequest = { showEndDatePicker = false },
+            onDismissRequest = { state.showEndDatePicker = false },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        customEndMillis = state.selectedDateMillis
-                        showEndDatePicker = false
+                        state.customEndMillis = datePickerState.selectedDateMillis
+                        state.showEndDatePicker = false
                     }
                 ) { Text("Apply") }
             },
             dismissButton = {
-                TextButton(onClick = { showEndDatePicker = false }) { Text("Cancel") }
+                TextButton(onClick = { state.showEndDatePicker = false }) { Text("Cancel") }
             }
         ) {
-            DatePicker(state = state)
+            DatePicker(state = datePickerState)
         }
     }
 }

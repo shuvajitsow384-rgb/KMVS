@@ -1,0 +1,316 @@
+package com.example.util
+
+import android.graphics.Bitmap
+import android.util.Base64
+import com.example.data.firestore.FirestoreDocMappers
+import com.example.data.model.Product
+import com.example.data.model.ProductBatch
+import com.example.data.model.PurchaseItem
+import com.example.data.model.SaleItem
+import com.example.data.model.StockOutEntry
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.ByteArrayOutputStream
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class ProductRecoveryAndPhotoTest {
+
+    @Test
+    fun `firestore product mapper handles legacy aliases, nested name map, and currency strings`() {
+        val data = mapOf<String, Any?>(
+            "name" to mapOf("en" to "Aashirvaad Atta 5kg", "bn" to "আশীর্বাদ আটা"),
+            "cat" to "Staples",
+            "unit" to "bag",
+            "purchasePrice" to "₹ 195.50",
+            "salePrice" to "230.00",
+            "qty" to "14",
+            "sku" to "8901725123456"
+        )
+
+        val mapped = FirestoreDocMappers.mapToProduct("prod_legacy_1", data)
+        assertNotNull(mapped)
+        assertEquals("Aashirvaad Atta 5kg", mapped!!.nameEn)
+        assertEquals("আশীর্বাদ আটা", mapped.nameBn)
+        assertEquals("Staples", mapped.category)
+        assertEquals("bag", mapped.unitType)
+        assertEquals(195.5, mapped.costPrice, 0.001)
+        assertEquals(230.0, mapped.sellingPrice, 0.001)
+        assertEquals(14.0, mapped.currentStock, 0.001)
+        assertEquals("8901725123456", mapped.barcode)
+    }
+
+    @Test
+    fun `product recovery engine recovers blank names and zero stock and prices from catalog, batches, and bills`() {
+        val blankFromCatalog = Product(
+            id = "p_cat",
+            nameEn = "",
+            category = "Biscuits",
+            unitType = "piece",
+            costPrice = 0.0,
+            sellingPrice = 0.0,
+            currentStock = 0.0,
+            barcode = "89012340001"
+        )
+        val blankFromBillsAndBatches = Product(
+            id = "p_bill",
+            nameEn = "",
+            category = "Spices",
+            unitType = "piece",
+            costPrice = 0.0,
+            sellingPrice = 0.0,
+            currentStock = 0.0,
+            barcode = "89012340002"
+        )
+        val boxFallbackOnly = Product(
+            id = "p_box",
+            nameEn = "",
+            category = "Agarbatti",
+            unitType = "packet",
+            costPrice = 0.0,
+            sellingPrice = 0.0,
+            currentStock = 0.0,
+            barcode = "890999888777",
+            secondaryUnitType = "box",
+            secondaryUnitRatio = 12.0,
+            boxPrice = 180.0
+        )
+
+        val catalog = listOf(
+            Product(
+                id = "p_cat",
+                nameEn = "Britannia Good Day",
+                nameBn = "গুড ডে",
+                category = "Biscuits",
+                sellingPrice = 20.0,
+                mrp = 20.0
+            )
+        )
+        val batches = listOf(
+            ProductBatch(id = "b1", productId = "p_cat", batchNumber = "B1", quantity = 10.0, costPrice = 15.0, sellingPrice = 20.0),
+            ProductBatch(id = "b2", productId = "p_cat", batchNumber = "B2", quantity = 5.0, costPrice = 18.0, sellingPrice = 20.0),
+            ProductBatch(id = "b3", productId = "p_bill", batchNumber = "SP-01", quantity = 24.0, costPrice = 0.0, sellingPrice = 0.0)
+        )
+        val purchases = listOf(
+            PurchaseItem(id = "pi1", purchaseId = "pur1", productId = "p_bill", productName = "Sunrise Haldi 100g", quantity = 24.0, unitCost = 22.0, subtotal = 528.0)
+        )
+        val sales = listOf(
+            SaleItem(id = "si1", saleId = "s1", productId = "p_bill", productNameEn = "Sunrise Turmeric Powder 100g", quantity = 2.0, unitPrice = 30.0, subtotal = 60.0)
+        )
+        val stockOuts = listOf(
+            StockOutEntry(id = "so1", productId = "p_box", productName = "Mangaldeep Jasmine", quantity = 1.0, costPrice = 10.0)
+        )
+
+        val report = ProductRecoveryEngine.reconcileProducts(
+            products = listOf(blankFromCatalog, blankFromBillsAndBatches, boxFallbackOnly),
+            batches = batches,
+            purchaseItems = purchases,
+            saleItems = sales,
+            stockOutEntries = stockOuts,
+            publicCatalogEntries = catalog
+        )
+
+        assertEquals(3, report.repairedProductsCount)
+        assertEquals(3, report.namesRecovered)
+        assertEquals(2, report.stockRecovered)
+        assertEquals(3, report.costsRecovered)
+        assertEquals(3, report.pricesRecovered)
+
+        val fixedCat = report.repairedProducts.first { it.id == "p_cat" }
+        assertEquals("Britannia Good Day", fixedCat.nameEn)
+        assertEquals(15.0, fixedCat.currentStock, 0.001)
+        assertEquals(16.0, fixedCat.costPrice, 0.001) // weighted avg (10*15 + 5*18)/15 = 16.0
+        assertEquals(20.0, fixedCat.sellingPrice, 0.001)
+
+        val fixedBill = report.repairedProducts.first { it.id == "p_bill" }
+        assertEquals("Sunrise Turmeric Powder 100g", fixedBill.nameEn)
+        assertEquals(24.0, fixedBill.currentStock, 0.001)
+        assertEquals(22.0, fixedBill.costPrice, 0.001)
+        assertEquals(30.0, fixedBill.sellingPrice, 0.001)
+
+        val fixedBox = report.repairedProducts.first { it.id == "p_box" }
+        assertEquals("Mangaldeep Jasmine", fixedBox.nameEn)
+        assertEquals(10.0, fixedBox.costPrice, 0.001)
+        assertEquals(15.0, fixedBox.sellingPrice, 0.001) // 180 / 12 = 15.0
+    }
+
+    @Test
+    fun `store merge keep-existing fills blank name and zero stock and price on matched products`() {
+        val brokenExisting = Product(
+            id = "prod_1",
+            nameEn = "",
+            unitType = "piece",
+            costPrice = 0.0,
+            sellingPrice = 0.0,
+            currentStock = 0.0,
+            barcode = "890000111222"
+        )
+        val incomingRepaired = Product(
+            id = "prod_1",
+            nameEn = "Tata Tea Gold 250g",
+            unitType = "packet",
+            costPrice = 95.0,
+            sellingPrice = 115.0,
+            currentStock = 18.0,
+            barcode = "890000111222"
+        )
+
+        val plan = StoreMergeEngine.buildMergePlan(
+            existing = ExistingStoreSnapshot(products = listOf(brokenExisting)),
+            incoming = FullStoreTransferBundle(products = listOf(incomingRepaired)),
+            policy = MergeConflictPolicy.KEEP_EXISTING
+        )
+
+        assertEquals(1, plan.summary.products.updated)
+        val merged = plan.productsToUpsert.single()
+        assertEquals("Tata Tea Gold 250g", merged.nameEn)
+        assertEquals("packet", merged.unitType)
+        assertEquals(95.0, merged.costPrice, 0.001)
+        assertEquals(115.0, merged.sellingPrice, 0.001)
+        assertEquals(18.0, merged.currentStock, 0.001)
+    }
+
+    @Test
+    fun `photo compressor base64ToSampledBitmap downsamples oversized images and caches result safely`() {
+        PhotoCompressor.clearMemoryCache()
+        assertNull(PhotoCompressor.base64ToSampledBitmap("not_valid_base64!!!"))
+
+        val src = Bitmap.createBitmap(1024, 1024, Bitmap.Config.ARGB_8888)
+        val out = ByteArrayOutputStream()
+        src.compress(Bitmap.CompressFormat.JPEG, 80, out)
+        src.recycle()
+        val dataUri = "data:image/jpeg;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+
+        val thumb = PhotoCompressor.base64ToSampledBitmap(
+            dataString = dataUri,
+            maxDimensionPx = 256,
+            preferRgb565 = true
+        )
+        assertNotNull(thumb)
+        assertTrue(thumb!!.width in 1..256)
+        assertTrue(thumb.height in 1..256)
+        assertTrue(thumb.config == Bitmap.Config.RGB_565 || thumb.config == Bitmap.Config.ARGB_8888)
+
+        val cached = PhotoCompressor.getCachedSampledBitmap(
+            dataString = dataUri,
+            maxDimensionPx = 256,
+            preferRgb565 = true
+        )
+        assertNotNull(cached)
+        assertTrue(cached === thumb)
+    }
+
+    @Test
+    fun `previewRecoverableCount ignores legitimately out-of-stock products without batches`() {
+        val outOfStockHealthy = Product(
+            id = "p_oos",
+            nameEn = "Parle-G 100g",
+            costPrice = 8.0,
+            sellingPrice = 10.0,
+            currentStock = 0.0
+        )
+        val inStockHealthy = Product(
+            id = "p_ok",
+            nameEn = "Maggi 70g",
+            costPrice = 12.0,
+            sellingPrice = 14.0,
+            currentStock = 25.0
+        )
+
+        val count = ProductRecoveryEngine.previewRecoverableCount(
+            products = listOf(outOfStockHealthy, inStockHealthy),
+            batches = emptyList()
+        )
+        assertEquals(0, count)
+    }
+
+    @Test
+    fun `missing cost and selling prices recover from MRP, bulk tiers, and margin fallback and drop count to zero`() {
+        val missingCostOnly = Product(
+            id = "p_no_cost",
+            nameEn = "Tata Salt 1kg",
+            costPrice = 0.0,
+            sellingPrice = 28.0,
+            currentStock = 10.0
+        )
+        val missingBothWithMrp = Product(
+            id = "p_mrp_only",
+            nameEn = "Lifebuoy Soap",
+            costPrice = 0.0,
+            sellingPrice = 0.0,
+            mrp = 40.0,
+            currentStock = 5.0
+        )
+        val missingBothWithBulk = Product(
+            id = "p_bulk_only",
+            nameEn = "Mustard Oil",
+            costPrice = 0.0,
+            sellingPrice = 0.0,
+            bulkUnitType = "packet",
+            bulkQuantity = 0.5,
+            bulkPrice = 55.0,
+            currentStock = 0.0
+        )
+        val missingSellingWithCost = Product(
+            id = "p_cost_only",
+            nameEn = "Chana Dal",
+            costPrice = 80.0,
+            sellingPrice = 0.0,
+            currentStock = 4.0
+        )
+        val healthyOutOfStock = Product(
+            id = "p_oos_ok",
+            nameEn = "Sold Out Chips",
+            costPrice = 15.0,
+            sellingPrice = 20.0,
+            currentStock = 0.0
+        )
+
+        val allProducts = listOf(
+            missingCostOnly,
+            missingBothWithMrp,
+            missingBothWithBulk,
+            missingSellingWithCost,
+            healthyOutOfStock
+        )
+
+        assertEquals(4, ProductRecoveryEngine.previewRecoverableCount(allProducts, emptyList()))
+
+        val report = ProductRecoveryEngine.reconcileProducts(
+            products = allProducts,
+            batches = emptyList(),
+            purchaseItems = emptyList(),
+            saleItems = emptyList(),
+            markNeedsSync = false
+        )
+
+        assertEquals(4, report.repairedProductsCount)
+        assertEquals(3, report.costsRecovered)
+        assertEquals(3, report.pricesRecovered)
+
+        val fixedNoCost = report.repairedProducts.first { it.id == "p_no_cost" }
+        assertEquals(23.8, fixedNoCost.costPrice, 0.01) // 28 * 0.85
+
+        val fixedMrp = report.repairedProducts.first { it.id == "p_mrp_only" }
+        assertEquals(40.0, fixedMrp.sellingPrice, 0.01)
+        assertEquals(34.0, fixedMrp.costPrice, 0.01) // 40 * 0.85
+
+        val fixedBulk = report.repairedProducts.first { it.id == "p_bulk_only" }
+        assertEquals(110.0, fixedBulk.sellingPrice, 0.01) // 55 / 0.5
+        assertEquals(93.5, fixedBulk.costPrice, 0.01) // 110 * 0.85
+
+        val fixedCostOnly = report.repairedProducts.first { it.id == "p_cost_only" }
+        assertEquals(92.0, fixedCostOnly.sellingPrice, 0.01) // 80 * 1.15
+
+        // Second pass after saving must yield 0 recoverable items (button hides cleanly)
+        val repairedById = report.repairedProducts.associateBy { it.id }
+        val afterSave = allProducts.map { repairedById[it.id] ?: it }
+        assertEquals(0, ProductRecoveryEngine.previewRecoverableCount(afterSave, emptyList()))
+    }
+}

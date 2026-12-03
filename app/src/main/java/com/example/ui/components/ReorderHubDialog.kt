@@ -5,7 +5,6 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,7 +24,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -34,7 +32,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import coil.compose.AsyncImage
 import com.example.data.model.Product
 import com.example.ui.i18n.LanguageManager
 import com.example.ui.screens.StorePreferences
@@ -43,7 +40,6 @@ import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.adaptiveDialogSurface
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
-import com.example.util.PhotoCompressor
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -544,30 +540,19 @@ fun ReorderHubDialog(
                                         color = appColors.elevatedSurface,
                                         modifier = Modifier.size(54.dp)
                                     ) {
-                                        if (product.imageUri.isNotBlank()) {
-                                            val bitmap = remember(product.imageUri) {
-                                                if (product.imageUri.startsWith("data:image")) PhotoCompressor.base64ToBitmap(product.imageUri) else null
+                                        SafeBase64OrAsyncImage(
+                                            imageData = product.imageUri,
+                                            contentDescription = null,
+                                            contentScale = ContentScale.Crop,
+                                            maxDimensionPx = 192,
+                                            preferRgb565 = true,
+                                            modifier = Modifier.fillMaxSize(),
+                                            fallbackContent = {
+                                                Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                                    Icon(Icons.Default.Inventory2, contentDescription = null, tint = appColors.textMuted)
+                                                }
                                             }
-                                            if (bitmap != null) {
-                                                Image(
-                                                    bitmap = bitmap.asImageBitmap(),
-                                                    contentDescription = null,
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier.fillMaxSize()
-                                                )
-                                            } else {
-                                                AsyncImage(
-                                                    model = product.imageUri,
-                                                    contentDescription = null,
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier.fillMaxSize()
-                                                )
-                                            }
-                                        } else {
-                                            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                                                Icon(Icons.Default.Inventory2, contentDescription = null, tint = appColors.textMuted)
-                                            }
-                                        }
+                                        )
                                     }
 
                                     Spacer(modifier = Modifier.width(10.dp))

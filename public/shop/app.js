@@ -252,12 +252,11 @@ function buildProductCard(product) {
     media.setAttribute("role", "button");
     media.tabIndex = 0;
     media.setAttribute("aria-label", `${getLocalizedProductName(product)} — ${t("viewPhotoLabel")}`);
-    const img = Object.assign(document.createElement("img"), {
-      className: "product-img",
-      loading: /^https:/i.test(safeImgUrl) ? "lazy" : "eager",
-      alt: getLocalizedProductName(product),
-      src: safeImgUrl
-    });
+    const img = document.createElement("img");
+    img.className = "product-img";
+    img.loading = /^https:/i.test(safeImgUrl) ? "lazy" : "eager";
+    img.decoding = "async";
+    img.alt = getLocalizedProductName(product);
     const zoomHint = createZoomHintBadge();
     const triggerPreview = safeAction(() => {
       if (media.classList.contains("has-photo")) openPhotoPreview(product);
@@ -273,6 +272,7 @@ function buildProductCard(product) {
       zoomHint.remove();
       img.replaceWith(createPlaceholderIcon());
     });
+    img.src = safeImgUrl;
     media.append(img, zoomHint);
   } else {
     media.appendChild(createPlaceholderIcon());
@@ -641,11 +641,43 @@ function initEvents() {
   });
 }
 
+let lastCatalogRefreshMs = Date.now();
+let quietRefreshInFlight = false;
+
+async function refreshCatalogOnFocus() {
+  if (quietRefreshInFlight || state.loadingMore) return;
+  if (state.products.length > PAGE_SIZE) return;
+  const now = Date.now();
+  if (now - lastCatalogRefreshMs < 3000) return;
+  quietRefreshInFlight = true;
+  try {
+    await Promise.all([fetchStoreProfile(), loadCatalogPage(false)]);
+    await reconcileCartFromCatalog();
+    lastCatalogRefreshMs = Date.now();
+    $("skeletonGrid").classList.add("hidden");
+    $("errorState").classList.add("hidden");
+    renderCategories();
+    refreshCartViews();
+    if (state.previewProductId) {
+      const updatedPreview = state.productsById.get(state.previewProductId);
+      if (updatedPreview) renderPhotoPreviewModal(updatedPreview);
+    }
+  } catch { /* keep current rendered catalog if background refresh fails */ }
+  finally { quietRefreshInFlight = false; }
+}
+
 async function bootApp() {
   renderStaticI18n(); renderHeader(); renderCartDrawer(); initEvents();
   authController.refreshI18n(); checkoutController.refreshI18n();
   const [authInit] = await Promise.all([initAuthSession(), loadInitialStore()]);
+  lastCatalogRefreshMs = Date.now();
   if (authInit?.redirectError) showActionError(authController.getSignInErrorLabel(), authInit.redirectError);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void refreshCatalogOnFocus();
+  });
+  window.addEventListener("pageshow", (e) => {
+    if (e.persisted) void refreshCatalogOnFocus();
+  });
 }
 
 void bootApp();

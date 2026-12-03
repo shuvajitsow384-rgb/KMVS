@@ -62,10 +62,13 @@ import com.example.data.model.ProductBatch
 import com.example.ui.components.AddEditProductFormContent
 import com.example.ui.theme.TABLET_MAX_CONTROL_WIDTH
 import com.example.ui.theme.appColors
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material.icons.filled.QrCode2
 import com.example.util.ExpiryUrgency
 import com.example.util.ExpiryUtils
 import com.example.util.PhotoCompressor
-import org.json.JSONArray
+import com.example.util.ProductVariantParser
 import java.util.UUID
 
 @Composable
@@ -87,7 +90,8 @@ fun StockTabletDetailPane(
     onViewHistory: (Product) -> Unit,
     onPrintLabel: (Product) -> Unit,
     onFixStock: (Product) -> Unit,
-    onDelete: (Product) -> Unit
+    onDelete: (Product) -> Unit,
+    onManageVariants: ((Product) -> Unit)? = null
 ) {
     Surface(
         color = MaterialTheme.appColors.background,
@@ -147,7 +151,8 @@ fun StockTabletDetailPane(
                         onViewHistory = { onViewHistory(selectedProduct) },
                         onPrintLabel = { onPrintLabel(selectedProduct) },
                         onFixStock = { onFixStock(selectedProduct) },
-                        onDelete = { onDelete(selectedProduct) }
+                        onDelete = { onDelete(selectedProduct) },
+                        onManageVariants = onManageVariants?.let { cb -> { cb(selectedProduct) } }
                     )
                 }
             }
@@ -209,6 +214,7 @@ private fun EmptyStockDetailPrompt(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ProductDetailBody(
     product: Product,
@@ -221,7 +227,8 @@ private fun ProductDetailBody(
     onViewHistory: () -> Unit,
     onPrintLabel: () -> Unit,
     onFixStock: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onManageVariants: (() -> Unit)? = null
 ) {
     val isLowStock = product.currentStock <= product.lowStockThreshold
     val profitAmount = (product.sellingPrice - product.costPrice).coerceAtLeast(0.0)
@@ -229,14 +236,13 @@ private fun ProductDetailBody(
     val expiryBadge = remember(product.expiryDate, productBatches) {
         ExpiryUtils.getProductExpiryBadge(product, productBatches, thresholdDays = 30)
     }
-    val variantCount = remember(product.barcodeVariantsJson) {
-        try {
-            if (product.barcodeVariantsJson.isBlank() || product.barcodeVariantsJson == "[]") 0
-            else JSONArray(product.barcodeVariantsJson).length()
-        } catch (_: Exception) {
-            0
-        }
+    val parsedVariants = remember(product.barcodeVariantsJson, product.sellingPrice, product.costPrice, product.mrp) {
+        ProductVariantParser.parseBarcodeVariants(product)
     }
+    val parsedBulkTiers = remember(product.bulkUnitType, product.bulkQuantity, product.bulkPrice, product.barcodeVariantsJson) {
+        ProductVariantParser.parseBulkTiers(product)
+    }
+    val variantCount = parsedVariants.size
 
     val appColors = MaterialTheme.appColors
     Column(
@@ -257,24 +263,19 @@ private fun ProductDetailBody(
                 modifier = Modifier.size(80.dp)
             ) {
                 if (product.imageUri.isNotBlank()) {
-                    val bitmap = remember(product.imageUri) {
-                        if (product.imageUri.startsWith("data:image")) PhotoCompressor.base64ToBitmap(product.imageUri) else null
-                    }
-                    if (bitmap != null) {
-                        Image(
-                            bitmap = bitmap.asImageBitmap(),
-                            contentDescription = product.nameEn,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    } else {
-                        AsyncImage(
-                            model = product.imageUri,
-                            contentDescription = product.nameEn,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
+                    com.example.ui.components.SafeBase64OrAsyncImage(
+                        imageData = product.imageUri,
+                        contentDescription = product.nameEn,
+                        contentScale = ContentScale.Crop,
+                        maxDimensionPx = 256,
+                        preferRgb565 = true,
+                        modifier = Modifier.fillMaxSize(),
+                        fallbackContent = {
+                            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                                Icon(Icons.Default.Inventory2, contentDescription = null, tint = appColors.textMuted, modifier = Modifier.size(34.dp))
+                            }
+                        }
+                    )
                 } else {
                     Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
                         Icon(Icons.Default.Inventory2, contentDescription = null, tint = appColors.textMuted, modifier = Modifier.size(34.dp))
@@ -425,18 +426,44 @@ private fun ProductDetailBody(
                 if (product.wholesalePrice > 0) {
                     DetailMetricRow(
                         "Wholesale Price",
-                        "₹${"%.2f".format(product.wholesalePrice)} (Min ${product.wholesaleMinQty.toInt()})",
+                        "₹${"%.2f".format(product.wholesalePrice)} / ${product.unitType}",
                         appColors.successGreen
                     )
                 }
                 if (product.piecesPerBox > 0 && product.boxPrice > 0) {
                     DetailMetricRow("Box Price", "₹${"%.2f".format(product.boxPrice)} (${product.piecesPerBox} pcs/box)", appColors.infoAccent)
                 }
-                if (product.bulkPrice > 0 && product.bulkQuantity > 0) {
-                    DetailMetricRow("Bulk Price", "₹${"%.2f".format(product.bulkPrice)} (${product.bulkQuantity} ${product.unitType} / ${product.bulkUnitType})", MaterialTheme.colorScheme.primary)
+                if (parsedBulkTiers.isNotEmpty()) {
+                    parsedBulkTiers.forEachIndexed { idx, tier ->
+                        val label = if (idx == 0) "Bulk / Pack Tier" else "Pack Tier #${idx + 1}"
+                        DetailMetricRow(
+                            label,
+                            ProductVariantParser.formatChipLabel(tier, product.unitType),
+                            MaterialTheme.colorScheme.primary
+                        )
+                    }
                 }
                 if (variantCount > 0) {
                     DetailMetricRow("Barcode Variants", "$variantCount configured", appColors.textPrimary)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        parsedVariants.forEach { v ->
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                            ) {
+                                Text(
+                                    text = ProductVariantParser.formatChipLabel(v, product.unitType),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
                 }
                 DetailMetricRow("Active Batches", "${productBatches.size} batch(es)", appColors.textPrimary)
                 DetailMetricRow("Online Store", if (product.isOnlineVisible) "Visible (${product.onlineMinOrderQty.toInt()}–${product.onlineMaxOrderQty.toInt()})" else "Hidden", appColors.textSecondary)
@@ -539,6 +566,30 @@ private fun ProductDetailBody(
                     Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
                     Text("Fix Stock", fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            if (onManageVariants != null) {
+                OutlinedButton(
+                    onClick = onManageVariants,
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("stock_detail_manage_variants_button")
+                ) {
+                    Icon(Icons.Default.QrCode2, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    val countTotal = parsedVariants.size + parsedBulkTiers.size
+                    Text(
+                        text = if (isBn) {
+                            if (countTotal > 0) "ভেরিয়েন্ট ও প্যাক ($countTotal)" else "ভেরিয়েন্ট ও প্যাক যোগ করুন"
+                        } else {
+                            if (countTotal > 0) "Manage Variants & Packs ($countTotal)" else "Add Variants & Packs"
+                        },
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
 

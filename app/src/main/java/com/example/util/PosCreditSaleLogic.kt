@@ -208,6 +208,38 @@ object PosCreditSaleLogic {
         return PAYMENT_MODE_CASH
     }
 
+    data class SettlementPreview(
+        val effectiveReceived: Double,
+        val netPayable: Double,
+        val changeToReturn: Double,
+        val balanceDue: Double
+    ) {
+        val hasChangeToReturn: Boolean get() = changeToReturn > AMOUNT_EPSILON
+        val hasBalanceDue: Boolean get() = balanceDue > AMOUNT_EPSILON
+        val isExact: Boolean get() = !hasChangeToReturn && !hasBalanceDue && netPayable > AMOUNT_EPSILON
+    }
+
+    /**
+     * Computes live Change to Return (when received > netPayable) and Balance Due
+     * (when received < netPayable) for the POS checkout box.
+     */
+    fun calculateSettlementPreview(
+        effectiveReceived: Double,
+        netPayable: Double
+    ): SettlementPreview {
+        val safeNet = netPayable.coerceAtLeast(0.0)
+        val safeRecv = effectiveReceived.coerceAtLeast(0.0)
+        val rawDiff = safeRecv - safeNet
+        val change = if (rawDiff > AMOUNT_EPSILON) rawDiff else 0.0
+        val due = if (rawDiff < -AMOUNT_EPSILON) -rawDiff else 0.0
+        return SettlementPreview(
+            effectiveReceived = safeRecv,
+            netPayable = safeNet,
+            changeToReturn = change,
+            balanceDue = due
+        )
+    }
+
     fun isCreditMissingCustomer(paymentMode: String, selectedCustomer: Customer?): Boolean {
         return paymentMode.trim().equals(PAYMENT_MODE_CREDIT, ignoreCase = true) && selectedCustomer == null
     }

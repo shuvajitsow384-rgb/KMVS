@@ -242,7 +242,7 @@ class ProductFormValidatorTest {
             ProductFormValidator.formatSecondarySummary("", "", "", "piece", false)
         )
         assertEquals(
-            "₹138/bottle for 10+ bottles",
+            "₹138/bottle",
             ProductFormValidator.formatWholesaleSummary("10", "138", "bottle", false)
         )
         assertEquals(
@@ -268,7 +268,7 @@ class ProductFormValidatorTest {
     }
 
     @Test
-    fun `validateMoreDetailsFields enforces wholesale price less than selling and min qty at least 2`() {
+    fun `validateMoreDetailsFields enforces wholesale price less than selling without requiring min qty`() {
         val invalid = ProductFormValidator.validateMoreDetailsFields(
             unitType = "bottle",
             sellingPrice = 100.0,
@@ -290,34 +290,35 @@ class ProductFormValidatorTest {
             variants = emptyList()
         )
         assertTrue(invalid.hasWholesaleError)
-        assertNotNull(invalid.wholesaleMinQtyError)
+        assertNull(invalid.wholesaleMinQtyError)
         assertNotNull(invalid.wholesalePriceError)
 
-        val valid = ProductFormValidator.validateMoreDetailsFields(
-            unitType = "bottle",
-            sellingPrice = 100.0,
+        // Min Qty = 1 or blank with valid Wholesale Price < Selling Price is completely valid
+        val validWithLegacyMinQty1 = ProductFormValidator.validateMoreDetailsFields(
+            unitType = "kg",
+            sellingPrice = 250.0,
             currentStock = 20.0,
             secondaryUnitType = "",
             secondaryUnitRatioText = "",
             secondaryPackPriceText = "",
-            wholesaleMinQtyText = "2",
-            wholesalePriceText = "92",
+            wholesaleMinQtyText = "1",
+            wholesalePriceText = "240",
             piecesPerBoxText = "",
             boxPriceText = "",
             boxMrpText = "",
-            bulkUnitType = "",
-            bulkQuantityText = "",
-            bulkPriceText = "",
+            bulkUnitType = "Tin",
+            bulkQuantityText = "15",
+            bulkPriceText = "2480",
             isOnlineVisible = false,
             onlineMinOrderQtyText = "1",
             onlineMaxOrderQtyText = "20",
             variants = emptyList()
         )
-        assertFalse(valid.hasAnyError)
+        assertFalse(validWithLegacyMinQty1.hasAnyError)
     }
 
     @Test
-    fun `validateMoreDetailsFields enforces min qty 2 for secondary box and bulk and box MRP at least box price`() {
+    fun `validateMoreDetailsFields enforces min qty 2 for secondary and box positive bulk qty and box MRP at least box price`() {
         val invalid = ProductFormValidator.validateMoreDetailsFields(
             unitType = "piece",
             sellingPrice = 10.0,
@@ -331,7 +332,7 @@ class ProductFormValidatorTest {
             boxPriceText = "100",
             boxMrpText = "90",
             bulkUnitType = "carton",
-            bulkQuantityText = "1",
+            bulkQuantityText = "0",
             bulkPriceText = "500",
             isOnlineVisible = false,
             onlineMinOrderQtyText = "1",
@@ -342,6 +343,92 @@ class ProductFormValidatorTest {
         assertNotNull(invalid.piecesPerBoxError)
         assertNotNull(invalid.boxMrpError)
         assertNotNull(invalid.bulkQtyError)
+        assertTrue(invalid.hasAnyError)
+    }
+
+    @Test
+    fun `validateMoreDetailsFields allows fractional bulk qty like 0_5 kg packet and multiple bulk tiers`() {
+        val valid = ProductFormValidator.validateMoreDetailsFields(
+            unitType = "kg",
+            sellingPrice = 120.0,
+            currentStock = 50.0,
+            secondaryUnitType = "",
+            secondaryUnitRatioText = "",
+            secondaryPackPriceText = "",
+            wholesaleMinQtyText = "",
+            wholesalePriceText = "",
+            piecesPerBoxText = "",
+            boxPriceText = "",
+            boxMrpText = "",
+            bulkUnitType = "packet",
+            bulkQuantityText = "0.5",
+            bulkPriceText = "55",
+            bulkMrpText = "60",
+            bulkBarcodeText = "8901234567890",
+            extraBulkTiers = listOf(
+                com.example.util.BulkTierInputSnapshot(
+                    unitType = "bag",
+                    quantityText = "5",
+                    priceText = "520",
+                    mrpText = "560",
+                    barcode = "8901234567891"
+                )
+            ),
+            isOnlineVisible = false,
+            onlineMinOrderQtyText = "1",
+            onlineMaxOrderQtyText = "50",
+            variants = listOf(
+                VariantInputSnapshot(
+                    barcode = "8901234567892",
+                    name = "250g Pouch",
+                    sellingPriceText = "32",
+                    costPriceText = "24",
+                    mrpText = "35",
+                    packQtyText = "0.25",
+                    unitLabel = "pouch"
+                )
+            )
+        )
+        assertFalse(valid.hasAnyError)
+        assertNull(valid.bulkQtyError)
+        assertNull(valid.bulkMrpError)
+    }
+
+    @Test
+    fun `validateMoreDetailsFields flags bulk MRP below bulk price and invalid variant packQty`() {
+        val invalid = ProductFormValidator.validateMoreDetailsFields(
+            unitType = "kg",
+            sellingPrice = 120.0,
+            currentStock = 50.0,
+            secondaryUnitType = "",
+            secondaryUnitRatioText = "",
+            secondaryPackPriceText = "",
+            wholesaleMinQtyText = "",
+            wholesalePriceText = "",
+            piecesPerBoxText = "",
+            boxPriceText = "",
+            boxMrpText = "",
+            bulkUnitType = "packet",
+            bulkQuantityText = "0.5",
+            bulkPriceText = "55",
+            bulkMrpText = "50",
+            isOnlineVisible = false,
+            onlineMinOrderQtyText = "1",
+            onlineMaxOrderQtyText = "50",
+            variants = listOf(
+                VariantInputSnapshot(
+                    barcode = "8901112223334",
+                    name = "Bad Variant",
+                    sellingPriceText = "30",
+                    costPriceText = "",
+                    mrpText = "",
+                    packQtyText = "0",
+                    unitLabel = "pouch"
+                )
+            )
+        )
+        assertNotNull(invalid.bulkMrpError)
+        assertNotNull(invalid.variantPackQtyErrors[0])
         assertTrue(invalid.hasAnyError)
     }
 
@@ -369,7 +456,7 @@ class ProductFormValidatorTest {
         )
         assertNotNull(partial.secondaryUnitError)
         assertNotNull(partial.secondaryRatioError)
-        assertNotNull(partial.wholesalePriceError)
+        assertNull(partial.wholesalePriceError)
         assertNotNull(partial.boxPriceError)
         assertNotNull(partial.bulkUnitError)
         assertNotNull(partial.bulkQtyError)
@@ -620,10 +707,13 @@ class ProductFormValidatorTest {
     }
 
     @Test
-    fun `packaging chip options have no duplicates across Secondary Box and Bulk`() {
+    fun `packaging chip options include packet pouch jar bottle in Bulk and exclude box`() {
         val secondary = ProductFormValidator.SECONDARY_UNIT_OPTIONS.map { it.lowercase() }.toSet()
         val bulk = ProductFormValidator.BULK_UNIT_OPTIONS.map { it.lowercase() }.toSet()
-        assertTrue(secondary.intersect(bulk).isEmpty())
+        assertTrue(bulk.contains("packet"))
+        assertTrue(bulk.contains("pouch"))
+        assertTrue(bulk.contains("jar"))
+        assertTrue(bulk.contains("bottle"))
         assertFalse(secondary.contains("box"))
         assertFalse(bulk.contains("box"))
     }
@@ -769,7 +859,80 @@ class ProductFormValidatorTest {
         assertEquals(FormSectionTarget.MORE_DETAILS, invalidBox.targetSection)
         assertEquals(ProductFormErrorField.MORE_BOX, invalidBox.firstErrorField)
     }
+
+    @Test
+    fun `resolveInitialOnlineMaxOrder matches stock for new products and preserves lower custom caps`() {
+        val newProduct = ProductFormValidator.resolveInitialOnlineMaxOrder(initialProduct = null, isEditMode = false)
+        assertEquals("0", newProduct.maxOrderText)
+        assertTrue(newProduct.isAutoSynced)
+        assertFalse(newProduct.wasClamped)
+
+        val legacyHighCap = Product(id = "p1", nameEn = "Rice", currentStock = 25.0, onlineMaxOrderQty = 50.0)
+        val resolvedHigh = ProductFormValidator.resolveInitialOnlineMaxOrder(legacyHighCap, isEditMode = true)
+        assertEquals("25", resolvedHigh.maxOrderText)
+        assertTrue(resolvedHigh.isAutoSynced)
+
+        val stuckZeroCap = Product(id = "p2", nameEn = "Oil", currentStock = 25.0, onlineMaxOrderQty = 0.0)
+        val resolvedZero = ProductFormValidator.resolveInitialOnlineMaxOrder(stuckZeroCap, isEditMode = true)
+        assertEquals("25", resolvedZero.maxOrderText)
+        assertTrue(resolvedZero.isAutoSynced)
+
+        val customLowerCap = Product(id = "p3", nameEn = "Sugar", currentStock = 25.0, onlineMaxOrderQty = 8.0)
+        val resolvedCustom = ProductFormValidator.resolveInitialOnlineMaxOrder(customLowerCap, isEditMode = true)
+        assertEquals("8", resolvedCustom.maxOrderText)
+        assertFalse(resolvedCustom.isAutoSynced)
+    }
+
+    @Test
+    fun `syncOnlineMaxOrderWithStock updates with stock and allows zero when stock is zero`() {
+        val restocked = ProductFormValidator.syncOnlineMaxOrderWithStock("0", currentStock = 20.0, isAutoSynced = true)
+        assertEquals("20", restocked.maxOrderText)
+        assertTrue(restocked.isAutoSynced)
+        assertFalse(restocked.wasClamped)
+
+        val increased = ProductFormValidator.syncOnlineMaxOrderWithStock("20", currentStock = 50.0, isAutoSynced = true)
+        assertEquals("50", increased.maxOrderText)
+        assertTrue(increased.isAutoSynced)
+
+        val customPreserved = ProductFormValidator.syncOnlineMaxOrderWithStock("5", currentStock = 50.0, isAutoSynced = false)
+        assertEquals("5", customPreserved.maxOrderText)
+        assertFalse(customPreserved.isAutoSynced)
+        assertFalse(customPreserved.wasClamped)
+
+        val customClampedOnStockDrop = ProductFormValidator.syncOnlineMaxOrderWithStock("5", currentStock = 3.0, isAutoSynced = false)
+        assertEquals("3", customClampedOnStockDrop.maxOrderText)
+        assertTrue(customClampedOnStockDrop.isAutoSynced)
+        assertTrue(customClampedOnStockDrop.wasClamped)
+
+        val droppedToZero = ProductFormValidator.syncOnlineMaxOrderWithStock("20", currentStock = 0.0, isAutoSynced = true)
+        assertEquals("0", droppedToZero.maxOrderText)
+        assertTrue(droppedToZero.isAutoSynced)
+
+        val zeroStockOnlineValid = ProductFormValidator.validateMoreDetailsFields(
+            unitType = "piece",
+            sellingPrice = 20.0,
+            currentStock = 0.0,
+            secondaryUnitType = "",
+            secondaryUnitRatioText = "",
+            secondaryPackPriceText = "",
+            wholesaleMinQtyText = "",
+            wholesalePriceText = "",
+            piecesPerBoxText = "",
+            boxPriceText = "",
+            boxMrpText = "",
+            bulkUnitType = "",
+            bulkQuantityText = "",
+            bulkPriceText = "",
+            isOnlineVisible = true,
+            onlineMinOrderQtyText = "1",
+            onlineMaxOrderQtyText = "0",
+            variants = emptyList()
+        )
+        assertFalse(zeroStockOnlineValid.hasOnlineError)
+        assertFalse(zeroStockOnlineValid.hasAnyError)
+    }
 }
+
 
 
 

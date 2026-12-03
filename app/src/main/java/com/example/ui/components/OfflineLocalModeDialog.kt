@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,28 +19,42 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.auth.AuthUser
+import com.example.data.firestore.FirestoreProvider
+import com.example.data.sync.DataSyncManager
 import com.example.data.sync.SyncStatus
 import com.example.ui.i18n.LanguageManager
 import com.example.ui.theme.AdaptiveDialogContainer
@@ -48,6 +63,12 @@ import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.adaptiveDialogSurface
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
+import com.example.util.CloudDiagnosticGuidanceKind
+import com.example.util.CloudDiagnosticsEvaluator
+import com.example.util.CloudDiagnosticsUiState
+import com.example.util.FirestoreSyncErrorHelper
+import com.example.util.QuotaCircuitBreaker
+import com.example.util.QuotaResetCalculator
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -58,13 +79,45 @@ fun OfflineLocalModeDialog(
     currentUser: AuthUser?,
     lastSyncTimestamp: Long,
     onSyncNow: () -> Unit,
-    onDismissRequest: () -> Unit
+    onDismissRequest: () -> Unit,
+    lastError: String? = null,
+    diagnosticsState: CloudDiagnosticsUiState = CloudDiagnosticsUiState.Idle,
+    onVerifyCloud: (() -> Unit)? = null,
+    onResumeFromQuotaPause: (() -> Unit)? = null,
+    onOpenJsonTransfer: (() -> Unit)? = null,
+    onForceUploadToCloud: (() -> Unit)? = null,
+    onPullFromCloud: (() -> Unit)? = null,
+    isDirectionalSyncBusy: Boolean = false
 ) {
     val isBn = LanguageManager.isBengali
     val appColors = MaterialTheme.appColors
-    val isOnline = syncStatus == SyncStatus.LIVE_ACTIVE
-    val dateFormat = SimpleDateFormat("hh:mm:ss a, dd MMM", Locale.getDefault())
-    val lastSyncFormatted = if (lastSyncTimestamp > 0) dateFormat.format(Date(lastSyncTimestamp)) else "Never"
+    val observedError by DataSyncManager.lastError.collectAsState()
+    val quotaState by QuotaCircuitBreaker.state.collectAsState()
+    val rawError = lastError ?: observedError
+    val classifiedError = rawError?.takeIf { it.isNotBlank() }?.let {
+        FirestoreSyncErrorHelper.classifyMessage(it)
+    }?.takeUnless { it.isCancellation }
+    val formattedError = classifiedError?.message(isBn)
+
+    val isQuotaPaused = quotaState.isQuotaPaused ||
+        (diagnosticsState is CloudDiagnosticsUiState.Loaded && diagnosticsState.diagnostics.isQuotaPaused)
+    val isOnline = syncStatus == SyncStatus.LIVE_ACTIVE && !isQuotaPaused
+    val isError = isQuotaPaused || syncStatus == SyncStatus.ERROR || !formattedError.isNullOrBlank()
+    val dateFormat = remember { SimpleDateFormat("hh:mm a, dd MMM", Locale.getDefault()) }
+    val lastSyncFormatted = if (lastSyncTimestamp > 0) dateFormat.format(Date(lastSyncTimestamp)) else if (isBn) "কখনো নয়" else "Never"
+
+    val context = LocalContext.current
+    val activeProjectId = remember(diagnosticsState) {
+        when (diagnosticsState) {
+            is CloudDiagnosticsUiState.Loaded -> diagnosticsState.diagnostics.projectId
+            is CloudDiagnosticsUiState.Error -> diagnosticsState.projectId
+            else -> FirestoreProvider.getConnectedProjectId()
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        QuotaCircuitBreaker.init(context)
+    }
 
     val tabletWidth = isTabletWidth()
 
@@ -76,7 +129,7 @@ fun OfflineLocalModeDialog(
             Surface(
                 modifier = Modifier
                     .adaptiveDialogSurface(compactFillFraction = 0.92f)
-                    .then(if (tabletWidth) Modifier.heightIn(max = 740.dp) else Modifier)
+                    .then(if (tabletWidth) Modifier.heightIn(max = 720.dp) else Modifier)
                     .padding(vertical = 16.dp),
                 shape = RoundedCornerShape(24.dp),
                 color = MaterialTheme.colorScheme.surface,
@@ -86,190 +139,597 @@ fun OfflineLocalModeDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .verticalScroll(rememberScrollState())
-                        .padding(24.dp),
+                        .padding(20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                // Circular Cloud Icon (matching Screenshot 22-04-26)
-                Surface(
-                    shape = CircleShape,
-                    color = if (isOnline) appColors.lightGreenTint else appColors.lightGoldTint,
-                    modifier = Modifier.size(64.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(
-                            imageVector = if (isOnline) Icons.Default.CloudDone else Icons.Default.CloudOff,
-                            contentDescription = null,
-                            tint = if (isOnline) appColors.successGreen else appColors.accentGold,
-                            modifier = Modifier.size(36.dp)
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-
-                Text(
-                    text = if (isOnline) {
-                        if (isBn) "অনলাইন ক্লাউড সিঙ্ক সক্রিয়" else "Online Cloud Sync Active"
-                    } else {
-                        if (isBn) "অফলাইন লোকাল মোড" else "Offline Local Mode"
-                    },
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 18.sp,
-                    color = if (isOnline) appColors.successGreen else appColors.accentGold
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Text(
-                    text = if (isOnline) {
-                        if (isBn) "রুম ডাটাবেজ এবং ফায়ারস্টোর ক্লাউডের মধ্যে রিয়েল-টাইম ডাটা সিঙ্ক হচ্ছে।"
-                        else "Operating with live Firestore cloud connection. All local SQLite changes are synchronised."
-                    } else {
-                        if (isBn) "স্থানীয় অফলাইন মোডে (Room SQLite) নিরবচ্ছিন্নভাবে চলছে। ইন্টারনেট সংযোগ পেলে সমস্ত পরিবর্তন স্বয়ংক্রিয়ভাবে ফায়ারস্টোরে সিঙ্ক হবে।"
-                        else "Operating seamlessly in local offline mode (Room SQLite). All changes will automatically sync to Firebase once internet connects."
-                    },
-                    fontSize = adaptiveBodySize(13.sp),
-                    textAlign = TextAlign.Center,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    lineHeight = 20.sp
-                )
-
-                Spacer(modifier = Modifier.height(18.dp))
-
-                // Details Card
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = appColors.elevatedSurface)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    Surface(
+                        shape = CircleShape,
+                        color = when {
+                            isError -> appColors.dangerAccent.copy(alpha = 0.14f)
+                            isOnline -> appColors.lightGreenTint
+                            else -> appColors.lightGoldTint
+                        },
+                        modifier = Modifier.size(56.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = if (isBn) "ইন্টারনেট স্ট্যাটাস:" else "Internet Status:",
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = if (isOnline) Icons.Default.CloudDone else Icons.Default.CloudOff,
+                                contentDescription = if (isOnline) "Cloud connected" else "Cloud offline",
+                                tint = when {
+                                    isError -> appColors.dangerAccent
+                                    isOnline -> appColors.successGreen
+                                    else -> appColors.accentGold
+                                },
+                                modifier = Modifier.size(30.dp)
                             )
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .background(if (isOnline) appColors.successGreen else appColors.dangerAccent, CircleShape)
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(12.dp))
+
+                    Text(
+                        text = when {
+                            isQuotaPaused -> if (isBn) "দৈনিক কোটা বিরতি — অফলাইন বিলিং সক্রিয়" else "Daily Quota Pause — Offline Billing Active"
+                            isError -> if (isBn) "ক্লাউড সিঙ্ক স্ট্যাটাস" else "Cloud Sync Status"
+                            isOnline -> if (isBn) "লাইভ ক্লাউড সিঙ্ক সক্রিয়" else "Live Cloud Sync Active"
+                            syncStatus == SyncStatus.SYNCING -> if (isBn) "ক্লাউড সিঙ্ক হচ্ছে..." else "Syncing with Cloud..."
+                            else -> if (isBn) "অফলাইন / লোকাল মোড" else "Offline / Local Mode"
+                        },
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp,
+                        textAlign = TextAlign.Center,
+                        color = when {
+                            isQuotaPaused -> appColors.accentGold
+                            isError -> appColors.dangerAccent
+                            isOnline -> appColors.successGreen
+                            else -> appColors.accentGold
+                        }
+                    )
+
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    Text(
+                        text = when {
+                            isError && !formattedError.isNullOrBlank() -> formattedError
+                            isOnline -> if (isBn) {
+                                "পণ্য, স্টক, গ্রাহক ও সাম্প্রতিক বিল স্বয়ংক্রিয়ভাবে ক্লাউডে সিঙ্ক হচ্ছে।"
+                            } else {
+                                "Products, stock batches, customers, and recent POS bills sync automatically."
+                            }
+                            else -> if (isBn) {
+                                "ফোনের লোকাল ডাটাবেজ থেকে কাজ চলছে। ইন্টারনেট পেলে স্বয়ংক্রিয়ভাবে সিঙ্ক হবে।"
+                            } else {
+                                "Working from local phone storage. Changes sync automatically when connected."
+                            }
+                        },
+                        fontSize = adaptiveBodySize(12.5.sp),
+                        textAlign = TextAlign.Center,
+                        color = if (isError && !isQuotaPaused) appColors.dangerAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                        lineHeight = 18.sp
+                    )
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    // Clean Summary Card
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = appColors.elevatedSurface)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Text(
-                                    text = if (isOnline) (if (isBn) "সংযুক্ত" else "Connected") else (if (isBn) "সংযোগ নেই" else "No Connection"),
-                                    fontSize = 13.sp,
+                                    text = if (isBn) "ফায়ারবেস প্রজেক্ট:" else "Firebase Project:",
+                                    fontSize = 12.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = activeProjectId,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.testTag("cloud_project_id_value")
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (isBn) "অ্যাকাউন্ট:" else "Signed-In Account:",
+                                    fontSize = 12.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = currentUser?.email ?: (if (isBn) "লগইন নেই" else "Not signed in"),
+                                    fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = if (isOnline) appColors.successGreen else appColors.dangerAccent
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (isBn) "সর্বশেষ সিঙ্ক:" else "Last Synced:",
+                                    fontSize = 12.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = lastSyncFormatted,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (isBn) "দৈনিক সিঙ্ক বাজেট:" else "Daily Sync Writes:",
+                                    fontSize = 12.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "${quotaState.dailyBackgroundWritesUsed} / ${quotaState.dailyBackgroundWriteBudget}",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (quotaState.isDailyBudgetReached) appColors.accentGold else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.testTag("quota_daily_budget_text")
                                 )
                             }
                         }
+                    }
 
+                    // Direct Manual Upload & Pull Controls (always accessible without complex diagnostics)
+                    if (onForceUploadToCloud != null || onPullFromCloud != null) {
+                        Spacer(modifier = Modifier.height(12.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Text(
-                                text = if (isBn) "ফায়ারবেস একাউন্ট:" else "Firebase Account:",
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = currentUser?.email ?: (if (isBn) "লগইন নেই" else "Not logged in"),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
+                            if (onForceUploadToCloud != null) {
+                                Button(
+                                    onClick = { onForceUploadToCloud() },
+                                    enabled = !isDirectionalSyncBusy && syncStatus != SyncStatus.SYNCING,
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = appColors.navyPrimary,
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("cloud_force_upload_button")
+                                ) {
+                                    if (isDirectionalSyncBusy) {
+                                        CircularProgressIndicator(
+                                            color = Color.White,
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Default.CloudUpload,
+                                            contentDescription = "Upload to Cloud",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isBn) "ক্লাউডে আপলোড" else "Upload to Cloud",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (onPullFromCloud != null) {
+                                OutlinedButton(
+                                    onClick = { onPullFromCloud() },
+                                    enabled = !isDirectionalSyncBusy && syncStatus != SyncStatus.SYNCING,
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, appColors.navyPrimary.copy(alpha = 0.55f)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 48.dp)
+                                        .testTag("cloud_pull_from_cloud_button")
+                                ) {
+                                    if (isDirectionalSyncBusy) {
+                                        CircularProgressIndicator(
+                                            color = appColors.navyPrimary,
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Default.CloudDownload,
+                                            contentDescription = "Pull from Cloud",
+                                            tint = appColors.navyPrimary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (isBn) "ক্লাউড থেকে আনুন" else "Pull from Cloud",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = appColors.navyPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
+                    }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = if (isBn) "সিকিউরিটি রোল:" else "Security Role:",
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = currentUser?.role?.name ?: "ADMIN",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = appColors.navyPrimary
-                            )
+                    // Quota Paused Guidance + 0-Quota Backup JSON Transfer Callout
+                    if (isQuotaPaused) {
+                        val countdown = remember(quotaState.pausedUntilMillis) {
+                            QuotaResetCalculator.computeNextReset()
                         }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = appColors.lightGoldTint,
+                            border = BorderStroke(1.dp, appColors.accentGold.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("quota_paused_json_guide_card")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = if (isBn) {
+                                        "রিসেট হতে বাকি ${countdown.formattedHms} (${countdown.localResetTimeFormatted})"
+                                    } else {
+                                        "Quota resets in ${countdown.formattedHms} (${countdown.localResetTimeFormatted})"
+                                    },
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = appColors.accentGold
+                                )
+                                Text(
+                                    text = if (isBn) {
+                                        "০ কোটায় সব পণ্য ও পুরনো বিল অন্য ডিভাইসে নিতে নিচের Backup JSON (.json) বাটন ব্যবহার করুন।"
+                                    } else {
+                                        "To move all products and historical bills between devices right now with 0 quota, use Local JSON Backup (.json)."
+                                    },
+                                    fontSize = 11.5.sp,
+                                    lineHeight = 16.sp,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                if (onOpenJsonTransfer != null) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            onDismissRequest()
+                                            onOpenJsonTransfer()
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("quota_open_json_transfer_button")
+                                    ) {
+                                        Text(
+                                            text = if (isBn) "লোকাল JSON ব্যাকআপ খুলুন (০ কোটা)" else "Open Local JSON Backup (0 Quota)",
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    } else if (!quotaState.lastChunkSummary.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = appColors.lightGoldTint,
+                            border = BorderStroke(1.dp, appColors.accentGold.copy(alpha = 0.4f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("quota_chunk_summary_banner")
                         ) {
                             Text(
-                                text = if (isBn) "সর্বশেষ পূর্ণ সিঙ্ক:" else "Last Full Sync:",
-                                fontSize = 13.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Text(
-                                text = lastSyncFormatted,
+                                text = quotaState.lastChunkSummary.orEmpty(),
                                 fontSize = 12.sp,
+                                lineHeight = 17.sp,
                                 fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSurface
+                                color = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(12.dp)
+                            )
+                        }
+                    }
+
+                    // Simple Cloud vs Phone Count Comparison Card
+                    if (onVerifyCloud != null || diagnosticsState !is CloudDiagnosticsUiState.Idle) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = appColors.elevatedSurface)
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (isBn) "ক্লাউড বনাম এই ডিভাইস" else "Cloud vs. This Device",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    if (onVerifyCloud != null) {
+                                        TextButton(
+                                            onClick = onVerifyCloud,
+                                            enabled = diagnosticsState !is CloudDiagnosticsUiState.Checking,
+                                            modifier = Modifier
+                                                .heightIn(min = 44.dp)
+                                                .testTag("verify_cloud_counts_button")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Refresh,
+                                                contentDescription = "Check Cloud counts",
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                text = if (isBn) "সংখ্যা যাচাই" else "Check Counts",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                    }
+                                }
+
+                                when (diagnosticsState) {
+                                    is CloudDiagnosticsUiState.Idle -> {
+                                        Text(
+                                            text = if (isBn) {
+                                                "ক্লাউড ও ফোনের রেকর্ডের সংখ্যা তুলনা করতে 'সংখ্যা যাচাই' ট্যাপ করুন।"
+                                            } else {
+                                                "Tap 'Check Counts' to compare live cloud and phone item counts."
+                                            },
+                                            fontSize = 12.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+
+                                    is CloudDiagnosticsUiState.Checking -> {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp
+                                            )
+                                            Spacer(modifier = Modifier.width(10.dp))
+                                            Text(
+                                                text = if (isBn) "ক্লাউড সংখ্যা যাচাই হচ্ছে..." else "Checking cloud counts...",
+                                                fontSize = 12.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+
+                                    is CloudDiagnosticsUiState.Error -> {
+                                        Text(
+                                            text = diagnosticsState.message,
+                                            fontSize = 12.sp,
+                                            color = appColors.dangerAccent
+                                        )
+                                    }
+
+                                    is CloudDiagnosticsUiState.Loaded -> {
+                                        val diag = diagnosticsState.diagnostics
+                                        val guidance = CloudDiagnosticsEvaluator.evaluate(diag)
+                                        val guidanceColor = when (guidance.kind) {
+                                            CloudDiagnosticGuidanceKind.CLOUD_AND_LOCAL_IN_SYNC -> appColors.successGreen
+                                            CloudDiagnosticGuidanceKind.CLOUD_HAS_ITEMS_READY_TO_PULL -> appColors.navyPrimary
+                                            CloudDiagnosticGuidanceKind.CLOUD_EMPTY_NEEDS_RESTORE,
+                                            CloudDiagnosticGuidanceKind.LOCAL_AWAITING_UPLOAD,
+                                            CloudDiagnosticGuidanceKind.BOTH_SIDES_DIFFER,
+                                            CloudDiagnosticGuidanceKind.CLOUD_QUOTA_PAUSED -> appColors.accentGold
+                                            CloudDiagnosticGuidanceKind.CLOUD_UNREACHABLE -> appColors.dangerAccent
+                                        }
+
+                                        if (diag.isCloudReachable) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                CountComparisonChip(
+                                                    label = if (isBn) "পণ্য" else "Products",
+                                                    cloudCount = diag.cloudProducts,
+                                                    localCount = diag.localProducts,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                CountComparisonChip(
+                                                    label = if (isBn) "ব্যাচ" else "Batches",
+                                                    cloudCount = diag.cloudBatches,
+                                                    localCount = diag.localBatches,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                CountComparisonChip(
+                                                    label = if (isBn) "গ্রাহক" else "Customers",
+                                                    cloudCount = diag.cloudCustomers,
+                                                    localCount = diag.localCustomers,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                CountComparisonChip(
+                                                    label = if (isBn) "POS বিল" else "POS Bills",
+                                                    cloudCount = diag.cloudSales,
+                                                    localCount = diag.localSales,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
+                                        } else {
+                                            Text(
+                                                text = if (isBn) {
+                                                    "এই ফোনে আছে: ${diag.localProducts} পণ্য • ${diag.localBatches} ব্যাচ • ${diag.localCustomers} গ্রাহক • ${diag.localSales} POS বিল"
+                                                } else {
+                                                    "On this device: ${diag.localProducts} Products • ${diag.localBatches} Batches • ${diag.localCustomers} Customers • ${diag.localSales} POS Bills"
+                                                },
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                        }
+
+                                        if (!(isQuotaPaused && guidance.kind == CloudDiagnosticGuidanceKind.CLOUD_QUOTA_PAUSED)) {
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = guidanceColor.copy(alpha = 0.10f),
+                                                border = BorderStroke(1.dp, guidanceColor.copy(alpha = 0.30f)),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("cloud_diagnostics_guidance")
+                                            ) {
+                                                Text(
+                                                    text = guidance.message(isBn),
+                                                    fontSize = 11.5.sp,
+                                                    lineHeight = 16.sp,
+                                                    color = guidanceColor,
+                                                    fontWeight = FontWeight.Medium,
+                                                    modifier = Modifier.padding(10.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    // Bottom Action Row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onDismissRequest,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = if (tabletWidth) TABLET_MIN_TOUCH_TARGET else 48.dp)
+                                .testTag("offline_dialog_close_button")
+                        ) {
+                            Text(if (isBn) "বন্ধ করুন" else "Close", fontSize = adaptiveBodySize(14.sp))
+                        }
+
+                        Button(
+                            onClick = {
+                                if (isQuotaPaused) {
+                                    QuotaCircuitBreaker.clearQuotaPause(context)
+                                    if (onResumeFromQuotaPause != null) {
+                                        onResumeFromQuotaPause()
+                                    } else {
+                                        onSyncNow()
+                                    }
+                                } else {
+                                    onSyncNow()
+                                }
+                                onDismissRequest()
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = appColors.primaryButtonBg,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .weight(1.3f)
+                                .heightIn(min = if (tabletWidth) TABLET_MIN_TOUCH_TARGET else 48.dp)
+                                .testTag("offline_dialog_sync_now_button")
+                        ) {
+                            Icon(imageVector = Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (isQuotaPaused) {
+                                    if (isBn) "পুনরায় সিঙ্ক" else "Resume Sync"
+                                } else {
+                                    if (isBn) "এখনই সিঙ্ক করুন" else "Sync Now"
+                                },
+                                fontSize = adaptiveBodySize(14.sp),
+                                fontWeight = FontWeight.Bold
                             )
                         }
                     }
                 }
-
-                Spacer(modifier = Modifier.height(20.dp))
-
-                // Bottom Buttons
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = onDismissRequest,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .then(if (tabletWidth) Modifier.heightIn(min = TABLET_MIN_TOUCH_TARGET) else Modifier)
-                    ) {
-                        Text(if (isBn) "বন্ধ করুন" else "Close", fontSize = adaptiveBodySize(14.sp))
-                    }
-
-                    Button(
-                        onClick = {
-                            onSyncNow()
-                            onDismissRequest()
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = appColors.primaryButtonBg,
-                            contentColor = Color.White
-                        ),
-                        modifier = Modifier
-                            .weight(1.3f)
-                            .then(if (tabletWidth) Modifier.heightIn(min = TABLET_MIN_TOUCH_TARGET) else Modifier)
-                    ) {
-                        Icon(imageVector = Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            if (isBn) "এখনই সিঙ্ক করুন" else "Sync All Now",
-                            fontSize = adaptiveBodySize(14.sp),
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
             }
-            }
+        }
+    }
+}
+
+@Composable
+private fun CountComparisonChip(
+    label: String,
+    cloudCount: Int,
+    localCount: Int,
+    modifier: Modifier = Modifier
+) {
+    val isMismatch = cloudCount != localCount
+    val appColors = MaterialTheme.appColors
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = if (isMismatch) appColors.lightGoldTint.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            1.dp,
+            if (isMismatch) appColors.accentGold.copy(alpha = 0.55f) else appColors.cardBorder
+        ),
+        modifier = modifier
+    ) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+            Text(
+                text = label,
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = "Cloud: $cloudCount • Phone: $localCount",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                color = if (isMismatch) appColors.accentGold else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

@@ -1,8 +1,5 @@
 package com.example.ui.components
 
-import android.graphics.BitmapFactory
-import android.util.Base64
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -19,7 +16,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -27,7 +23,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import coil.compose.AsyncImage
 import com.example.data.auth.AuthUser
 import com.example.data.model.PaymentClaim
 import com.example.ui.i18n.AppLanguage
@@ -353,38 +348,21 @@ fun PaymentClaimsDialog(
 
                     Spacer(modifier = Modifier.height(8.dp))
 
-                    if (claim.screenshotData.isNotBlank()) {
-                        val bitmap = remember(claim.screenshotData) {
-                            try {
-                                val cleanData = claim.screenshotData.substringAfter("base64,")
-                                val decoded = Base64.decode(cleanData, Base64.DEFAULT)
-                                BitmapFactory.decodeByteArray(decoded, 0, decoded.size)
-                            } catch (e: Exception) {
-                                null
-                            }
-                        }
-                        if (bitmap != null) {
-                            Image(
-                                bitmap = bitmap.asImageBitmap(),
-                                contentDescription = "Payment Screenshot",
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(max = 400.dp)
-                                    .clip(RoundedCornerShape(8.dp)),
-                                contentScale = ContentScale.Fit
-                            )
-                        } else {
-                            Text(if (isBn) "স্ক্রিনশট লোড করা যায়নি" else "Unable to render screenshot image")
-                        }
-                    } else if (claim.screenshotUrl.isNotBlank()) {
-                        AsyncImage(
-                            model = claim.screenshotUrl,
+                    val screenshotModel = claim.screenshotData.ifBlank { claim.screenshotUrl }
+                    if (screenshotModel.isNotBlank()) {
+                        SafeBase64OrAsyncImage(
+                            imageData = screenshotModel,
                             contentDescription = "Payment Screenshot",
+                            contentScale = ContentScale.Fit,
+                            maxDimensionPx = 900,
+                            preferRgb565 = false,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .heightIn(max = 400.dp)
                                 .clip(RoundedCornerShape(8.dp)),
-                            contentScale = ContentScale.Fit
+                            fallbackContent = {
+                                Text(if (isBn) "স্ক্রিনশট লোড করা যায়নি" else "Unable to render screenshot image")
+                            }
                         )
                     }
 
