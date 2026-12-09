@@ -65,6 +65,7 @@ import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -133,11 +134,12 @@ fun SalesHistoryDialog(
     onDeleteSale: (String) -> Unit = {},
     onDeleteReturn: ((String) -> Unit)? = null,
     onProcessReturn: ((SaleReturn, List<ReturnItem>) -> Unit)? = null,
+    onEnsureShareToken: ((String, (String?) -> Unit) -> Unit)? = null,
     onDismissRequest: () -> Unit
 ) {
     val overlayHost = LocalFullScreenOverlayHost.current
     val currentView = LocalView.current
-    val isHostedInsideDialog = (currentView.parent as? DialogWindowProvider) != null
+    val isHostedInsideDialog = findDialogWindowProvider(currentView) != null
 
     if (overlayHost != null && !isHostedInsideDialog) {
         val overlayToken = remember { Any() }
@@ -155,6 +157,7 @@ fun SalesHistoryDialog(
         val latestOnDeleteSale by rememberUpdatedState(onDeleteSale)
         val latestOnDeleteReturn by rememberUpdatedState(onDeleteReturn)
         val latestOnProcessReturn by rememberUpdatedState(onProcessReturn)
+        val latestOnEnsureShareToken by rememberUpdatedState(onEnsureShareToken)
         val latestOnDismiss by rememberUpdatedState(onDismissRequest)
 
         DisposableEffect(overlayHost, overlayToken) {
@@ -174,6 +177,7 @@ fun SalesHistoryDialog(
                     onDeleteSale = { latestOnDeleteSale(it) },
                     onDeleteReturn = latestOnDeleteReturn,
                     onProcessReturn = latestOnProcessReturn,
+                    onEnsureShareToken = latestOnEnsureShareToken,
                     onDismissRequest = { latestOnDismiss() },
                     isActivityOverlay = true
                 )
@@ -193,7 +197,7 @@ fun SalesHistoryDialog(
             val view = LocalView.current
             val isDark = MaterialTheme.appColors.isDark
             DisposableEffect(view, isDark) {
-                val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+                val dialogWindow = findDialogWindowProvider(view)?.window ?: (view.parent as? DialogWindowProvider)?.window
                 if (dialogWindow != null) {
                     dialogWindow.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
                     dialogWindow.setLayout(
@@ -222,6 +226,7 @@ fun SalesHistoryDialog(
                 onDeleteSale = onDeleteSale,
                 onDeleteReturn = onDeleteReturn,
                 onProcessReturn = onProcessReturn,
+                onEnsureShareToken = onEnsureShareToken,
                 onDismissRequest = onDismissRequest,
                 isActivityOverlay = false
             )
@@ -246,6 +251,7 @@ private fun SalesHistoryScreenContent(
     onDeleteSale: (String) -> Unit,
     onDeleteReturn: ((String) -> Unit)?,
     onProcessReturn: ((SaleReturn, List<ReturnItem>) -> Unit)?,
+    onEnsureShareToken: ((String, (String?) -> Unit) -> Unit)?,
     onDismissRequest: () -> Unit,
     isActivityOverlay: Boolean
 ) {
@@ -291,8 +297,10 @@ private fun SalesHistoryScreenContent(
         }
     }
 
+    val storeInfoState by com.example.data.store.StoreInfoManager.state.collectAsState()
     var selectedPeriod by remember { mutableStateOf(initialPeriod) }
     var selectedPaymentFilter by remember { mutableStateOf(SalesHistoryPaymentFilter.ALL) }
+    var selectedCustomModeFilter by remember { mutableStateOf<String?>(null) }
     var duplicatesOnly by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var customDateMillis by remember { mutableStateOf<Long?>(null) }
@@ -306,15 +314,38 @@ private fun SalesHistoryScreenContent(
     var createdReturnVoucher by remember { mutableStateOf<Pair<SaleReturn, List<ReturnItem>>?>(null) }
     var inspectedReturnVoucher by remember { mutableStateOf<Pair<SaleReturn, List<ReturnItem>>?>(null) }
 
+    // Available custom mode filter chips (active custom modes + any historical custom modes present in sales)
+    val availableCustomModeChips = remember(storeInfoState.paymentModes, completedSales, isBn) {
+        val seen = linkedMapOf<String, String>()
+        com.example.data.model.PaymentModeRegistry.customModesOnly(storeInfoState.paymentModes).forEach { m ->
+            seen[m.storageKey.lowercase()] = m.storageKey
+        }
+        completedSales.forEach { s ->
+            val key = com.example.data.model.PaymentModeRegistry.canonicalStorageKey(
+                s.paymentMode,
+                storeInfoState.paymentModes
+            )
+            if (!com.example.data.model.PaymentModeRegistry.isBuiltInKey(key) &&
+                !key.equals("HOLD", ignoreCase = true)
+            ) {
+                seen.putIfAbsent(key.lowercase(), key)
+            }
+        }
+        seen.values.toList()
+    }
+
     val filteredSales = remember(
         completedSales,
         itemsBySaleId,
         selectedPeriod,
         selectedPaymentFilter,
+        selectedCustomModeFilter,
         searchQuery,
         customDateMillis,
         duplicatesOnly,
-        suspectedDuplicateIds
+        suspectedDuplicateIds,
+        storeInfoState.paymentModes,
+        storeInfoState.paymentModeBehaviorHistory
     ) {
         SalesHistoryHelper.filterSales(
             sales = completedSales,
@@ -324,7 +355,8 @@ private fun SalesHistoryScreenContent(
             searchQuery = searchQuery,
             customDateMillis = customDateMillis,
             duplicatesOnly = duplicatesOnly,
-            suspectedDuplicateIds = suspectedDuplicateIds
+            suspectedDuplicateIds = suspectedDuplicateIds,
+            customModeFilter = selectedCustomModeFilter
         )
     }
 
@@ -386,7 +418,7 @@ private fun SalesHistoryScreenContent(
         BluetoothPrinterDialog(
             sale = sale,
             items = items,
-            customerRunningBalance = customerMap[sale.customerId]?.balance,
+            customerRunningBalance = BengaliReceiptTranslator.resolveBillSnapshotBalance(sale),
             onDismissRequest = { saleForThermalPrint = null }
         )
     }
@@ -398,7 +430,9 @@ private fun SalesHistoryScreenContent(
             sale = sale,
             items = items,
             customerPhone = customer?.phone ?: "",
-            customerBalance = customer?.balance,
+            customerBalance = BengaliReceiptTranslator.resolveBillSnapshotBalance(sale),
+            customer = customer,
+            onEnsureShareToken = onEnsureShareToken,
             onDismissRequest = { saleForReceiptPreview = null }
         )
     }
@@ -689,6 +723,8 @@ private fun SalesHistoryScreenContent(
                                     suspectedDuplicateIds = suspectedDuplicateIds,
                                     selectedPeriod = selectedPeriod,
                                     selectedPaymentFilter = selectedPaymentFilter,
+                                    availableCustomModeChips = availableCustomModeChips,
+                                    selectedCustomModeFilter = selectedCustomModeFilter,
                                     duplicatesOnly = duplicatesOnly,
                                     searchQuery = searchQuery,
                                     customDateLabel = customDateMillis?.let { customDateLabelFormat.format(Date(it)) },
@@ -702,7 +738,16 @@ private fun SalesHistoryScreenContent(
                                             selectedPeriod = period
                                         }
                                     },
-                                    onSelectPaymentFilter = { selectedPaymentFilter = it },
+                                    onSelectPaymentFilter = {
+                                        selectedCustomModeFilter = null
+                                        selectedPaymentFilter = it
+                                    },
+                                    onSelectCustomModeFilter = { modeKey ->
+                                        selectedCustomModeFilter = if (selectedCustomModeFilter.equals(modeKey, ignoreCase = true)) null else modeKey
+                                        if (selectedCustomModeFilter != null) {
+                                            selectedPaymentFilter = SalesHistoryPaymentFilter.ALL
+                                        }
+                                    },
                                     onToggleDuplicatesOnly = { duplicatesOnly = !duplicatesOnly },
                                     onSearchQueryChange = { searchQuery = it },
                                     onSelectSale = { selectedSaleId = it.id }
@@ -739,10 +784,60 @@ private fun SalesHistoryScreenContent(
                                         onReceiptPreview = {
                                             if (saleItems.isNotEmpty()) saleForReceiptPreview = selectedSale to saleItems
                                         },
-                                        onPdfPrint = { ReceiptPrinter.printReceipt(context, selectedSale, saleItems, isBn) },
-                                        onWhatsAppShare = {
-                                            val msg = BengaliReceiptTranslator.buildFormattedReceiptText(context, selectedSale, saleItems, isBn)
-                                            if (msg.isNotBlank()) ReceiptPrinter.shareViaWhatsApp(context, custPhone, msg)
+                                        onPdfPrint = {
+                                            ReceiptPrinter.printReceipt(
+                                                context = context,
+                                                sale = selectedSale,
+                                                items = saleItems,
+                                                isBengali = isBn,
+                                                customerRunningBalance = BengaliReceiptTranslator.resolveBillSnapshotBalance(selectedSale)
+                                            )
+                                        },
+                                         onWhatsAppShare = {
+                                            val linkedCustomer = customerMap[selectedSale.customerId]
+                                            val billSnapshotBalance = BengaliReceiptTranslator.resolveBillSnapshotBalance(selectedSale)
+                                            val saleTotals = BengaliReceiptTranslator.calculateTotals(selectedSale, saleItems, billSnapshotBalance)
+                                            if (saleTotals.showKhataBlock) {
+                                                val existingToken = linkedCustomer?.shareToken?.trim()
+                                                    ?.takeIf { com.example.util.KhataLinkHelper.isValidShareToken(it) }
+                                                fun sendWithToken(token: String?) {
+                                                    val event = com.example.util.CustomerNotificationService.buildEventForSale(
+                                                        context = context,
+                                                        sale = selectedSale,
+                                                        items = saleItems,
+                                                        customer = linkedCustomer,
+                                                        customerBalanceOverride = billSnapshotBalance,
+                                                        shareTokenOverride = token
+                                                    )
+                                                    val msg = event?.let { com.example.util.CustomerNotificationService.buildMessage(it) }
+                                                        ?: BengaliReceiptTranslator.buildFormattedReceiptText(context, selectedSale, saleItems, isBn)
+                                                    com.example.util.CustomerNotificationService.send(
+                                                        context = context,
+                                                        message = msg,
+                                                        rawPhone = custPhone,
+                                                        channel = com.example.util.NotificationChannel.WHATSAPP,
+                                                        isBn = isBn,
+                                                        label = "SalesHistoryWhatsApp"
+                                                    )
+                                                }
+                                                if (existingToken != null || selectedSale.customerId.isBlank() || onEnsureShareToken == null) {
+                                                    sendWithToken(existingToken)
+                                                } else {
+                                                    onEnsureShareToken(selectedSale.customerId) { ensuredToken ->
+                                                        sendWithToken(ensuredToken)
+                                                    }
+                                                }
+                                            } else {
+                                                val msg = BengaliReceiptTranslator.buildFormattedReceiptText(context, selectedSale, saleItems, isBn)
+                                                com.example.util.CustomerNotificationService.send(
+                                                    context = context,
+                                                    message = msg,
+                                                    rawPhone = custPhone,
+                                                    channel = com.example.util.NotificationChannel.WHATSAPP,
+                                                    isBn = isBn,
+                                                    label = "SalesHistoryWhatsApp"
+                                                )
+                                            }
                                         },
                                         onShareGeneric = {
                                             val msg = BengaliReceiptTranslator.buildFormattedReceiptText(context, selectedSale, saleItems, isBn)
@@ -782,10 +877,60 @@ private fun SalesHistoryScreenContent(
                                 onReceiptPreview = {
                                     if (saleItems.isNotEmpty()) saleForReceiptPreview = selectedSale to saleItems
                                 },
-                                onPdfPrint = { ReceiptPrinter.printReceipt(context, selectedSale, saleItems, isBn) },
+                                onPdfPrint = {
+                                    ReceiptPrinter.printReceipt(
+                                        context = context,
+                                        sale = selectedSale,
+                                        items = saleItems,
+                                        isBengali = isBn,
+                                        customerRunningBalance = BengaliReceiptTranslator.resolveBillSnapshotBalance(selectedSale)
+                                    )
+                                },
                                 onWhatsAppShare = {
-                                    val msg = BengaliReceiptTranslator.buildFormattedReceiptText(context, selectedSale, saleItems, isBn)
-                                    if (msg.isNotBlank()) ReceiptPrinter.shareViaWhatsApp(context, custPhone, msg)
+                                    val linkedCustomer = customerMap[selectedSale.customerId]
+                                    val billSnapshotBalance = BengaliReceiptTranslator.resolveBillSnapshotBalance(selectedSale)
+                                    val saleTotals = BengaliReceiptTranslator.calculateTotals(selectedSale, saleItems, billSnapshotBalance)
+                                    if (saleTotals.showKhataBlock) {
+                                        val existingToken = linkedCustomer?.shareToken?.trim()
+                                            ?.takeIf { com.example.util.KhataLinkHelper.isValidShareToken(it) }
+                                        fun sendWithToken(token: String?) {
+                                            val event = com.example.util.CustomerNotificationService.buildEventForSale(
+                                                context = context,
+                                                sale = selectedSale,
+                                                items = saleItems,
+                                                customer = linkedCustomer,
+                                                customerBalanceOverride = billSnapshotBalance,
+                                                shareTokenOverride = token
+                                            )
+                                            val msg = event?.let { com.example.util.CustomerNotificationService.buildMessage(it) }
+                                                ?: BengaliReceiptTranslator.buildFormattedReceiptText(context, selectedSale, saleItems, isBn)
+                                            com.example.util.CustomerNotificationService.send(
+                                                context = context,
+                                                message = msg,
+                                                rawPhone = custPhone,
+                                                channel = com.example.util.NotificationChannel.WHATSAPP,
+                                                isBn = isBn,
+                                                label = "SalesHistoryWhatsApp"
+                                            )
+                                        }
+                                        if (existingToken != null || selectedSale.customerId.isBlank() || onEnsureShareToken == null) {
+                                            sendWithToken(existingToken)
+                                        } else {
+                                            onEnsureShareToken(selectedSale.customerId) { ensuredToken ->
+                                                sendWithToken(ensuredToken)
+                                            }
+                                        }
+                                    } else {
+                                        val msg = BengaliReceiptTranslator.buildFormattedReceiptText(context, selectedSale, saleItems, isBn)
+                                        com.example.util.CustomerNotificationService.send(
+                                            context = context,
+                                            message = msg,
+                                            rawPhone = custPhone,
+                                            channel = com.example.util.NotificationChannel.WHATSAPP,
+                                            isBn = isBn,
+                                            label = "SalesHistoryWhatsApp"
+                                        )
+                                    }
                                 },
                                 onShareGeneric = {
                                     val msg = BengaliReceiptTranslator.buildFormattedReceiptText(context, selectedSale, saleItems, isBn)
@@ -807,6 +952,8 @@ private fun SalesHistoryScreenContent(
                                 suspectedDuplicateIds = suspectedDuplicateIds,
                                 selectedPeriod = selectedPeriod,
                                 selectedPaymentFilter = selectedPaymentFilter,
+                                availableCustomModeChips = availableCustomModeChips,
+                                selectedCustomModeFilter = selectedCustomModeFilter,
                                 duplicatesOnly = duplicatesOnly,
                                 searchQuery = searchQuery,
                                 customDateLabel = customDateMillis?.let { customDateLabelFormat.format(Date(it)) },
@@ -820,7 +967,16 @@ private fun SalesHistoryScreenContent(
                                         selectedPeriod = period
                                     }
                                 },
-                                onSelectPaymentFilter = { selectedPaymentFilter = it },
+                                onSelectPaymentFilter = {
+                                    selectedCustomModeFilter = null
+                                    selectedPaymentFilter = it
+                                },
+                                onSelectCustomModeFilter = { modeKey ->
+                                    selectedCustomModeFilter = if (selectedCustomModeFilter.equals(modeKey, ignoreCase = true)) null else modeKey
+                                    if (selectedCustomModeFilter != null) {
+                                        selectedPaymentFilter = SalesHistoryPaymentFilter.ALL
+                                    }
+                                },
                                 onToggleDuplicatesOnly = { duplicatesOnly = !duplicatesOnly },
                                 onSearchQueryChange = { searchQuery = it },
                                 onSelectSale = { selectedSaleId = it.id }
@@ -843,6 +999,8 @@ private fun SalesHistoryListPane(
     suspectedDuplicateIds: Set<String>,
     selectedPeriod: SalesHistoryPeriod,
     selectedPaymentFilter: SalesHistoryPaymentFilter,
+    availableCustomModeChips: List<String>,
+    selectedCustomModeFilter: String?,
     duplicatesOnly: Boolean,
     searchQuery: String,
     customDateLabel: String?,
@@ -851,6 +1009,7 @@ private fun SalesHistoryListPane(
     dateFormat: SimpleDateFormat,
     onSelectPeriod: (SalesHistoryPeriod) -> Unit,
     onSelectPaymentFilter: (SalesHistoryPaymentFilter) -> Unit,
+    onSelectCustomModeFilter: (String?) -> Unit,
     onToggleDuplicatesOnly: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
     onSelectSale: (Sale) -> Unit
@@ -999,7 +1158,7 @@ private fun SalesHistoryListPane(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     SalesHistoryPaymentFilter.entries.forEach { mode ->
-                        val isSelected = selectedPaymentFilter == mode
+                        val isSelected = selectedCustomModeFilter == null && selectedPaymentFilter == mode
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = if (isSelected) appColors.primaryButtonBg else appColors.cardSurface,
@@ -1011,6 +1170,33 @@ private fun SalesHistoryListPane(
                         ) {
                             Text(
                                 text = if (isBn) mode.bnLabel else mode.enLabel,
+                                fontSize = 11.5.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) Color.White else appColors.textSecondary,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+
+                    val storeInfoState by com.example.data.store.StoreInfoManager.state.collectAsState()
+                    availableCustomModeChips.forEach { modeKey ->
+                        val isSelected = selectedCustomModeFilter.equals(modeKey, ignoreCase = true)
+                        val label = com.example.data.model.PaymentModeRegistry.resolveDisplayLabel(
+                            rawMode = modeKey,
+                            isBn = isBn,
+                            configuredModes = storeInfoState.paymentModes
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isSelected) appColors.infoAccent else appColors.cardSurface,
+                            border = BorderStroke(1.dp, if (isSelected) appColors.infoAccent else appColors.cardBorder),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onSelectCustomModeFilter(modeKey) }
+                                .testTag("sales_history_custom_mode_${modeKey.lowercase()}")
+                        ) {
+                            Text(
+                                text = label,
                                 fontSize = 11.5.sp,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                                 color = if (isSelected) Color.White else appColors.textSecondary,
@@ -1347,23 +1533,34 @@ private fun EmptyDetailPlaceholder(isBn: Boolean) {
 @Composable
 internal fun PaymentModeChip(paymentMode: String) {
     val appColors = MaterialTheme.appColors
-    val upper = paymentMode.uppercase()
-    val bgColor = when (upper) {
-        "CASH" -> appColors.lightGreenTint
-        "UPI" -> appColors.infoTint
-        else -> appColors.lightRedTint
+    val isBn = LanguageManager.isBengali
+    val storeInfoState by com.example.data.store.StoreInfoManager.state.collectAsState()
+    val behavior = com.example.data.model.PaymentModeRegistry.resolveBehavior(
+        rawMode = paymentMode,
+        configuredModes = storeInfoState.paymentModes,
+        behaviorHistory = storeInfoState.paymentModeBehaviorHistory
+    )
+    val label = com.example.data.model.PaymentModeRegistry.resolveDisplayLabel(
+        rawMode = paymentMode,
+        isBn = isBn,
+        configuredModes = storeInfoState.paymentModes
+    )
+    val bgColor = when (behavior) {
+        com.example.data.model.PaymentModeBehavior.CASH_LIKE -> appColors.lightGreenTint
+        com.example.data.model.PaymentModeBehavior.UPI_LIKE -> appColors.infoTint
+        com.example.data.model.PaymentModeBehavior.CREDIT -> appColors.lightRedTint
     }
-    val textColor = when (upper) {
-        "CASH" -> appColors.successGreen
-        "UPI" -> appColors.infoAccent
-        else -> appColors.dangerAccent
+    val textColor = when (behavior) {
+        com.example.data.model.PaymentModeBehavior.CASH_LIKE -> appColors.successGreen
+        com.example.data.model.PaymentModeBehavior.UPI_LIKE -> appColors.infoAccent
+        com.example.data.model.PaymentModeBehavior.CREDIT -> appColors.dangerAccent
     }
     Surface(
         shape = RoundedCornerShape(6.dp),
         color = bgColor
     ) {
         Text(
-            text = upper,
+            text = label,
             color = textColor,
             fontSize = 10.sp,
             fontWeight = FontWeight.Bold,

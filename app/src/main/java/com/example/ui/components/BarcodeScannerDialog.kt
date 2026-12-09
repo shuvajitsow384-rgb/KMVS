@@ -10,6 +10,7 @@ import android.media.AudioManager
 import android.media.ToneGenerator
 import android.net.Uri
 import android.provider.Settings
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -19,8 +20,10 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -99,6 +102,7 @@ import com.example.util.ScanDebouncer
 import com.example.util.ScannerSettings
 import kotlinx.coroutines.delay
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 sealed class BarcodeScanFeedback {
     data class Matched(
@@ -107,7 +111,8 @@ sealed class BarcodeScanFeedback {
         val priceText: String = "",
         val itemCartQty: Double = 1.0,
         val totalCartItems: Int = 0,
-        val cartTotal: Double? = null
+        val cartTotal: Double? = null,
+        val customBadgeText: String? = null
     ) : BarcodeScanFeedback()
 
     data class OutOfStock(
@@ -135,6 +140,7 @@ fun BarcodeScannerDialog(
     BarcodeScannerDialog(
         onDismissRequest = onDismissRequest,
         initialMultiScan = false,
+        preCheckSuccessForBeep = { true },
         onScanWithFeedback = { code, _ ->
             onBarcodeScanned(code)
             BarcodeScanFeedback.RawScanned(code)
@@ -145,11 +151,15 @@ fun BarcodeScannerDialog(
 @Composable
 fun BarcodeScannerDialog(
     onDismissRequest: () -> Unit,
+    allowQrCode: Boolean = false,
+    initialMultiScan: Boolean = true,
     onScanResult: (code: String, isMultiScan: Boolean) -> Unit
 ) {
     BarcodeScannerDialog(
         onDismissRequest = onDismissRequest,
-        initialMultiScan = true,
+        initialMultiScan = initialMultiScan,
+        allowQrCode = allowQrCode,
+        preCheckSuccessForBeep = { true },
         onScanWithFeedback = { code, isMulti ->
             onScanResult(code, isMulti)
             BarcodeScanFeedback.RawScanned(code)
@@ -161,10 +171,12 @@ fun BarcodeScannerDialog(
 fun BarcodeScannerDialog(
     onDismissRequest: () -> Unit,
     initialMultiScan: Boolean = true,
+    allowQrCode: Boolean = false,
     cartTotal: Double? = null,
     cartItemCount: Int = 0,
     onDoneToCart: (() -> Unit)? = null,
     onAddNewProduct: ((barcode: String) -> Unit)? = null,
+    preCheckSuccessForBeep: ((code: String) -> Boolean)? = null,
     onScanWithFeedback: (code: String, isMultiScan: Boolean) -> BarcodeScanFeedback
 ) {
     val context = LocalContext.current
@@ -212,19 +224,39 @@ fun BarcodeScannerDialog(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
+    var isClosing by remember { mutableStateOf(false) }
+    val isScannerActive = remember { AtomicBoolean(true) }
+
+    fun closeSafely(action: () -> Unit) {
+        isScannerActive.set(false)
+        isClosing = true
+        try {
+            action()
+        } catch (t: Throwable) {
+            Log.e("ScannerClose", "Error during BarcodeScannerDialog close callback", t)
+        }
+    }
+
     Dialog(
-        onDismissRequest = onDismissRequest,
+        onDismissRequest = { closeSafely(onDismissRequest) },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         AdaptiveDialogContainer {
             if (hasCameraPermission) {
                 PosBarcodeScannerModalContent(
                     initialMultiScan = initialMultiScan,
+                    allowQrCode = allowQrCode,
                     cartTotal = cartTotal,
                     cartItemCount = cartItemCount,
-                    onDismissRequest = onDismissRequest,
-                    onDoneToCart = onDoneToCart ?: onDismissRequest,
-                    onAddNewProduct = onAddNewProduct,
+                    isScannerActive = isScannerActive,
+                    isClosing = isClosing,
+                    onMarkClosing = { isClosing = true },
+                    onDismissRequest = { closeSafely(onDismissRequest) },
+                    onDoneToCart = { closeSafely(onDoneToCart ?: onDismissRequest) },
+                    onAddNewProduct = onAddNewProduct?.let { callback ->
+                        { unknownBarcode -> closeSafely { callback(unknownBarcode) } }
+                    },
+                    preCheckSuccessForBeep = preCheckSuccessForBeep,
                     onScanWithFeedback = onScanWithFeedback
                 )
             } else {
@@ -240,7 +272,7 @@ fun BarcodeScannerDialog(
                         )
                         runCatching { context.startActivity(intent) }
                     },
-                    onCancel = onDismissRequest
+                    onCancel = { closeSafely(onDismissRequest) }
                 )
             }
         }
@@ -303,9 +335,9 @@ internal fun CameraPermissionRationaleCard(
                     }
                 } else {
                     if (isBn) {
-                        "পণ্যের বারকোড এবং QR কোড দ্রুত স্ক্যান করে কার্টে যোগ করতে ক্যামেরা ব্যবহার করা হয়। কোনো ছবি সংরক্ষণ করা হয় না।"
+                        "পণ্যের বারকোড দ্রুত স্ক্যান করে কার্টে যোগ করতে ক্যামেরা ব্যবহার করা হয়। কোনো ছবি সংরক্ষণ করা হয় না।"
                     } else {
-                        "Camera access is used only to scan product barcodes and QR codes directly into your cart. No photos are stored."
+                        "Camera access is used only to scan product barcodes directly into your cart. No photos are stored."
                     }
                 },
                 style = MaterialTheme.typography.bodyMedium,
@@ -382,14 +414,20 @@ internal fun CameraPermissionRationaleCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PosBarcodeScannerModalContent(
     initialMultiScan: Boolean,
+    allowQrCode: Boolean = false,
     cartTotal: Double?,
     cartItemCount: Int,
+    isScannerActive: AtomicBoolean,
+    isClosing: Boolean,
+    onMarkClosing: () -> Unit,
     onDismissRequest: () -> Unit,
     onDoneToCart: () -> Unit,
     onAddNewProduct: ((barcode: String) -> Unit)?,
+    preCheckSuccessForBeep: ((code: String) -> Boolean)?,
     onScanWithFeedback: (code: String, isMultiScan: Boolean) -> BarcodeScanFeedback
 ) {
     val context = LocalContext.current
@@ -398,6 +436,7 @@ private fun PosBarcodeScannerModalContent(
     val isTablet = isTabletWidth()
     val settings = remember(context) { ScannerSettings.load(context) }
     val currentScanHandler by rememberUpdatedState(onScanWithFeedback)
+    val currentPreCheck by rememberUpdatedState(preCheckSuccessForBeep)
 
     var isMultiScan by rememberSaveable { mutableStateOf(initialMultiScan) }
     val currentMultiScan by rememberUpdatedState(isMultiScan)
@@ -410,6 +449,7 @@ private fun PosBarcodeScannerModalContent(
     var hasFlashUnit by remember { mutableStateOf(false) }
     var isTorchOn by rememberSaveable { mutableStateOf(settings.defaultTorchEnabled) }
     var showTypeBarcodeDialog by remember { mutableStateOf(false) }
+    var showDiagnostics by remember { mutableStateOf(false) }
 
     // Feedback & flash state (last scanned item preserved across rotation)
     var activeFeedback by remember { mutableStateOf<BarcodeScanFeedback?>(null) }
@@ -434,63 +474,51 @@ private fun PosBarcodeScannerModalContent(
 
     DisposableEffect(Unit) {
         onDispose {
-            runCatching { toneGenerator?.release() }
+            isScannerActive.set(false)
+            try {
+                toneGenerator?.release()
+            } catch (t: Throwable) {
+                Log.e("ScannerClose", "Error releasing ToneGenerator on dispose", t)
+            }
         }
     }
 
-    fun applyFeedback(feedback: BarcodeScanFeedback) {
+    fun applyFeedback(feedback: BarcodeScanFeedback, alreadyPlayedTone: Boolean = false) {
+        if (!isScannerActive.get()) return
+        if (!alreadyPlayedTone) {
+            val isSuccess = feedback is BarcodeScanFeedback.Matched || feedback is BarcodeScanFeedback.RawScanned
+            BarcodeScannerEngine.playFeedback(
+                context = context,
+                toneGenerator = toneGenerator,
+                isSuccess = isSuccess,
+                beepEnabled = settings.beepEnabled,
+                vibrateEnabled = settings.vibrateEnabled
+            )
+        }
         activeFeedback = feedback
         feedbackTimestamp = System.currentTimeMillis()
         when (feedback) {
             is BarcodeScanFeedback.Matched -> {
                 lastItemName = feedback.productName
                 lastItemPrice = feedback.priceText
-                lastItemQtyText = if (feedback.itemCartQty % 1.0 == 0.0) {
+                lastItemQtyText = feedback.customBadgeText ?: if (feedback.itemCartQty % 1.0 == 0.0) {
                     feedback.itemCartQty.toInt().toString()
                 } else {
                     String.format(Locale.US, "%.2f", feedback.itemCartQty)
                 }
                 flashState = ViewfinderFlashState.SUCCESS
-                BarcodeScannerEngine.playFeedback(
-                    context = context,
-                    toneGenerator = toneGenerator,
-                    isSuccess = true,
-                    beepEnabled = settings.beepEnabled,
-                    vibrateEnabled = settings.vibrateEnabled
-                )
             }
             is BarcodeScanFeedback.RawScanned -> {
                 lastItemName = feedback.barcode
                 lastItemPrice = feedback.formatName
                 lastItemQtyText = ""
                 flashState = ViewfinderFlashState.SUCCESS
-                BarcodeScannerEngine.playFeedback(
-                    context = context,
-                    toneGenerator = toneGenerator,
-                    isSuccess = true,
-                    beepEnabled = settings.beepEnabled,
-                    vibrateEnabled = settings.vibrateEnabled
-                )
             }
             is BarcodeScanFeedback.OutOfStock -> {
                 flashState = ViewfinderFlashState.WARNING
-                BarcodeScannerEngine.playFeedback(
-                    context = context,
-                    toneGenerator = toneGenerator,
-                    isSuccess = false,
-                    beepEnabled = settings.beepEnabled,
-                    vibrateEnabled = settings.vibrateEnabled
-                )
             }
             is BarcodeScanFeedback.NotFound -> {
                 flashState = ViewfinderFlashState.ERROR
-                BarcodeScannerEngine.playFeedback(
-                    context = context,
-                    toneGenerator = toneGenerator,
-                    isSuccess = false,
-                    beepEnabled = settings.beepEnabled,
-                    vibrateEnabled = settings.vibrateEnabled
-                )
             }
         }
     }
@@ -594,7 +622,14 @@ private fun PosBarcodeScannerModalContent(
                         }
                     }
                     Spacer(modifier = Modifier.width(10.dp))
-                    Column {
+                    Column(
+                        modifier = Modifier
+                            .combinedClickable(
+                                onClick = {},
+                                onLongClick = { showDiagnostics = !showDiagnostics }
+                            )
+                            .testTag("scanner_title_header")
+                    ) {
                         Text(
                             text = if (isBn) "POS বারকোড স্ক্যানার" else "POS Barcode Scanner",
                             fontSize = 16.sp,
@@ -708,11 +743,40 @@ private fun PosBarcodeScannerModalContent(
                         onHasFrontCameraChanged = { hasFrontCamera = it },
                         flashState = flashState,
                         isBn = isBn,
+                        isClosing = isClosing,
+                        showDiagnostics = showDiagnostics,
+                        allowQrCode = allowQrCode,
                         onBarcodeDecoded = { decoded ->
+                            if (!isScannerActive.get()) return@BarcodeCameraViewfinder
                             val now = System.currentTimeMillis()
                             if (debouncer.shouldAccept(decoded.rawValue, now)) {
+                                // Play beep & vibration immediately BEFORE UI / cart updates
+                                val preCheck = currentPreCheck
+                                val playedEarly = if (preCheck != null && isScannerActive.get()) {
+                                    val ok = preCheck(decoded.rawValue)
+                                    if (isScannerActive.get()) {
+                                        BarcodeScannerEngine.playFeedback(
+                                            context = context,
+                                            toneGenerator = toneGenerator,
+                                            isSuccess = ok,
+                                            beepEnabled = settings.beepEnabled,
+                                            vibrateEnabled = settings.vibrateEnabled
+                                        )
+                                    }
+                                    true
+                                } else {
+                                    false
+                                }
+                                if (!isScannerActive.get()) return@BarcodeCameraViewfinder
                                 val feedback = currentScanHandler(decoded.rawValue, currentMultiScan)
-                                applyFeedback(feedback)
+                                if (!currentMultiScan && (feedback is BarcodeScanFeedback.Matched || feedback is BarcodeScanFeedback.RawScanned)) {
+                                    isScannerActive.set(false)
+                                    onMarkClosing()
+                                    return@BarcodeCameraViewfinder
+                                }
+                                if (isScannerActive.get()) {
+                                    applyFeedback(feedback, alreadyPlayedTone = playedEarly)
+                                }
                             }
                         },
                         modifier = vfMod,
@@ -743,9 +807,9 @@ private fun PosBarcodeScannerModalContent(
                                 ) {
                                     Text(
                                         text = if (isBn) {
-                                            "ফ্রেমের ভেতর বারকোড ধরুন • ফোকাস করতে ট্যাপ করুন"
+                                            "ফ্রেমের ভেতর বারকোড ধরুন"
                                         } else {
-                                            "Align barcode inside frame • Tap to focus • Pinch to zoom"
+                                            "Align barcode inside frame"
                                         },
                                         color = Color.White,
                                         fontSize = 11.5.sp,
@@ -1038,7 +1102,8 @@ private fun ScanStatusBanner(
                         color = Color(0xFF15803D)
                     ) {
                         Text(
-                            text = if (isBn) "পরিমাণ: $qtyStr" else "Qty: $qtyStr",
+                            text = feedback.customBadgeText
+                                ?: if (isBn) "পরিমাণ: $qtyStr" else "Qty: $qtyStr",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color.White,
@@ -1120,8 +1185,8 @@ private fun ScanStatusBanner(
                     )
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (isBn) "পণ্য পাওয়া যায়নি" else "Not found",
-                            fontSize = 13.5.sp,
+                            text = if (isBn) "বারকোড পাওয়া যায়নি" else "Barcode not found",
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.Bold,
                             color = appColors.dangerAccent
                         )
@@ -1129,7 +1194,7 @@ private fun ScanStatusBanner(
                             text = feedback.message.ifBlank { feedback.barcode },
                             fontSize = 11.5.sp,
                             color = appColors.textSecondary,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
@@ -1152,7 +1217,7 @@ private fun ScanStatusBanner(
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = if (isBn) "পণ্য যোগ" else "Add product",
+                                text = if (isBn) "নতুন পণ্য" else "Create Product",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = Color.White

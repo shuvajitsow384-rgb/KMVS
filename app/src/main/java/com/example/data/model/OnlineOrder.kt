@@ -22,15 +22,57 @@ data class OnlineOrder(
     val status: String = "PENDING",
     val paymentStatus: String = "PENDING",
     val paymentMode: String = "COD",
+    val paymentPreference: String = "",
     val items: List<OnlineOrderItem> = emptyList(),
     val totalAmount: Double = 0.0,
+    val discountType: String = "",
+    val discountValue: Double = 0.0,
+    val discountAmount: Double = 0.0,
+    val deliveryChargePaise: Long = 0L,
+    val deliveryChargeWaiveReason: String = "",
+    val roundOffPaise: Long = 0L,
+    val finalTotal: Double = 0.0,
+    val itemsSubtotalPaise: Long = 0L,
+    val freeDeliveryApplied: Boolean = false,
+    val freeDeliveryThresholdPaise: Long = 0L,
+    val chargeSource: String = "",
+    val totalPaise: Long = 0L,
+    val chargeLockedAt: Long = 0L,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
     val note: String = "",
     val cancellationReason: String = "",
     val latitude: Double? = null,
-    val longitude: Double? = null
+    val longitude: Double? = null,
+    val publicBillToken: String = "",
+    val billLinkSharedAtMs: Long = 0L
 ) {
+    val isDeliveryOrder: Boolean
+        get() = orderType.trim().uppercase().contains("DELIV")
+
+    val isWebChargeLocked: Boolean
+        get() = chargeSource.trim().equals("web", ignoreCase = true)
+
+    val hasDiscount: Boolean
+        get() = discountAmount > 0.005
+
+    val hasDeliveryCharge: Boolean
+        get() = deliveryChargePaise > 0L
+
+    val effectiveFinalTotal: Double
+        get() {
+            val deliveryRupees = deliveryChargePaise / 100.0
+            val roundOffRupees = roundOffPaise / 100.0
+            return when {
+                finalTotal > 0.0 -> finalTotal
+                totalPaise > 0L -> totalPaise / 100.0
+                else -> (totalAmount - discountAmount + deliveryRupees + roundOffRupees).coerceAtLeast(0.0)
+            }
+        }
+
+    val prefersKhataCredit: Boolean
+        get() = paymentPreference.trim().equals("KHATA", ignoreCase = true)
+
     val normalizedStatus: String
         get() = status.trim().uppercase()
 

@@ -37,7 +37,8 @@ data class ReturnPnlAdjustment(
     val cashAdjustment: Double,
     val upiAdjustment: Double,
     val creditAdjustment: Double,
-    val netRefundTotal: Double     // positive = net refunded out; negative = net extra collected
+    val netRefundTotal: Double,    // positive = net refunded out; negative = net extra collected
+    val modeAdjustments: Map<String, Double> = emptyMap()
 )
 
 enum class BillReturnStatus {
@@ -314,6 +315,9 @@ object ReturnExchangeCalculator {
         }
 
         val itemsByReturnId = allReturnItems.groupBy { it.returnId }
+        val configuredModes = com.example.data.store.StoreInfoManager.currentPaymentModes
+        val behaviorHistory = com.example.data.store.StoreInfoManager.currentPaymentModeBehaviorHistory
+        val modeAdjustments = linkedMapOf<String, Double>()
         var revenueAdj = 0.0
         var cogsAdj = 0.0
         var cashAdj = 0.0
@@ -329,13 +333,21 @@ object ReturnExchangeCalculator {
             revenueAdj += revDelta
             netRefundTotal += signedRefund
 
-            when {
-                ret.paymentMode.equals(MODE_CASH, ignoreCase = true) -> cashAdj += revDelta
-                ret.paymentMode.equals(MODE_UPI, ignoreCase = true) ||
-                    ret.paymentMode.equals("ONLINE", ignoreCase = true) -> upiAdj += revDelta
-                ret.paymentMode.equals(MODE_KHATA, ignoreCase = true) ||
-                    ret.paymentMode.equals("CREDIT", ignoreCase = true) -> creditAdj += revDelta
+            val canonicalMode = com.example.data.model.PaymentModeRegistry.canonicalStorageKey(
+                rawMode = ret.paymentMode,
+                configuredModes = configuredModes
+            )
+            val behavior = com.example.data.model.PaymentModeRegistry.resolveBehavior(
+                rawMode = canonicalMode,
+                configuredModes = configuredModes,
+                behaviorHistory = behaviorHistory
+            )
+            when (behavior) {
+                com.example.data.model.PaymentModeBehavior.CASH_LIKE -> cashAdj += revDelta
+                com.example.data.model.PaymentModeBehavior.UPI_LIKE -> upiAdj += revDelta
+                com.example.data.model.PaymentModeBehavior.CREDIT -> creditAdj += revDelta
             }
+            modeAdjustments[canonicalMode] = round2((modeAdjustments[canonicalMode] ?: 0.0) + revDelta)
 
             for (item in items) {
                 val prod = productMap[item.productId]
@@ -354,7 +366,8 @@ object ReturnExchangeCalculator {
             cashAdjustment = round2(cashAdj),
             upiAdjustment = round2(upiAdj),
             creditAdjustment = round2(creditAdj),
-            netRefundTotal = round2(netRefundTotal)
+            netRefundTotal = round2(netRefundTotal),
+            modeAdjustments = modeAdjustments
         )
     }
 

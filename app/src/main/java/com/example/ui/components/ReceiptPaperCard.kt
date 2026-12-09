@@ -299,6 +299,12 @@ fun ReceiptPaperCard(
                         valueColor = Color(0xFFDC2626)
                     )
                 }
+                if (totals.deliveryCharge > 0.005) {
+                    ReceiptTotalRow(
+                        label = BengaliReceiptTranslator.deliveryChargeLabel(isBn),
+                        value = BengaliReceiptTranslator.formatCurrency(totals.deliveryCharge, isBn)
+                    )
+                }
                 if (abs(totals.roundOff) > 0.005) {
                     ReceiptTotalRow(
                         label = BengaliReceiptTranslator.roundOffLabel(isBn),
@@ -316,40 +322,20 @@ fun ReceiptPaperCard(
                 )
                 Spacer(modifier = Modifier.height(2.dp))
 
-                if (!totals.isCreditOrDue || totals.received > 0.005) {
+                if (!totals.showKhataBlock) {
                     ReceiptTotalRow(
                         label = BengaliReceiptTranslator.cashReceivedLabel(isBn),
                         value = BengaliReceiptTranslator.formatCurrency(totals.received, isBn)
                     )
-                }
-
-                if (totals.isCreditOrDue) {
-                    ReceiptTotalRow(
-                        label = BengaliReceiptTranslator.dueAmountLabel(isBn),
-                        value = BengaliReceiptTranslator.formatCurrency(totals.due, isBn),
-                        isBold = true,
-                        valueColor = Color(0xFFDC2626)
-                    )
-                    if (abs(totals.previousDue) > 0.005) {
+                    if (totals.change > 0.005) {
                         ReceiptTotalRow(
-                            label = BengaliReceiptTranslator.previousDueLabel(isBn),
-                            value = BengaliReceiptTranslator.formatCurrency(totals.previousDue, isBn)
+                            label = BengaliReceiptTranslator.changeLabel(isBn),
+                            value = BengaliReceiptTranslator.formatCurrency(totals.change, isBn),
+                            isBold = true,
+                            fontSize = 13.5.sp,
+                            valueColor = Color(0xFF15803D)
                         )
                     }
-                    ReceiptTotalRow(
-                        label = BengaliReceiptTranslator.totalDueLabel(isBn),
-                        value = BengaliReceiptTranslator.formatCurrency(totals.totalDue, isBn),
-                        isBold = true,
-                        valueColor = Color(0xFFB91C1C)
-                    )
-                } else if (totals.change > 0.005) {
-                    ReceiptTotalRow(
-                        label = BengaliReceiptTranslator.changeLabel(isBn),
-                        value = BengaliReceiptTranslator.formatCurrency(totals.change, isBn),
-                        isBold = true,
-                        fontSize = 13.5.sp,
-                        valueColor = Color(0xFF15803D)
-                    )
                 }
 
                 Spacer(modifier = Modifier.height(4.dp))
@@ -379,6 +365,26 @@ fun ReceiptPaperCard(
                             fontWeight = FontWeight.Bold,
                             color = if (totals.isCreditOrDue) Color(0xFFB91C1C) else Color(0xFF166534),
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+
+                if (totals.showKhataBlock) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    BengaliReceiptTranslator.buildKhataReceiptRows(
+                        totals = totals,
+                        isBengali = isBn,
+                        withColon = true
+                    ).forEach { row ->
+                        ReceiptTotalRow(
+                            label = row.label,
+                            value = row.value,
+                            isBold = row.isBold,
+                            valueColor = when {
+                                row.isHighlightDeposit -> Color(0xFF15803D)
+                                row.isHighlightDue -> Color(0xFFB91C1C)
+                                else -> Color(0xFF1E293B)
+                            }
                         )
                     }
                 }

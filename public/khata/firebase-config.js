@@ -2,13 +2,16 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/fireba
 import { getFirestore } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
 export const firebaseConfig = {
-  apiKey: "AIzaSyBAosds2TEP2-aHifp7t2E4YWq8roYWzTQ",
-  authDomain: "amar-dukan-test.firebaseapp.com",
-  projectId: "amar-dukan-test",
-  storageBucket: "amar-dukan-test.firebasestorage.app",
-  messagingSenderId: "483129391335",
-  appId: "1:483129391335:web:d52384dfced7ac346dca42"
+  apiKey: "AIzaSyAuQmHOYA7HHSFvmSHpxCUZ3chylMr47-8",
+  authDomain: "kmvs-49221.firebaseapp.com",
+  projectId: "kmvs-49221",
+  storageBucket: "kmvs-49221.firebasestorage.app",
+  messagingSenderId: "710058333475",
+  appId: "1:710058333475:android:775e96ff60c2eaae2c2896"
 };
 
+export const DATABASE_ID = "ai-studio-android-kalimata-37ec5cbc-d58b-47ac-b0be-8abf5ccd71fe";
+
 export const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app);
+export const db = getFirestore(app, DATABASE_ID);
+export const defaultDb = getFirestore(app);

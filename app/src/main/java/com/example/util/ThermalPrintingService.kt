@@ -56,17 +56,23 @@ object ThermalPrintingService {
         val labelEn: String,
         val labelBn: String
     ) {
-        /** Primary: ESC J n (0x1B 0x4A n), repeated in chunks of max 255 dots. */
-        ESC_J_DOTS("ESC_J", "ESC J (Dots)", "ESC J (ডট)"),
-        /** Fallback for printers that do not honour ESC J: ESC d n (0x1B 0x64 n). */
-        ESC_D_LINES_FALLBACK("ESC_D", "ESC d (Fallback)", "ESC d (ফলব্যাক)");
+        /**
+         * Universal default: pads exact blank raster rows (with an invisible 1-dot bottom-left
+         * corner anchor so firmware cannot trim trailing white rows) + plain LF (`0x0A`).
+         * Works reliably on SEZNIK, MTP, XPrinter, Everycom, Shreyans, and Epson printers.
+         */
+        UNIVERSAL_RASTER_LF("UNIVERSAL", "Universal ★", "ইউনিভার্সাল ★"),
+        /** Legacy hardware dot-feed: ESC J n (0x1B 0x4A n), repeated max 255 dots per command. */
+        ESC_J_DOTS("ESC_J", "ESC J", "ESC J"),
+        /** Hardware line-feed fallback: ESC d n (0x1B 0x64 n) + LF safety bytes. */
+        ESC_D_LINES_FALLBACK("ESC_D", "ESC d / LF", "ESC d / LF");
 
         fun label(isBn: Boolean): String = if (isBn) labelBn else labelEn
 
         companion object {
             fun fromKey(key: String?): PaperFeedCommandMode {
                 return entries.firstOrNull { it.prefKey.equals(key?.trim(), ignoreCase = true) }
-                    ?: ESC_J_DOTS
+                    ?: UNIVERSAL_RASTER_LF
             }
         }
     }
@@ -139,20 +145,65 @@ object ThermalPrintingService {
         return out.toByteArray()
     }
 
+    const val POST_RASTER_SETTLE_DELAY_MS = 120L
+
+    /**
+     * Appends exact `feedMm * 8` white pixel rows to the bottom of a monochrome pixel buffer
+     * and stamps a single 1×1 pixel anchor dot (0.125 mm) at the bottom-left tear edge `(0, newHeight - 1)`
+     * so mini thermal printers (SEZNIK, MTP, XPrinter) cannot trim trailing blank rows in `GS v 0`.
+     */
+    fun appendUniversalBlankFeedPixels(
+        pixels: IntArray,
+        width: Int,
+        height: Int,
+        feedMm: Int
+    ): Pair<IntArray, Int> {
+        val extraRows = mmToDots(feedMm)
+        if (extraRows <= 0 || width <= 0 || height <= 0) return pixels to height
+        val newHeight = height + extraRows
+        val out = IntArray(width * newHeight) { 0xFFFFFFFF.toInt() }
+        val copyLen = minOf(pixels.size, width * height)
+        System.arraycopy(pixels, 0, out, 0, copyLen)
+        // Single 1-dot bottom-left tear-edge anchor forces stepper motor to advance all blank rows
+        out[(newHeight - 1) * width] = 0xFF000000.toInt()
+        return out to newHeight
+    }
+
+    /**
+     * Appends exact `feedMm * 8` white pixel rows with a 1-dot bottom-left corner anchor
+     * to a rendered monochrome [Bitmap] for [PaperFeedCommandMode.UNIVERSAL_RASTER_LF].
+     */
+    fun appendUniversalBlankFeedToBitmap(
+        source: Bitmap,
+        feedMm: Int
+    ): Bitmap {
+        val extraRows = mmToDots(feedMm)
+        if (extraRows <= 0) return source
+        val padded = Bitmap.createBitmap(source.width, source.height + extraRows, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(padded)
+        canvas.drawColor(Color.WHITE)
+        canvas.drawBitmap(source, 0f, 0f, null)
+        padded.setPixel(0, padded.height - 1, Color.BLACK)
+        return padded
+    }
+
     /**
      * Builds the paper feed ESC/POS bytes to advance past the tear bar AFTER the last receipt bytes.
-     * - Default (`ESC_J_DOTS`): sends `ESC J n` (`0x1B 0x4A n`), repeating max 255 dots per command
-     *   until the exact total dot count for [feedMm] is reached.
-     * - Fallback (`ESC_D_LINES_FALLBACK`): sends `ESC d n` (`0x1B 0x64 n`) for printers that ignore ESC J.
+     * - `UNIVERSAL_RASTER_LF`: emits 2 plain `LF` (`0x0A`) flush bytes (main advance is encoded inside raster rows).
+     * - `ESC_J_DOTS`: sends `ESC J n` (`0x1B 0x4A n`), repeating max 255 dots per command.
+     * - `ESC_D_LINES_FALLBACK`: sends `ESC d n` (`0x1B 0x64 n`) for printers that prefer line feed.
      */
     fun buildFooterFeedEscPosBytes(
         feedMm: Int = DEFAULT_FOOTER_FEED_MM,
-        commandMode: PaperFeedCommandMode = PaperFeedCommandMode.ESC_J_DOTS
+        commandMode: PaperFeedCommandMode = PaperFeedCommandMode.UNIVERSAL_RASTER_LF
     ): ByteArray {
         val totalDots = mmToDots(feedMm)
         if (totalDots <= 0) return ByteArray(0)
 
         return when (commandMode) {
+            PaperFeedCommandMode.UNIVERSAL_RASTER_LF -> {
+                byteArrayOf(0x0A, 0x0A)
+            }
             PaperFeedCommandMode.ESC_J_DOTS -> {
                 val out = ByteArrayOutputStream()
                 var remaining = totalDots
@@ -171,18 +222,79 @@ object ThermalPrintingService {
     }
 
     /**
-     * Builds the post-receipt feed bytes followed immediately by partial cut (`GS V 1`).
+     * Builds the post-receipt feed bytes (and optional partial cut `GS V 1` for legacy modes).
+     * In [PaperFeedCommandMode.UNIVERSAL_RASTER_LF], omits `GS V 1` so portable tear-bar printers
+     * like SEZNIK never abort trailing paper motion on an unsupported auto-cut command.
      */
     fun buildFooterFeedAndCutEscPosBytes(
         feedMm: Int = DEFAULT_FOOTER_FEED_MM,
-        commandMode: PaperFeedCommandMode = PaperFeedCommandMode.ESC_J_DOTS
+        commandMode: PaperFeedCommandMode = PaperFeedCommandMode.UNIVERSAL_RASTER_LF
     ): ByteArray {
         val feedBytes = buildFooterFeedEscPosBytes(feedMm = feedMm, commandMode = commandMode)
-        val out = ByteArrayOutputStream(feedBytes.size + 3)
-        out.write(feedBytes)
-        // Partial cut without extra trailing feed: GS V 1
-        out.write(byteArrayOf(0x1D, 0x56, 0x01))
-        return out.toByteArray()
+        return when (commandMode) {
+            PaperFeedCommandMode.UNIVERSAL_RASTER_LF -> feedBytes
+            PaperFeedCommandMode.ESC_J_DOTS -> {
+                val out = ByteArrayOutputStream(feedBytes.size + 3)
+                out.write(feedBytes)
+                // Partial cut without extra trailing feed: GS V 1
+                out.write(byteArrayOf(0x1D, 0x56, 0x01))
+                out.toByteArray()
+            }
+            PaperFeedCommandMode.ESC_D_LINES_FALLBACK -> {
+                val out = ByteArrayOutputStream(feedBytes.size + 5)
+                out.write(feedBytes)
+                out.write(byteArrayOf(0x0A, 0x0A))
+                out.write(byteArrayOf(0x1D, 0x56, 0x01))
+                out.toByteArray()
+            }
+        }
+    }
+
+    /**
+     * Builds the standalone "Feed Paper / Test Feed" ESC/POS payload.
+     * In [PaperFeedCommandMode.UNIVERSAL_RASTER_LF], streams a blank raster strip of height
+     * `feedMm * 8` (with a 1-dot bottom-left edge anchor) + `LF, LF` so SEZNIK and other
+     * mini printers physically advance paper even when `ESC J` is ignored.
+     */
+    fun buildStandalonePaperFeedPayload(
+        feedMm: Int = DEFAULT_FOOTER_FEED_MM,
+        commandMode: PaperFeedCommandMode = PaperFeedCommandMode.UNIVERSAL_RASTER_LF,
+        paperWidth: PaperWidth = PaperWidth.WIDTH_58MM
+    ): ByteArray {
+        val safeFeedMm = feedMm.coerceAtLeast(1)
+        return when (commandMode) {
+            PaperFeedCommandMode.UNIVERSAL_RASTER_LF -> {
+                val width = paperWidth.dotsWidth
+                val height = mmToDots(safeFeedMm).coerceAtLeast(8)
+                val pixels = IntArray(width * height) { 0xFFFFFFFF.toInt() }
+                pixels[(height - 1) * width] = 0xFF000000.toInt()
+                val raster = encodeMonoPixelsToRasterEscPos(
+                    pixels = pixels,
+                    width = width,
+                    height = height,
+                    topMarginMm = 0
+                )
+                val out = ByteArrayOutputStream(raster.size + 2)
+                out.write(raster)
+                out.write(byteArrayOf(0x0A, 0x0A))
+                out.toByteArray()
+            }
+            PaperFeedCommandMode.ESC_J_DOTS -> {
+                val feedBytes = buildFooterFeedEscPosBytes(safeFeedMm, commandMode)
+                val out = ByteArrayOutputStream(2 + feedBytes.size)
+                out.write(byteArrayOf(0x1B, 0x40))
+                out.write(feedBytes)
+                out.toByteArray()
+            }
+            PaperFeedCommandMode.ESC_D_LINES_FALLBACK -> {
+                val feedBytes = buildFooterFeedEscPosBytes(safeFeedMm, commandMode)
+                val out = ByteArrayOutputStream(4 + feedBytes.size)
+                out.write(byteArrayOf(0x1B, 0x40))
+                out.write(feedBytes)
+                out.write(byteArrayOf(0x0A, 0x0A))
+                out.toByteArray()
+            }
+        }
     }
 
     /**
@@ -223,7 +335,7 @@ object ThermalPrintingService {
         val darkness: PrintDarkness = PrintDarkness.MEDIUM,
         val isBengali: Boolean = true,
         val feedMm: Int = DEFAULT_FOOTER_FEED_MM,
-        val feedCommandMode: PaperFeedCommandMode = PaperFeedCommandMode.ESC_J_DOTS,
+        val feedCommandMode: PaperFeedCommandMode = PaperFeedCommandMode.UNIVERSAL_RASTER_LF,
         val speedMode: String = "SLOW",
         val includeDynamicUpiQr: Boolean = true
     )
@@ -372,21 +484,35 @@ object ThermalPrintingService {
             )
         }
 
-        // Exact order: Subtotal, Discount, Round off -> [divider] -> NET TOTAL -> Received, Change / (Due, Previous due, Total due), Payment Mode
-        val preNetTotals = listOf(
-            ThermalTotalRow(
-                label = BengaliReceiptTranslator.thermalSubtotalLabel(isBengali),
-                value = BengaliReceiptTranslator.formatCurrency(totals.subtotal, isBengali)
-            ),
-            ThermalTotalRow(
-                label = BengaliReceiptTranslator.thermalDiscountLabel(sale, isBengali),
-                value = BengaliReceiptTranslator.formatDiscount(totals.discount, isBengali)
-            ),
-            ThermalTotalRow(
-                label = BengaliReceiptTranslator.thermalRoundOffLabel(isBengali),
-                value = BengaliReceiptTranslator.formatSignedCurrency(totals.roundOff, isBengali)
+        // Exact order: Subtotal, Discount, Delivery Charge (if > 0), Round off -> [divider] -> NET TOTAL
+        val preNetTotals = buildList {
+            add(
+                ThermalTotalRow(
+                    label = BengaliReceiptTranslator.thermalSubtotalLabel(isBengali),
+                    value = BengaliReceiptTranslator.formatCurrency(totals.subtotal, isBengali)
+                )
             )
-        )
+            add(
+                ThermalTotalRow(
+                    label = BengaliReceiptTranslator.thermalDiscountLabel(sale, isBengali),
+                    value = BengaliReceiptTranslator.formatDiscount(totals.discount, isBengali)
+                )
+            )
+            if (totals.deliveryCharge > 0.005) {
+                add(
+                    ThermalTotalRow(
+                        label = BengaliReceiptTranslator.thermalDeliveryChargeLabel(isBengali),
+                        value = BengaliReceiptTranslator.formatCurrency(totals.deliveryCharge, isBengali)
+                    )
+                )
+            }
+            add(
+                ThermalTotalRow(
+                    label = BengaliReceiptTranslator.thermalRoundOffLabel(isBengali),
+                    value = BengaliReceiptTranslator.formatSignedCurrency(totals.roundOff, isBengali)
+                )
+            )
+        }
 
         val netTotalRow = ThermalTotalRow(
             label = BengaliReceiptTranslator.thermalNetTotalLabel(isBengali),
@@ -395,48 +521,46 @@ object ThermalPrintingService {
         )
 
         val postNetTotals = buildList {
-            add(
-                ThermalTotalRow(
-                    label = BengaliReceiptTranslator.thermalReceivedLabel(isBengali),
-                    value = BengaliReceiptTranslator.formatCurrency(totals.received, isBengali)
-                )
-            )
-            if (totals.isCreditOrDue) {
+            if (totals.showKhataBlock) {
                 add(
                     ThermalTotalRow(
-                        label = BengaliReceiptTranslator.thermalDueLabel(isBengali),
-                        value = BengaliReceiptTranslator.formatCurrency(totals.due, isBengali),
-                        isBold = true
+                        label = BengaliReceiptTranslator.thermalPaymentModeLabel(isBengali),
+                        value = BengaliReceiptTranslator.thermalPaymentModeValue(sale.paymentMode, isBengali)
                     )
                 )
-                add(
-                    ThermalTotalRow(
-                        label = BengaliReceiptTranslator.thermalPreviousDueLabel(isBengali),
-                        value = BengaliReceiptTranslator.formatCurrency(totals.previousDue, isBengali),
-                        isBold = false
+                BengaliReceiptTranslator.buildKhataReceiptRows(
+                    totals = totals,
+                    isBengali = isBengali,
+                    withColon = false
+                ).forEach { row ->
+                    add(
+                        ThermalTotalRow(
+                            label = row.label,
+                            value = row.value,
+                            isBold = row.isBold
+                        )
                     )
-                )
-                add(
-                    ThermalTotalRow(
-                        label = BengaliReceiptTranslator.thermalTotalDueLabel(isBengali),
-                        value = BengaliReceiptTranslator.formatCurrency(totals.totalDue, isBengali),
-                        isBold = true
-                    )
-                )
+                }
             } else {
+                add(
+                    ThermalTotalRow(
+                        label = BengaliReceiptTranslator.thermalReceivedLabel(isBengali),
+                        value = BengaliReceiptTranslator.formatCurrency(totals.received, isBengali)
+                    )
+                )
                 add(
                     ThermalTotalRow(
                         label = BengaliReceiptTranslator.thermalChangeLabel(isBengali),
                         value = BengaliReceiptTranslator.formatCurrency(totals.change, isBengali)
                     )
                 )
-            }
-            add(
-                ThermalTotalRow(
-                    label = BengaliReceiptTranslator.thermalPaymentModeLabel(isBengali),
-                    value = BengaliReceiptTranslator.thermalPaymentModeValue(sale.paymentMode, isBengali)
+                add(
+                    ThermalTotalRow(
+                        label = BengaliReceiptTranslator.thermalPaymentModeLabel(isBengali),
+                        value = BengaliReceiptTranslator.thermalPaymentModeValue(sale.paymentMode, isBengali)
+                    )
                 )
-            )
+            }
         }
 
         // Customer is printed ONCE on the receipt (header only) — never duplicated after totals
@@ -1153,9 +1277,16 @@ object ThermalPrintingService {
         width: Int,
         height: Int,
         feedMm: Int = DEFAULT_FOOTER_FEED_MM,
-        feedCommandMode: PaperFeedCommandMode = PaperFeedCommandMode.ESC_J_DOTS
+        feedCommandMode: PaperFeedCommandMode = PaperFeedCommandMode.UNIVERSAL_RASTER_LF
     ): ByteArray {
-        val raster = encodeMonoPixelsToRasterEscPos(pixels = pixels, width = width, height = height)
+        val (effectivePixels, effectiveHeight) = if (
+            feedCommandMode == PaperFeedCommandMode.UNIVERSAL_RASTER_LF && feedMm > 0
+        ) {
+            appendUniversalBlankFeedPixels(pixels = pixels, width = width, height = height, feedMm = feedMm)
+        } else {
+            pixels to height
+        }
+        val raster = encodeMonoPixelsToRasterEscPos(pixels = effectivePixels, width = width, height = effectiveHeight)
         val feedAndCut = buildFooterFeedAndCutEscPosBytes(feedMm = feedMm, commandMode = feedCommandMode)
         val stream = ByteArrayOutputStream(raster.size + feedAndCut.size)
         stream.write(raster)
@@ -1172,12 +1303,12 @@ object ThermalPrintingService {
     }
 
     /**
-     * Converts a 1-bit monochrome Bitmap to complete ESC/POS bytes (raster + mm footer feed + cut).
+     * Converts a 1-bit monochrome Bitmap to complete ESC/POS bytes (raster + mm footer feed + optional cut).
      */
     fun bitmapToEscPos(
         bitmap: Bitmap,
         feedMm: Int = DEFAULT_FOOTER_FEED_MM,
-        feedCommandMode: PaperFeedCommandMode = PaperFeedCommandMode.ESC_J_DOTS
+        feedCommandMode: PaperFeedCommandMode = PaperFeedCommandMode.UNIVERSAL_RASTER_LF
     ): ByteArray {
         val w = bitmap.width
         val h = bitmap.height
@@ -1280,9 +1411,74 @@ object ThermalPrintingService {
     }
 
     /**
+     * Shared Bluetooth RFCOMM bitmap print pipeline used by POS receipts, Khata statements,
+     * Online Order slips, and Test UPI QR prints.
+     * Handles Universal blank raster feed padding, chunked streaming, post-raster settle pause,
+     * trailing feed bytes, flush, and length-scaled socket drain delay cleanly.
+     */
+    @SuppressLint("MissingPermission")
+    suspend fun streamBitmapOverBluetooth(
+        device: BluetoothDevice,
+        bitmap: Bitmap,
+        feedMm: Int = DEFAULT_FOOTER_FEED_MM,
+        feedCommandMode: PaperFeedCommandMode = PaperFeedCommandMode.UNIVERSAL_RASTER_LF,
+        speedMode: String = "SLOW",
+        recycleInputBitmap: Boolean = true
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        var socket: BluetoothSocket? = null
+        var outputStream: OutputStream? = null
+        var paddedBitmap: Bitmap? = null
+
+        try {
+            val effectiveBitmap = if (
+                feedCommandMode == PaperFeedCommandMode.UNIVERSAL_RASTER_LF && feedMm > 0
+            ) {
+                appendUniversalBlankFeedToBitmap(bitmap, feedMm).also {
+                    if (it !== bitmap) paddedBitmap = it
+                }
+            } else {
+                bitmap
+            }
+            val rasterBytes = bitmapToRasterEscPos(effectiveBitmap)
+            val feedAndCutBytes = buildFooterFeedAndCutEscPosBytes(
+                feedMm = feedMm,
+                commandMode = feedCommandMode
+            )
+
+            socket = connectBluetoothSocket(device)
+            outputStream = socket.outputStream
+
+            // 1. Stream ALL raster chunks synchronously first
+            writeChunked(outputStream, rasterBytes, speedMode)
+
+            // 2. Brief settle pause so slow mini-printer MCUs finish raster processing
+            if (feedAndCutBytes.isNotEmpty()) {
+                Thread.sleep(POST_RASTER_SETTLE_DELAY_MS)
+                outputStream.write(feedAndCutBytes)
+                outputStream.flush()
+            }
+
+            // 3. Length-scaled drain wait BEFORE closing Bluetooth socket
+            val drainDelayMs = computePostFeedDelayMs(rasterBytes.size + feedAndCutBytes.size)
+            Thread.sleep(drainDelayMs)
+
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            try { outputStream?.close() } catch (_: Exception) {}
+            try { socket?.close() } catch (_: Exception) {}
+            try { paddedBitmap?.recycle() } catch (_: Exception) {}
+            if (recycleInputBitmap) {
+                try { bitmap.recycle() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    /**
      * Connects via Bluetooth RFCOMM socket and streams ONE single-language ESC/POS receipt.
-     * Applies identical ESC J (or ESC d fallback) paper feed, flush, and length-scaled drain delay
-     * for Bengali, English, Credit, Cash, and UPI receipts.
+     * Uses [streamBitmapOverBluetooth] so Universal bitmap+LF feed (or legacy ESC J / ESC d)
+     * works identically across Bengali, English, Credit, Cash, and UPI receipts.
      */
     @SuppressLint("MissingPermission")
     suspend fun printReceiptOverBluetooth(
@@ -1294,7 +1490,7 @@ object ThermalPrintingService {
         storeProfile: ReceiptStoreProfile = ReceiptStoreProfile(),
         darkness: PrintDarkness = PrintDarkness.MEDIUM,
         feedMm: Int = DEFAULT_FOOTER_FEED_MM,
-        feedCommandMode: PaperFeedCommandMode = PaperFeedCommandMode.ESC_J_DOTS,
+        feedCommandMode: PaperFeedCommandMode = PaperFeedCommandMode.UNIVERSAL_RASTER_LF,
         speedMode: String = "SLOW",
         includeUpiQr: Boolean = true,
         customerRunningBalance: Double? = null
@@ -1303,11 +1499,8 @@ object ThermalPrintingService {
             return@withContext Result.failure(IllegalArgumentException("Cannot print an empty bill"))
         }
 
-        var socket: BluetoothSocket? = null
-        var outputStream: OutputStream? = null
-
-        try {
-            val bitmap = createReceiptBitmap(
+        val bitmap = try {
+            createReceiptBitmap(
                 sale = sale,
                 items = items,
                 width = width,
@@ -1318,34 +1511,18 @@ object ThermalPrintingService {
                 includeTearBarPreview = false,
                 customerRunningBalance = customerRunningBalance
             )
-            val rasterBytes = bitmapToRasterEscPos(bitmap)
-            bitmap.recycle()
-            val feedAndCutBytes = buildFooterFeedAndCutEscPosBytes(
-                feedMm = feedMm,
-                commandMode = feedCommandMode
-            )
-
-            socket = connectBluetoothSocket(device)
-            outputStream = socket.outputStream
-
-            // 1. Stream ALL raster chunks synchronously first — never send feed ahead of raster data
-            writeChunked(outputStream, rasterBytes, speedMode)
-
-            // 2. After raster chunks complete, write ESC J n (or ESC d n fallback) + cut and flush
-            outputStream.write(feedAndCutBytes)
-            outputStream.flush()
-
-            // 3. Wait >= 500 ms (scaling up for longer receipts) BEFORE closing the Bluetooth socket
-            val drainDelayMs = computePostFeedDelayMs(rasterBytes.size + feedAndCutBytes.size)
-            Thread.sleep(drainDelayMs)
-
-            Result.success(Unit)
         } catch (e: Exception) {
-            Result.failure(e)
-        } finally {
-            try { outputStream?.close() } catch (_: Exception) {}
-            try { socket?.close() } catch (_: Exception) {}
+            return@withContext Result.failure(e)
         }
+
+        streamBitmapOverBluetooth(
+            device = device,
+            bitmap = bitmap,
+            feedMm = feedMm,
+            feedCommandMode = feedCommandMode,
+            speedMode = speedMode,
+            recycleInputBitmap = true
+        )
     }
 
     /**
@@ -1528,29 +1705,14 @@ object ThermalPrintingService {
                 IllegalStateException("Set a valid UPI ID in Store Profile before printing a test QR")
             )
         val (bitmap, upiUrl) = built
-        var socket: BluetoothSocket? = null
-        var outputStream: OutputStream? = null
-        try {
-            val rasterBytes = bitmapToRasterEscPos(bitmap)
-            bitmap.recycle()
-            val feedAndCutBytes = buildFooterFeedAndCutEscPosBytes(
-                feedMm = tuning.feedMm,
-                commandMode = tuning.feedCommandMode
-            )
-            socket = connectBluetoothSocket(device)
-            outputStream = socket.outputStream
-            writeChunked(outputStream, rasterBytes, tuning.speedMode)
-            outputStream.write(feedAndCutBytes)
-            outputStream.flush()
-            val drainDelayMs = computePostFeedDelayMs(rasterBytes.size + feedAndCutBytes.size)
-            Thread.sleep(drainDelayMs)
-            Result.success(upiUrl)
-        } catch (e: Exception) {
-            Result.failure(e)
-        } finally {
-            try { outputStream?.close() } catch (_: Exception) {}
-            try { socket?.close() } catch (_: Exception) {}
-        }
+        streamBitmapOverBluetooth(
+            device = device,
+            bitmap = bitmap,
+            feedMm = tuning.feedMm,
+            feedCommandMode = tuning.feedCommandMode,
+            speedMode = tuning.speedMode,
+            recycleInputBitmap = true
+        ).map { upiUrl }
     }
 
     fun chunkParamsForSpeed(speedMode: String): Pair<Int, Long> = when (speedMode.uppercase(Locale.ROOT)) {
@@ -1602,28 +1764,30 @@ object ThermalPrintingService {
     }
 
     /**
-     * Advances paper by configured footer feed millimetres using ESC J n (or ESC d n fallback),
-     * flushes, and waits 500 ms before closing the Bluetooth socket so the operator can verify tear-bar clearance.
+     * Advances paper by configured footer feed millimetres using Universal raster strip + LF
+     * (or legacy ESC J / ESC d), flushes, and waits before closing the Bluetooth socket.
      */
     @SuppressLint("MissingPermission")
     suspend fun sendPaperFeedOverBluetooth(
         device: BluetoothDevice,
         feedMm: Int = DEFAULT_FOOTER_FEED_MM,
-        feedCommandMode: PaperFeedCommandMode = PaperFeedCommandMode.ESC_J_DOTS
+        feedCommandMode: PaperFeedCommandMode = PaperFeedCommandMode.UNIVERSAL_RASTER_LF,
+        paperWidth: PaperWidth = PaperWidth.WIDTH_58MM,
+        speedMode: String = "SLOW"
     ): Result<Unit> = withContext(Dispatchers.IO) {
         var socket: BluetoothSocket? = null
         var outputStream: OutputStream? = null
         try {
-            val feedBytes = buildFooterFeedEscPosBytes(
+            val payload = buildStandalonePaperFeedPayload(
                 feedMm = feedMm.coerceAtLeast(1),
-                commandMode = feedCommandMode
+                commandMode = feedCommandMode,
+                paperWidth = paperWidth
             )
             socket = connectBluetoothSocket(device)
             outputStream = socket.outputStream
-            outputStream.write(byteArrayOf(0x1B, 0x40))
-            outputStream.write(feedBytes)
+            writeChunked(outputStream, payload, speedMode)
             outputStream.flush()
-            Thread.sleep(MIN_POST_FEED_DELAY_MS)
+            Thread.sleep(computePostFeedDelayMs(payload.size))
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)

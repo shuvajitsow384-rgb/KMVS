@@ -226,19 +226,22 @@ object ReceiptExportHelper {
                 add(Triple(BengaliReceiptTranslator.roundOffLabel(isBengali), BengaliReceiptTranslator.formatSignedCurrency(totals.roundOff, isBengali), false))
             }
             add(Triple(BengaliReceiptTranslator.netTotalLabel(isBengali), BengaliReceiptTranslator.formatCurrency(totals.netTotal, isBengali), true))
-            if (!totals.isCreditOrDue || totals.received > 0.005) {
-                add(Triple(BengaliReceiptTranslator.cashReceivedLabel(isBengali), BengaliReceiptTranslator.formatCurrency(totals.received, isBengali), false))
-            }
-            if (totals.isCreditOrDue) {
-                add(Triple(BengaliReceiptTranslator.dueAmountLabel(isBengali), BengaliReceiptTranslator.formatCurrency(totals.due, isBengali), true))
-                if (abs(totals.previousDue) > 0.005) {
-                    add(Triple(BengaliReceiptTranslator.previousDueLabel(isBengali), BengaliReceiptTranslator.formatCurrency(totals.previousDue, isBengali), false))
+            if (totals.showKhataBlock) {
+                add(Triple(BengaliReceiptTranslator.paymentModeLabel(isBengali), BengaliReceiptTranslator.translatePaymentMode(sale.paymentMode, isBengali), false))
+                BengaliReceiptTranslator.buildKhataReceiptRows(
+                    totals = totals,
+                    isBengali = isBengali,
+                    withColon = true
+                ).forEach { row ->
+                    add(Triple(row.label, row.value, row.isBold))
                 }
-                add(Triple(BengaliReceiptTranslator.totalDueLabel(isBengali), BengaliReceiptTranslator.formatCurrency(totals.totalDue, isBengali), true))
-            } else if (totals.change > 0.005) {
-                add(Triple(BengaliReceiptTranslator.changeLabel(isBengali), BengaliReceiptTranslator.formatCurrency(totals.change, isBengali), false))
+            } else {
+                add(Triple(BengaliReceiptTranslator.cashReceivedLabel(isBengali), BengaliReceiptTranslator.formatCurrency(totals.received, isBengali), false))
+                if (totals.change > 0.005) {
+                    add(Triple(BengaliReceiptTranslator.changeLabel(isBengali), BengaliReceiptTranslator.formatCurrency(totals.change, isBengali), false))
+                }
+                add(Triple(BengaliReceiptTranslator.paymentModeLabel(isBengali), BengaliReceiptTranslator.translatePaymentMode(sale.paymentMode, isBengali), false))
             }
-            add(Triple(BengaliReceiptTranslator.paymentModeLabel(isBengali), BengaliReceiptTranslator.translatePaymentMode(sale.paymentMode, isBengali), false))
         }
 
         val itemsBlockHeight = itemLayouts.sumOf { maxOf(it.height, 34) + 18 }

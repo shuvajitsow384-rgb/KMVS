@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.media.ToneGenerator
 import android.net.Uri
 import android.provider.Settings
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.core.CameraSelector
@@ -68,6 +69,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import java.util.concurrent.atomic.AtomicBoolean
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -155,6 +157,19 @@ fun TestBarcodeScanDialog(
     var flashState by remember { mutableStateOf(ViewfinderFlashState.NONE) }
     var lastScanAt by remember { mutableLongStateOf(0L) }
 
+    val isScannerActive = remember { AtomicBoolean(true) }
+    var isClosing by remember { mutableStateOf(false) }
+
+    fun closeSafely() {
+        isScannerActive.set(false)
+        isClosing = true
+        try {
+            onDismissRequest()
+        } catch (t: Throwable) {
+            Log.e("ScannerClose", "Error closing TestBarcodeScanDialog", t)
+        }
+    }
+
     val history = remember { mutableStateListOf<TestScanEntry>() }
     val debouncer = remember { ScanDebouncer(BarcodeScannerEngine.SAME_BARCODE_DEBOUNCE_MS) }
     val toneGenerator = remember {
@@ -162,10 +177,18 @@ fun TestBarcodeScanDialog(
     }
 
     DisposableEffect(Unit) {
-        onDispose { runCatching { toneGenerator?.release() } }
+        onDispose {
+            isScannerActive.set(false)
+            try {
+                toneGenerator?.release()
+            } catch (t: Throwable) {
+                Log.e("ScannerClose", "Error releasing TestBarcodeScanDialog ToneGenerator", t)
+            }
+        }
     }
 
     fun recordTestScan(value: String, formatName: String, source: String) {
+        if (!isScannerActive.get()) return
         history.add(0, TestScanEntry(value = value, formatName = formatName, source = source))
         if (history.size > 15) history.removeAt(history.lastIndex)
         flashState = ViewfinderFlashState.SUCCESS
@@ -181,7 +204,9 @@ fun TestBarcodeScanDialog(
 
     LaunchedEffect(Unit) {
         HardwareScannerManager.scanEvents.collect { code ->
-            recordTestScan(code, "External HID", "USB/BT")
+            if (isScannerActive.get()) {
+                recordTestScan(code, "External HID", "USB/BT")
+            }
         }
     }
 
@@ -193,7 +218,7 @@ fun TestBarcodeScanDialog(
     }
 
     Dialog(
-        onDismissRequest = onDismissRequest,
+        onDismissRequest = { closeSafely() },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         AdaptiveDialogContainer {
@@ -210,7 +235,7 @@ fun TestBarcodeScanDialog(
                         )
                         runCatching { context.startActivity(intent) }
                     },
-                    onCancel = onDismissRequest
+                    onCancel = { closeSafely() }
                 )
             } else {
                 Surface(
@@ -317,7 +342,7 @@ fun TestBarcodeScanDialog(
                                     }
                                 }
                                 IconButton(
-                                    onClick = onDismissRequest,
+                                    onClick = { closeSafely() },
                                     modifier = Modifier.size(48.dp)
                                 ) {
                                     Icon(
@@ -343,8 +368,9 @@ fun TestBarcodeScanDialog(
                                     onHasFrontCameraChanged = { hasFrontCamera = it },
                                     flashState = flashState,
                                     isBn = isBn,
+                                    isClosing = isClosing,
                                     onBarcodeDecoded = { decoded ->
-                                        if (debouncer.shouldAccept(decoded.rawValue, System.currentTimeMillis())) {
+                                        if (isScannerActive.get() && debouncer.shouldAccept(decoded.rawValue, System.currentTimeMillis())) {
                                             recordTestScan(decoded.rawValue, decoded.formatName, "Camera")
                                         }
                                     },
@@ -399,9 +425,9 @@ fun TestBarcodeScanDialog(
                                             Spacer(modifier = Modifier.height(6.dp))
                                             Text(
                                                 text = latest?.value ?: if (isBn) {
-                                                    "যেকোনো বারকোড বা QR স্ক্যান করুন (ক্যামেরা বা USB/BT স্ক্যানার)"
+                                                    "যেকোনো বারকোড স্ক্যান করুন (ক্যামেরা বা USB/BT স্ক্যানার)"
                                                 } else {
-                                                    "Scan any barcode or QR (camera or USB/BT scanner)"
+                                                    "Scan any barcode (camera or USB/BT scanner)"
                                                 },
                                                 fontSize = if (latest != null) 16.sp else 12.5.sp,
                                                 fontWeight = if (latest != null) FontWeight.ExtraBold else FontWeight.Normal,

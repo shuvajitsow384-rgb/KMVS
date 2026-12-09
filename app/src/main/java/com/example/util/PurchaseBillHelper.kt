@@ -2,6 +2,8 @@ package com.example.util
 
 import com.example.data.model.Product
 import com.example.data.model.PurchaseItem
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.util.Locale
 
 data class ProductPriceUpdate(
@@ -16,7 +18,8 @@ data class PurchaseBillLineDraft(
     val unitType: String,
     val newMrp: Double,
     val newSellingPrice: Double,
-    val mfgDate: String = ""
+    val mfgDate: String = "",
+    val unitCostInput: String = ""
 )
 
 enum class MarginHealth {
@@ -33,19 +36,298 @@ data class MarginPreview(
     val health: MarginHealth
 )
 
+data class PurchaseBillTotals(
+    val goodsSubtotal: Double,
+    val deliveryCharges: Double,
+    val todayBillTotal: Double,
+    val prevCreditDue: Double,
+    val totalPayableOutstanding: Double,
+    val paidNowAmount: Double,
+    val remainingSupplierDue: Double,
+    val billDueAmount: Double
+)
+
+data class SupplierPurchaseBillDraftState(
+    val isActive: Boolean = false,
+    val selectedSupplierId: String? = null,
+    val selectedSupplierFallback: com.example.data.model.Supplier? = null,
+    val billLines: List<PurchaseBillLineDraft> = emptyList(),
+    val productSearchQuery: String = "",
+    val selectedProductId: String? = null,
+    val selectedProductFallback: Product? = null,
+    val isSearchOpen: Boolean = false,
+    val itemQtyInput: String = "1",
+    val itemCostInput: String = "",
+    val itemMrpInput: String = "",
+    val itemSellingPriceInput: String = "",
+    val expiryInputText: String = "",
+    val batchNumberInput: String = "",
+    val mfgDateInput: String = "",
+    val editingIndex: Int? = null,
+    val billPhotos: List<String> = emptyList(),
+    val deliveryChargesInput: String = "0",
+    val paidNowInput: String = "0",
+    val invoiceNoInput: String = "",
+    val billDateMillis: Long = System.currentTimeMillis(),
+    val pendingNewProductDraft: Product? = null
+) {
+    fun hasUnsavedChanges(): Boolean {
+        if (billLines.isNotEmpty()) return true
+        if (billPhotos.isNotEmpty()) return true
+        if (selectedProductId != null || selectedProductFallback != null) return true
+        if (productSearchQuery.isNotBlank()) return true
+        if ((PurchaseBillHelper.parseDecimalOrZero(itemCostInput)) > 0.0) return true
+        if ((PurchaseBillHelper.parseDecimalOrZero(itemMrpInput)) > 0.0) return true
+        if ((PurchaseBillHelper.parseDecimalOrZero(itemSellingPriceInput)) > 0.0) return true
+        val trimmedQty = itemQtyInput.trim()
+        if (trimmedQty.isNotEmpty() && trimmedQty != "1") return true
+        if (expiryInputText.isNotBlank() || batchNumberInput.isNotBlank() || mfgDateInput.isNotBlank()) return true
+        if (PurchaseBillHelper.parseDecimalOrZero(deliveryChargesInput) > 0.0) return true
+        if (PurchaseBillHelper.parseDecimalOrZero(paidNowInput) > 0.0) return true
+        if (invoiceNoInput.isNotBlank()) return true
+        return false
+    }
+}
+
 object PurchaseBillHelper {
 
-    fun sanitizeDecimalInput(raw: String, maxDecimals: Int = 2): String {
+    const val MAX_INTEGER_DIGITS = 7
+    const val MAX_PAID_INTEGER_DIGITS = 9
+    const val MAX_COST_DECIMALS = 9
+    const val MAX_PRICE_DECIMALS = 2
+    const val MAX_QTY_DECIMALS_DECIMAL_UNIT = 3
+    const val MAX_QTY_DECIMALS_WHOLE_UNIT = 0
+
+    fun allowsDecimalQuantity(unitType: String?): Boolean {
+        val clean = unitType?.trim().orEmpty()
+        if (clean.isEmpty()) return false
+        return StockOutAccountingHelper.allowsDecimalQuantity(clean)
+    }
+
+    fun sanitizeDecimalInput(
+        raw: String,
+        maxDecimals: Int = MAX_PRICE_DECIMALS,
+        maxIntegerDigits: Int = MAX_INTEGER_DIGITS
+    ): String {
+        val safeMaxInt = maxIntegerDigits.coerceAtLeast(1)
+        val safeMaxDec = maxDecimals.coerceAtLeast(0)
+        if (safeMaxDec == 0) {
+            return raw.filter { it.isDigit() }.take(safeMaxInt)
+        }
         val cleaned = raw.filter { it.isDigit() || it == '.' }
         val dotIdx = cleaned.indexOf('.')
-        if (dotIdx < 0) return cleaned
-        val integerPart = cleaned.substring(0, dotIdx)
-        val fractionalPart = cleaned.substring(dotIdx + 1).replace(".", "").take(maxDecimals)
+        if (dotIdx < 0) return cleaned.take(safeMaxInt)
+        val integerPart = cleaned.substring(0, dotIdx).take(safeMaxInt)
+        val fractionalPart = cleaned.substring(dotIdx + 1).replace(".", "").take(safeMaxDec)
         return "$integerPart.$fractionalPart"
     }
 
+    fun sanitizeCostInput(
+        raw: String,
+        maxIntegerDigits: Int = MAX_INTEGER_DIGITS,
+        maxDecimals: Int = MAX_COST_DECIMALS
+    ): String {
+        return sanitizeDecimalInput(
+            raw = raw,
+            maxDecimals = maxDecimals,
+            maxIntegerDigits = maxIntegerDigits
+        )
+    }
+
+    fun sanitizeQuantityInput(
+        raw: String,
+        unitType: String?,
+        maxIntegerDigits: Int = MAX_INTEGER_DIGITS
+    ): String {
+        val maxDec = if (allowsDecimalQuantity(unitType)) {
+            MAX_QTY_DECIMALS_DECIMAL_UNIT
+        } else {
+            MAX_QTY_DECIMALS_WHOLE_UNIT
+        }
+        return sanitizeDecimalInput(
+            raw = raw,
+            maxDecimals = maxDec,
+            maxIntegerDigits = maxIntegerDigits
+        )
+    }
+
+    fun parseBigDecimalOrNull(raw: String): BigDecimal? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed == ".") return null
+        val normalized = when {
+            trimmed.startsWith(".") -> "0$trimmed"
+            trimmed.endsWith(".") -> "${trimmed}0"
+            else -> trimmed
+        }
+        return try {
+            val bd = BigDecimal(normalized)
+            if (bd >= BigDecimal.ZERO) bd else null
+        } catch (_: NumberFormatException) {
+            null
+        }
+    }
+
+    fun parseBigDecimalOrZero(raw: String): BigDecimal {
+        return parseBigDecimalOrNull(raw) ?: BigDecimal.ZERO
+    }
+
+    fun parseDecimalOrNull(raw: String): Double? {
+        return parseBigDecimalOrNull(raw)?.toDouble()?.takeIf { it.isFinite() && it >= 0.0 }
+    }
+
+    fun parseDecimalOrZero(raw: String): Double {
+        return parseDecimalOrNull(raw) ?: 0.0
+    }
+
+    fun roundCurrency(value: Double): Double {
+        if (!value.isFinite()) return 0.0
+        return BigDecimal.valueOf(value)
+            .setScale(2, RoundingMode.HALF_UP)
+            .toDouble()
+    }
+
+    fun formatCurrency(value: Double): String {
+        val safe = roundCurrency(value)
+        return String.format(Locale.US, "%.2f", safe)
+    }
+
     fun formatInputNumber(value: Double): String {
-        return if (value <= 0.0) "" else ProductFormValidator.formatCleanNumber(value)
+        if (!value.isFinite() || value <= 0.0) return ""
+        val bd = BigDecimal.valueOf(value)
+            .setScale(MAX_PRICE_DECIMALS, RoundingMode.HALF_UP)
+            .stripTrailingZeros()
+        val plain = bd.toPlainString()
+        return if (plain == "-0" || plain == "0") "" else plain
+    }
+
+    fun formatCostNumber(value: Double): String {
+        if (!value.isFinite() || value <= 0.0) return ""
+        val bd = BigDecimal.valueOf(value)
+            .setScale(MAX_COST_DECIMALS, RoundingMode.HALF_UP)
+            .stripTrailingZeros()
+        val plain = bd.toPlainString()
+        return if (plain == "-0" || plain == "0") "" else plain
+    }
+
+    fun formatQtyInput(value: Double, unitType: String?): String {
+        if (!value.isFinite() || value <= 0.0) return ""
+        val scale = if (allowsDecimalQuantity(unitType)) MAX_QTY_DECIMALS_DECIMAL_UNIT else 0
+        val bd = BigDecimal.valueOf(value)
+            .setScale(scale, RoundingMode.HALF_UP)
+            .stripTrailingZeros()
+        val plain = bd.toPlainString()
+        return if (plain == "-0" || plain == "0") "" else plain
+    }
+
+    fun computeLineSubtotal(quantity: Double, unitCost: Double): Double {
+        val safeQty = if (quantity.isFinite() && quantity > 0.0) quantity else 0.0
+        val safeCost = if (unitCost.isFinite() && unitCost > 0.0) unitCost else 0.0
+        return BigDecimal.valueOf(safeQty)
+            .multiply(BigDecimal.valueOf(safeCost))
+            .setScale(2, RoundingMode.HALF_UP)
+            .toDouble()
+    }
+
+    fun computeLineSubtotal(
+        quantityInput: String,
+        unitCostInput: String,
+        fallbackCost: Double = 0.0
+    ): Double {
+        val qtyBd = parseBigDecimalOrZero(quantityInput)
+        val costBd = parseBigDecimalOrNull(unitCostInput)
+            ?: BigDecimal.valueOf(if (fallbackCost.isFinite() && fallbackCost > 0.0) fallbackCost else 0.0)
+        return qtyBd
+            .multiply(costBd)
+            .setScale(2, RoundingMode.HALF_UP)
+            .toDouble()
+    }
+
+    fun computeBillTotals(
+        lines: List<PurchaseBillLineDraft>,
+        deliveryCharges: Double,
+        prevCreditDue: Double,
+        paidNowAmount: Double
+    ): PurchaseBillTotals {
+        var subtotalBd = BigDecimal.ZERO
+        for (line in lines) {
+            val lineSub = line.purchaseItem.subtotal.takeIf { it.isFinite() && it >= 0.0 } ?: 0.0
+            subtotalBd = subtotalBd.add(BigDecimal.valueOf(lineSub))
+        }
+        val safeSubtotal = subtotalBd.setScale(2, RoundingMode.HALF_UP)
+        val safeDelivery = BigDecimal.valueOf(
+            if (deliveryCharges.isFinite() && deliveryCharges > 0.0) deliveryCharges else 0.0
+        ).setScale(2, RoundingMode.HALF_UP)
+        val todayTotal = safeSubtotal.add(safeDelivery).setScale(2, RoundingMode.HALF_UP)
+        val safePrev = BigDecimal.valueOf(
+            if (prevCreditDue.isFinite()) prevCreditDue else 0.0
+        ).setScale(2, RoundingMode.HALF_UP)
+        val totalPayable = todayTotal.add(safePrev).setScale(2, RoundingMode.HALF_UP)
+        val safePaid = BigDecimal.valueOf(
+            if (paidNowAmount.isFinite() && paidNowAmount > 0.0) paidNowAmount else 0.0
+        ).setScale(2, RoundingMode.HALF_UP)
+        val remaining = totalPayable.subtract(safePaid).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP)
+        val billDue = todayTotal.subtract(safePaid).max(BigDecimal.ZERO).setScale(2, RoundingMode.HALF_UP)
+
+        return PurchaseBillTotals(
+            goodsSubtotal = safeSubtotal.toDouble(),
+            deliveryCharges = safeDelivery.toDouble(),
+            todayBillTotal = todayTotal.toDouble(),
+            prevCreditDue = safePrev.toDouble(),
+            totalPayableOutstanding = totalPayable.toDouble(),
+            paidNowAmount = safePaid.toDouble(),
+            remainingSupplierDue = remaining.toDouble(),
+            billDueAmount = billDue.toDouble()
+        )
+    }
+
+    fun applySelectedProductToDraft(
+        draft: SupplierPurchaseBillDraftState,
+        product: Product
+    ): SupplierPurchaseBillDraftState {
+        return draft.copy(
+            selectedProductId = product.id,
+            selectedProductFallback = product,
+            productSearchQuery = product.nameEn.ifBlank { product.nameBn },
+            isSearchOpen = false,
+            itemQtyInput = "1",
+            itemCostInput = formatCostNumber(product.costPrice),
+            itemMrpInput = formatInputNumber(product.mrp),
+            itemSellingPriceInput = formatInputNumber(product.sellingPrice),
+            expiryInputText = ExpiryDetailHelper.normalizeToIso(product.expiryDate) ?: product.expiryDate,
+            batchNumberInput = "",
+            mfgDateInput = ""
+        )
+    }
+
+    fun applyCreatedProductToDraft(
+        draft: SupplierPurchaseBillDraftState,
+        createdProduct: Product
+    ): SupplierPurchaseBillDraftState {
+        return applySelectedProductToDraft(
+            draft = draft.copy(
+                pendingNewProductDraft = null,
+                editingIndex = null
+            ),
+            product = createdProduct
+        )
+    }
+
+    fun resetItemEntryInDraft(
+        draft: SupplierPurchaseBillDraftState
+    ): SupplierPurchaseBillDraftState {
+        return draft.copy(
+            selectedProductId = null,
+            selectedProductFallback = null,
+            productSearchQuery = "",
+            itemQtyInput = "1",
+            itemCostInput = "",
+            itemMrpInput = "",
+            itemSellingPriceInput = "",
+            expiryInputText = "",
+            batchNumberInput = "",
+            mfgDateInput = "",
+            editingIndex = null
+        )
     }
 
     fun computeExpiryOffsetIso(months: Int): String {
@@ -53,17 +335,26 @@ object PurchaseBillHelper {
     }
 
     fun computeMarginPreview(cost: Double, mrp: Double, sellingPrice: Double): MarginPreview {
-        if (sellingPrice <= 0.0 && cost <= 0.0) {
+        val safeSell = if (sellingPrice.isFinite() && sellingPrice > 0.0) sellingPrice else 0.0
+        val safeCost = if (cost.isFinite() && cost > 0.0) cost else 0.0
+        val safeMrp = if (mrp.isFinite() && mrp > 0.0) mrp else 0.0
+        if (safeSell <= 0.0) {
             return MarginPreview(0.0, 0.0, MarginHealth.NEUTRAL)
         }
-        if (sellingPrice <= 0.0) {
-            return MarginPreview(0.0, 0.0, MarginHealth.NEUTRAL)
-        }
-        val profit = sellingPrice - cost
-        val marginPct = if (sellingPrice > 0.0) (profit / sellingPrice) * 100.0 else 0.0
+        val sellBd = BigDecimal.valueOf(safeSell)
+        val costBd = BigDecimal.valueOf(safeCost)
+        val rawProfitBd = sellBd.subtract(costBd)
+        val profitBd = rawProfitBd.setScale(2, RoundingMode.HALF_UP)
+        val profit = profitBd.toDouble()
+        val marginPct = if (sellBd.compareTo(BigDecimal.ZERO) > 0) {
+            rawProfitBd
+                .multiply(BigDecimal.valueOf(100))
+                .divide(sellBd, 2, RoundingMode.HALF_UP)
+                .toDouble()
+        } else 0.0
         val health = when {
-            mrp > 0.0 && sellingPrice > mrp -> MarginHealth.ABOVE_MRP
-            profit < 0.0 -> MarginHealth.NEGATIVE
+            safeMrp > 0.0 && safeSell > safeMrp -> MarginHealth.ABOVE_MRP
+            rawProfitBd.compareTo(BigDecimal.ZERO) < 0 -> MarginHealth.NEGATIVE
             marginPct < 5.0 -> MarginHealth.LOW
             else -> MarginHealth.HEALTHY
         }

@@ -18,7 +18,7 @@ object KhataUtils {
     const val KEY_GLOBAL_GRACE_DAYS = "global_grace_days"
 
     const val DEFAULT_GLOBAL_INTEREST_RATE = 2.0 // 2% per month
-    const val DEFAULT_GLOBAL_GRACE_DAYS = 30 // 30 days grace
+    const val DEFAULT_GLOBAL_GRACE_DAYS = 45 // 45 days default credit period
 
     const val WEB_KHATA_BASE_URL = KhataLinkHelper.DEFAULT_KHATA_WEB_BASE_URL
 
@@ -42,6 +42,29 @@ object KhataUtils {
     fun setGlobalGraceDays(context: Context, days: Int) {
         val prefs = context.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
         prefs.edit().putInt(KEY_GLOBAL_GRACE_DAYS, days).apply()
+    }
+
+    /**
+     * Resolves the effective credit days (grace period) and monthly interest rate %
+     * from the app's existing settings, respecting any per-customer custom overrides.
+     */
+    fun resolveEffectiveCreditTerms(
+        context: Context,
+        customer: Customer? = null
+    ): Pair<Int, Double> {
+        val globalDays = getGlobalGraceDays(context).coerceAtLeast(0)
+        val globalRate = getGlobalInterestRate(context).coerceAtLeast(0.0)
+        val effectiveDays = if (customer != null && customer.customGracePeriodDays > 0) {
+            customer.customGracePeriodDays
+        } else {
+            globalDays
+        }
+        val effectiveRate = when {
+            customer?.interestExempt == true -> 0.0
+            customer != null && customer.customInterestRate > 0.0 -> customer.customInterestRate
+            else -> globalRate
+        }
+        return effectiveDays to effectiveRate
     }
 
     fun getWebKhataUrl(shareToken: String, baseUrl: String = WEB_KHATA_BASE_URL): String {
@@ -86,75 +109,8 @@ object KhataUtils {
         return en to bn
     }
 
-    /**
-     * Prepares and opens SMS reminder via standard Android SMS Intent
-     */
-    fun sendSmsReminder(
-        context: Context,
-        customer: Customer,
-        isBn: Boolean
-    ) {
-        if (customer.phone.isBlank()) {
-            Toast.makeText(context, if (isBn) "গ্রাহকের কোনো ফোন নম্বর নেই" else "Customer has no phone number", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val (storeEn, storeBn) = resolveStoreNames(context)
-        val storeName = if (isBn) storeBn else storeEn
-        val shareLink = getWebKhataUrl(customer.shareToken)
-
-        val message = if (isBn) {
-            "নমস্কার ${customer.name},\n$storeName-এ আপনার বকেয়া বাকি টাকার পরিমাণ ₹${String.format(Locale.US, "%.2f", customer.balance)}। অনুগ্রহ করে দ্রুত পরিশোধ করুন।\nআপনার খাতার ডিজিটাল বিবরণ দেখুন: $shareLink"
-        } else {
-            "Dear ${customer.name},\nYour outstanding Khata balance at $storeName is Rs. ${String.format(Locale.US, "%.2f", customer.balance)}. Kindly clear the due amount soon.\nView your digital Khata bill: $shareLink"
-        }
-
-        try {
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                data = Uri.parse("smsto:${customer.phone}")
-                putExtra("sms_body", message)
-            }
-            context.startActivity(intent)
-        } catch (e: Exception) {
-            Toast.makeText(context, "Could not open SMS: ${e.message}", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    /**
-     * Prepares and opens WhatsApp message
-     */
-    fun sendWhatsAppReminder(
-        context: Context,
-        customer: Customer,
-        isBn: Boolean
-    ) {
-        if (customer.phone.isBlank()) {
-            Toast.makeText(context, if (isBn) "গ্রাহকের কোনো ফোন নম্বর নেই" else "Customer has no phone number", Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        val (storeEn, storeBn) = resolveStoreNames(context)
-        val storeName = if (isBn) storeBn else storeEn
-        val shareLink = getWebKhataUrl(customer.shareToken)
-
-        val message = if (isBn) {
-            "নমস্কার *${customer.name}*,\n*$storeName*-এ আপনার মোট বাকি টাকার পরিমাণ *₹${String.format(Locale.US, "%.2f", customer.balance)}*।\nঅনুগ্রহ করে বকেয়া পরিশোধ করুন।\n\nডিজিটাল খাতা ও ইউপিআই পেমেন্ট লিঙ্ক:\n$shareLink"
-        } else {
-            "Dear *${customer.name}*,\nYour total outstanding Khata balance at *$storeName* is *Rs. ${String.format(Locale.US, "%.2f", customer.balance)}*.\nKindly clear your dues at the earliest.\n\nView Digital Khata & Pay via UPI:\n$shareLink"
-        }
-
-        val formattedPhone = customer.phone.replace("+", "").replace(" ", "").replace("-", "")
-        val targetPhone = if (formattedPhone.length == 10) "91$formattedPhone" else formattedPhone
-
-        try {
-            val uri = Uri.parse("https://api.whatsapp.com/send?phone=$targetPhone&text=${Uri.encode(message)}")
-            val intent = Intent(Intent.ACTION_VIEW, uri)
-            context.startActivity(intent)
-        } catch (e: Exception) {
-            Toast.makeText(context, "WhatsApp not available, switching to SMS", Toast.LENGTH_SHORT).show()
-            sendSmsReminder(context, customer, isBn)
-        }
-    }
+    fun normalizeCustomerPhone(rawPhone: String?): String? =
+        CustomerNotificationService.normalizePhoneNumber(rawPhone)
 
     /**
      * Shares digital khata web link via system share sheet with a short Bengali + English message.

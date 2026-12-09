@@ -73,7 +73,9 @@ import com.example.util.ProductFormErrorField
 import com.example.util.ProductFormValidator
 import com.example.util.ProductVariantParser
 import com.example.util.TierRates
+import com.example.util.VariantPackSizeHelper
 import java.util.Locale
+import kotlin.math.abs
 
 /**
  * Compact Material 3 outlined input (~40.dp height) with an ALWAYS-VISIBLE floating
@@ -375,6 +377,7 @@ internal fun MoreDetailsAccordionContent(
     sellingPrice: Double,
     costPrice: Double,
     currentStock: Double,
+    mrp: Double = 0.0,
     secondaryUnitType: String,
     onSecondaryUnitTypeChange: (String) -> Unit,
     secondaryUnitRatio: String,
@@ -420,6 +423,7 @@ internal fun MoreDetailsAccordionContent(
     expandErrorSignal: Int,
     tierRates: TierRates,
     onGenerateVariantBarcode: (Int) -> Unit,
+    onGenerateNewVariantBarcode: (() -> String)? = null,
     onScanVariantBarcode: (Int) -> Unit,
     resetKey: Int = 0,
     sectionRequesters: Map<ProductFormErrorField, BringIntoViewRequester> = emptyMap()
@@ -427,6 +431,8 @@ internal fun MoreDetailsAccordionContent(
     val cleanBaseUnit = unitType.trim().ifBlank { "piece" }
     val baseUnitPlural = ProductFormValidator.pluralizeUnit(cleanBaseUnit)
     val stockDisplay = if (currentStock <= 0.0) "0" else ProductFormValidator.formatCleanNumber(currentStock)
+    val variantPresets = remember(cleanBaseUnit) { VariantPackSizeHelper.variantPresetsForBaseUnit(cleanBaseUnit) }
+    val bulkPresets = remember(cleanBaseUnit) { VariantPackSizeHelper.bulkPresetsForBaseUnit(cleanBaseUnit) }
 
     val hasSecondaryValues = secondaryUnitType.isNotBlank() ||
         ProductFormValidator.hasMeaningfulNumericInput(secondaryUnitRatio) ||
@@ -946,6 +952,30 @@ internal fun MoreDetailsAccordionContent(
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.primary
             )
+            PackPresetChipRow(
+                presets = bulkPresets,
+                activeBasePackQty = bulkQuantity.trim().toDoubleOrNull(),
+                activeUnitLabel = bulkUnitType,
+                isBn = isBn,
+                onSelectPreset = { preset ->
+                    val currentQty = bulkQuantity.trim().toDoubleOrNull() ?: 0.0
+                    val currentPrice = bulkPrice.trim().toDoubleOrNull() ?: 0.0
+                    val currentMrpVal = bulkMrp.trim().toDoubleOrNull() ?: 0.0
+                    val shouldScalePrice = bulkPrice.isBlank() ||
+                        (currentQty > 0.0 && VariantPackSizeHelper.matchesScaledPrice(currentPrice, sellingPrice, currentQty))
+                    val shouldScaleMrp = bulkMrp.isBlank() ||
+                        (currentQty > 0.0 && VariantPackSizeHelper.matchesScaledPrice(currentMrpVal, mrp, currentQty))
+                    onBulkUnitTypeChange(preset.unitLabel)
+                    onBulkQuantityChange(ProductFormValidator.formatCleanNumber(preset.basePackQty))
+                    if (shouldScalePrice && sellingPrice > 0.0) {
+                        onBulkPriceChange(VariantPackSizeHelper.formatScaledPrice(sellingPrice, preset.basePackQty))
+                    }
+                    if (shouldScaleMrp && mrp > 0.0) {
+                        onBulkMrpChange(VariantPackSizeHelper.formatScaledPrice(mrp, preset.basePackQty))
+                    }
+                },
+                tagPrefix = "form_primary_bulk_preset"
+            )
             UnitQuickChipRow(
                 options = ProductFormValidator.BULK_UNIT_OPTIONS,
                 selectedUnit = bulkUnitType,
@@ -969,7 +999,25 @@ internal fun MoreDetailsAccordionContent(
             ) {
                 CompactOutlinedTextField(
                     value = bulkQuantity,
-                    onValueChange = onBulkQuantityChange,
+                    onValueChange = { qtyText ->
+                        val prevQty = bulkQuantity.trim().toDoubleOrNull() ?: 0.0
+                        val prevPrice = bulkPrice.trim().toDoubleOrNull() ?: 0.0
+                        val prevMrpVal = bulkMrp.trim().toDoubleOrNull() ?: 0.0
+                        val shouldScalePrice = bulkPrice.isBlank() ||
+                            (prevQty > 0.0 && VariantPackSizeHelper.matchesScaledPrice(prevPrice, sellingPrice, prevQty))
+                        val shouldScaleMrp = bulkMrp.isBlank() ||
+                            (prevQty > 0.0 && VariantPackSizeHelper.matchesScaledPrice(prevMrpVal, mrp, prevQty))
+                        onBulkQuantityChange(qtyText)
+                        val parsed = qtyText.trim().toDoubleOrNull()
+                        if (parsed != null && parsed > 0.0) {
+                            if (shouldScalePrice && sellingPrice > 0.0) {
+                                onBulkPriceChange(VariantPackSizeHelper.formatScaledPrice(sellingPrice, parsed))
+                            }
+                            if (shouldScaleMrp && mrp > 0.0) {
+                                onBulkMrpChange(VariantPackSizeHelper.formatScaledPrice(mrp, parsed))
+                            }
+                        }
+                    },
                     label = if (isBn) "প্যাক / বাল্ক পরিমাণ" else "Bulk Qty",
                     placeholder = "0.5 or 24",
                     helperText = if (isBn) "প্রতি $bulkLabel-এ $cleanBaseUnit (যেমন 0.5 বা 24)" else "Qty in $cleanBaseUnit per $bulkLabel (e.g. 0.5, 5, 24)",
@@ -1077,7 +1125,9 @@ internal fun MoreDetailsAccordionContent(
                             metrics = bulkMetrics,
                             packUnitLabel = bulkLabel,
                             baseUnitLabel = cleanBaseUnit,
-                            isBn = isBn
+                            isBn = isBn,
+                            isSingleBaseUnit = abs(parsedBulkQty - 1.0) <= 1e-4,
+                            packQuantity = parsedBulkQty
                         ),
                         isWarning = bulkMetrics.isSellingBelowCost,
                         modifier = Modifier.testTag("bulk_profit_preview")
@@ -1133,6 +1183,21 @@ internal fun MoreDetailsAccordionContent(
                             }
                         }
 
+                        PackPresetChipRow(
+                            presets = bulkPresets,
+                            activeBasePackQty = tier.quantityText.trim().toDoubleOrNull(),
+                            activeUnitLabel = tier.unitType,
+                            isBn = isBn,
+                            onSelectPreset = { preset ->
+                                extraBulkTiers[tierIdx] = tier.applyPreset(
+                                    preset = preset,
+                                    baseSell = sellingPrice,
+                                    baseMrp = mrp
+                                )
+                            },
+                            tagPrefix = "form_extra_bulk_${tierIdx}_preset"
+                        )
+
                         UnitQuickChipRow(
                             options = ProductFormValidator.BULK_UNIT_OPTIONS,
                             selectedUnit = tier.unitType,
@@ -1156,7 +1221,13 @@ internal fun MoreDetailsAccordionContent(
                         ) {
                             CompactOutlinedTextField(
                                 value = tier.quantityText,
-                                onValueChange = { extraBulkTiers[tierIdx] = tier.copy(quantityText = it) },
+                                onValueChange = { qtyText ->
+                                    extraBulkTiers[tierIdx] = tier.onQuantityChanged(
+                                        newQtyText = qtyText,
+                                        baseSell = sellingPrice,
+                                        baseMrp = mrp
+                                    )
+                                },
                                 label = if (isBn) "পরিমাণ ($cleanBaseUnit) *" else "Qty ($cleanBaseUnit) *",
                                 placeholder = "0.5 or 5",
                                 helperText = if (isBn) "প্রতি $tierLabel-এ $cleanBaseUnit" else "$cleanBaseUnit per $tierLabel",
@@ -1167,7 +1238,9 @@ internal fun MoreDetailsAccordionContent(
                             )
                             CompactOutlinedTextField(
                                 value = tier.priceText,
-                                onValueChange = { extraBulkTiers[tierIdx] = tier.copy(priceText = it) },
+                                onValueChange = { priceText ->
+                                    extraBulkTiers[tierIdx] = tier.onPriceChanged(priceText, sellingPrice)
+                                },
                                 label = if (isBn) "দাম ₹ *" else "Price ₹ *",
                                 placeholder = "0.00",
                                 helperText = if (isBn) "প্রতি $tierLabel দাম ₹" else "Price ₹ per $tierLabel",
@@ -1184,7 +1257,9 @@ internal fun MoreDetailsAccordionContent(
                         ) {
                             CompactOutlinedTextField(
                                 value = tier.mrpText,
-                                onValueChange = { extraBulkTiers[tierIdx] = tier.copy(mrpText = it) },
+                                onValueChange = { mrpText ->
+                                    extraBulkTiers[tierIdx] = tier.onMrpChanged(mrpText, mrp)
+                                },
                                 label = if (isBn) "প্যাক MRP ₹" else "Pack MRP ₹",
                                 placeholder = "Optional",
                                 errorText = tMrpErr,
@@ -1251,7 +1326,9 @@ internal fun MoreDetailsAccordionContent(
                                         metrics = extraMetrics,
                                         packUnitLabel = tierLabel,
                                         baseUnitLabel = cleanBaseUnit,
-                                        isBn = isBn
+                                        isBn = isBn,
+                                        isSingleBaseUnit = abs(parsedTierQty - 1.0) <= 1e-4,
+                                        packQuantity = parsedTierQty
                                     ),
                                     isWarning = extraMetrics.isSellingBelowCost,
                                     modifier = Modifier.testTag("extra_bulk_profit_preview_$tierIdx")
@@ -1443,12 +1520,14 @@ internal fun MoreDetailsAccordionContent(
                 OutlinedButton(
                     onClick = {
                         variantsExpanded = true
+                        val autoBarcode = onGenerateNewVariantBarcode?.invoke().orEmpty()
                         variants.add(
-                            EditableBarcodeVariant(
-                                name = "",
-                                barcode = "",
-                                sellingPriceText = if (sellingPrice > 0) ProductFormValidator.formatCleanNumber(sellingPrice) else "",
-                                costPriceText = if (costPrice > 0) ProductFormValidator.formatCleanNumber(costPrice) else ""
+                            EditableBarcodeVariant.createNew(
+                                barcode = autoBarcode,
+                                baseUnit = cleanBaseUnit,
+                                baseSell = sellingPrice,
+                                baseCost = costPrice,
+                                baseMrp = mrp
                             )
                         )
                     },
@@ -1567,10 +1646,44 @@ internal fun MoreDetailsAccordionContent(
                                 }
                             )
 
+                            PackPresetChipRow(
+                                presets = variantPresets,
+                                activeBasePackQty = variant.packQtyText.trim().toDoubleOrNull(),
+                                activeUnitLabel = variant.unitLabel,
+                                isBn = isBn,
+                                onSelectPreset = { preset ->
+                                    variants[index] = variant.applyPreset(
+                                        preset = preset,
+                                        baseUnit = cleanBaseUnit,
+                                        baseSell = sellingPrice,
+                                        baseCost = costPrice,
+                                        baseMrp = mrp
+                                    )
+                                },
+                                tagPrefix = "form_variant_${index}_preset"
+                            )
+
                             UnitQuickChipRow(
                                 options = ProductFormValidator.VARIANT_UNIT_OPTIONS,
                                 selectedUnit = variant.unitLabel,
-                                onSelectUnit = { u -> variants[index] = variant.copy(unitLabel = u) }
+                                onSelectUnit = { u ->
+                                    variants[index] = variant.onUnitChanged(u, cleanBaseUnit)
+                                }
+                            )
+
+                            val isSubUnit = VariantPackSizeHelper.isSubUnitConverted(variant.unitLabel, cleanBaseUnit)
+                            val qtyFieldUnit = if (isSubUnit) variant.unitLabel.trim() else cleanBaseUnit
+                            val packDescriptor = VariantPackSizeHelper.formatPackUnitDescriptor(
+                                basePackQty = parsedPackQty,
+                                unitLabel = variant.unitLabel,
+                                baseUnit = cleanBaseUnit,
+                                isBn = isBn
+                            )
+                            val packPriceHelper = VariantPackSizeHelper.formatPackPriceHelper(
+                                basePackQty = parsedPackQty,
+                                unitLabel = variant.unitLabel,
+                                baseUnit = cleanBaseUnit,
+                                isBn = isBn
                             )
 
                             Row(
@@ -1579,18 +1692,30 @@ internal fun MoreDetailsAccordionContent(
                             ) {
                                 CompactOutlinedTextField(
                                     value = variant.unitLabel,
-                                    onValueChange = { variants[index] = variant.copy(unitLabel = it) },
+                                    onValueChange = { u -> variants[index] = variant.onUnitChanged(u, cleanBaseUnit) },
                                     label = if (isBn) "ভেরিয়েন্ট একক" else "Variant Unit",
                                     placeholder = cleanBaseUnit,
-                                    helperText = if (isBn) "ঐচ্ছিক (যেমন packet, pouch)" else "Optional (e.g. packet, pouch)",
+                                    helperText = if (isSubUnit) {
+                                        if (isBn) "স্বয়ংক্রিয় $cleanBaseUnit রূপান্তর" else "Auto-converts to $cleanBaseUnit"
+                                    } else {
+                                        if (isBn) "ঐচ্ছিক (যেমন packet, pouch)" else "Optional (e.g. packet, pouch)"
+                                    },
                                     modifier = Modifier.weight(1f),
                                     fieldModifier = Modifier.testTag("variant_unit_input_$index")
                                 )
                                 CompactOutlinedTextField(
-                                    value = variant.packQtyText,
-                                    onValueChange = { variants[index] = variant.copy(packQtyText = it) },
-                                    label = if (isBn) "স্টক গুণিতক ($cleanBaseUnit)" else "Pack / Stock Qty ($cleanBaseUnit)",
-                                    placeholder = "1 or 0.5",
+                                    value = variant.displayQtyText,
+                                    onValueChange = { qtyText ->
+                                        variants[index] = variant.onDisplayQtyChanged(
+                                            newDisplayText = qtyText,
+                                            baseUnit = cleanBaseUnit,
+                                            baseSell = sellingPrice,
+                                            baseCost = costPrice,
+                                            baseMrp = mrp
+                                        )
+                                    },
+                                    label = if (isBn) "প্যাক পরিমাণ ($qtyFieldUnit)" else "Pack Qty ($qtyFieldUnit)",
+                                    placeholder = if (isSubUnit) "250 or 500" else "1 or 0.5",
                                     helperText = ProductVariantParser.formatStockMultiplierLabel(parsedPackQty, cleanBaseUnit, isBn),
                                     errorText = packQtyErr,
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -1605,23 +1730,41 @@ internal fun MoreDetailsAccordionContent(
                             ) {
                                 CompactOutlinedTextField(
                                     value = variant.sellingPriceText,
-                                    onValueChange = { variants[index] = variant.copy(sellingPriceText = it) },
+                                    onValueChange = { variants[index] = variant.onSellingPriceChanged(it, sellingPrice) },
                                     label = if (isBn) "বিক্রি ₹ *" else "Sell ₹ *",
-                                    helperText = if (isBn) "বিক্রি ₹ প্রতি $variantUnitDisplay" else "Selling ₹ per $variantUnitDisplay",
+                                    helperText = packPriceHelper,
                                     errorText = priceErr,
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     modifier = Modifier.weight(1f)
                                 )
                                 CompactOutlinedTextField(
                                     value = variant.costPriceText,
-                                    onValueChange = { variants[index] = variant.copy(costPriceText = it) },
+                                    onValueChange = { variants[index] = variant.onCostPriceChanged(it, costPrice) },
                                     label = if (isBn) "কেনা ₹" else "Cost ₹",
-                                    helperText = if (isBn) "কেনা ₹ প্রতি $variantUnitDisplay" else "Cost ₹ per $variantUnitDisplay",
+                                    helperText = packPriceHelper,
                                     errorText = costMrpErr,
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     modifier = Modifier.weight(1f)
                                 )
                             }
+
+                            VariantPricingResetChip(
+                                variant = variant,
+                                baseSell = sellingPrice,
+                                baseCost = costPrice,
+                                baseMrp = mrp,
+                                isBn = isBn,
+                                onFixUnscaledCost = {
+                                    variants[index] = variant.fixCostToScaled(costPrice)
+                                },
+                                onResetAllToScaled = {
+                                    variants[index] = variant.resetPricesToScaled(
+                                        baseSell = sellingPrice,
+                                        baseCost = costPrice,
+                                        baseMrp = mrp
+                                    )
+                                }
+                            )
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1630,9 +1773,9 @@ internal fun MoreDetailsAccordionContent(
                             ) {
                                 CompactOutlinedTextField(
                                     value = variant.mrpText,
-                                    onValueChange = { variants[index] = variant.copy(mrpText = it) },
+                                    onValueChange = { variants[index] = variant.onMrpChanged(it, mrp) },
                                     label = "MRP ₹",
-                                    helperText = if (isBn) "MRP ₹ প্রতি $variantUnitDisplay" else "MRP ₹ per $variantUnitDisplay",
+                                    helperText = packPriceHelper,
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     modifier = Modifier.weight(1f)
                                 )
@@ -1656,21 +1799,22 @@ internal fun MoreDetailsAccordionContent(
                                     verticalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     if (variantProfitMetrics != null) {
-                                        val isSingle = kotlin.math.abs(parsedPackQty - 1.0) <= 1e-4
+                                        val isSingle = abs(parsedPackQty - 1.0) <= 1e-4
                                         RateHintPill(
                                             text = ProductFormValidator.formatPackProfitBadgeText(
                                                 metrics = variantProfitMetrics,
-                                                packUnitLabel = variantUnitDisplay,
+                                                packUnitLabel = packDescriptor,
                                                 baseUnitLabel = cleanBaseUnit,
                                                 isBn = isBn,
-                                                isSingleBaseUnit = isSingle
+                                                isSingleBaseUnit = isSingle,
+                                                packQuantity = parsedPackQty
                                             ),
                                             isWarning = variantProfitMetrics.isSellingBelowCost,
                                             modifier = Modifier.testTag("variant_profit_preview_$index")
                                         )
                                     }
                                     val perBase = ProductVariantParser.formatRatePerBaseUnit(vSell, parsedPackQty, cleanBaseUnit)
-                                    if (perBase != null && kotlin.math.abs(parsedPackQty - 1.0) > 1e-4) {
+                                    if (perBase != null && abs(parsedPackQty - 1.0) > 1e-4) {
                                         RateHintPill(
                                             text = "${ProductVariantParser.formatStockMultiplierLabel(parsedPackQty, cleanBaseUnit, isBn)} • $perBase"
                                         )

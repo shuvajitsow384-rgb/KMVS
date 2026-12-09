@@ -235,6 +235,10 @@ fun SettingsScreen(
                     .statusBarsPadding(),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                com.example.ui.screens.settings.HostingProjectMismatchBanner(
+                    isBn = isBn,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                )
                 Row(
                     modifier = Modifier
                         .adaptiveCenteredPage()
@@ -445,6 +449,10 @@ fun SettingsScreen(
                 }
 
                 SettingsSubTab.BILLING_HARDWARE -> {
+                    val khataItemsBackfillProgress by viewModel.khataItemsBackfillProgress.collectAsState()
+                    LaunchedEffect(Unit) {
+                        viewModel.refreshKhataItemsBackfillProgress()
+                    }
                     BillingHardwareTab(
                         isBn = isBn,
                         storeName = storeName,
@@ -475,6 +483,48 @@ fun SettingsScreen(
                             }
                             pushStoreCloud(newUpi = cleanVpa)
                             recordLog("Updated PDF/UPI QR settings: $cleanVpa")
+                        },
+                        onSavePaymentModes = { updatedModes ->
+                            viewModel.saveCustomPaymentModes(updatedModes)
+                            val customCount = com.example.data.model.PaymentModeRegistry.customModesOnly(updatedModes).size
+                            recordLog("Updated Payment Modes ($customCount custom)", category = "SETTINGS")
+                        },
+                        onDeliveryChargeSettingsChanged = { enabled, chargePaise, freeAbovePaise ->
+                            viewModel.pushDeliveryChargeSettingsToCloud(
+                                deliveryChargeEnabled = enabled,
+                                deliveryChargePaise = chargePaise,
+                                freeDeliveryAbovePaise = freeAbovePaise
+                            )
+                            recordLog(
+                                "Updated delivery charge settings: enabled=$enabled, charge=${chargePaise / 100.0}, freeAbove=${freeAbovePaise / 100.0}",
+                                category = "SETTINGS"
+                            )
+                        },
+                        khataItemsBackfillProgress = khataItemsBackfillProgress,
+                        onRunKhataItemsBackfill = {
+                            settingsScope.launch {
+                                val res = viewModel.runKhataItemsBackfillBatch(maxWritesPerRun = 200)
+                                res.onSuccess { p ->
+                                    val msg = if (p.lastBatchEntries == 0) {
+                                        if (isBn) "সব বাকি বিলে পণ্যের বিবরণ আগে থেকেই সিঙ্ক আছে।"
+                                        else "All itemized credit bills are already synced."
+                                    } else {
+                                        if (isBn) {
+                                            "${p.lastBatchEntries}টি বিল সিঙ্ক হয়েছে (${p.lastBatchWrites} রাইট) • বাকি: ${p.remainingCount}"
+                                        } else {
+                                            "Synced ${p.lastBatchEntries} bills (${p.lastBatchWrites} writes) • Remaining: ${p.remainingCount}"
+                                        }
+                                    }
+                                    recordLog("Web Khata item backfill: ${p.completedCount}/${p.eligibleTotal} (${p.lastBatchWrites} writes)", category = "OPERATIONS")
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                }.onFailure { err ->
+                                    Toast.makeText(
+                                        context,
+                                        err.message ?: if (isBn) "ব্যাকফিল ব্যর্থ হয়েছে" else "Backfill failed",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
                         }
                     )
                 }

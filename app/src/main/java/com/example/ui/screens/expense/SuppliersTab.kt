@@ -30,7 +30,11 @@ import android.content.Intent
 import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
 import com.example.data.model.LedgerEntry
+import com.example.data.model.Product
 import com.example.data.model.Supplier
+import com.example.ui.components.DeleteSupplierConfirmDialog
+import com.example.ui.components.DeleteSupplierLedgerEntryDialog
+import com.example.ui.components.EditSupplierLedgerEntryDialog
 import com.example.ui.components.SupplierKhataHistoryDialog
 import com.example.ui.components.SupplierPurchaseBillDialog
 import com.example.ui.theme.AdaptiveDialogContainer
@@ -42,6 +46,8 @@ import com.example.ui.theme.appColors
 import com.example.ui.theme.isExpandedTabletWidth
 import com.example.ui.theme.isTabletWidth
 import com.example.ui.viewmodel.StoreViewModel
+import com.example.util.SupplierContactHelper
+import com.example.util.SupplierKhataHelper
 import com.example.utils.LedgerCalculator
 import java.text.SimpleDateFormat
 import java.util.*
@@ -57,6 +63,8 @@ fun SuppliersTab(
     val purchases by viewModel.purchases.collectAsState()
     val allPurchaseItems by viewModel.allPurchaseItems.collectAsState()
     val products by viewModel.products.collectAsState()
+    val managedCategories by viewModel.managedCategories.collectAsState()
+    val purchaseBillDraft by viewModel.purchaseBillDraft.collectAsState()
     val isExpanded = isExpandedTabletWidth()
     val isTablet = isTabletWidth()
 
@@ -66,8 +74,10 @@ fun SuppliersTab(
     var supplierToEdit by remember { mutableStateOf<Supplier?>(null) }
     var supplierForPayment by remember { mutableStateOf<Supplier?>(null) }
     var supplierForLedger by remember { mutableStateOf<Supplier?>(null) }
-    var supplierForPurchaseBill by remember { mutableStateOf<Supplier?>(null) }
+    var showPurchaseBillDialog by rememberSaveable { mutableStateOf(false) }
     var supplierToDelete by remember { mutableStateOf<Supplier?>(null) }
+    var supplierLedgerEntryToEdit by remember { mutableStateOf<LedgerEntry?>(null) }
+    var supplierLedgerEntryToDelete by remember { mutableStateOf<LedgerEntry?>(null) }
 
     // Reconcile live balances for each supplier
     val reconciledSuppliers = remember(suppliers, ledgerEntries) {
@@ -335,6 +345,8 @@ fun SuppliersTab(
                     supplierToEdit = null
                     showAddEditDialog = true
                 },
+                onEditLedgerEntry = { entry -> supplierLedgerEntryToEdit = entry },
+                onDeleteLedgerEntry = { entry -> supplierLedgerEntryToDelete = entry },
                 modifier = Modifier
                     .weight(0.52f)
                     .fillMaxHeight()
@@ -402,13 +414,18 @@ fun SuppliersTab(
             allLedgerEntries = ledgerEntries,
             purchases = purchases,
             allPurchaseItems = allPurchaseItems,
+            products = products,
             initialTab = 0,
             onDismiss = { supplierForLedger = null },
             onPayDuesClick = { targetSup ->
                 supplierForPayment = targetSup
             },
             onAddBillClick = { targetSup ->
-                supplierForPurchaseBill = targetSup
+                viewModel.openSupplierPurchaseBillDraft(
+                    initialSupplier = targetSup,
+                    defaultSuppliers = reconciledSuppliers
+                )
+                showPurchaseBillDialog = true
             },
             onShareStatementClick = { targetSup, statementText ->
                 val title = "Supplier Statement: ${targetSup.name}"
@@ -422,28 +439,90 @@ fun SuppliersTab(
             onEditSupplierClick = { targetSup ->
                 supplierToEdit = targetSup
                 showAddEditDialog = true
+            },
+            onEditLedgerEntryClick = { entry ->
+                supplierLedgerEntryToEdit = entry
+            },
+            onDeleteLedgerEntryClick = { entry ->
+                supplierLedgerEntryToDelete = entry
             }
         )
     }
 
     // Supplier Purchase Bill Dialog launched from inside Supplier Khata History
-    if (supplierForPurchaseBill != null) {
-        val targetSup = supplierForPurchaseBill!!
+    if (showPurchaseBillDialog) {
         SupplierPurchaseBillDialog(
             suppliers = reconciledSuppliers,
             products = products,
-            initialSupplier = targetSup,
-            onDismissRequest = { supplierForPurchaseBill = null },
-            onSaveNewProduct = { newProd, onSaved ->
-                viewModel.saveProduct(newProd, onSaved)
+            draftState = purchaseBillDraft,
+            onDraftChange = { transform ->
+                viewModel.updateSupplierPurchaseBillDraft(transform)
             },
-            onSavePurchaseBill = { purchase, items, paidAmt, priceUpdates ->
+            onClearDraft = {
+                viewModel.clearSupplierPurchaseBillDraft()
+            },
+            managedCategories = managedCategories,
+            onSaveNewProduct = { newProd, onResult ->
+                viewModel.saveProduct(newProd, onResult)
+            },
+            onDismissRequest = { showPurchaseBillDialog = false },
+            onSavePurchaseBill = { purchase, items, _, priceUpdates ->
                 viewModel.recordPurchase(purchase, items, priceUpdates) {
-                    if (paidAmt > 0) {
-                        viewModel.recordSupplierPayment(purchase.supplierId, paidAmt, "CASH", "Purchase Bill Payment")
-                    }
-                    supplierForPurchaseBill = null
+                    viewModel.clearSupplierPurchaseBillDraft()
+                    showPurchaseBillDialog = false
                     Toast.makeText(context, "Purchase Bill Saved Successfully", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+    }
+
+    supplierLedgerEntryToEdit?.let { entry ->
+        EditSupplierLedgerEntryDialog(
+            entry = entry,
+            isBn = isBn,
+            onDismiss = { supplierLedgerEntryToEdit = null },
+            onConfirm = { updatedEntry ->
+                viewModel.updateLedgerEntry(updatedEntry) { res ->
+                    res.onSuccess {
+                        supplierLedgerEntryToEdit = null
+                        Toast.makeText(
+                            context,
+                            if (isBn) "লেনদেন এন্ট্রি আপডেট হয়েছে" else "Ledger entry updated",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            err.message ?: if (isBn) "আপডেট ব্যর্থ হয়েছে" else "Failed to update ledger entry",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        )
+    }
+
+    supplierLedgerEntryToDelete?.let { entry ->
+        DeleteSupplierLedgerEntryDialog(
+            entry = entry,
+            isBn = isBn,
+            onDismiss = { supplierLedgerEntryToDelete = null },
+            onConfirmDelete = { target ->
+                viewModel.deleteLedgerEntry(target.id) { res ->
+                    res.onSuccess {
+                        supplierLedgerEntryToDelete = null
+                        Toast.makeText(
+                            context,
+                            if (isBn) "লেনদেন এন্ট্রি মুছে ফেলা হয়েছে" else "Ledger entry deleted",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            err.message ?: if (isBn) "মুছে ফেলা ব্যর্থ হয়েছে" else "Failed to delete ledger entry",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
                 }
             }
         )
@@ -452,37 +531,32 @@ fun SuppliersTab(
     // Delete Supplier Confirmation
     if (supplierToDelete != null) {
         val sup = supplierToDelete!!
-        AlertDialog(
-            onDismissRequest = { supplierToDelete = null },
-            title = { Text(if (isBn) "সরবরাহকারী মুছে ফেলবেন?" else "Delete Supplier?") },
-            text = {
-                Text(
-                    if (isBn)
-                        "আপনি কি নিশ্চিত যে '${sup.name}' মহাজনকে মুছে ফেলতে চান?"
-                    else
-                        "Are you sure you want to delete supplier '${sup.name}'?"
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        viewModel.deleteSupplier(sup.id)
-                        supplierToDelete = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                ) {
-                    Text(if (isBn) "মুছে ফেলুন" else "Delete")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { supplierToDelete = null }) {
-                    Text(if (isBn) "বাতিল" else "Cancel")
+        val linkedBillsCount = remember(purchases, sup.id, sup.name) {
+            purchases.count { SupplierKhataHelper.matchesSupplierPurchase(sup, it) }
+        }
+        val linkedLedgerCount = remember(ledgerEntries, sup.id, sup.name) {
+            ledgerEntries.count { SupplierKhataHelper.matchesSupplierLedgerEntry(sup, it) }
+        }
+        DeleteSupplierConfirmDialog(
+            supplier = sup,
+            billsCount = linkedBillsCount,
+            paymentHistoryCount = linkedLedgerCount,
+            onDismiss = { supplierToDelete = null },
+            onConfirmDelete = {
+                supplierToDelete = null
+                viewModel.deleteSupplier(sup.id) {
+                    Toast.makeText(
+                        context,
+                        if (isBn) "সরবরাহকারী মুছে ফেলা হয়েছে" else "Supplier Deleted",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
         )
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SupplierItemCard(
     supplier: Supplier,
@@ -494,7 +568,15 @@ fun SupplierItemCard(
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val context = LocalContext.current
     val isTablet = isTabletWidth()
+    val appColors = MaterialTheme.appColors
+    val displayPhone = remember(supplier.phone) {
+        SupplierContactHelper.formatDisplayPhone(supplier.phone)
+    }
+    val canWhatsApp = remember(supplier.phone) {
+        SupplierContactHelper.buildWhatsAppUriString(supplier.phone) != null
+    }
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -541,48 +623,106 @@ fun SupplierItemCard(
                         text = supplier.name,
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold)
                     )
-                    if (supplier.phone.isNotBlank()) {
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.Phone,
-                                contentDescription = null,
-                                modifier = Modifier.size(12.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = supplier.phone,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                    if (displayPhone.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(3.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .align(Alignment.CenterVertically)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .clickable {
+                                        SupplierContactHelper.dialSupplier(context, supplier.phone, isBn)
+                                    }
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Phone,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(12.dp),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = displayPhone,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Surface(
+                                shape = CircleShape,
+                                color = appColors.infoAccent.copy(alpha = 0.14f),
+                                modifier = Modifier
+                                    .align(Alignment.CenterVertically)
+                                    .size(if (isTablet) 32.dp else 26.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        SupplierContactHelper.dialSupplier(context, supplier.phone, isBn)
+                                    }
+                                    .testTag("expense_supplier_call_${supplier.id}")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.Call,
+                                        contentDescription = if (isBn) "${supplier.name}-কে কল করুন" else "Call ${supplier.name}",
+                                        tint = appColors.infoAccent,
+                                        modifier = Modifier.size(if (isTablet) 16.dp else 14.dp)
+                                    )
+                                }
+                            }
+                            if (canWhatsApp) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = appColors.successGreen.copy(alpha = 0.14f),
+                                    modifier = Modifier
+                                        .align(Alignment.CenterVertically)
+                                        .size(if (isTablet) 32.dp else 26.dp)
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            SupplierContactHelper.openSupplierWhatsApp(context, supplier.phone, isBn)
+                                        }
+                                        .testTag("expense_supplier_whatsapp_${supplier.id}")
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Default.Chat,
+                                            contentDescription = if (isBn) "${supplier.name}-কে হোয়াটসঅ্যাপ করুন" else "WhatsApp ${supplier.name}",
+                                            tint = appColors.successGreen,
+                                            modifier = Modifier.size(if (isTablet) 16.dp else 14.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
 
                 // Balance Badge
                 Column(horizontalAlignment = Alignment.End) {
+                    val roundedBal = LedgerCalculator.roundMoney(supplier.balance)
                     when {
-                        supplier.balance > 0 -> {
+                        roundedBal > 0.0 -> {
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
                                 color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f)
                             ) {
                                 Text(
-                                    text = if (isBn) "দেনা: ₹${String.format(Locale.US, "%.2f", supplier.balance)}" else "Due: ₹${String.format(Locale.US, "%.2f", supplier.balance)}",
+                                    text = if (isBn) "দেনা: ₹${LedgerCalculator.formatMoney(roundedBal)}" else "Due: ₹${LedgerCalculator.formatMoney(roundedBal)}",
                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                     color = MaterialTheme.colorScheme.error,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
                                 )
                             }
                         }
-                        supplier.balance < 0 -> {
+                        roundedBal < 0.0 -> {
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
                                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
                             ) {
                                 Text(
-                                    text = if (isBn) "অগ্রিম: ₹${String.format(Locale.US, "%.2f", -supplier.balance)}" else "Adv: ₹${String.format(Locale.US, "%.2f", -supplier.balance)}",
+                                    text = if (isBn) "অগ্রিম: ₹${LedgerCalculator.formatMoney(-roundedBal)}" else "Adv: ₹${LedgerCalculator.formatMoney(-roundedBal)}",
                                     style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                                     color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
@@ -1163,6 +1303,8 @@ private fun SupplierTabletDetailPane(
     onEdit: (Supplier) -> Unit,
     onDelete: (Supplier) -> Unit,
     onAddSupplier: () -> Unit,
+    onEditLedgerEntry: (LedgerEntry) -> Unit = {},
+    onDeleteLedgerEntry: (LedgerEntry) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     if (supplier == null) {
@@ -1201,9 +1343,11 @@ private fun SupplierTabletDetailPane(
     }
 
     val supplierEntries = remember(allEntries, supplier.id) {
-        allEntries.filter {
-            it.partyId == supplier.id && (it.partyType.equals("SUPPLIER", ignoreCase = true) || it.partyType.isBlank())
-        }.sortedByDescending { it.datetime }
+        LedgerCalculator.sortForDisplayDescending(
+            allEntries.filter {
+                it.partyId == supplier.id && (it.partyType.equals("SUPPLIER", ignoreCase = true) || it.partyType.isBlank())
+            }
+        )
     }
     val liveBalance = remember(supplier.id, supplierEntries) {
         LedgerCalculator.calculateSupplierBalance(supplier.id, supplierEntries)
@@ -1374,55 +1518,98 @@ private fun SupplierTabletDetailPane(
                         shape = RoundedCornerShape(10.dp),
                         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f))
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Surface(
-                                shape = CircleShape,
-                                color = if (isDue) MaterialTheme.colorScheme.errorContainer else MaterialTheme.appColors.lightGreenTint,
-                                modifier = Modifier.size(36.dp)
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        imageVector = if (isDue) Icons.Default.Add else Icons.Default.Remove,
-                                        contentDescription = null,
-                                        tint = if (isDue) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen,
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (isDue) MaterialTheme.colorScheme.errorContainer else MaterialTheme.appColors.lightGreenTint,
+                                    modifier = Modifier.size(36.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = if (isDue) Icons.Default.Add else Icons.Default.Remove,
+                                            contentDescription = null,
+                                            tint = if (isDue) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
                                 }
-                            }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (isDue)
-                                        (if (isBn) "মাল ক্রয় / বাকি বৃদ্ধি" else "Purchase Due / Added")
-                                    else
-                                        (if (isBn) "টাকা পরিশোধ" else "Payment Made"),
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                if (entry.note.isNotBlank()) {
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = entry.note,
+                                        text = if (isDue)
+                                            (if (isBn) "মাল ক্রয় / বাকি বৃদ্ধি" else "Purchase Due / Added")
+                                        else
+                                            (if (isBn) "টাকা পরিশোধ" else "Payment Made"),
                                         fontSize = 14.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    if (entry.note.isNotBlank()) {
+                                        Text(
+                                            text = entry.note,
+                                            fontSize = 14.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Text(
+                                        text = dateStr,
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
                                     )
                                 }
                                 Text(
-                                    text = dateStr,
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f)
+                                    text = (if (isDue) "+" else "-") + "₹${String.format(Locale.US, "%.2f", entry.amount)}",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isDue) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen
                                 )
                             }
-                            Text(
-                                text = (if (isDue) "+" else "-") + "₹${String.format(Locale.US, "%.2f", entry.amount)}",
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (isDue) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                modifier = Modifier.padding(horizontal = 12.dp)
                             )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                                horizontalArrangement = Arrangement.End,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TextButton(
+                                    onClick = { onEditLedgerEntry(entry) },
+                                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Edit,
+                                        contentDescription = if (isBn) "সম্পাদনা" else "Edit Entry",
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(if (isBn) "সম্পাদনা" else "Edit", fontSize = 12.sp)
+                                }
+                                TextButton(
+                                    onClick = { onDeleteLedgerEntry(entry) },
+                                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.Delete,
+                                        contentDescription = if (isBn) "মুছে ফেলুন" else "Delete Entry",
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (isBn) "মুছে ফেলুন" else "Delete",
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
                         }
                     }
                 }

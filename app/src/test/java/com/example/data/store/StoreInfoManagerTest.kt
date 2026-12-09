@@ -13,11 +13,11 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [36])
+@Config(sdk = [34])
 class StoreInfoManagerTest {
 
     @Test
-    fun `store preferences never hardcode upi vpa and default footer feed to 15mm`() {
+    fun `store preferences never hardcode upi vpa and default footer feed to 20mm universal`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
 
         // Default UPI VPA must be blank, never hardcoded
@@ -34,8 +34,29 @@ class StoreInfoManagerTest {
         StorePreferences.setUpiId(context, "realmerchant@okaxis")
         assertEquals("realmerchant@okaxis", StorePreferences.getUpiId(context))
 
-        // Default paper feed is 15 mm with ESC J dots command mode
-        assertEquals(15, StorePreferences.getPaperFeedMm(context))
+        // Default paper feed is 20 mm with Universal raster+LF mode
+        assertEquals(20, StorePreferences.getPaperFeedMm(context))
+        assertEquals(
+            ThermalPrintingService.PaperFeedCommandMode.UNIVERSAL_RASTER_LF,
+            StorePreferences.getPaperFeedCommandMode(context)
+        )
+
+        // Legacy non-explicit "ESC_J" stored from older installs auto-upgrades to UNIVERSAL_RASTER_LF
+        context.getSharedPreferences("store_prefs", Context.MODE_PRIVATE).edit()
+            .putString("paper_feed_command_mode", "ESC_J")
+            .remove("paper_feed_mode_v2_explicit")
+            .commit()
+        assertEquals(
+            ThermalPrintingService.PaperFeedCommandMode.UNIVERSAL_RASTER_LF,
+            StorePreferences.getPaperFeedCommandMode(context)
+        )
+
+        // Explicit user selection of ESC_J or ESC_D is preserved
+        StorePreferences.setPaperFeedCommandMode(
+            context,
+            ThermalPrintingService.PaperFeedCommandMode.ESC_J_DOTS,
+            explicit = true
+        )
         assertEquals(
             ThermalPrintingService.PaperFeedCommandMode.ESC_J_DOTS,
             StorePreferences.getPaperFeedCommandMode(context)

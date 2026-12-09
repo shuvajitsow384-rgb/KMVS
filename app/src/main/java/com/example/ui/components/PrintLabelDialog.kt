@@ -2971,8 +2971,21 @@ fun PrintLabelDialog(
                                     }
                                 }
                             }
+                        }
+                    }
 
-                            // Close Button
+                    // Fixed Bottom Close Button Footer
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        color = MaterialTheme.colorScheme.surface,
+                        tonalElevation = 4.dp
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
                             TextButton(
                                 onClick = {
                                     if (shouldUpdateStorePrice && activeVariant == null) {

@@ -26,12 +26,14 @@ data class StoreInfoState(
     val upiVpa: String = "",
     val footerFeedMm: Int = ThermalPrintingService.DEFAULT_FOOTER_FEED_MM,
     val feedCommandMode: ThermalPrintingService.PaperFeedCommandMode =
-        ThermalPrintingService.PaperFeedCommandMode.ESC_J_DOTS,
+        ThermalPrintingService.PaperFeedCommandMode.UNIVERSAL_RASTER_LF,
     val dynamicUpiQrEnabled: Boolean = true,
     val cloudSynced: Boolean = false,
     val dataStoreLoaded: Boolean = false,
     val productCategories: List<String> = emptyList(),
-    val categoriesCustomized: Boolean = false
+    val categoriesCustomized: Boolean = false,
+    val paymentModes: List<com.example.data.model.PaymentModeOption> = com.example.data.model.PaymentModeRegistry.BUILT_IN_MODES,
+    val paymentModeBehaviorHistory: Map<String, String> = emptyMap()
 )
 
 /**
@@ -48,13 +50,21 @@ object StoreInfoManager {
     private val KEY_UPI_VPA = stringPreferencesKey("upi_vpa")
     private val KEY_FOOTER_FEED_MM = intPreferencesKey("footer_feed_mm")
     private val KEY_FEED_COMMAND_MODE = stringPreferencesKey("feed_command_mode")
+    private val KEY_FEED_MODE_V2_EXPLICIT = booleanPreferencesKey("feed_mode_v2_explicit")
     private val KEY_DYNAMIC_UPI_QR_ENABLED = booleanPreferencesKey("dynamic_upi_qr_enabled")
     private val KEY_CLOUD_SYNCED = booleanPreferencesKey("cloud_synced")
     private val KEY_PRODUCT_CATEGORIES_JSON = stringPreferencesKey("product_categories_json")
     private val KEY_CATEGORIES_CUSTOMIZED = booleanPreferencesKey("categories_customized")
+    private val KEY_PAYMENT_MODES_JSON = stringPreferencesKey("payment_modes_json")
+    private val KEY_PAYMENT_MODE_BEHAVIOR_HISTORY_JSON = stringPreferencesKey("payment_mode_behavior_history_json")
 
     private val _state = MutableStateFlow(StoreInfoState())
     val state: StateFlow<StoreInfoState> = _state.asStateFlow()
+
+    val currentPaymentModes: List<com.example.data.model.PaymentModeOption>
+        get() = _state.value.paymentModes
+    val currentPaymentModeBehaviorHistory: Map<String, String>
+        get() = _state.value.paymentModeBehaviorHistory
 
     val currentUpiVpa: String get() = _state.value.upiVpa
     val currentStoreName: String get() = _state.value.storeName
@@ -78,15 +88,35 @@ object StoreInfoManager {
         val storedAddress = (prefs[KEY_STORE_ADDRESS] ?: legacyProfile.address).trim()
         val storedPhone = (prefs[KEY_STORE_PHONE] ?: legacyProfile.phone).trim()
         val feedMm = prefs[KEY_FOOTER_FEED_MM] ?: StorePreferences.getPaperFeedMm(appCtx)
-        val feedMode = ThermalPrintingService.PaperFeedCommandMode.fromKey(
-            prefs[KEY_FEED_COMMAND_MODE] ?: StorePreferences.getPaperFeedCommandMode(appCtx).prefKey
-        )
+        val explicitFeedV2 = prefs[KEY_FEED_MODE_V2_EXPLICIT] ?: false
+        val rawFeedMode = prefs[KEY_FEED_COMMAND_MODE]
+        val feedMode = if (!explicitFeedV2 && (
+                rawFeedMode.isNullOrBlank() ||
+                    rawFeedMode.equals(
+                        ThermalPrintingService.PaperFeedCommandMode.ESC_J_DOTS.prefKey,
+                        ignoreCase = true
+                    )
+                )
+        ) {
+            StorePreferences.getPaperFeedCommandMode(appCtx)
+        } else {
+            ThermalPrintingService.PaperFeedCommandMode.fromKey(rawFeedMode)
+        }
         val dynamicQr = prefs[KEY_DYNAMIC_UPI_QR_ENABLED] ?: StorePreferences.isPrintDynamicUpiQrEnabled(appCtx)
         val cloudSynced = prefs[KEY_CLOUD_SYNCED] ?: false
         val storedCategories = prefs[KEY_PRODUCT_CATEGORIES_JSON]?.let { decodeCategoriesJson(it) }
             ?: StorePreferences.getProductCategories(appCtx)
         val storedCustomized = prefs[KEY_CATEGORIES_CUSTOMIZED]
             ?: StorePreferences.isCategoriesCustomized(appCtx)
+        val storedPaymentModes = com.example.data.model.PaymentModeRegistry.decodeModesJson(
+            prefs[KEY_PAYMENT_MODES_JSON]
+        )
+        val storedBehaviorHistory = com.example.data.model.PaymentModeRegistry.buildUpdatedBehaviorHistory(
+            existing = com.example.data.model.PaymentModeRegistry.decodeBehaviorHistoryJson(
+                prefs[KEY_PAYMENT_MODE_BEHAVIOR_HISTORY_JSON]
+            ),
+            modes = storedPaymentModes
+        )
 
         val loaded = StoreInfoState(
             storeName = storedName,
@@ -100,7 +130,9 @@ object StoreInfoManager {
             cloudSynced = cloudSynced,
             dataStoreLoaded = true,
             productCategories = storedCategories,
-            categoriesCustomized = storedCustomized
+            categoriesCustomized = storedCustomized,
+            paymentModes = storedPaymentModes,
+            paymentModeBehaviorHistory = storedBehaviorHistory
         )
         _state.value = loaded
         syncToLegacyPrefs(appCtx, loaded)
@@ -132,6 +164,15 @@ object StoreInfoManager {
         } else {
             _state.value.categoriesCustomized
         }
+        val nextPaymentModes = if (profile.hasPaymentModesMetadata) {
+            com.example.data.model.PaymentModeRegistry.normalizeModes(profile.paymentModes)
+        } else {
+            _state.value.paymentModes
+        }
+        val nextBehaviorHistory = com.example.data.model.PaymentModeRegistry.buildUpdatedBehaviorHistory(
+            existing = _state.value.paymentModeBehaviorHistory + profile.paymentModeBehaviorHistory,
+            modes = nextPaymentModes
+        )
 
         appCtx.storeInfoDataStore.edit { prefs ->
             prefs[KEY_STORE_NAME] = cleanName
@@ -144,6 +185,11 @@ object StoreInfoManager {
                 prefs[KEY_PRODUCT_CATEGORIES_JSON] = encodeCategoriesJson(nextCategories)
                 prefs[KEY_CATEGORIES_CUSTOMIZED] = nextCustomized
             }
+            if (profile.hasPaymentModesMetadata) {
+                prefs[KEY_PAYMENT_MODES_JSON] = com.example.data.model.PaymentModeRegistry.encodeModesJson(nextPaymentModes)
+                prefs[KEY_PAYMENT_MODE_BEHAVIOR_HISTORY_JSON] =
+                    com.example.data.model.PaymentModeRegistry.encodeBehaviorHistoryJson(nextBehaviorHistory)
+            }
         }
 
         val updated = _state.value.copy(
@@ -154,9 +200,20 @@ object StoreInfoManager {
             upiVpa = cleanVpa,
             cloudSynced = true,
             productCategories = nextCategories,
-            categoriesCustomized = nextCustomized
+            categoriesCustomized = nextCustomized,
+            paymentModes = nextPaymentModes,
+            paymentModeBehaviorHistory = nextBehaviorHistory
         )
         _state.value = updated
+        if (profile.deliveryChargeEnabled != null) {
+            StorePreferences.setDeliveryChargeEnabled(appCtx, profile.deliveryChargeEnabled)
+        }
+        if (profile.deliveryChargePaise != null) {
+            StorePreferences.setDeliveryChargePaise(appCtx, profile.deliveryChargePaise)
+        }
+        if (profile.freeDeliveryAbovePaise != null) {
+            StorePreferences.setFreeDeliveryAbovePaise(appCtx, profile.freeDeliveryAbovePaise)
+        }
         StorePreferences.saveCloudStoreProfile(
             context = appCtx,
             storeName = cleanName,
@@ -168,6 +225,30 @@ object StoreInfoManager {
         if (shouldApplyRemoteCategories) {
             StorePreferences.saveProductCategories(appCtx, nextCategories, nextCustomized)
         }
+        return updated
+    }
+
+    suspend fun saveLocalPaymentModes(
+        context: Context,
+        modes: List<com.example.data.model.PaymentModeOption>
+    ): StoreInfoState {
+        val appCtx = context.applicationContext
+        val normalized = com.example.data.model.PaymentModeRegistry.normalizeModes(modes)
+        val mergedHistory = com.example.data.model.PaymentModeRegistry.buildUpdatedBehaviorHistory(
+            existing = _state.value.paymentModeBehaviorHistory,
+            modes = normalized
+        )
+        appCtx.storeInfoDataStore.edit { prefs ->
+            prefs[KEY_PAYMENT_MODES_JSON] = com.example.data.model.PaymentModeRegistry.encodeModesJson(normalized)
+            prefs[KEY_PAYMENT_MODE_BEHAVIOR_HISTORY_JSON] =
+                com.example.data.model.PaymentModeRegistry.encodeBehaviorHistoryJson(mergedHistory)
+        }
+        val updated = _state.value.copy(
+            paymentModes = normalized,
+            paymentModeBehaviorHistory = mergedHistory,
+            dataStoreLoaded = true
+        )
+        _state.value = updated
         return updated
     }
 
@@ -269,9 +350,10 @@ object StoreInfoManager {
         val appCtx = context.applicationContext
         appCtx.storeInfoDataStore.edit { prefs ->
             prefs[KEY_FEED_COMMAND_MODE] = mode.prefKey
+            prefs[KEY_FEED_MODE_V2_EXPLICIT] = true
         }
         _state.value = _state.value.copy(feedCommandMode = mode)
-        StorePreferences.setPaperFeedCommandMode(appCtx, mode)
+        StorePreferences.setPaperFeedCommandMode(appCtx, mode, explicit = true)
     }
 
     suspend fun saveDynamicUpiQrEnabled(context: Context, enabled: Boolean) {
@@ -322,7 +404,7 @@ object StoreInfoManager {
             StorePreferences.setUpiId(context, state.upiVpa)
         }
         StorePreferences.setPaperFeedMm(context, state.footerFeedMm)
-        StorePreferences.setPaperFeedCommandMode(context, state.feedCommandMode)
+        StorePreferences.setPaperFeedCommandMode(context, state.feedCommandMode, explicit = false)
         StorePreferences.setPrintDynamicUpiQrEnabled(context, state.dynamicUpiQrEnabled)
         if (state.categoriesCustomized || state.productCategories.isNotEmpty()) {
             StorePreferences.saveProductCategories(context, state.productCategories, state.categoriesCustomized)

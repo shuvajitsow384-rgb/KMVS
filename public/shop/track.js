@@ -1,6 +1,7 @@
 import { doc, getDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { db } from "/shop/firebase-config.js";
 import { formatErrorDetail, loadSavedLang, saveLang, toBnDigits } from "/shop/cart.js";
+import { resolveTrackOrderBillSummary } from "/shop/delivery-pricing.js";
 
 const ORDER_REF_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -34,6 +35,12 @@ const TRACK_STRINGS = {
   metaSlot: ["Time Slot", "পছন্দের সময়"],
   metaItems: ["Items", "পণ্য সংখ্যা"],
   metaTotal: ["Total", "মোট মূল্য"],
+  subtotalLabel: ["Items total", "পণ্যের মোট"],
+  discountLabel: ["Store Discount", "দোকানের ছাড়"],
+  deliveryLabel: ["Delivery charge", "ডেলিভারি চার্জ"],
+  deliveryFreeBadge: ["Free", "ফ্রি"],
+  roundOffLabel: ["Round off", "রাউন্ড অফ"],
+  finalTotalLabel: ["Payable", "মোট প্রদেয়"],
   updatedPrefix: ["Last updated:", "সর্বশেষ আপডেট:"],
   footerTag: ["Live Order Status", "লাইভ অর্ডার স্ট্যাটাস"]
 };
@@ -131,6 +138,10 @@ function renderI18n() {
   $("metaSlotLabel").textContent = tr("metaSlot");
   $("metaItemsLabel").textContent = tr("metaItems");
   $("metaTotalLabel").textContent = tr("metaTotal");
+  if ($("trackSubtotalLabel")) $("trackSubtotalLabel").textContent = tr("subtotalLabel");
+  if ($("trackDeliveryLabel")) $("trackDeliveryLabel").textContent = tr("deliveryLabel");
+  if ($("trackRoundOffLabel")) $("trackRoundOffLabel").textContent = tr("roundOffLabel");
+  if ($("trackFinalTotalLabel")) $("trackFinalTotalLabel").textContent = tr("finalTotalLabel");
   $("trackFooterTag").textContent = tr("footerTag");
   renderView();
 }
@@ -156,7 +167,53 @@ function renderView() {
   $("metaTypeVal").textContent = stage.isDelivery ? tr("delivery") : tr("pickup");
   $("metaSlotVal").textContent = d.deliveryTimeSlot ? fmtDigits(d.deliveryTimeSlot) : "—";
   $("metaItemsVal").textContent = Number.isFinite(Number(d.itemCount)) ? fmtDigits(Number(d.itemCount)) : "—";
-  $("metaTotalVal").textContent = fmtMoney(d.totalAmount);
+  const summary = resolveTrackOrderBillSummary(d);
+  $("metaTotalVal").textContent = fmtMoney(summary.payablePaise / 100);
+  const discountBox = $("trackDiscountBox");
+  if (discountBox) {
+    discountBox.classList.toggle("hidden", !summary.showBreakdownBox);
+    if (summary.showBreakdownBox) {
+      $("trackSubtotalVal").textContent = fmtMoney(summary.itemsSubtotalPaise / 100);
+
+      const discountRow = $("trackDiscountRow");
+      if (discountRow) {
+        discountRow.classList.toggle("hidden", !summary.hasDiscount);
+        if (summary.hasDiscount) {
+          const pctSuffix = String(d.discountType || "").toUpperCase() === "PERCENT" && Number(d.discountValue) > 0
+            ? ` (${fmtDigits(Number(d.discountValue))}%)`
+            : "";
+          $("trackDiscountLabel").textContent = `${tr("discountLabel")}${pctSuffix}`;
+          $("trackDiscountVal").textContent = `-${fmtMoney(summary.discountPaise / 100)}`;
+        }
+      }
+
+      const deliveryRow = $("trackDeliveryRow");
+      const deliveryVal = $("trackDeliveryVal");
+      if (deliveryRow && deliveryVal) {
+        deliveryRow.classList.toggle("hidden", !summary.hasDeliveryLine);
+        if (summary.hasDeliveryLine) {
+          deliveryVal.replaceChildren();
+          if (summary.freeDeliveryApplied) {
+            deliveryVal.appendChild(makeEl("span", "delivery-free-badge", tr("deliveryFreeBadge")));
+          } else {
+            deliveryVal.textContent = fmtMoney(summary.deliveryChargePaise / 100);
+          }
+        }
+      }
+
+      const roundOffRow = $("trackRoundOffRow");
+      const roundOffVal = $("trackRoundOffVal");
+      if (roundOffRow && roundOffVal) {
+        roundOffRow.classList.toggle("hidden", !summary.hasRoundOffLine);
+        if (summary.hasRoundOffLine) {
+          const sign = summary.roundOffPaise > 0 ? "+" : "-";
+          roundOffVal.textContent = `${sign}${fmtMoney(Math.abs(summary.roundOffPaise) / 100)}`;
+        }
+      }
+
+      $("trackFinalTotalVal").textContent = fmtMoney(summary.payablePaise / 100);
+    }
+  }
   $("trackUpdatedText").textContent = `${tr("updatedPrefix")} ${fmtDateTime(d.updatedAt || d.createdAt)}`;
 
   const cancelBox = $("trackCancelledBox");

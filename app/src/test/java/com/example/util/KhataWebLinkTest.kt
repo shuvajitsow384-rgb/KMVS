@@ -26,14 +26,14 @@ class KhataWebLinkTest {
     }
 
     @Test
-    fun buildWebKhataUrl_usesKalimatastoreBaseAndQueryParam() {
+    fun buildWebKhataUrl_usesWebBaseUrlAndQueryParam() {
         val token = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
         assertEquals(
-            "https://kalimatastore.web.app/khata/?t=$token",
+            "${KhataLinkHelper.WEB_BASE_URL}/khata/?t=$token",
             KhataLinkHelper.buildWebKhataUrl(token)
         )
         assertEquals(
-            "https://kalimatastore.web.app/khata/?t=$token",
+            "https://kmvs-49221.web.app/khata/?t=$token",
             KhataUtils.getWebKhataUrl(token)
         )
         assertEquals(
@@ -176,5 +176,58 @@ class KhataWebLinkTest {
             LedgerEntry("4", "CUSTOMER", "c1", "A", "PAYMENT", 165.0, 400L, "UPI payment")
         )
         assertEquals(400.0, LedgerCalculator.calculateCustomerBalance("c1", entries), 0.001)
+    }
+
+    @Test
+    fun sanitizeFirestoreDocId_preservesStandardIdsAndCleansUnsafeLegacyIds() {
+        val uuid = "550e8400-e29b-41d4-a716-446655440000"
+        assertEquals(uuid, KhataLinkHelper.sanitizeFirestoreDocId(uuid))
+
+        val legacyWeird = "sale/credit (দিলীপ) #101?"
+        val sanitized = KhataLinkHelper.sanitizeFirestoreDocId(legacyWeird)
+        assertTrue(Regex("^[a-zA-Z0-9_@.+:#\\- ]+$").matches(sanitized))
+        assertTrue(sanitized.length in 1..160)
+
+        val blankFallback = KhataLinkHelper.sanitizeFirestoreDocId("   ")
+        assertTrue(blankFallback.startsWith("entry_"))
+        assertTrue(Regex("^[a-zA-Z0-9_@.+:#\\- ]+$").matches(blankFallback))
+    }
+
+    @Test
+    fun sanitizePrivateKhataSummaryAndEntryMaps_enforceRuleBoundsAndFiniteMoney() {
+        val customer = Customer(
+            id = "c".repeat(200),
+            name = "দিলীপ সাহা " + "x".repeat(250),
+            phone = "9609319228",
+            balance = Double.NaN,
+            creditLimit = 5000.0
+        )
+        val summary = KhataLinkHelper.sanitizePrivateKhataSummaryMap(customer, "TS")
+        assertEquals(160, (summary["customerId"] as String).length)
+        assertEquals(200, (summary["displayName"] as String).length)
+        assertEquals(0.0, summary["balance"] as Double, 0.001)
+        assertEquals(5000.0, summary["creditLimit"] as Double, 0.001)
+        assertEquals(5000.0, summary["availableCredit"] as Double, 0.001)
+
+        val oversizedEntry = LedgerEntry(
+            id = "legacy/entry(1)",
+            partyType = "CUSTOMER",
+            partyId = "c1",
+            partyName = "দিলীপ সাহা",
+            type = "SALE_CREDIT_" + "Z".repeat(80),
+            amount = Double.POSITIVE_INFINITY,
+            datetime = 1700000000000L,
+            note = "N".repeat(2500),
+            referenceId = "R".repeat(220),
+            dueDate = "2026-12-31_" + "D".repeat(80)
+        )
+        val (safeId, payload) = KhataLinkHelper.sanitizePrivateKhataEntryMap(oversizedEntry, null, "TS")
+        assertTrue(Regex("^[a-zA-Z0-9_@.+:#\\- ]+$").matches(safeId))
+        assertEquals(safeId, payload["id"])
+        assertEquals(64, (payload["type"] as String).length)
+        assertEquals(0.0, payload["amount"] as Double, 0.001)
+        assertEquals(2000, (payload["note"] as String).length)
+        assertEquals(160, (payload["referenceId"] as String).length)
+        assertEquals(64, (payload["dueDate"] as String).length)
     }
 }

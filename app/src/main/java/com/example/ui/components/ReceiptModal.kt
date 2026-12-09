@@ -109,6 +109,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
+import com.example.data.model.Customer
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.store.StoreInfoManager
@@ -117,7 +118,9 @@ import com.example.ui.screens.StorePreferences
 import com.example.ui.theme.ThemeSuccessGreen
 import com.example.ui.theme.appColors
 import com.example.util.BengaliReceiptTranslator
-import com.example.util.CreditSmsManager
+import com.example.util.CustomerNotificationService
+import com.example.util.NotificationChannel
+import com.example.util.KhataLinkHelper
 import com.example.util.ReceiptExportHelper
 import com.example.util.ReceiptPrinter
 import com.example.util.ThermalPrintingService
@@ -154,6 +157,19 @@ class FullScreenOverlayHostState {
 
 val LocalFullScreenOverlayHost = staticCompositionLocalOf<FullScreenOverlayHostState?> { null }
 
+/**
+ * Traverses up the ViewParent hierarchy to find whether the current view is hosted
+ * inside an android.app.Dialog window via DialogWindowProvider.
+ */
+fun findDialogWindowProvider(view: android.view.View): DialogWindowProvider? {
+    var cur: android.view.ViewParent? = view.parent
+    while (cur != null) {
+        if (cur is DialogWindowProvider) return cur
+        cur = cur.parent
+    }
+    return null
+}
+
 private sealed interface QuickPrintState {
     data object Idle : QuickPrintState
     data object Printing : QuickPrintState
@@ -167,7 +183,10 @@ fun ReceiptModal(
     items: List<SaleItem>,
     onDismissRequest: () -> Unit,
     customerPhone: String = "",
-    customerBalance: Double? = null
+    customerBalance: Double? = null,
+    customer: Customer? = null,
+    onEnsureShareToken: ((String, (String?) -> Unit) -> Unit)? = null,
+    autoPrintOnOpen: Boolean = false
 ) {
     if (items.isEmpty()) {
         LaunchedEffect(Unit) {
@@ -178,7 +197,7 @@ fun ReceiptModal(
 
     val overlayHost = LocalFullScreenOverlayHost.current
     val currentView = LocalView.current
-    val isHostedInsideDialog = (currentView.parent as? DialogWindowProvider) != null
+    val isHostedInsideDialog = findDialogWindowProvider(currentView) != null
 
     if (overlayHost != null && !isHostedInsideDialog) {
         val overlayToken = remember { Any() }
@@ -186,6 +205,8 @@ fun ReceiptModal(
         val latestItems by rememberUpdatedState(items)
         val latestCustomerPhone by rememberUpdatedState(customerPhone)
         val latestCustomerBalance by rememberUpdatedState(customerBalance)
+        val latestCustomer by rememberUpdatedState(customer)
+        val latestOnEnsureShareToken by rememberUpdatedState(onEnsureShareToken)
         val latestOnDismiss by rememberUpdatedState(onDismissRequest)
 
         DisposableEffect(overlayHost, overlayToken) {
@@ -195,8 +216,11 @@ fun ReceiptModal(
                     items = latestItems,
                     customerPhone = latestCustomerPhone,
                     customerBalance = latestCustomerBalance,
+                    customer = latestCustomer,
+                    onEnsureShareToken = latestOnEnsureShareToken,
                     onDismissRequest = { latestOnDismiss() },
-                    isActivityOverlay = true
+                    isActivityOverlay = true,
+                    autoPrintOnOpen = autoPrintOnOpen
                 )
             }
             onDispose {
@@ -214,7 +238,7 @@ fun ReceiptModal(
             val view = LocalView.current
             val isDark = MaterialTheme.appColors.isDark
             DisposableEffect(view, isDark) {
-                val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+                val dialogWindow = findDialogWindowProvider(view)?.window ?: (view.parent as? DialogWindowProvider)?.window
                 if (dialogWindow != null) {
                     dialogWindow.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
                     dialogWindow.setLayout(
@@ -233,8 +257,11 @@ fun ReceiptModal(
                 items = items,
                 customerPhone = customerPhone,
                 customerBalance = customerBalance,
+                customer = customer,
+                onEnsureShareToken = onEnsureShareToken,
                 onDismissRequest = onDismissRequest,
-                isActivityOverlay = false
+                isActivityOverlay = false,
+                autoPrintOnOpen = autoPrintOnOpen
             )
         }
     }
@@ -248,8 +275,11 @@ private fun ReceiptModalScreenContent(
     items: List<SaleItem>,
     customerPhone: String,
     customerBalance: Double?,
+    customer: Customer?,
+    onEnsureShareToken: ((String, (String?) -> Unit) -> Unit)?,
     onDismissRequest: () -> Unit,
-    isActivityOverlay: Boolean
+    isActivityOverlay: Boolean,
+    autoPrintOnOpen: Boolean = false
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -317,6 +347,53 @@ private fun ReceiptModalScreenContent(
     var showThermalDialog by remember { mutableStateOf(false) }
     var showWhatsAppSheet by remember { mutableStateOf(false) }
     var isExportingWhatsApp by remember { mutableStateOf(false) }
+
+    fun buildAndDispatchShareText(onReady: (String) -> Unit) {
+        if (!totals.showKhataBlock) {
+            val msg = BengaliReceiptTranslator.buildFormattedReceiptText(
+                sale = sale,
+                items = items,
+                isBengali = receiptIsBn,
+                storeProfile = storeProfile,
+                customerRunningBalance = customerBalance
+            )
+            onReady(msg)
+            return
+        }
+        val existingToken = customer?.shareToken?.trim()
+            ?.takeIf { KhataLinkHelper.isValidShareToken(it) }
+
+        fun buildWithToken(token: String?) {
+            val event = CustomerNotificationService.buildEventForSale(
+                context = context,
+                sale = sale,
+                items = items,
+                customer = customer,
+                customerBalanceOverride = customerBalance,
+                shareTokenOverride = token
+            )
+            val msg = if (event != null) {
+                CustomerNotificationService.buildMessage(event)
+            } else {
+                BengaliReceiptTranslator.buildFormattedReceiptText(
+                    sale = sale,
+                    items = items,
+                    isBengali = receiptIsBn,
+                    storeProfile = storeProfile,
+                    customerRunningBalance = customerBalance
+                )
+            }
+            onReady(msg)
+        }
+
+        if (existingToken != null || sale.customerId.isBlank() || onEnsureShareToken == null) {
+            buildWithToken(existingToken)
+        } else {
+            onEnsureShareToken(sale.customerId) { ensuredToken ->
+                buildWithToken(ensuredToken)
+            }
+        }
+    }
 
     val bluetoothPermissions = remember {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -398,6 +475,20 @@ private fun ReceiptModalScreenContent(
     LaunchedEffect(pendingQuickPrint) {
         if (pendingQuickPrint) {
             btPermissionLauncher.launch(bluetoothPermissions)
+        }
+    }
+
+    var autoPrintAttempted by remember(sale.id) { mutableStateOf(false) }
+    LaunchedEffect(sale.id, autoPrintOnOpen) {
+        if (autoPrintOnOpen && !autoPrintAttempted) {
+            autoPrintAttempted = true
+            if (savedPrinterAddress.isNotBlank() && ThermalPrintingService.hasBluetoothPermission(context)) {
+                val paired = ThermalPrintingService.getPairedPrinters(context)
+                val matched = paired.firstOrNull { it.address.equals(savedPrinterAddress, ignoreCase = true) }
+                if (matched != null) {
+                    executeQuickPrint(matched)
+                }
+            }
         }
     }
 
@@ -526,16 +617,18 @@ private fun ReceiptModalScreenContent(
                     enabled = !isExportingWhatsApp,
                     testTag = "whatsapp_share_text_option",
                     onClick = {
-                        val msg = BengaliReceiptTranslator.buildFormattedReceiptText(
-                            sale = sale,
-                            items = items,
-                            isBengali = receiptIsBn,
-                            storeProfile = storeProfile,
-                            customerRunningBalance = customerBalance
-                        )
                         showWhatsAppSheet = false
-                        if (msg.isNotBlank()) {
-                            ReceiptPrinter.shareViaWhatsApp(context, customerPhone, msg)
+                        buildAndDispatchShareText { msg ->
+                            if (msg.isNotBlank()) {
+                                CustomerNotificationService.send(
+                                    context = context,
+                                    message = msg,
+                                    rawPhone = customerPhone,
+                                    channel = NotificationChannel.WHATSAPP,
+                                    isBn = isAppBn,
+                                    label = "ReceiptModalWhatsApp"
+                                )
+                            }
                         }
                     }
                 )
@@ -797,21 +890,17 @@ private fun ReceiptModalScreenContent(
                                 color = appColors.navyPrimary,
                                 bgColor = if (appColors.isDark) Color(0xFF1E293B) else Color(0xFFE0E7FF),
                                 onClick = {
-                                    val msg = BengaliReceiptTranslator.buildFormattedReceiptText(
-                                        sale = sale,
-                                        items = items,
-                                        isBengali = receiptIsBn,
-                                        storeProfile = storeProfile,
-                                        customerRunningBalance = customerBalance
-                                    )
-                                    if (msg.isNotBlank()) {
-                                        CreditSmsManager.requestSendCustomSms(
-                                            context = context,
-                                            rawPhone = customerPhone,
-                                            message = msg,
-                                            isBn = receiptIsBn,
-                                            label = "ReceiptModalSms"
-                                        )
+                                    buildAndDispatchShareText { msg ->
+                                        if (msg.isNotBlank()) {
+                                            CustomerNotificationService.send(
+                                                context = context,
+                                                message = msg,
+                                                rawPhone = customerPhone,
+                                                channel = NotificationChannel.SMS,
+                                                isBn = isAppBn,
+                                                label = "ReceiptModalSms"
+                                            )
+                                        }
                                     }
                                 },
                                 testTag = "action_sms_bill",

@@ -21,7 +21,7 @@ class SettingsHelpersTest {
 
     @Test
     fun qrCodeGenerator_rendersFinderPatternsAndValidDimensions() {
-        val url = "https://kalimatastore.web.app/shop/kali-mata-variety-store"
+        val url = com.example.util.KhataLinkHelper.WEB_BASE_URL + "/shop/"
         val matrix = QrCodeGenerator.generateMatrix(url)
         val n = matrix.size
 
@@ -247,9 +247,51 @@ class SettingsHelpersTest {
         assertEquals(2, snap.billCount)
         assertEquals(493.0, snap.cashTotal, 0.01)
         assertEquals(136.0, snap.upiTotal, 0.01)
+        assertEquals(0.0, snap.creditTotal, 0.01)
         assertEquals(79.0, snap.profitAmount, 0.01)
         assertEquals(13, snap.profitMarginPct)
         assertEquals(1, snap.lowStockCount)
         assertEquals(13, snap.goalPct)
+    }
+
+    @Test
+    fun widgetSnapshot_includesCreditSalesInRemainderAndResolvesSizeTiers() {
+        val now = System.currentTimeMillis()
+        val sales = listOf(
+            Sale(id = "s1", datetime = now, totalAmount = 706.0, finalAmount = 706.0, paymentMode = "CASH"),
+            Sale(id = "s2", datetime = now, totalAmount = 10.0, finalAmount = 10.0, paymentMode = "UPI"),
+            Sale(id = "s3", datetime = now, totalAmount = 289.50, finalAmount = 289.50, paymentMode = "CREDIT", receivedAmount = 0.0, dueAmount = 289.50)
+        )
+        val snap = com.example.ui.screens.settings.computeTodayWidgetSnapshot(
+            sales = sales,
+            saleItems = emptyList(),
+            products = emptyList(),
+            lowStockProducts = emptyList(),
+            dailyGoal = 5000,
+            nowMillis = now
+        )
+        assertEquals(1005.50, snap.todaySalesTotal, 0.01)
+        assertEquals(706.0, snap.cashTotal, 0.01)
+        assertEquals(10.0, snap.upiTotal, 0.01)
+        assertEquals(289.50, snap.creditTotal, 0.01)
+        assertEquals(snap.todaySalesTotal, snap.cashTotal + snap.upiTotal + snap.creditTotal, 0.01)
+
+        // Responsive size tiers (phone & large font scale)
+        assertEquals(
+            com.example.widget.WidgetSizeTier.SMALL,
+            com.example.widget.AmarDukanWidgetProvider.resolveWidgetSizeTier(heightDp = 120f, fontScale = 1.0f)
+        )
+        assertEquals(
+            com.example.widget.WidgetSizeTier.MEDIUM,
+            com.example.widget.AmarDukanWidgetProvider.resolveWidgetSizeTier(heightDp = 185f, fontScale = 1.0f)
+        )
+        assertEquals(
+            com.example.widget.WidgetSizeTier.MEDIUM,
+            com.example.widget.AmarDukanWidgetProvider.resolveWidgetSizeTier(heightDp = 215f, fontScale = 1.3f)
+        )
+        assertEquals(
+            com.example.widget.WidgetSizeTier.LARGE,
+            com.example.widget.AmarDukanWidgetProvider.resolveWidgetSizeTier(heightDp = 270f, fontScale = 1.3f)
+        )
     }
 }

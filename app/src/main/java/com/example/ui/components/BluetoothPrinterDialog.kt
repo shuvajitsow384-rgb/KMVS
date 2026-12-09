@@ -814,7 +814,9 @@ fun BluetoothPrinterDialog(
                                     val res = ThermalPrintingService.sendPaperFeedOverBluetooth(
                                         device = device,
                                         feedMm = footerFeedMm,
-                                        feedCommandMode = feedCommandMode
+                                        feedCommandMode = feedCommandMode,
+                                        paperWidth = selectedWidth,
+                                        speedMode = com.example.ui.screens.StorePreferences.getPrintSpeedMode(context)
                                     )
                                     isTestingFeed = false
                                     if (res.isSuccess) {

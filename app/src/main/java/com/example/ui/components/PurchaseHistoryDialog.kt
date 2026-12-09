@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -53,6 +54,7 @@ fun PurchaseHistoryDialog(
     var selectedSupplierFilter by remember { mutableStateOf("All Suppliers") }
 
     var selectedPurchaseForDetails by remember { mutableStateOf<Purchase?>(null) }
+    var purchasePendingDelete by remember { mutableStateOf<Purchase?>(null) }
     var fullScreenPhotoState by remember { mutableStateOf<Pair<List<String>, Int>?>(null) }
 
     val suppliersList = remember(purchases) {
@@ -589,13 +591,70 @@ fun PurchaseHistoryDialog(
             },
             dismissButton = {
                 TextButton(
-                    onClick = {
-                        onDeletePurchase(p.id)
-                        selectedPurchaseForDetails = null
-                    },
-                    colors = ButtonDefaults.textButtonColors(contentColor = appColors.dangerAccent)
+                    onClick = { purchasePendingDelete = p },
+                    colors = ButtonDefaults.textButtonColors(contentColor = appColors.dangerAccent),
+                    modifier = Modifier.testTag("purchase_history_delete_bill_btn")
                 ) {
                     Text("Delete Bill")
+                }
+            }
+        )
+    }
+
+    if (purchasePendingDelete != null) {
+        val target = purchasePendingDelete!!
+        val billLabel = "#${target.id.takeLast(6).uppercase()}"
+        val supplierLabel = target.supplierName.ifBlank { if (isBn) "সরবরাহকারী" else "Supplier" }
+        val amountLabel = "₹${"%.2f".format(target.totalAmount)}"
+        AlertDialog(
+            onDismissRequest = { purchasePendingDelete = null },
+            modifier = Modifier.testTag("confirm_delete_purchase_history_dialog"),
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Delete,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.error
+                )
+            },
+            title = {
+                Text(
+                    text = "Delete Purchase Bill? / ক্রয় বিল মুছবেন?",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Bill $billLabel ($supplierLabel, $amountLabel) will be permanently deleted. This cannot be undone.",
+                        fontSize = 13.5.sp,
+                        color = appColors.textPrimary
+                    )
+                    Text(
+                        text = "বিল $billLabel ($supplierLabel, $amountLabel) স্থায়ীভাবে মুছে ফেলা হবে। এটি পূর্বাবস্থায় ফেরানো যাবে না।",
+                        fontSize = 12.5.sp,
+                        color = appColors.textSecondary
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDeletePurchase(target.id)
+                        purchasePendingDelete = null
+                        selectedPurchaseForDetails = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.testTag("confirm_delete_purchase_history_button")
+                ) {
+                    Text("Delete / মুছুন", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { purchasePendingDelete = null }) {
+                    Text("Cancel / বাতিল")
                 }
             }
         )

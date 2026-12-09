@@ -58,6 +58,10 @@ object StorePreferences {
     private const val KEY_RECEIPT_LANG_MODE = "receipt_lang_mode" // AUTO, EN, BN
     private const val KEY_DEFAULT_TAX_RATE = "default_tax_rate"
     private const val KEY_MAX_DISCOUNT_PCT = "max_discount_pct"
+    private const val KEY_DELIVERY_CHARGE_ENABLED = "delivery_charge_enabled"
+    private const val KEY_DELIVERY_CHARGE_PAISE = "delivery_charge_paise"
+    private const val KEY_FREE_DELIVERY_ABOVE_PAISE = "free_delivery_above_paise"
+    private const val KEY_OFFER_WHATSAPP_BILL_AFTER_COMPLETION = "offer_whatsapp_bill_after_completion"
     private const val KEY_SCANNER_BEEP_ENABLED = "scanner_beep_enabled"
     private const val KEY_SCANNER_VIBRATE_ENABLED = "scanner_vibrate_enabled"
     private const val KEY_SCANNER_CONTINUOUS_MODE = "scanner_continuous_mode"
@@ -72,7 +76,8 @@ object StorePreferences {
     private const val KEY_RECEIPT_FONT_SIZE_MODE = "receipt_font_size_mode" // STANDARD, LARGE
     private const val KEY_PAPER_FEED_LINES = "paper_feed_lines" // Legacy lines (used by barcode label printer)
     private const val KEY_PAPER_FEED_MM = "paper_feed_mm" // 10 / 15 / 20 / 25 / 30 mm, default 20 mm
-    private const val KEY_PAPER_FEED_COMMAND_MODE = "paper_feed_command_mode" // ESC_J (default) or ESC_D (fallback)
+    private const val KEY_PAPER_FEED_COMMAND_MODE = "paper_feed_command_mode" // UNIVERSAL (default), ESC_J, or ESC_D
+    private const val KEY_PAPER_FEED_MODE_V2_EXPLICIT = "paper_feed_mode_v2_explicit"
     private const val KEY_NATIVE_BOLD_MODE = "native_bold_mode"
     private const val KEY_DILATION_3X3_ENABLED = "dilation_3x3_enabled"
 
@@ -84,6 +89,12 @@ object StorePreferences {
     private const val KEY_SMS_NOTIFICATION_LANG = "sms_notification_lang" // BN, EN
     private const val KEY_KHATA_CALC_MODE = "khata_calc_mode" // COMPOUNDING, SIMPLE
     private const val KEY_AUTO_SEND_KHATA_SMS = "auto_send_khata_sms"
+    private const val KEY_SHORT_KHATA_SMS = "short_khata_sms_enabled"
+    private const val KEY_PREFERRED_SMS_SUB_ID = "preferred_sms_sub_id"
+    private const val KEY_SMS_PERM_PROMPT_SHOWN = "sms_perm_prompt_shown_v1"
+    private const val KEY_MIUI_SMS_TIP_DISMISSED = "miui_sms_tip_dismissed_v1"
+    private const val KEY_SMS_DISABLED_CUSTOMERS_JSON = "sms_disabled_customer_ids_json"
+    private const val KEY_DISPATCHED_SMS_ENTRIES_JSON = "dispatched_sms_entry_ids_json"
     private const val KEY_COST_PRICE_PROFIT_PROTECTION = "cost_price_profit_protection"
     private const val KEY_DELETED_SALE_IDS = "deleted_sale_ids_json"
     private const val KEY_DELETED_RETURN_IDS = "deleted_return_ids_json"
@@ -116,6 +127,12 @@ object StorePreferences {
     private const val KEY_PRODUCT_CATEGORIES_JSON = "product_categories_json"
     private const val KEY_CATEGORIES_CUSTOMIZED = "categories_customized"
     private const val KEY_CATEGORIES_PENDING_SYNC = "categories_pending_sync"
+
+    // One-time resumable Khata itemized details backfill (~200 writes/run)
+    private const val KEY_KHATA_ITEMS_BACKFILL_DONE_IDS = "khata_items_backfill_done_ids_v1"
+    private const val KEY_KHATA_ITEMS_BACKFILL_LAST_RUN_TS = "khata_items_backfill_last_run_ts_v1"
+    private const val KEY_KHATA_ITEMS_BACKFILL_LAST_WRITES = "khata_items_backfill_last_writes_v1"
+    private const val KEY_KHATA_ITEMS_BACKFILL_LAST_ENTRIES = "khata_items_backfill_last_entries_v1"
 
     fun isExternalScannerEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -329,7 +346,7 @@ object StorePreferences {
     }
 
     fun getOnlineStoreUrl(context: Context): String =
-        "https://kalimatastore.web.app/shop/${getOnlineStoreSlug(context)}"
+        com.example.util.KhataLinkHelper.WEB_BASE_URL + "/shop/"
 
     // Owner PIN protection (default PIN "1234" active to match Owner PIN Protection: Active out of the box)
     fun isOwnerPinEnabled(context: Context): Boolean =
@@ -489,6 +506,64 @@ object StorePreferences {
             .apply()
     }
 
+    fun isDeliveryChargeEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DELIVERY_CHARGE_ENABLED, true)
+
+    fun setDeliveryChargeEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_DELIVERY_CHARGE_ENABLED, enabled)
+            .apply()
+    }
+
+    fun getDeliveryChargePaise(context: Context): Long =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_DELIVERY_CHARGE_PAISE, 2_000L) // Default Rs 20
+            .coerceAtLeast(0L)
+
+    fun setDeliveryChargePaise(context: Context, paise: Long) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putLong(KEY_DELIVERY_CHARGE_PAISE, paise.coerceAtLeast(0L))
+            .apply()
+    }
+
+    fun getFreeDeliveryAbovePaise(context: Context): Long =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_FREE_DELIVERY_ABOVE_PAISE, 50_000L) // Default Rs 500; 0 = never free
+            .coerceAtLeast(0L)
+
+    fun setFreeDeliveryAbovePaise(context: Context, paise: Long) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putLong(KEY_FREE_DELIVERY_ABOVE_PAISE, paise.coerceAtLeast(0L))
+            .apply()
+    }
+
+    fun isOfferWhatsappBillAfterCompletion(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_OFFER_WHATSAPP_BILL_AFTER_COMPLETION, true)
+
+    fun setOfferWhatsappBillAfterCompletion(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_OFFER_WHATSAPP_BILL_AFTER_COMPLETION, enabled)
+            .apply()
+    }
+
+    fun getPrintedSlipAmountPaise(context: Context, orderId: String): Long? {
+        val cleanId = orderId.trim()
+        if (cleanId.isEmpty()) return null
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val key = "printed_slip_amount_paise_$cleanId"
+        return if (prefs.contains(key)) prefs.getLong(key, -1L).takeIf { it >= 0L } else null
+    }
+
+    fun setPrintedSlipAmountPaise(context: Context, orderId: String, amountPaise: Long) {
+        val cleanId = orderId.trim()
+        if (cleanId.isEmpty() || amountPaise < 0L) return
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putLong("printed_slip_amount_paise_$cleanId", amountPaise)
+            .apply()
+    }
+
     fun isScannerBeepEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_SCANNER_BEEP_ENABLED, true)
@@ -629,20 +704,32 @@ object StorePreferences {
     }
 
     fun getPaperFeedCommandMode(context: Context): com.example.util.ThermalPrintingService.PaperFeedCommandMode {
-        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getString(
-                KEY_PAPER_FEED_COMMAND_MODE,
-                com.example.util.ThermalPrintingService.PaperFeedCommandMode.ESC_J_DOTS.prefKey
-            )
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val isExplicitV2 = prefs.getBoolean(KEY_PAPER_FEED_MODE_V2_EXPLICIT, false)
+        val raw = prefs.getString(KEY_PAPER_FEED_COMMAND_MODE, null)
+        if (!isExplicitV2 && (
+                raw.isNullOrBlank() ||
+                    raw.equals(
+                        com.example.util.ThermalPrintingService.PaperFeedCommandMode.ESC_J_DOTS.prefKey,
+                        ignoreCase = true
+                    )
+                )
+        ) {
+            return com.example.util.ThermalPrintingService.PaperFeedCommandMode.UNIVERSAL_RASTER_LF
+        }
         return com.example.util.ThermalPrintingService.PaperFeedCommandMode.fromKey(raw)
     }
 
     fun setPaperFeedCommandMode(
         context: Context,
-        mode: com.example.util.ThermalPrintingService.PaperFeedCommandMode
+        mode: com.example.util.ThermalPrintingService.PaperFeedCommandMode,
+        explicit: Boolean = true
     ) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_PAPER_FEED_COMMAND_MODE, mode.prefKey)
+            .apply {
+                if (explicit) putBoolean(KEY_PAPER_FEED_MODE_V2_EXPLICIT, true)
+            }
             .apply()
     }
 
@@ -730,13 +817,133 @@ object StorePreferences {
             .apply()
     }
 
-    fun isAutoSendKhataSmsEnabled(context: Context): Boolean =
+    fun isAskSendSmsAfterKhataChangeEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getBoolean(KEY_AUTO_SEND_KHATA_SMS, true)
 
-    fun setAutoSendKhataSmsEnabled(context: Context, enabled: Boolean) {
+    fun setAskSendSmsAfterKhataChangeEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_AUTO_SEND_KHATA_SMS, enabled)
+            .apply()
+    }
+
+    fun isAutoSendKhataSmsEnabled(context: Context): Boolean =
+        isAskSendSmsAfterKhataChangeEnabled(context)
+
+    fun setAutoSendKhataSmsEnabled(context: Context, enabled: Boolean) {
+        setAskSendSmsAfterKhataChangeEnabled(context, enabled)
+    }
+
+    fun isShortKhataSmsEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SHORT_KHATA_SMS, true)
+
+    fun setShortKhataSmsEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_SHORT_KHATA_SMS, enabled)
+            .apply()
+    }
+
+    fun getPreferredSmsSubscriptionId(context: Context): Int =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_PREFERRED_SMS_SUB_ID, -1)
+
+    fun setPreferredSmsSubscriptionId(context: Context, subId: Int) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putInt(KEY_PREFERRED_SMS_SUB_ID, subId)
+            .apply()
+    }
+
+    fun isSmsPermissionPromptShown(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_SMS_PERM_PROMPT_SHOWN, false)
+
+    fun setSmsPermissionPromptShown(context: Context, shown: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_SMS_PERM_PROMPT_SHOWN, shown)
+            .apply()
+    }
+
+    fun isMiuiSmsTipDismissed(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_MIUI_SMS_TIP_DISMISSED, false)
+
+    fun setMiuiSmsTipDismissed(context: Context, dismissed: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_MIUI_SMS_TIP_DISMISSED, dismissed)
+            .apply()
+    }
+
+    fun isCustomerSmsDisabled(context: Context, customerId: String): Boolean {
+        val cleanId = customerId.trim()
+        if (cleanId.isEmpty()) return false
+        return getStringSetFromJson(context, KEY_SMS_DISABLED_CUSTOMERS_JSON).contains(cleanId)
+    }
+
+    fun setCustomerSmsDisabled(context: Context, customerId: String, disabled: Boolean) {
+        val cleanId = customerId.trim()
+        if (cleanId.isEmpty()) return
+        val current = getStringSetFromJson(context, KEY_SMS_DISABLED_CUSTOMERS_JSON).toMutableSet()
+        if (disabled) {
+            current.add(cleanId)
+        } else {
+            current.remove(cleanId)
+        }
+        saveStringSetToJson(context, KEY_SMS_DISABLED_CUSTOMERS_JSON, current)
+    }
+
+    fun hasEntrySmsBeenDispatched(context: Context, entryId: String): Boolean {
+        val cleanId = entryId.trim()
+        if (cleanId.isEmpty()) return false
+        return getStringSetFromJson(context, KEY_DISPATCHED_SMS_ENTRIES_JSON).contains(cleanId)
+    }
+
+    fun markEntrySmsDispatched(context: Context, entryId: String) {
+        val cleanId = entryId.trim()
+        if (cleanId.isEmpty()) return
+        val current = getStringSetFromJson(context, KEY_DISPATCHED_SMS_ENTRIES_JSON).toMutableList()
+        if (!current.contains(cleanId)) {
+            current.add(cleanId)
+            // Keep bounded to the most recent 1000 entry IDs
+            val trimmed = if (current.size > 1000) current.takeLast(1000) else current
+            val arr = JSONArray()
+            trimmed.forEach { arr.put(it) }
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                .putString(KEY_DISPATCHED_SMS_ENTRIES_JSON, arr.toString())
+                .apply()
+        }
+    }
+
+    fun unmarkEntrySmsDispatched(context: Context, entryId: String) {
+        val cleanId = entryId.trim()
+        if (cleanId.isEmpty()) return
+        val current = getStringSetFromJson(context, KEY_DISPATCHED_SMS_ENTRIES_JSON).toMutableSet()
+        if (current.remove(cleanId)) {
+            saveStringSetToJson(context, KEY_DISPATCHED_SMS_ENTRIES_JSON, current)
+        }
+    }
+
+    private fun getStringSetFromJson(context: Context, key: String): Set<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(key, "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            buildSet {
+                for (i in 0 until arr.length()) {
+                    val v = arr.optString(i, "").trim()
+                    if (v.isNotEmpty()) add(v)
+                }
+            }
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    private fun saveStringSetToJson(context: Context, key: String, values: Set<String>) {
+        val arr = JSONArray()
+        values.forEach { arr.put(it) }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(key, arr.toString())
             .apply()
     }
 
@@ -1030,6 +1237,10 @@ object StorePreferences {
         editor.remove(KEY_LAST_CATALOG_PUBLISHED_TS)
         editor.remove(KEY_LAST_FULL_RECONCILIATION_TS)
         editor.remove(KEY_LAST_SCANNED_BARCODE)
+        editor.remove(KEY_KHATA_ITEMS_BACKFILL_DONE_IDS)
+        editor.remove(KEY_KHATA_ITEMS_BACKFILL_LAST_RUN_TS)
+        editor.remove(KEY_KHATA_ITEMS_BACKFILL_LAST_WRITES)
+        editor.remove(KEY_KHATA_ITEMS_BACKFILL_LAST_ENTRIES)
         prefs.all.keys
             .filter { it.startsWith(KEY_AI_ADVISOR_TEXT_PREFIX) || it.startsWith(KEY_AI_ADVISOR_TS_PREFIX) }
             .forEach { editor.remove(it) }
@@ -1121,6 +1332,62 @@ object StorePreferences {
         return SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.ENGLISH).format(Date(ts))
             .replace("AM", "am")
             .replace("PM", "pm")
+    }
+
+    fun getBackfilledKhataItemEntryIds(context: Context): Set<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_KHATA_ITEMS_BACKFILL_DONE_IDS, "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            val set = LinkedHashSet<String>(arr.length())
+            for (i in 0 until arr.length()) {
+                val id = arr.optString(i, "").trim()
+                if (id.isNotEmpty()) set.add(id)
+            }
+            set
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    fun recordKhataItemsBackfillBatch(
+        context: Context,
+        newlyCompletedEntryIds: Collection<String>,
+        writesInBatch: Int,
+        entriesInBatch: Int,
+        runAtMs: Long = System.currentTimeMillis()
+    ): Set<String> {
+        val merged = getBackfilledKhataItemEntryIds(context).toMutableSet()
+        newlyCompletedEntryIds.forEach { id ->
+            val clean = id.trim()
+            if (clean.isNotEmpty()) merged.add(clean)
+        }
+        val arr = JSONArray().apply { merged.forEach { put(it) } }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_KHATA_ITEMS_BACKFILL_DONE_IDS, arr.toString())
+            .putLong(KEY_KHATA_ITEMS_BACKFILL_LAST_RUN_TS, runAtMs)
+            .putInt(KEY_KHATA_ITEMS_BACKFILL_LAST_WRITES, writesInBatch.coerceAtLeast(0))
+            .putInt(KEY_KHATA_ITEMS_BACKFILL_LAST_ENTRIES, entriesInBatch.coerceAtLeast(0))
+            .apply()
+        return merged
+    }
+
+    fun getKhataItemsBackfillLastStats(context: Context): Triple<Long, Int, Int> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return Triple(
+            prefs.getLong(KEY_KHATA_ITEMS_BACKFILL_LAST_RUN_TS, 0L),
+            prefs.getInt(KEY_KHATA_ITEMS_BACKFILL_LAST_WRITES, 0),
+            prefs.getInt(KEY_KHATA_ITEMS_BACKFILL_LAST_ENTRIES, 0)
+        )
+    }
+
+    fun clearKhataItemsBackfillProgress(context: Context) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .remove(KEY_KHATA_ITEMS_BACKFILL_DONE_IDS)
+            .remove(KEY_KHATA_ITEMS_BACKFILL_LAST_RUN_TS)
+            .remove(KEY_KHATA_ITEMS_BACKFILL_LAST_WRITES)
+            .remove(KEY_KHATA_ITEMS_BACKFILL_LAST_ENTRIES)
+            .apply()
     }
 
     fun formatReconciliationTimestamp(ts: Long): String {

@@ -69,12 +69,38 @@ const STRINGS = {
   errNotImage: ["Please choose a JPG, PNG, or WebP screenshot, or submit without a screenshot.", "অনুগ্রহ করে একটি JPG, PNG বা WebP ছবি নির্বাচন করুন, অথবা স্ক্রিনশট ছাড়াই জমা দিন।"],
   errReadPhoto: ["Could not read this photo. Choose it again from Files or Gallery, or submit without a screenshot.", "এই ছবিটি পড়া যায়নি। Files বা Gallery থেকে আবার নির্বাচন করুন, অথবা স্ক্রিনশট ছাড়াই জমা দিন।"],
   errTooLarge: ["Screenshot could not be compressed under 450 KB. Please choose a smaller image or submit without a screenshot.", "স্ক্রিনশটটি ৪৫০ KB-এর নিচে কম্প্রেস করা যায়নি। ছোট ছবি দিন অথবা স্ক্রিনশট ছাড়াই জমা দিন।"],
-  errGenericClaim: ["Could not submit your payment report right now. Please try again.", "এই মুহূর্তে পেমেন্ট রিপোর্ট পাঠানো যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।"]
+  errGenericClaim: ["Could not submit your payment report right now. Please try again.", "এই মুহূর্তে পেমেন্ট রিপোর্ট পাঠানো যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।"],
+  visitShopBtn: ["Shop", "দোকান"],
+  browseStoreCta: ["Browse Online Store", "অনলাইন স্টোর দেখুন"],
+  printBtn: ["Print / PDF", "প্রিন্ট / PDF"],
+  filterAll: ["All", "সব"],
+  filterCredits: ["Due Added", "বাকি যোগ"],
+  filterPayments: ["Payments", "পেমেন্ট"],
+  noFilteredTransactions: ["No matching transactions in this category.", "এই বিভাগে কোনো লেনদেন নেই।"],
+  khataShopTitle: ["Order Groceries Online", "অনলাইনে মুদি সামগ্রী অর্ডার করুন"],
+  khataShopSub: ["Browse daily essentials, offers & quick pickup from our online store.", "দৈনন্দিন পণ্য, অফার ও দ্রুত পিকআপের জন্য আমাদের অনলাইন স্টোর দেখুন।"],
+  whatsappBtn: ["WhatsApp", "হোয়াটসঅ্যাপ"],
+  callStoreBtn: ["Call Store", "দোকানে কল"],
+  khataWaGreeting: ["Hello, I have a question regarding my KMVS Khata statement.", "নমস্কার, আমার KMVS খাতা হিসাব সম্পর্কে একটি প্রশ্ন আছে।"],
+  searchPlaceholder: ["Search items or bill number…", "পণ্য বা বিল নম্বর খুঁজুন…"],
+  detailsShow: ["Details ▾", "বিবরণ ▾"],
+  detailsHide: ["Hide details ▴", "বিবরণ লুকান ▴"],
+  detailsUnavailable: ["Details not available for this entry", "এই এন্ট্রির বিস্তারিত বিবরণ উপলব্ধ নয়"],
+  subtotalLabel: ["Subtotal", "মোট (ডিসকাউন্ট আগে)"],
+  discountLabel: ["Discount", "ডিসকাউন্ট"],
+  totalLabel: ["Total", "সর্বমোট"],
+  paidNowLabel: ["Paid now", "নগদ/জমা দেওয়া হয়েছে"],
+  dueAddedLabel: ["Added to due", "বাকিতে যোগ"],
+  paymentModeLabel: ["Payment mode", "পেমেন্ট মাধ্যম"],
+  noteFieldLabel: ["Note", "নোট"],
+  balanceFlowLabel: ["Balance", "ব্যালেন্স"],
+  noSearchMatches: ["No transactions match your search.", "আপনার খোঁজার সাথে কোনো লেনদেন মেলেনি।"]
 };
 
 const state = {
-  lang: "en", token: "", customerId: "", customerName: "", storeName: "KMVS",
-  upiVpa: "", entries: [], currentDue: 0, totalDebit: 0, totalCredit: 0,
+  lang: "en", token: "", customerId: "", customerName: "", storeName: "KMVS", storePhone: "",
+  upiVpa: "", entries: [], txFilter: "ALL", searchQuery: "", expandedIds: new Set(),
+  currentDue: 0, totalDebit: 0, totalCredit: 0,
   lastUpdated: null, lastQrUrl: "", submitting: false, readingFile: false,
   filePickSeq: 0, screenshotDataUrl: "", screenshotRawBytes: 0,
   activeClaimId: "", claimSentOnce: false, lastReportedClaim: null,
@@ -147,14 +173,55 @@ function isPaymentLedgerEntry(entry) {
   return !(DEBIT_TYPES.has(type) || /credit|due|opening/i.test(note));
 }
 
+function formatSignedMoney(val) {
+  const n = Number.isFinite(val) ? val : 0;
+  return `${n < -0.005 ? "−" : ""}${formatMoney(Math.abs(n))}`;
+}
+
+function formatCleanQtyText(rawQty) {
+  const clean = String(rawQty || "").trim().replace(/^(\d+)\.0+(?=\s|$)/, "$1");
+  return state.lang === "bn" ? toBnDigits(clean) : clean;
+}
+
+function normalizeMirrorItems(rawItems) {
+  if (!Array.isArray(rawItems)) return [];
+  return rawItems.slice(0, 60).map((it) => {
+    if (!it || typeof it !== "object") return null;
+    const n = String(it.n || "").trim();
+    const nb = String(it.nb || "").trim();
+    const q = String(it.q || "").trim();
+    const r = Number(it.r);
+    const a = Number(it.a);
+    if (!n && !nb) return null;
+    return {
+      n: n || nb,
+      nb,
+      q,
+      r: Number.isFinite(r) ? r : 0,
+      a: Number.isFinite(a) ? a : 0
+    };
+  }).filter(Boolean);
+}
+
+function optionalNum(val) {
+  if (val === null || val === undefined || val === "") return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
 function computeLedgerRows(rawEntries) {
-  const sortedAsc = [...rawEntries].sort((a, b) => (a.datetime - b.datetime) || a.id.localeCompare(b.id));
+  const rankOf = (entry) => (isPaymentLedgerEntry(entry) ? 2 : 1);
+  const sortedAsc = [...rawEntries].sort((a, b) =>
+    (a.datetime - b.datetime) || (rankOf(a) - rankOf(b)) || a.id.localeCompare(b.id)
+  );
   let running = 0, totalDebit = 0, totalCredit = 0;
   const annotated = sortedAsc.map((entry) => {
     const amt = Math.max(0, Number(entry.amount) || 0);
     const isPayment = isPaymentLedgerEntry(entry);
+    const balanceBefore = Math.round(running * 100) / 100;
     if (isPayment) { running -= amt; totalCredit += amt; } else { running += amt; totalDebit += amt; }
-    return { ...entry, amount: amt, isPayment, runningBalance: Math.round(running * 100) / 100 };
+    const balanceAfter = Math.round(running * 100) / 100;
+    return { ...entry, amount: amt, isPayment, balanceBefore, runningBalance: balanceAfter };
   });
   return {
     rowsNewestFirst: annotated.reverse(),
@@ -342,32 +409,227 @@ function renderStatement() {
     }
   }
 
+  // Support WhatsApp / Call links
+  const rawDigits = String(state.storePhone || "").replace(/\D+/g, "");
+  const waDigits = rawDigits.length === 10 ? `91${rawDigits}` : (rawDigits.length === 11 && rawDigits.startsWith("0") ? `91${rawDigits.slice(1)}` : (rawDigits.length >= 11 && rawDigits.length <= 15 ? rawDigits : ""));
+  const supportRow = $("khataSupportBtns");
+  const waBtn = $("khataWaBtn");
+  const callBtn = $("khataCallBtn");
+  if (supportRow && waBtn && callBtn) {
+    if (waDigits) {
+      waBtn.href = `https://wa.me/${waDigits}?text=${encodeURIComponent(t("khataWaGreeting"))}`;
+      waBtn.classList.remove("hidden");
+    } else waBtn.classList.add("hidden");
+    if (state.storePhone) {
+      callBtn.href = `tel:${state.storePhone.replace(/\s+/g, "")}`;
+      callBtn.classList.remove("hidden");
+    } else callBtn.classList.add("hidden");
+    supportRow.classList.toggle("hidden", !waDigits && !state.storePhone);
+  }
+
+  const fmtCount = (n) => (state.lang === "bn" ? toBnDigits(n) : String(n));
+  const debitCount = state.entries.filter((r) => !r.isPayment).length;
+  const paymentCount = state.entries.filter((r) => r.isPayment).length;
+  $("txCountChip").textContent = fmtCount(state.entries.length);
+  if ($("txCountAll")) $("txCountAll").textContent = fmtCount(state.entries.length);
+  if ($("txCountDebit")) $("txCountDebit").textContent = fmtCount(debitCount);
+  if ($("txCountPayment")) $("txCountPayment").textContent = fmtCount(paymentCount);
+
+  document.querySelectorAll(".tx-filter-chip").forEach((chip) => {
+    const active = chip.getAttribute("data-tx-filter") === state.txFilter;
+    chip.classList.toggle("active", active);
+    chip.setAttribute("aria-selected", String(active));
+  });
+
+  renderTransactionsList();
+}
+
+function entryMatchesSearch(row, queryLower) {
+  if (!queryLower) return true;
+  if (row.note && row.note.toLowerCase().includes(queryLower)) return true;
+  if (row.billNo && row.billNo.toLowerCase().includes(queryLower)) return true;
+  if (row.referenceId && row.referenceId.toLowerCase().includes(queryLower)) return true;
+  if (row.paymentMode && row.paymentMode.toLowerCase().includes(queryLower)) return true;
+  if (Array.isArray(row.items)) {
+    for (const item of row.items) {
+      if (item.n && item.n.toLowerCase().includes(queryLower)) return true;
+      if (item.nb && item.nb.toLowerCase().includes(queryLower)) return true;
+    }
+  }
+  return false;
+}
+
+function buildDetailSummaryRow(label, value, extraClass = "") {
+  const row = makeEl("div", `tx-summary-row ${extraClass}`.trim());
+  row.append(makeEl("span", "", label), makeEl("strong", "", value));
+  return row;
+}
+
+function buildExpandedDetailsPanel(row, fallbackBillTag) {
+  const panel = makeEl("div", "tx-details-panel");
+  const displayBill = row.billNo || (fallbackBillTag ? `#${fallbackBillTag}` : "");
+  const head = makeEl("div", "tx-detail-head");
+  if (displayBill) {
+    head.append(makeEl("span", "tx-detail-bill", `${t("billPrefix")} ${displayBill}`));
+  }
+  head.append(makeEl("span", "", formatDateTime(row.datetime)));
+  panel.append(head);
+
+  const hasItems = Array.isArray(row.items) && row.items.length > 0;
+  const hasBillTotals = row.subtotal !== null || row.total !== null || row.dueAdded !== null;
+  const hasPaymentMeta = row.isPayment && (row.paymentMode || row.billNo || row.note);
+
+  if (hasItems) {
+    const ul = makeEl("ul", "tx-items-list");
+    for (const item of row.items) {
+      const name = state.lang === "bn" && item.nb ? item.nb : item.n;
+      const qty = formatCleanQtyText(item.q);
+      const lineText = qty
+        ? `${name} — ${qty} × ${formatMoney(item.r)} = ${formatMoney(item.a)}`
+        : `${name} — ${formatMoney(item.a)}`;
+      ul.append(makeEl("li", "tx-item-line", lineText));
+    }
+    panel.append(ul);
+
+    const summary = makeEl("div", "tx-summary-grid");
+    const itemsSum = row.items.reduce((acc, it) => acc + (Number(it.a) || 0), 0);
+    const subVal = row.subtotal !== null ? row.subtotal : itemsSum;
+    const discVal = row.discount !== null ? row.discount : 0;
+    const totalVal = row.total !== null ? row.total : Math.max(0, subVal - discVal);
+    summary.append(buildDetailSummaryRow(t("subtotalLabel"), formatMoney(subVal)));
+    if (discVal > 0.005) {
+      summary.append(buildDetailSummaryRow(t("discountLabel"), `−${formatMoney(discVal)}`, "is-discount"));
+    }
+    summary.append(buildDetailSummaryRow(t("totalLabel"), formatMoney(totalVal), "is-total"));
+    if (row.paidNow !== null) {
+      summary.append(buildDetailSummaryRow(t("paidNowLabel"), formatMoney(row.paidNow)));
+    }
+    if (row.dueAdded !== null) {
+      summary.append(buildDetailSummaryRow(t("dueAddedLabel"), formatMoney(row.dueAdded), "is-due"));
+    }
+    if (row.paymentMode) {
+      summary.append(buildDetailSummaryRow(t("paymentModeLabel"), row.paymentMode));
+    }
+    summary.append(
+      buildDetailSummaryRow(
+        t("balanceFlowLabel"),
+        `${formatSignedMoney(row.balanceBefore)} → ${formatSignedMoney(row.runningBalance)}`
+      )
+    );
+    panel.append(summary);
+  } else if (hasBillTotals || hasPaymentMeta) {
+    const summary = makeEl("div", "tx-summary-grid");
+    if (row.paymentMode) {
+      summary.append(buildDetailSummaryRow(t("paymentModeLabel"), row.paymentMode));
+    }
+    if (row.subtotal !== null) {
+      summary.append(buildDetailSummaryRow(t("subtotalLabel"), formatMoney(row.subtotal)));
+    }
+    if (row.discount !== null && row.discount > 0.005) {
+      summary.append(buildDetailSummaryRow(t("discountLabel"), `−${formatMoney(row.discount)}`, "is-discount"));
+    }
+    if (row.total !== null) {
+      summary.append(buildDetailSummaryRow(t("totalLabel"), formatMoney(row.total), "is-total"));
+    }
+    if (row.paidNow !== null) {
+      summary.append(buildDetailSummaryRow(t("paidNowLabel"), formatMoney(row.paidNow)));
+    }
+    if (row.dueAdded !== null) {
+      summary.append(buildDetailSummaryRow(t("dueAddedLabel"), formatMoney(row.dueAdded), "is-due"));
+    }
+    if (row.note) {
+      summary.append(buildDetailSummaryRow(t("noteFieldLabel"), row.note));
+    }
+    summary.append(
+      buildDetailSummaryRow(
+        t("balanceFlowLabel"),
+        `${formatSignedMoney(row.balanceBefore)} → ${formatSignedMoney(row.runningBalance)}`
+      )
+    );
+    panel.append(summary);
+  } else {
+    panel.append(makeEl("p", "tx-detail-empty", t("detailsUnavailable")));
+    const summary = makeEl("div", "tx-summary-grid");
+    if (row.note) {
+      summary.append(buildDetailSummaryRow(t("noteFieldLabel"), row.note));
+    }
+    summary.append(
+      buildDetailSummaryRow(
+        t("balanceFlowLabel"),
+        `${formatSignedMoney(row.balanceBefore)} → ${formatSignedMoney(row.runningBalance)}`
+      )
+    );
+    panel.append(summary);
+  }
+
+  return panel;
+}
+
+function renderTransactionsList() {
+  const queryLower = state.searchQuery.trim().toLowerCase();
+  const visibleRows = state.entries.filter((r) => {
+    if (state.txFilter === "DEBIT" && r.isPayment) return false;
+    if (state.txFilter === "PAYMENT" && !r.isPayment) return false;
+    return entryMatchesSearch(r, queryLower);
+  });
+
   const listEl = $("txList");
   listEl.replaceChildren();
-  $("txCountChip").textContent = state.lang === "bn" ? toBnDigits(state.entries.length) : String(state.entries.length);
-  $("txEmptyState").classList.toggle("hidden", state.entries.length > 0);
+  const emptyTextEl = $("txEmptyText");
+  if (emptyTextEl) {
+    emptyTextEl.textContent = state.entries.length === 0
+      ? t("noTransactions")
+      : (queryLower ? t("noSearchMatches") : t("noFilteredTransactions"));
+  }
+  $("txEmptyState").classList.toggle("hidden", visibleRows.length > 0);
 
-  for (const row of state.entries) {
+  for (const row of visibleRows) {
     const li = makeEl("li", "tx-item");
+    const mainRow = makeEl("div", "tx-main-row");
     const left = makeEl("div", "tx-left");
     const refTag = row.referenceId ? row.referenceId.slice(-6).toUpperCase() : "";
-    const refShort = refTag ? `${t("billPrefix")} #${refTag}` : "";
-    left.append(makeEl("div", "tx-desc", row.note || refShort || (row.isPayment ? t("defaultCreditDesc") : t("defaultDebitDesc"))));
+    const billDisplay = row.billNo ? `${t("billPrefix")} ${row.billNo}` : (refTag ? `${t("billPrefix")} #${refTag}` : "");
+    left.append(makeEl("div", "tx-desc", row.note || billDisplay || (row.isPayment ? t("defaultCreditDesc") : t("defaultDebitDesc"))));
 
     const meta = makeEl("div", "tx-meta");
     meta.append(
       makeEl("span", `tx-badge ${row.isPayment ? "credit" : "debit"}`, row.isPayment ? t("creditTag") : t("debitTag")),
       makeEl("span", "", formatDateTime(row.datetime))
     );
-    if (row.note && refShort && !row.note.includes(refTag)) meta.append(makeEl("span", "", `• ${refShort}`));
+    if (row.note && billDisplay && !row.note.includes(row.billNo || refTag)) {
+      meta.append(makeEl("span", "", `• ${billDisplay}`));
+    }
+    if (row.paymentMode && row.isPayment && (!row.note || !row.note.toLowerCase().includes(row.paymentMode.toLowerCase()))) {
+      meta.append(makeEl("span", "", `• ${row.paymentMode}`));
+    }
     left.append(meta);
 
     const right = makeEl("div", "tx-right");
     right.append(
       makeEl("div", `tx-amount ${row.isPayment ? "credit" : "debit"}`, `${row.isPayment ? "−" : "+"}${formatMoney(row.amount)}`),
-      makeEl("div", "tx-running", `${t("balPrefix")} ${row.runningBalance < -0.005 ? "−" : ""}${formatMoney(Math.abs(row.runningBalance))}`)
+      makeEl("div", "tx-running", `${t("balPrefix")} ${formatSignedMoney(row.runningBalance)}`)
     );
-    li.append(left, right);
+    mainRow.append(left, right);
+    li.append(mainRow);
+
+    const isExpanded = state.expandedIds.has(row.id);
+    const toggleBtn = makeEl(
+      "button",
+      "tx-details-toggle",
+      isExpanded ? t("detailsHide") : t("detailsShow")
+    );
+    toggleBtn.type = "button";
+    toggleBtn.setAttribute("aria-expanded", String(isExpanded));
+    toggleBtn.addEventListener("click", () => {
+      if (state.expandedIds.has(row.id)) state.expandedIds.delete(row.id);
+      else state.expandedIds.add(row.id);
+      renderTransactionsList();
+    });
+    li.append(toggleBtn);
+
+    if (isExpanded) {
+      li.append(buildExpandedDetailsPanel(row, refTag));
+    }
     listEl.append(li);
   }
 }
@@ -404,12 +666,14 @@ async function loadKhataPage() {
     if (storeSnap.exists()) {
       const s = storeSnap.data() || {};
       state.storeName = String(s.storeName || s.store_name || s.shopName || s.name || "KMVS").trim() || "KMVS";
+      state.storePhone = String(s.phone || s.storePhone || s.shopPhone || s.mobile || "").trim();
       state.upiVpa = sanitizeVpa(s.upiVpa || s.upi_vpa || s.upiId || s.upi_id || s.vpa || "");
     }
     state.customerName = String(linkData.customerName || "").trim();
 
     state.unsubscribeLedger = onSnapshot(
       collection(db, "customers", customerId, "public_ledger"),
+      { includeMetadataChanges: false },
       (snapshot) => {
         const rawEntries = snapshot.docs.map((d) => {
           const data = d.data() || {};
@@ -418,7 +682,15 @@ async function loadKhataPage() {
             partyId: String(data.partyId || customerId), partyName: String(data.partyName || ""),
             type: String(data.type || "DEBIT"), amount: Number(data.amount) || 0,
             datetime: parseTimestampMs(data.datetime), note: String(data.note || "").trim(),
-            referenceId: String(data.referenceId || "").trim(), dueDate: String(data.dueDate || "").trim()
+            referenceId: String(data.referenceId || "").trim(), dueDate: String(data.dueDate || "").trim(),
+            items: normalizeMirrorItems(data.items),
+            subtotal: optionalNum(data.subtotal),
+            discount: optionalNum(data.discount),
+            total: optionalNum(data.total),
+            paidNow: optionalNum(data.paidNow),
+            dueAdded: optionalNum(data.dueAdded),
+            paymentMode: String(data.paymentMode || "").trim(),
+            billNo: String(data.billNo || "").trim()
           };
         });
         const computed = computeLedgerRows(rawEntries);
@@ -798,6 +1070,21 @@ function bindEvents() {
     clearStoredScreenshot();
     $("claimErrorBox").classList.add("hidden");
   });
+  document.querySelectorAll(".tx-filter-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      state.txFilter = chip.getAttribute("data-tx-filter") || "ALL";
+      renderStatement();
+    });
+  });
+  const txSearchInput = $("txSearchInput");
+  if (txSearchInput) {
+    txSearchInput.addEventListener("input", () => {
+      state.searchQuery = txSearchInput.value || "";
+      renderTransactionsList();
+    });
+  }
+  const printBtn = $("printStatementBtn");
+  if (printBtn) printBtn.addEventListener("click", () => window.print());
   $("claimForm").addEventListener("submit", (e) => { void handleClaimSubmit(e); });
   window.addEventListener("beforeunload", () => {
     if (typeof state.unsubscribeLedger === "function") state.unsubscribeLedger();

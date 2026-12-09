@@ -107,6 +107,35 @@ service cloud.firestore {
         isOptionalNumber(data, 'lastSignInAt');
     }
 
+    function preassignedRoleData(emailId) {
+      return get(/databases/$(database)/documents/preassigned_roles/$(emailId.lower())).data;
+    }
+
+    // Only verified owners may set or change role, active, disabled, or isPermanentAdmin.
+    // On first sign-in, a preassigned non-owner staff member may activate their own doc
+    // only with the exact non-owner role preassigned by the owner (never owner/admin or isPermanentAdmin).
+    function isSafeStaffProfileCreate(userId, data) {
+      return isOwnEmail(userId) &&
+        hasPreassignedRoleDoc() &&
+        !('isPermanentAdmin' in data) &&
+        (!('active' in data) || data.active == true) &&
+        (!('disabled' in data) || data.disabled == false) &&
+        (!('role' in data) || (
+          'role' in preassignedRoleData(userId) &&
+          preassignedRoleData(userId).role is string &&
+          data.role is string &&
+          data.role.lower() == preassignedRoleData(userId).role.lower() &&
+          data.role.lower() in ['store_manager', 'manager', 'employee', 'staff', 'cashier']
+        ));
+    }
+
+    function isSafeStaffProfileUpdate(userId) {
+      return isOwnEmail(userId) &&
+        (hasApprovedStaffDoc() || hasPreassignedRoleDoc()) &&
+        !request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny(['role', 'active', 'disabled', 'isPermanentAdmin']);
+    }
+
     function isValidProduct(data) {
       return data is map &&
         data.size() <= 60 &&
@@ -122,6 +151,17 @@ service cloud.firestore {
         isOptionalNumber(data, 'mrp') &&
         isOptionalString(data, 'barcode', 160) &&
         isOptionalBool(data, 'isOnlineVisible');
+    }
+
+    function isValidProductFullImage(data) {
+      return data is map &&
+        data.size() <= 10 &&
+        isOptionalString(data, 'productId', 160) &&
+        isOptionalString(data, 'fullImageData', 850000) &&
+        isOptionalString(data, 'thumbHash', 128) &&
+        isOptionalNumber(data, 'width') &&
+        isOptionalNumber(data, 'height') &&
+        isOptionalNumber(data, 'updatedAt');
     }
 
     function isValidCustomer(data) {
@@ -163,9 +203,27 @@ service cloud.firestore {
         isOptionalString(data, 'customerName', 200);
     }
 
+    function isOptionalDueDate(data) {
+      return !('dueDate' in data) ||
+        data.dueDate == null ||
+        (data.dueDate is string && data.dueDate.size() <= 64) ||
+        data.dueDate is number;
+    }
+
+    function isValidKhataMirrorDetailFields(data) {
+      return (!('items' in data) || data.items == null || (data.items is list && data.items.size() <= 60)) &&
+        isOptionalNumber(data, 'subtotal') &&
+        isOptionalNumber(data, 'discount') &&
+        isOptionalNumber(data, 'total') &&
+        isOptionalNumber(data, 'paidNow') &&
+        isOptionalNumber(data, 'dueAdded') &&
+        isOptionalString(data, 'paymentMode', 80) &&
+        isOptionalString(data, 'billNo', 64);
+    }
+
     function isValidLedgerEntry(data) {
       return data is map &&
-        data.size() <= 40 &&
+        data.size() <= 45 &&
         isOptionalString(data, 'id', 160) &&
         isOptionalString(data, 'partyType', 40) &&
         isOptionalString(data, 'partyId', 160) &&
@@ -174,7 +232,9 @@ service cloud.firestore {
         isOptionalNumber(data, 'amount') &&
         isOptionalNumber(data, 'datetime') &&
         isOptionalString(data, 'note', 2000) &&
-        isOptionalString(data, 'referenceId', 160);
+        isOptionalString(data, 'referenceId', 160) &&
+        isOptionalDueDate(data) &&
+        isValidKhataMirrorDetailFields(data);
     }
 
     function isValidPaymentClaim(data) {
@@ -184,13 +244,79 @@ service cloud.firestore {
         isOptionalString(data, 'customerId', 160) &&
         isOptionalString(data, 'customerName', 200) &&
         isOptionalNumber(data, 'claimedAmount') &&
+        isOptionalNumber(data, 'amount') &&
         isOptionalString(data, 'status', 40) &&
         isOptionalNumber(data, 'timestamp') &&
-        isOptionalString(data, 'note', 2000);
+        isOptionalString(data, 'note', 2000) &&
+        isOptionalString(data, 'screenshot', 500000);
     }
 
     function isValidStoreRecord(data) {
       return data is map && data.size() <= 80;
+    }
+
+    function isValidCustomerAccountSelfCreate(data) {
+      return data is map &&
+        data.size() <= 12 &&
+        data.keys().hasOnly(['name', 'phone', 'address', 'email', 'updatedAt', 'createdAt']) &&
+        isOptionalString(data, 'name', 200) &&
+        isOptionalString(data, 'phone', 20) &&
+        isOptionalString(data, 'address', 500) &&
+        isOptionalString(data, 'email', 254);
+    }
+
+    function isValidCustomerAccountSelfUpdate() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['name', 'phone', 'address', 'email', 'updatedAt']) &&
+        isOptionalString(incoming(), 'name', 200) &&
+        isOptionalString(incoming(), 'phone', 20) &&
+        isOptionalString(incoming(), 'address', 500) &&
+        isOptionalString(incoming(), 'email', 254);
+    }
+
+    function isValidCustomerKhataRequestCreate(uid, data) {
+      return data is map &&
+        data.size() <= 10 &&
+        data.keys().hasOnly(['uid', 'name', 'phone', 'email', 'status', 'requestedAt']) &&
+        data.uid == uid &&
+        data.status == 'PENDING' &&
+        data.phone is string &&
+        data.phone.matches('^[6-9][0-9]{9}$') &&
+        isOptionalString(data, 'name', 200) &&
+        isOptionalString(data, 'email', 254);
+    }
+
+    function isValidKhataAccountSummary(data) {
+      return data is map &&
+        data.size() <= 20 &&
+        isOptionalString(data, 'customerId', 160) &&
+        isOptionalString(data, 'displayName', 200) &&
+        isOptionalNumber(data, 'balance') &&
+        isOptionalNumber(data, 'creditLimit') &&
+        isOptionalNumber(data, 'availableCredit');
+    }
+
+    function isValidKhataAccountEntry(data) {
+      return data is map &&
+        data.size() <= 40 &&
+        isOptionalString(data, 'id', 160) &&
+        isOptionalString(data, 'type', 64) &&
+        isOptionalNumber(data, 'amount') &&
+        isOptionalNumber(data, 'datetime') &&
+        isOptionalString(data, 'note', 2000) &&
+        isOptionalString(data, 'referenceId', 160) &&
+        isOptionalDueDate(data) &&
+        isValidKhataMirrorDetailFields(data);
+    }
+
+    function isValidCustomerOrderCreate(data) {
+      return isValidStoreRecord(data) &&
+        data.customerId == request.auth.uid &&
+        data.status == 'PENDING' &&
+        (!('paymentMode' in data) || data.paymentMode == 'COD') &&
+        (!('paymentStatus' in data) || data.paymentStatus == 'PENDING') &&
+        isOptionalString(data, 'paymentPreference', 32) &&
+        (!('paymentPreference' in data) || data.paymentPreference == '' || data.paymentPreference == 'KHATA');
     }
 
     // -------------------------------------------------------------------------
@@ -199,7 +325,12 @@ service cloud.firestore {
     match /users/{userId} {
       allow get: if (isAuthorizedStoreAccess() || isOwnEmail(userId)) && isValidEmailDocId(userId);
       allow list: if isAuthorizedStoreAccess();
-      allow create, update: if (isVerifiedOwner() || (isOwnEmail(userId) && (hasApprovedStaffDoc() || hasPreassignedRoleDoc()))) && isValidEmailDocId(userId) && isValidUserProfile(incoming());
+      allow create: if (isVerifiedOwner() || isSafeStaffProfileCreate(userId, incoming())) &&
+        isValidEmailDocId(userId) &&
+        isValidUserProfile(incoming());
+      allow update: if (isVerifiedOwner() || isSafeStaffProfileUpdate(userId)) &&
+        isValidEmailDocId(userId) &&
+        isValidUserProfile(incoming());
       allow delete: if isVerifiedOwner() && isValidEmailDocId(userId);
     }
 
@@ -256,9 +387,15 @@ service cloud.firestore {
     }
 
     match /public_catalog/{productId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(productId);
-      allow list: if isAuthorizedStoreAccess();
+      allow get, list: if true;
       allow create, update: if isAuthorizedStoreAccess() && isValidDocId(productId) && isValidProduct(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(productId);
+    }
+
+    match /product_full_images/{productId} {
+      allow get: if true;
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(productId) && isValidProductFullImage(incoming());
       allow delete: if isAuthorizedStoreAccess() && isValidDocId(productId);
     }
 
@@ -305,7 +442,7 @@ service cloud.firestore {
       }
     }
 
-    // Recursive collectionGroup rules required for collectionGroup("payment_claims") and collectionGroup("public_ledger")
+    // Recursive collectionGroup rule required for collectionGroup("payment_claims")
     match /{path=**}/payment_claims/{claimId} {
       allow get: if isAuthorizedStoreAccess() && isValidDocId(claimId);
       allow list: if isAuthorizedStoreAccess();
@@ -313,15 +450,18 @@ service cloud.firestore {
       allow delete: if isAuthorizedStoreAccess() && isValidDocId(claimId);
     }
 
-    match /{path=**}/public_ledger/{entryId} {
-      allow get, list: if true;
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(entryId) && isValidLedgerEntry(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(entryId);
-    }
-
     match /shareLinks/{tokenId} {
       allow get: if true;
       allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(tokenId) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(tokenId);
+    }
+
+    // Public read-only customer bill links: get-only by 48-char random token, never listable,
+    // writable only by signed-in authorized store staff.
+    match /public_bills/{tokenId} {
+      allow get: if true;
+      allow list: if false;
       allow create, update: if isAuthorizedStoreAccess() && isValidDocId(tokenId) && isValidStoreRecord(incoming());
       allow delete: if isAuthorizedStoreAccess() && isValidDocId(tokenId);
     }
@@ -336,8 +476,33 @@ service cloud.firestore {
     match /customer_accounts/{accountId} {
       allow get: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == accountId);
       allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == accountId && isValidStoreRecord(incoming()));
-      allow delete: if isAuthorizedStoreAccess();
+      allow create: if (isAuthorizedStoreAccess() && isValidDocId(accountId) && isValidStoreRecord(incoming())) ||
+        (isSignedIn() && request.auth.uid == accountId && isValidDocId(accountId) && isValidCustomerAccountSelfCreate(incoming()));
+      allow update: if (isAuthorizedStoreAccess() && isValidDocId(accountId) && isValidStoreRecord(incoming())) ||
+        (isSignedIn() && request.auth.uid == accountId && isValidDocId(accountId) && isValidCustomerAccountSelfUpdate());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(accountId);
+    }
+
+    match /khata_requests/{uid} {
+      allow get: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == uid);
+      allow list: if isAuthorizedStoreAccess();
+      allow create: if (isAuthorizedStoreAccess() && isValidDocId(uid) && isValidStoreRecord(incoming())) ||
+        (isSignedIn() && request.auth.uid == uid && isValidDocId(uid) && isValidCustomerKhataRequestCreate(uid, incoming()));
+      allow update: if isAuthorizedStoreAccess() && isValidDocId(uid) && isValidStoreRecord(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(uid);
+    }
+
+    match /khata_accounts/{uid} {
+      allow get: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == uid);
+      allow list: if isAuthorizedStoreAccess();
+      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(uid) && isValidKhataAccountSummary(incoming());
+      allow delete: if isAuthorizedStoreAccess() && isValidDocId(uid);
+
+      match /entries/{entryId} {
+        allow get, list: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == uid);
+        allow create, update: if isAuthorizedStoreAccess() && isValidDocId(uid) && isValidDocId(entryId) && isValidKhataAccountEntry(incoming());
+        allow delete: if isAuthorizedStoreAccess() && isValidDocId(uid) && isValidDocId(entryId);
+      }
     }
 
     match /ledger_entries/{entryId} {
@@ -379,16 +544,19 @@ service cloud.firestore {
     }
 
     match /orders/{orderId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(orderId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(orderId) && isValidStoreRecord(incoming());
+      allow get: if isAuthorizedStoreAccess() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow list: if isAuthorizedStoreAccess() || (isSignedIn() && resource.data.customerId == request.auth.uid);
+      allow create: if (isAuthorizedStoreAccess() && isValidDocId(orderId) && isValidStoreRecord(incoming())) ||
+        (isSignedIn() && isValidDocId(orderId) && isValidCustomerOrderCreate(incoming()));
+      allow update: if isAuthorizedStoreAccess() && isValidDocId(orderId) && isValidStoreRecord(incoming());
       allow delete: if isAuthorizedStoreAccess() && isValidDocId(orderId);
     }
 
     match /order_refs/{orderRefId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(orderRefId);
+      allow get: if true;
       allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(orderRefId) && isValidStoreRecord(incoming());
+      allow create: if (isAuthorizedStoreAccess() || isSignedIn()) && isValidDocId(orderRefId) && isValidStoreRecord(incoming());
+      allow update: if isAuthorizedStoreAccess() && isValidDocId(orderRefId) && isValidStoreRecord(incoming());
       allow delete: if isAuthorizedStoreAccess() && isValidDocId(orderRefId);
     }
 

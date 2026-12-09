@@ -13,7 +13,7 @@ import java.nio.ByteBuffer
 class BarcodeScannerEngineTest {
 
     @Test
-    fun supportedFormatsContainExactSevenRetailAndQrFormatsOnly() {
+    fun supportedFormatsContainOnlySevenOneDimensionalProductFormats() {
         val expected = setOf(
             Barcode.FORMAT_EAN_13,
             Barcode.FORMAT_EAN_8,
@@ -21,7 +21,7 @@ class BarcodeScannerEngineTest {
             Barcode.FORMAT_UPC_E,
             Barcode.FORMAT_CODE_128,
             Barcode.FORMAT_CODE_39,
-            Barcode.FORMAT_QR_CODE
+            Barcode.FORMAT_ITF
         )
         assertEquals(7, BarcodeScannerEngine.SUPPORTED_MLKIT_FORMATS.size)
         assertEquals(expected, BarcodeScannerEngine.SUPPORTED_MLKIT_FORMATS.toSet())
@@ -29,13 +29,13 @@ class BarcodeScannerEngineTest {
         expected.forEach { fmt ->
             assertTrue("Expected supported format $fmt", BarcodeScannerEngine.isSupportedFormat(fmt))
         }
-        // Explicitly reject non-retail formats & FORMAT_ALL_FORMATS
+        // Explicitly reject QR, 2D formats, Codabar, and FORMAT_ALL_FORMATS
         assertFalse(BarcodeScannerEngine.isSupportedFormat(Barcode.FORMAT_ALL_FORMATS))
+        assertFalse(BarcodeScannerEngine.isSupportedFormat(Barcode.FORMAT_QR_CODE))
+        assertFalse(BarcodeScannerEngine.isSupportedFormat(Barcode.FORMAT_DATA_MATRIX))
         assertFalse(BarcodeScannerEngine.isSupportedFormat(Barcode.FORMAT_CODABAR))
         assertFalse(BarcodeScannerEngine.isSupportedFormat(Barcode.FORMAT_PDF417))
         assertFalse(BarcodeScannerEngine.isSupportedFormat(Barcode.FORMAT_AZTEC))
-        assertFalse(BarcodeScannerEngine.isSupportedFormat(Barcode.FORMAT_DATA_MATRIX))
-        assertFalse(BarcodeScannerEngine.isSupportedFormat(Barcode.FORMAT_ITF))
 
         assertEquals("EAN-13", BarcodeScannerEngine.formatName(Barcode.FORMAT_EAN_13))
         assertEquals("EAN-8", BarcodeScannerEngine.formatName(Barcode.FORMAT_EAN_8))
@@ -43,7 +43,28 @@ class BarcodeScannerEngineTest {
         assertEquals("UPC-E", BarcodeScannerEngine.formatName(Barcode.FORMAT_UPC_E))
         assertEquals("Code 128", BarcodeScannerEngine.formatName(Barcode.FORMAT_CODE_128))
         assertEquals("Code 39", BarcodeScannerEngine.formatName(Barcode.FORMAT_CODE_39))
-        assertEquals("QR Code", BarcodeScannerEngine.formatName(Barcode.FORMAT_QR_CODE))
+        assertEquals("ITF", BarcodeScannerEngine.formatName(Barcode.FORMAT_ITF))
+    }
+
+    @Test
+    fun selectOptimalTargetFpsRangePrefers30FpsAndAvoidsLowFpsDrop() {
+        // Prefers fixed [30, 30] when available
+        assertEquals(
+            30 to 30,
+            BarcodeScannerEngine.selectOptimalTargetFpsRange(
+                listOf(7 to 30, 15 to 30, 24 to 30, 30 to 30, 30 to 60)
+            )
+        )
+        // Without fixed [30, 30], prefers highest lower bound with upper == 30 (e.g., [24, 30] over [7, 30])
+        assertEquals(
+            24 to 30,
+            BarcodeScannerEngine.selectOptimalTargetFpsRange(
+                listOf(7 to 30, 15 to 30, 24 to 30, 15 to 60)
+            )
+        )
+        // Falls back cleanly when empty or null
+        assertEquals(null, BarcodeScannerEngine.selectOptimalTargetFpsRange(emptyList()))
+        assertEquals(null, BarcodeScannerEngine.selectOptimalTargetFpsRange(null))
     }
 
     @Test
@@ -134,21 +155,22 @@ class BarcodeScannerEngineTest {
     }
 
     @Test
-    fun debouncerIgnoresSameBarcodeFor1500MsAndAcceptsDifferentBarcodeImmediately() {
-        val debouncer = ScanDebouncer(sameCodeCooldownMs = 1500L)
+    fun debouncerIgnoresSameBarcodeFor1200MsAndAcceptsDifferentBarcodeImmediately() {
+        assertEquals(1200L, BarcodeScannerEngine.SAME_BARCODE_DEBOUNCE_MS)
+        val debouncer = ScanDebouncer(sameCodeCooldownMs = BarcodeScannerEngine.SAME_BARCODE_DEBOUNCE_MS)
 
         // First scan accepted
         assertTrue(debouncer.shouldAccept("8901234567890", 1000L))
-        // Same barcode ignored at 100 ms and 1499 ms
+        // Same barcode ignored at 100 ms and 1199 ms
         assertFalse(debouncer.shouldAccept("8901234567890", 1100L))
-        assertFalse(debouncer.shouldAccept("8901234567890", 2499L))
-        // Same barcode accepted again at 1500 ms
-        assertTrue(debouncer.shouldAccept("8901234567890", 2500L))
+        assertFalse(debouncer.shouldAccept("8901234567890", 2199L))
+        // Same barcode accepted again at 1200 ms
+        assertTrue(debouncer.shouldAccept("8901234567890", 2200L))
 
-        // Different barcode accepted IMMEDIATELY (even 5 ms later)
-        assertTrue(debouncer.shouldAccept("8909876543210", 2505L))
+        // Different barcode accepted IMMEDIATELY (even 0 ms later)
+        assertTrue(debouncer.shouldAccept("8909876543210", 2200L))
         // And returning to first barcode immediately is also accepted
-        assertTrue(debouncer.shouldAccept("8901234567890", 2510L))
+        assertTrue(debouncer.shouldAccept("8901234567890", 2201L))
     }
 
     @Test
@@ -441,5 +463,34 @@ class BarcodeScannerEngineTest {
         assertFalse(detector.onSample(sharpness = 3.0, averageLuma = 155.0, nowMs = 16400L))
         assertFalse(detector.onSample(sharpness = 3.0, averageLuma = 155.0, nowMs = 16800L))
         assertFalse(detector.onSample(sharpness = 3.0, averageLuma = 155.0, nowMs = 17200L))
+    }
+
+    @Test
+    fun posScanMatchesExactProductBarcodeOnlyAndDoesNotMatchQrUrlsOrProductIds() {
+        val oil = Product(
+            id = "prod_oil_500",
+            nameEn = "Mustard Oil 500ml",
+            unitType = "bottle",
+            sellingPrice = 95.0,
+            currentStock = 10.0,
+            barcode = "8901112223334"
+        )
+        val catalog = listOf(oil)
+        val cart = mutableListOf<CartItem>()
+
+        // Exact 1D product barcode matches
+        assertTrue(BarcodeScannerEngine.previewPosScanIsSuccess(catalog, cart, "8901112223334"))
+        assertTrue(
+            BarcodeScannerEngine.resolveAndAddPosScan(catalog, cart, "8901112223334", false, false)
+                is PosScanResolution.AddedToCart
+        )
+
+        // QR URLs and raw product IDs are NOT matched as product barcodes
+        assertFalse(BarcodeScannerEngine.previewPosScanIsSuccess(catalog, cart, "https://kmvs.shop/item?barcode=8901112223334"))
+        assertFalse(BarcodeScannerEngine.previewPosScanIsSuccess(catalog, cart, "prod_oil_500"))
+        assertTrue(
+            BarcodeScannerEngine.resolveAndAddPosScan(catalog, cart, "https://kmvs.shop/item?barcode=8901112223334", false, false)
+                is PosScanResolution.NotFound
+        )
     }
 }

@@ -43,16 +43,40 @@ import com.example.ui.theme.LocalWindowHeightSizeClass
 import com.example.ui.theme.LocalWindowWidthSizeClass
 import com.example.ui.theme.ThemeState
 import com.example.ui.viewmodel.AuthViewModel
+import com.example.notifications.AppNotificationHelper
+import com.example.notifications.LowStockSummaryWorker
+import com.example.notifications.NotificationDestination
 import com.example.util.HardwareScannerManager
 import com.example.util.configureAppCheck
 import com.example.widget.AmarDukanWidgetProvider
 
 class MainActivity : ComponentActivity() {
     private val requestedTabState = mutableStateOf<NavTab?>(null)
+    private val requestedNotificationDestinationState = mutableStateOf<NotificationDestination?>(null)
 
     private fun parseTab(intent: Intent?): NavTab? {
         val name = intent?.getStringExtra(AmarDukanWidgetProvider.EXTRA_OPEN_TAB) ?: return null
         return NavTab.entries.firstOrNull { it.name == name }
+    }
+
+    private fun parseNotificationDestination(intent: Intent?): NotificationDestination? {
+        val name = intent?.getStringExtra(AppNotificationHelper.EXTRA_NOTIFICATION_DESTINATION) ?: return null
+        return runCatching { NotificationDestination.valueOf(name) }.getOrNull()
+    }
+
+    private fun handleDeepLinkIntent(intent: Intent?) {
+        val notifDest = parseNotificationDestination(intent)
+        if (notifDest != null) {
+            requestedNotificationDestinationState.value = notifDest
+            requestedTabState.value = when (notifDest) {
+                NotificationDestination.ORDERS -> NavTab.POS_BILL
+                NotificationDestination.PAYMENT_CLAIMS,
+                NotificationDestination.KHATA_ALERTS -> NavTab.KHATA
+                NotificationDestination.LOW_STOCK -> NavTab.STOCK
+            }
+            return
+        }
+        parseTab(intent)?.let { requestedTabState.value = it }
     }
 
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
@@ -62,7 +86,7 @@ class MainActivity : ComponentActivity() {
         HardwareScannerManager.init(this)
         ThemeState.init(this)
         if (savedInstanceState == null) {
-            requestedTabState.value = parseTab(intent)
+            handleDeepLinkIntent(intent)
         }
         enableEdgeToEdge()
 
@@ -89,9 +113,15 @@ class MainActivity : ComponentActivity() {
                         ) {
                             StoreRepository.getInstance(this@MainActivity).startAuthorizedSync()
                             SyncWorker.schedulePeriodicSync(this@MainActivity)
+                            if (authManager.isOwnerOrAdminDevice()) {
+                                LowStockSummaryWorker.scheduleDaily(this@MainActivity)
+                            } else {
+                                LowStockSummaryWorker.cancelDaily(this@MainActivity)
+                            }
                         } else {
                             StoreRepository.stopSyncIfInitialized()
                             SyncWorker.cancelPeriodicSync(this@MainActivity)
+                            LowStockSummaryWorker.cancelDaily(this@MainActivity)
                         }
                     }
 
@@ -133,7 +163,11 @@ class MainActivity : ComponentActivity() {
                                             authManager = authManager,
                                             initialTab = requestedTabState.value ?: NavTab.POS_BILL,
                                             requestedTab = requestedTabState.value,
-                                            onRequestedTabHandled = { requestedTabState.value = null }
+                                            onRequestedTabHandled = { requestedTabState.value = null },
+                                            requestedNotificationDestination = requestedNotificationDestinationState.value,
+                                            onNotificationDestinationHandled = {
+                                                requestedNotificationDestinationState.value = null
+                                            }
                                         )
                                     }
                                 } else {
@@ -175,7 +209,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        parseTab(intent)?.let { requestedTabState.value = it }
+        handleDeepLinkIntent(intent)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

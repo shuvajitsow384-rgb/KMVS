@@ -42,6 +42,7 @@ import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Restaurant
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.ShoppingBag
+import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.ReceiptLong
@@ -208,6 +209,17 @@ enum class ExpenseCategory(
         enPresets = emptyList(),
         bnPresets = emptyList()
     ),
+    SHOP_USE(
+        key = "SHOP_USE",
+        enLabel = "Shop Use",
+        bnLabel = "দোকান খরচ",
+        emoji = "🏪",
+        icon = Icons.Default.Storefront,
+        color = Color(0xFF0D9488),
+        badgeBg = Color(0xFFCCFBF1),
+        enPresets = listOf("Packaging / Carry Bags", "Cleaning Supplies", "Staff Tea / Snacks", "Shop Display"),
+        bnPresets = listOf("প্যাকেজিং / ব্যাগ", "পরিষ্কার-পরিচ্ছন্নতা", "স্টাফ চা / নাস্তা", "দোকান ডিসপ্লে")
+    ),
     PERSONAL_USE(
         key = "PERSONAL_USE",
         enLabel = "Personal Use",
@@ -239,6 +251,7 @@ enum class ExpenseCategory(
                 "DAILY_MISC", "DAILY MISC" -> DAILY_MISC
                 "SALARY", "WAGES", "STAFF WAGES" -> SALARY
                 "STOCK_LOSS", "STOCK LOSS" -> STOCK_LOSS
+                "SHOP_USE", "SHOP USE", "SHOP_EXPENSE", "SHOP EXPENSE", "SHOP EXPENSE USE" -> SHOP_USE
                 "PERSONAL_USE", "PERSONAL", "PERSONAL USE", "PERSONAL_DRAW",
                 "OWNER'S DRAWING", "OWNERS_DRAWING", "OWNERS DRAWING", "OWNER DRAWING" -> PERSONAL_USE
                 "OTHER", "MISC", "MISCELLANEOUS" -> OTHER
@@ -253,6 +266,7 @@ enum class ExpenseCategory(
 
 private val VisibleFilterCategories = listOf(
     ExpenseCategory.STOCK_LOSS,
+    ExpenseCategory.SHOP_USE,
     ExpenseCategory.FOOD_TEA,
     ExpenseCategory.DAILY_MISC,
     ExpenseCategory.RENT,
@@ -1021,9 +1035,11 @@ private fun ExpenseTimelineCard(
 ) {
     val isPersonal = remember(expense) { ExpenseDateUtils.isPersonalUseExpense(expense) }
     val isStockLoss = remember(expense) { ExpenseDateUtils.isStockLossExpense(expense) }
-    val category = remember(expense, isPersonal, isStockLoss) {
+    val isShopUse = remember(expense) { ExpenseDateUtils.isShopUseExpense(expense) }
+    val category = remember(expense, isPersonal, isStockLoss, isShopUse) {
         when {
             isStockLoss -> ExpenseCategory.STOCK_LOSS
+            isShopUse -> ExpenseCategory.SHOP_USE
             isPersonal -> ExpenseCategory.PERSONAL_USE
             else -> ExpenseCategory.fromKey(expense.category)
         }
@@ -1034,8 +1050,9 @@ private fun ExpenseTimelineCard(
     val stockOutSubReason = remember(expense, linkedStockOut) {
         expense.subReason.ifBlank { linkedStockOut?.reason ?: "" }
     }
-    val displayTitle = remember(expense, category, isPersonal, isAutoStockOut, stockOutProductName, isBn) {
+    val displayTitle = remember(expense, category, isPersonal, isShopUse, isAutoStockOut, stockOutProductName, isBn) {
         when {
+            isAutoStockOut && isShopUse && expense.note.isNotBlank() -> expense.note.trim()
             isAutoStockOut && stockOutProductName.isNotBlank() -> stockOutProductName
             isPersonal -> {
                 val raw = expense.note.trim()
@@ -1056,6 +1073,8 @@ private fun ExpenseTimelineCard(
     val appColors = MaterialTheme.appColors
     val purpleTintBg = if (appColors.isDark) Color(0xFF2B2340) else Color(0xFFEDE9FE)
     val purpleAccent = if (appColors.isDark) Color(0xFFC4B5FD) else Color(0xFF6D28D9)
+    val tealTintBg = if (appColors.isDark) Color(0xFF132F2C) else Color(0xFFCCFBF1)
+    val tealAccent = if (appColors.isDark) Color(0xFF2DD4BF) else Color(0xFF0D9488)
 
     Surface(
         modifier = Modifier
@@ -1076,14 +1095,24 @@ private fun ExpenseTimelineCard(
         ) {
             Surface(
                 shape = CircleShape,
-                color = if (isStockLoss) appColors.lightRedTint else if (isAutoStockOut && isPersonal) purpleTintBg else appColors.elevatedSurface,
+                color = when {
+                    isStockLoss -> appColors.lightRedTint
+                    isShopUse -> tealTintBg
+                    isAutoStockOut && isPersonal -> purpleTintBg
+                    else -> appColors.elevatedSurface
+                },
                 modifier = Modifier.size(42.dp)
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
                         imageVector = category.icon,
                         contentDescription = null,
-                        tint = if (isStockLoss) appColors.dangerAccent else if (isAutoStockOut && isPersonal) purpleAccent else appColors.textSecondary,
+                        tint = when {
+                            isStockLoss -> appColors.dangerAccent
+                            isShopUse -> tealAccent
+                            isAutoStockOut && isPersonal -> purpleAccent
+                            else -> appColors.textSecondary
+                        },
                         modifier = Modifier.size(20.dp)
                     )
                 }
@@ -1122,6 +1151,20 @@ private fun ExpenseTimelineCard(
                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                         }
+                    } else if (isShopUse) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = tealTintBg,
+                            modifier = Modifier.testTag("shop_use_tag_${expense.id}")
+                        ) {
+                            Text(
+                                text = if (isBn) "দোকান খরচ (Shop Use)" else "Shop Use",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = tealAccent,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
                     } else if (isAutoStockOut && isPersonal) {
                         Surface(
                             shape = RoundedCornerShape(6.dp),
@@ -1144,7 +1187,7 @@ private fun ExpenseTimelineCard(
                             fontSize = 12.sp,
                             color = appColors.textSecondary
                         )
-                    } else if (!isStockLoss && !(isAutoStockOut && isPersonal)) {
+                    } else if (!isStockLoss && !isShopUse && !(isAutoStockOut && isPersonal)) {
                         Text(
                             text = if (isBn) category.bnLabel else category.enLabel,
                             fontSize = 11.sp,

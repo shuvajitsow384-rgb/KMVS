@@ -115,7 +115,9 @@ export async function fetchCustomerAccountProfile(uid) {
     name: String(d.name || "").trim(),
     phone: String(d.phone || "").trim(),
     address: String(d.address || "").trim(),
-    email: String(d.email || "").trim()
+    email: String(d.email || "").trim(),
+    linkedCustomerId: String(d.linkedCustomerId || "").trim(),
+    khataStatus: String(d.khataStatus || "").trim()
   };
 }
 
@@ -144,7 +146,7 @@ function makeEl(tag, className, text) {
   return node;
 }
 
-export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirect, onToast, onError }) {
+export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirect, onOpenOrdersTab, onToast, onError }) {
   const $ = (id) => document.getElementById(id);
   const tr = (key) => (AUTH_STRINGS[key] ? AUTH_STRINGS[key][getLang() === "bn" ? 1 : 0] : key);
   const fmtDigits = (v) => (getLang() === "bn" ? toBnDigits(v) : String(v));
@@ -282,6 +284,18 @@ export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirec
       const bottom = makeEl("div", "my-order-bottom");
       const metaCol = makeEl("div", "my-order-meta");
       metaCol.append(makeEl("div", "my-order-date", dateStr), makeEl("div", "my-order-total", totalStr));
+      if (item.discountAmount > 0.005) {
+        const discStr = `₹${fmtDigits(item.discountAmount.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }))}`;
+        const discLine = makeEl(
+          "div",
+          "my-order-discount",
+          getLang() === "bn" ? `ছাড় -${discStr}` : `Discount -${discStr}`
+        );
+        discLine.style.fontSize = "11.5px";
+        discLine.style.color = "#15803d";
+        discLine.style.fontWeight = "600";
+        metaCol.append(discLine);
+      }
 
       const trackLink = makeEl("a", "m3-btn m3-btn-tonal my-order-track-btn", tr("trackBtn"));
       trackLink.href = `/shop/track.html?id=${encodeURIComponent(item.orderNumber)}`;
@@ -372,13 +386,29 @@ export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirec
     listEl.replaceChildren();
 
     try {
-      const q = query(
-        collection(db, "orders"),
-        where("customerId", "==", currentUser.uid),
-        orderBy("createdAt", "desc"),
-        limit(20)
-      );
-      const snap = await withTimeout(getDocs(q), LOAD_TIMEOUT_MS, "My orders query");
+      let snap;
+      try {
+        const q = query(
+          collection(db, "orders"),
+          where("customerId", "==", currentUser.uid),
+          orderBy("createdAt", "desc"),
+          limit(20)
+        );
+        snap = await withTimeout(getDocs(q), LOAD_TIMEOUT_MS, "My orders query");
+      } catch (qErr) {
+        const code = String(qErr?.code || "").toLowerCase();
+        const msg = String(qErr?.message || "").toLowerCase();
+        if (code.includes("failed-precondition") || msg.includes("index")) {
+          const fallbackQ = query(
+            collection(db, "orders"),
+            where("customerId", "==", currentUser.uid),
+            limit(50)
+          );
+          snap = await withTimeout(getDocs(fallbackQ), LOAD_TIMEOUT_MS, "My orders fallback query");
+        } else {
+          throw qErr;
+        }
+      }
       loadingEl.classList.add("hidden");
       ordersLoaded = true;
 
@@ -389,14 +419,21 @@ export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirec
 
       cachedOrders = snap.docs.map((docSnap) => {
         const d = docSnap.data() || {};
+        const subtotal = Number.isFinite(Number(d.totalAmount)) ? Number(d.totalAmount) : 0;
+        const discountAmount = Number.isFinite(Number(d.discountAmount)) ? Math.max(0, Number(d.discountAmount)) : 0;
+        const finalTotal = Number.isFinite(Number(d.finalTotal)) && Number(d.finalTotal) > 0
+          ? Number(d.finalTotal)
+          : Math.max(0, subtotal - discountAmount);
         return {
           orderNumber: String(d.orderNumber || docSnap.id).trim(),
           createdMs: typeof d.createdAt === "number" ? d.createdAt : 0,
-          total: Number.isFinite(Number(d.totalAmount)) ? Number(d.totalAmount) : 0,
+          total: finalTotal,
+          subtotal,
+          discountAmount,
           status: String(d.status || "PENDING"),
           orderType: String(d.orderType || "PICKUP")
         };
-      });
+      }).sort((a, b) => (b.createdMs || 0) - (a.createdMs || 0)).slice(0, 20);
       renderMyOrdersList();
     } catch (err) {
       loadingEl.classList.add("hidden");
@@ -433,6 +470,11 @@ export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirec
     });
     $("menuMyOrdersBtn")?.addEventListener("click", async () => {
       try {
+        setMenuOpen(false);
+        if (typeof onOpenOrdersTab === "function") {
+          onOpenOrdersTab();
+          return;
+        }
         await openMyOrdersModal();
       } catch (err) {
         reportError(tr("myOrdersErr"), err);

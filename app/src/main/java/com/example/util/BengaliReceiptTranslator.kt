@@ -20,6 +20,7 @@ data class ReceiptStoreProfile(
 data class ReceiptTotals(
     val subtotal: Double,
     val discount: Double,
+    val deliveryCharge: Double = 0.0,
     val roundOff: Double,
     val netTotal: Double,
     val received: Double,
@@ -27,7 +28,17 @@ data class ReceiptTotals(
     val due: Double,
     val isCreditOrDue: Boolean,
     val previousDue: Double = 0.0,
-    val totalDue: Double = 0.0
+    val totalDue: Double = 0.0,
+    val khataDeposit: Double = 0.0,
+    val showKhataBlock: Boolean = false
+)
+
+data class ReceiptKhataRow(
+    val label: String,
+    val value: String,
+    val isBold: Boolean = false,
+    val isHighlightDue: Boolean = false,
+    val isHighlightDeposit: Boolean = false
 )
 
 object BengaliReceiptTranslator {
@@ -139,46 +150,66 @@ object BengaliReceiptTranslator {
             items.sumOf { if (it.subtotal > 0.0) it.subtotal else it.unitPrice * it.quantity }
         }
         val discount = sale.discount.coerceAtLeast(0.0)
-        val afterDiscount = (subtotal - discount).coerceAtLeast(0.0)
+        val deliveryCharge = CompleteOrderCheckoutLogic.paiseToRupees(sale.deliveryChargePaise.coerceAtLeast(0L))
+        val afterDiscountAndDelivery = (subtotal - discount + deliveryCharge).coerceAtLeast(0.0)
         val netTotal = sale.finalAmount
-        val rawRoundOff = netTotal - afterDiscount
+        val rawRoundOff = if (sale.roundOffPaise != 0L) {
+            CompleteOrderCheckoutLogic.paiseToRupees(sale.roundOffPaise)
+        } else {
+            netTotal - afterDiscountAndDelivery
+        }
         val roundOff = if (abs(rawRoundOff) < 0.005) 0.0 else rawRoundOff
 
         val isCreditOrDue = sale.paymentMode.equals("CREDIT", ignoreCase = true) || sale.dueAmount > 0.005
-        val received = if (isCreditOrDue) {
-            sale.receivedAmount.coerceAtLeast(0.0)
-        } else {
-            if (sale.receivedAmount > 0.0) sale.receivedAmount else netTotal
-        }
-        val due = if (isCreditOrDue) {
-            if (sale.dueAmount > 0.0) sale.dueAmount else (netTotal - received).coerceAtLeast(0.0)
+        val hasLinkedCustomer = sale.customerId.isNotBlank()
+        val khataDeposit = if (hasLinkedCustomer && sale.khataDeposit > 0.005) {
+            sale.khataDeposit
         } else {
             0.0
         }
-        val change = if (isCreditOrDue) {
+        val received = when {
+            khataDeposit > 0.005 -> netTotal + khataDeposit
+            isCreditOrDue -> sale.receivedAmount.coerceAtLeast(0.0)
+            sale.receivedAmount > 0.005 -> sale.receivedAmount
+            else -> netTotal
+        }
+        val due = if (isCreditOrDue) {
+            if (sale.dueAmount > 0.005) sale.dueAmount else (netTotal - received).coerceAtLeast(0.0)
+        } else {
+            0.0
+        }
+        val change = if (isCreditOrDue || khataDeposit > 0.005) {
             0.0
         } else {
             (received - netTotal).coerceAtLeast(0.0)
         }
-        val previousDue = if (isCreditOrDue) {
+        val previousDue = if (hasLinkedCustomer || isCreditOrDue) {
             when {
                 sale.previousBalance > 0.005 -> sale.previousBalance
-                customerRunningBalance != null && customerRunningBalance > due + 0.005 ->
+                customerRunningBalance != null && isCreditOrDue ->
                     (customerRunningBalance - due).coerceAtLeast(0.0)
+                customerRunningBalance != null && khataDeposit > 0.005 ->
+                    (customerRunningBalance + khataDeposit).coerceAtLeast(0.0)
+                customerRunningBalance != null && customerRunningBalance > 0.005 ->
+                    customerRunningBalance
                 else -> 0.0
             }
         } else {
             0.0
         }
-        val totalDue = if (isCreditOrDue) {
-            (previousDue + due).coerceAtLeast(due)
+        val totalDue = if (hasLinkedCustomer || isCreditOrDue) {
+            (previousDue + due - khataDeposit).coerceAtLeast(0.0)
         } else {
             0.0
         }
+        val showKhataBlock = (hasLinkedCustomer || isCreditOrDue) && (
+            isCreditOrDue || khataDeposit > 0.005 || previousDue > 0.005 || totalDue > 0.005
+        )
 
         return ReceiptTotals(
             subtotal = subtotal,
             discount = discount,
+            deliveryCharge = deliveryCharge,
             roundOff = roundOff,
             netTotal = netTotal,
             received = received,
@@ -186,8 +217,49 @@ object BengaliReceiptTranslator {
             due = due,
             isCreditOrDue = isCreditOrDue,
             previousDue = previousDue,
-            totalDue = totalDue
+            totalDue = totalDue,
+            khataDeposit = khataDeposit,
+            showKhataBlock = showKhataBlock
         )
+    }
+
+    /**
+     * Resolves the exact post-bill Khata balance snapshot for a [Sale] as of the moment that bill
+     * was created (`previousBalance + due - khataDeposit`). Using this snapshot instead of the
+     * customer's mutable live balance prevents double-counting when `previousBalance == 0.0` and
+     * keeps historical bills accurate after subsequent transactions.
+     */
+    fun resolveBillSnapshotBalance(sale: Sale): Double? {
+        val isCreditOrDue = sale.paymentMode.equals("CREDIT", ignoreCase = true) || sale.dueAmount > 0.005
+        val hasLinkedCustomer = sale.customerId.isNotBlank()
+        if (!hasLinkedCustomer && !isCreditOrDue) return null
+
+        val due = if (isCreditOrDue) {
+            if (sale.dueAmount > 0.005) sale.dueAmount
+            else (sale.finalAmount - sale.receivedAmount.coerceAtLeast(0.0)).coerceAtLeast(0.0)
+        } else {
+            0.0
+        }
+        val khataDeposit = if (hasLinkedCustomer && sale.khataDeposit > 0.005) sale.khataDeposit else 0.0
+        return (sale.previousBalance.coerceAtLeast(0.0) + due - khataDeposit).coerceAtLeast(0.0)
+    }
+
+    /**
+     * Reconciles a [Sale] with its matching ledger balance transition snapshot (when available)
+     * so receipts and notifications opened from Khata show the exact historical pre-sale and
+     * post-sale balances — even for legacy bills saved before `Sale.previousBalance` existed.
+     */
+    fun resolveSaleWithLedgerSnapshot(
+        sale: Sale,
+        ledgerPreviousBalance: Double?,
+        ledgerRunningBalance: Double?
+    ): Pair<Sale, Double?> {
+        if (ledgerPreviousBalance != null && ledgerRunningBalance != null) {
+            val prev = ledgerPreviousBalance.coerceAtLeast(0.0)
+            val running = ledgerRunningBalance.coerceAtLeast(0.0)
+            return sale.copy(previousBalance = prev) to running
+        }
+        return sale to resolveBillSnapshotBalance(sale)
     }
 
     /**
@@ -237,16 +309,15 @@ object BengaliReceiptTranslator {
     }
 
     /**
-     * Translates payment mode strictly from CASH, UPI, CREDIT, HOLD.
+     * Translates built-in and custom payment modes for receipts (dual-language in Bengali mode).
      */
     fun translatePaymentMode(mode: String, isBengali: Boolean): String {
-        return when (mode.uppercase(Locale.ROOT)) {
-            "CASH" -> if (isBengali) "নগদ (CASH)" else "CASH"
-            "UPI" -> if (isBengali) "ইউপিআই (UPI)" else "UPI"
-            "CREDIT" -> if (isBengali) "বাকি খাতা (CREDIT)" else "CREDIT (KHATA)"
-            "HOLD" -> if (isBengali) "হোল্ড (HOLD)" else "HOLD"
-            else -> mode
-        }
+        return com.example.data.model.PaymentModeRegistry.resolveReceiptLabel(
+            rawMode = mode,
+            isBn = isBengali,
+            dualLanguage = true,
+            configuredModes = com.example.data.store.StoreInfoManager.currentPaymentModes
+        )
     }
 
     fun phoneLabel(isBengali: Boolean): String =
@@ -317,11 +388,16 @@ object BengaliReceiptTranslator {
     fun dueAmountLabel(isBengali: Boolean): String =
         if (isBengali) "বকেয়া:" else "Due:"
 
-    fun previousDueLabel(isBengali: Boolean): String =
-        if (isBengali) "পূর্বের বকেয়া:" else "Previous due:"
+    fun khataDepositLabel(isBengali: Boolean): String =
+        if (isBengali) "খাতায় জমা:" else "Khata Deposit:"
 
-    fun totalDueLabel(isBengali: Boolean): String =
-        if (isBengali) "মোট বকেয়া:" else "Total due:"
+    fun previousDueLabel(isBengali: Boolean): String =
+        if (isBengali) "আগের বকেয়া:" else "Previous Due:"
+
+    fun currentDueLabel(isBengali: Boolean): String =
+        if (isBengali) "বর্তমান বকেয়া:" else "Current Due:"
+
+    fun totalDueLabel(isBengali: Boolean): String = currentDueLabel(isBengali)
 
     fun footerMessage(isBengali: Boolean): String =
         if (isBengali) "ধন্যবাদ! আবার আসবেন।" else "Thank you for shopping with us!"
@@ -393,6 +469,12 @@ object BengaliReceiptTranslator {
         return thermalDiscountLabel(isBengali)
     }
 
+    fun deliveryChargeLabel(isBengali: Boolean): String =
+        if (isBengali) "ডেলিভারি চার্জ:" else "Delivery Charge:"
+
+    fun thermalDeliveryChargeLabel(isBengali: Boolean): String =
+        if (isBengali) "ডেলিভারি চার্জ" else "Delivery Charge"
+
     fun thermalRoundOffLabel(isBengali: Boolean): String =
         if (isBengali) "রাউন্ড অফ" else "Round off"
 
@@ -408,26 +490,91 @@ object BengaliReceiptTranslator {
     fun thermalDueLabel(isBengali: Boolean): String =
         if (isBengali) "বকেয়া" else "Due"
 
+    fun thermalKhataDepositLabel(isBengali: Boolean): String =
+        if (isBengali) "খাতায় জমা" else "Khata Deposit"
+
     fun thermalPreviousDueLabel(isBengali: Boolean): String =
-        if (isBengali) "পূর্বের বকেয়া" else "Previous due"
+        if (isBengali) "আগের বকেয়া" else "Previous Due"
 
     fun thermalTotalDueLabel(isBengali: Boolean): String =
-        if (isBengali) "মোট বকেয়া" else "Total due"
+        if (isBengali) "বর্তমান বকেয়া" else "Current Due"
 
     fun thermalPaymentModeLabel(isBengali: Boolean): String =
         if (isBengali) "পেমেন্ট মাধ্যম" else "Payment Mode"
 
     /**
-     * Strictly single-language payment mode label for thermal receipts (no dual-language parentheses).
+     * Single shared Khata receipt block used below the Payment Mode line across Screen,
+     * Thermal (Bengali + English), PDF, PNG, and WhatsApp text receipts.
+     * Skipped completely for walk-ins with no due, and guaranteed never to duplicate rows.
+     */
+    fun buildKhataReceiptRows(
+        totals: ReceiptTotals,
+        isBengali: Boolean,
+        withColon: Boolean = true
+    ): List<ReceiptKhataRow> {
+        if (!totals.showKhataBlock) return emptyList()
+        val receivedLbl = if (withColon) cashReceivedLabel(isBengali) else thermalReceivedLabel(isBengali)
+        val depositLbl = if (withColon) khataDepositLabel(isBengali) else thermalKhataDepositLabel(isBengali)
+        val dueLbl = if (withColon) dueAmountLabel(isBengali) else thermalDueLabel(isBengali)
+        val prevDueLbl = if (withColon) previousDueLabel(isBengali) else thermalPreviousDueLabel(isBengali)
+        val currDueLbl = if (withColon) currentDueLabel(isBengali) else thermalTotalDueLabel(isBengali)
+
+        return buildList {
+            add(
+                ReceiptKhataRow(
+                    label = receivedLbl,
+                    value = formatCurrency(totals.received, isBengali),
+                    isBold = false
+                )
+            )
+            if (totals.khataDeposit > 0.005) {
+                add(
+                    ReceiptKhataRow(
+                        label = depositLbl,
+                        value = formatCurrency(totals.khataDeposit, isBengali),
+                        isBold = false,
+                        isHighlightDeposit = true
+                    )
+                )
+            }
+            if (totals.isCreditOrDue && totals.due > 0.005) {
+                add(
+                    ReceiptKhataRow(
+                        label = dueLbl,
+                        value = formatCurrency(totals.due, isBengali),
+                        isBold = true,
+                        isHighlightDue = true
+                    )
+                )
+            }
+            add(
+                ReceiptKhataRow(
+                    label = prevDueLbl,
+                    value = formatCurrency(totals.previousDue, isBengali),
+                    isBold = false
+                )
+            )
+            add(
+                ReceiptKhataRow(
+                    label = currDueLbl,
+                    value = formatCurrency(totals.totalDue, isBengali),
+                    isBold = true,
+                    isHighlightDue = totals.totalDue > 0.005
+                )
+            )
+        }
+    }
+
+    /**
+     * Strictly single-language payment mode label for thermal receipts (supports built-in and custom modes).
      */
     fun thermalPaymentModeValue(mode: String, isBengali: Boolean): String {
-        return when (mode.uppercase(Locale.ROOT)) {
-            "CASH" -> if (isBengali) "নগদ" else "CASH"
-            "UPI" -> if (isBengali) "ইউপিআই" else "UPI"
-            "CREDIT" -> if (isBengali) "বাকি (খাতা)" else "CREDIT"
-            "HOLD" -> if (isBengali) "হোল্ড" else "HOLD"
-            else -> mode
-        }
+        return com.example.data.model.PaymentModeRegistry.resolveReceiptLabel(
+            rawMode = mode,
+            isBn = isBengali,
+            dualLanguage = false,
+            configuredModes = com.example.data.store.StoreInfoManager.currentPaymentModes
+        )
     }
 
     fun thermalItemsCountLine(itemCount: Int, isBengali: Boolean): String {
@@ -529,18 +676,32 @@ object BengaliReceiptTranslator {
         // 5. Totals: Subtotal, Discount, Round off, Net Total, Received, Change or Due, Payment Mode, Thank-you line
         sb.appendLine("--------------------------------")
         sb.appendLine("${subtotalLabel(isBengali)} ${formatCurrency(totals.subtotal, isBengali)}")
-        sb.appendLine("${discountLabel(sale, isBengali)} ${formatDiscount(totals.discount, isBengali)}")
-        sb.appendLine("${roundOffLabel(isBengali)} ${formatSignedCurrency(totals.roundOff, isBengali)}")
-        sb.appendLine("*${netTotalLabel(isBengali)} ${formatCurrency(totals.netTotal, isBengali)}*")
-        sb.appendLine("${cashReceivedLabel(isBengali)} ${formatCurrency(totals.received, isBengali)}")
-        if (totals.isCreditOrDue) {
-            sb.appendLine("*${dueAmountLabel(isBengali)} ${formatCurrency(totals.due, isBengali)}*")
-            sb.appendLine("${previousDueLabel(isBengali)} ${formatCurrency(totals.previousDue, isBengali)}")
-            sb.appendLine("*${totalDueLabel(isBengali)} ${formatCurrency(totals.totalDue, isBengali)}*")
-        } else {
-            sb.appendLine("${changeLabel(isBengali)} ${formatCurrency(totals.change, isBengali)}")
+        if (abs(totals.discount) > 0.005) {
+            sb.appendLine("${discountLabel(sale, isBengali)} ${formatDiscount(totals.discount, isBengali)}")
         }
-        sb.appendLine("${paymentModeLabel(isBengali)} ${translatePaymentMode(sale.paymentMode, isBengali)}")
+        if (totals.deliveryCharge > 0.005) {
+            sb.appendLine("${deliveryChargeLabel(isBengali)} ${formatCurrency(totals.deliveryCharge, isBengali)}")
+        }
+        if (abs(totals.roundOff) > 0.005) {
+            sb.appendLine("${roundOffLabel(isBengali)} ${formatSignedCurrency(totals.roundOff, isBengali)}")
+        }
+        sb.appendLine("*${netTotalLabel(isBengali)} ${formatCurrency(totals.netTotal, isBengali)}*")
+        if (totals.showKhataBlock) {
+            sb.appendLine("${paymentModeLabel(isBengali)} ${translatePaymentMode(sale.paymentMode, isBengali)}")
+            buildKhataReceiptRows(totals, isBengali, withColon = true).forEach { row ->
+                if (row.isBold) {
+                    sb.appendLine("*${row.label} ${row.value}*")
+                } else {
+                    sb.appendLine("${row.label} ${row.value}")
+                }
+            }
+        } else {
+            sb.appendLine("${cashReceivedLabel(isBengali)} ${formatCurrency(totals.received, isBengali)}")
+            if (totals.change > 0.005) {
+                sb.appendLine("${changeLabel(isBengali)} ${formatCurrency(totals.change, isBengali)}")
+            }
+            sb.appendLine("${paymentModeLabel(isBengali)} ${translatePaymentMode(sale.paymentMode, isBengali)}")
+        }
         sb.appendLine("--------------------------------")
         sb.appendLine(footerMessage(isBengali))
 

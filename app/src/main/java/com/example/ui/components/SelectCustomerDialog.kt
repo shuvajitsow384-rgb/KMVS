@@ -72,7 +72,8 @@ fun SelectCustomerDialog(
     selectedCustomer: Customer?,
     onSelectCustomer: (Customer) -> Unit,
     onAddNewCustomer: (Customer) -> Unit,
-    onDismissRequest: () -> Unit
+    onDismissRequest: () -> Unit,
+    customerBalances: Map<String, Double>? = null
 ) {
     val isBn = LanguageManager.isBengali
     var searchQuery by remember { mutableStateOf("") }
@@ -216,9 +217,20 @@ fun SelectCustomerDialog(
                                     }
                                 }
 
-                                val dueColor = if (customer.balance > 0.0) appColors.dangerAccent else appColors.successGreen
+                                val liveBalance = if (customerBalances != null) {
+                                    customerBalances[customer.id] ?: 0.0
+                                } else {
+                                    customer.balance
+                                }
+                                val dueColor = if (liveBalance > 0.005) appColors.dangerAccent else appColors.successGreen
+                                val formattedBal = com.example.util.PosKhataBreakdownCalculator.formatAmount(liveBalance)
+                                val dueLabel = when {
+                                    liveBalance > 0.005 -> if (isBn) "বাকি: ₹$formattedBal" else "Due: ₹$formattedBal"
+                                    liveBalance < -0.005 -> if (isBn) "অগ্রিম: ₹$formattedBal" else "Adv: ₹$formattedBal"
+                                    else -> if (isBn) "বাকি: ₹0" else "Due: ₹0"
+                                }
                                 Text(
-                                    text = "Due: ₹${"%.2f".format(customer.balance)}",
+                                    text = dueLabel,
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp,
                                     color = dueColor
@@ -417,10 +429,11 @@ fun AddCustomerModal(
                             if (name.isNotBlank()) {
                                 val balanceVal = previousBalance.toDoubleOrNull() ?: 0.0
                                 val limitVal = creditLimitText.toDoubleOrNull() ?: 5000.0
+                                val normalizedPhone = com.example.util.CustomerNotificationService.normalizePhoneNumber(phone) ?: phone.trim()
                                 val newCust = Customer(
                                     id = UUID.randomUUID().toString(),
                                     name = name.trim(),
-                                    phone = phone.trim(),
+                                    phone = normalizedPhone,
                                     balance = balanceVal,
                                     creditLimit = limitVal
                                 )

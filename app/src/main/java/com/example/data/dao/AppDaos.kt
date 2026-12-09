@@ -182,6 +182,9 @@ interface CustomerDao {
     @Query("UPDATE customers SET needsSync = 1")
     suspend fun markAllCustomersNeedsSync(): Int
 
+    @Query("UPDATE customers SET dontSendSms = :dontSendSms WHERE id = :id")
+    suspend fun updateCustomerDontSendSms(id: String, dontSendSms: Boolean)
+
     @Query("DELETE FROM customers")
     suspend fun deleteAllCustomers()
 }
@@ -272,6 +275,15 @@ interface SaleDao {
     @Query("UPDATE sales SET needsSync = 1 WHERE isHeld = 0 AND paymentMode != 'HOLD'")
     suspend fun markAllNonHeldSalesNeedsSync(): Int
 
+    @Query("SELECT * FROM sales WHERE isHeld = 0 AND paymentMode != 'HOLD' AND datetime >= :startMs AND datetime < :endMs ORDER BY datetime DESC")
+    suspend fun getCompletedSalesBetweenSync(startMs: Long, endMs: Long): List<Sale>
+
+    @Query("UPDATE sales SET publicBillToken = :token, billLinkSharedAtMs = :sharedAtMs, needsSync = 1 WHERE id = :saleId")
+    suspend fun updatePublicBillMetadata(saleId: String, token: String, sharedAtMs: Long)
+
+    @Query("UPDATE sales SET billLinkSharedAtMs = :sharedAtMs, needsSync = 1 WHERE id = :saleId")
+    suspend fun updateBillLinkSharedAt(saleId: String, sharedAtMs: Long)
+
     @Query("DELETE FROM sales")
     suspend fun deleteAllSales()
 }
@@ -286,6 +298,9 @@ interface SaleItemDao {
 
     @Query("SELECT * FROM sale_items")
     fun getAllSaleItems(): Flow<List<SaleItem>>
+
+    @Query("SELECT * FROM sale_items WHERE saleId IN (:saleIds)")
+    suspend fun getItemsForSaleIdsSync(saleIds: List<String>): List<SaleItem>
 
     @Query("SELECT * FROM sale_items")
     suspend fun getAllSaleItemsSync(): List<SaleItem>
@@ -538,6 +553,24 @@ interface LedgerDao {
 
     @Query("UPDATE ledger_entries SET needsSync = 1")
     suspend fun markAllLedgerEntriesNeedsSync(): Int
+
+    @Query("UPDATE ledger_entries SET smsStatus = :status, smsSentAt = :sentAt WHERE id = :id")
+    suspend fun updateLedgerEntrySmsStatus(id: String, status: String, sentAt: Long)
+
+    @Query("UPDATE ledger_entries SET smsStatus = :status, smsError = :error, smsSentAt = :sentAt WHERE id = :id")
+    suspend fun updateLedgerEntrySmsResult(id: String, status: String, error: String, sentAt: Long)
+
+    @Query("UPDATE ledger_entries SET smsStatus = :status, smsError = :error, smsSentAt = :sentAt WHERE id IN (:ids)")
+    suspend fun updateLedgerEntriesSmsResult(ids: List<String>, status: String, error: String, sentAt: Long)
+
+    @Query("UPDATE ledger_entries SET smsRetryCount = :retryCount WHERE id IN (:ids)")
+    suspend fun updateLedgerEntriesSmsRetryCount(ids: List<String>, retryCount: Int)
+
+    @Query("SELECT * FROM ledger_entries WHERE (partyType = 'CUSTOMER' OR partyType = '') AND UPPER(smsStatus) = 'FAILED' ORDER BY datetime DESC")
+    suspend fun getFailedSmsLedgerEntriesSync(): List<LedgerEntry>
+
+    @Query("SELECT * FROM ledger_entries WHERE partyId = :customerId AND (partyType = 'CUSTOMER' OR partyType = '') AND UPPER(smsStatus) = 'FAILED' ORDER BY datetime DESC")
+    suspend fun getFailedSmsLedgerEntriesForCustomerSync(customerId: String): List<LedgerEntry>
 
     @Query("DELETE FROM ledger_entries")
     suspend fun deleteAllLedgerEntries()

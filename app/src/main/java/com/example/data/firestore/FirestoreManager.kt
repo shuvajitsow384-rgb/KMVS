@@ -3,12 +3,14 @@ package com.example.data.firestore
 import android.content.Context
 import android.util.Log
 import com.example.data.model.Customer
+import com.example.data.model.CustomerAccountLink
 import com.example.data.model.Employee
 import com.example.data.model.EmployeeAdvance
 import com.example.data.model.EmployeeAttendance
 import com.example.data.model.EmployeeSalaryDue
 import com.example.data.model.EmployeeSalaryPayment
 import com.example.data.model.Expense
+import com.example.data.model.KhataRequest
 import com.example.data.model.LedgerEntry
 import com.example.data.model.Offer
 import com.example.data.model.OnlineOrder
@@ -36,9 +38,12 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.GeoPoint
 import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.SetOptions
 import com.google.firebase.firestore.Source
+import com.google.firebase.firestore.WriteBatch
+import java.util.concurrent.ConcurrentHashMap
 import com.example.util.BatchPayloadItem
 import com.example.util.CloudServerDiagnostics
 import com.example.util.QuotaBudgetEngine
@@ -93,7 +98,13 @@ data class StoreSettingsProfile(
     val isFromCache: Boolean = false,
     val productCategories: List<String> = emptyList(),
     val categoriesCustomized: Boolean = false,
-    val hasCategoriesMetadata: Boolean = false
+    val hasCategoriesMetadata: Boolean = false,
+    val paymentModes: List<com.example.data.model.PaymentModeOption> = com.example.data.model.PaymentModeRegistry.BUILT_IN_MODES,
+    val paymentModeBehaviorHistory: Map<String, String> = emptyMap(),
+    val hasPaymentModesMetadata: Boolean = false,
+    val deliveryChargeEnabled: Boolean? = null,
+    val deliveryChargePaise: Long? = null,
+    val freeDeliveryAbovePaise: Long? = null
 )
 
 data class WipeCloudDataResult(
@@ -182,6 +193,118 @@ class FirestoreManager private constructor(private val appContext: Context) {
 
     fun setOnQuotaTrippedCallback(callback: (() -> Unit)?) {
         onQuotaTrippedCallback = callback
+    }
+
+    // In-memory index of APPROVED online customer uids per internal Khata customerId.
+    // Populated by streamApprovedCustomerAccounts() (MetadataChanges.EXCLUDE) so ledger
+    // mirror writes execute ONLY for linked customers with zero extra Firestore reads.
+    private val approvedUidsByCustomerId = ConcurrentHashMap<String, Set<String>>()
+
+    fun updateApprovedCustomerAccountLinks(links: List<CustomerAccountLink>) {
+        val grouped = links
+            .filter { it.isApproved && it.uid.isNotBlank() && it.linkedCustomerId.isNotBlank() }
+            .groupBy({ it.linkedCustomerId.trim() }, { it.uid.trim() })
+            .mapValues { (_, uids) -> uids.toSet() }
+        approvedUidsByCustomerId.clear()
+        approvedUidsByCustomerId.putAll(grouped)
+    }
+
+    fun clearApprovedCustomerAccountLinks() {
+        approvedUidsByCustomerId.clear()
+    }
+
+    private fun getLinkedUidsForCustomer(customerId: String): Set<String> {
+        val cleanId = customerId.trim()
+        if (cleanId.isBlank()) return emptySet()
+        return approvedUidsByCustomerId[cleanId].orEmpty()
+    }
+
+    private fun buildPrivateKhataSummaryMap(customer: Customer): Map<String, Any> {
+        return com.example.util.KhataLinkHelper.sanitizePrivateKhataSummaryMap(
+            customer = customer,
+            updatedAtValue = FieldValue.serverTimestamp()
+        )
+    }
+
+    fun linkedKhataUidCount(customerId: String): Int =
+        getLinkedUidsForCustomer(customerId).size
+
+    private fun buildPublicLedgerEntryMap(
+        entry: LedgerEntry,
+        mirrorDetails: com.example.util.KhataMirrorDetails? = null
+    ): Map<String, Any?> {
+        val extra = mirrorDetails?.takeIf { it.hasAnyDetail }?.toFirestoreFieldsMap().orEmpty()
+        return if (extra.isEmpty()) ledgerEntryToMap(entry) else ledgerEntryToMap(entry) + extra
+    }
+
+    private fun buildPrivateKhataEntryPair(
+        entry: LedgerEntry,
+        mirrorDetails: com.example.util.KhataMirrorDetails? = null
+    ): Pair<String, Map<String, Any>> {
+        return com.example.util.KhataLinkHelper.sanitizePrivateKhataEntryMap(
+            entry = entry,
+            mirrorDetails = mirrorDetails,
+            updatedAtValue = FieldValue.serverTimestamp()
+        )
+    }
+
+    private fun appendPrivateKhataSummaryToBatch(
+        firestore: FirebaseFirestore,
+        batch: WriteBatch,
+        customer: Customer?
+    ) {
+        if (customer == null) return
+        val uids = getLinkedUidsForCustomer(customer.id)
+        if (uids.isEmpty()) return
+        val summaryMap = buildPrivateKhataSummaryMap(customer)
+        for (uid in uids) {
+            batch.set(
+                firestore.collection("khata_accounts").document(uid),
+                summaryMap,
+                SetOptions.merge()
+            )
+        }
+    }
+
+    private fun appendPrivateKhataEntryToBatch(
+        firestore: FirebaseFirestore,
+        batch: WriteBatch,
+        entry: LedgerEntry,
+        mirrorDetails: com.example.util.KhataMirrorDetails? = null
+    ) {
+        if (!com.example.util.KhataLinkHelper.isCustomerLedgerEntry(entry)) return
+        val uids = getLinkedUidsForCustomer(entry.partyId)
+        if (uids.isEmpty()) return
+        val (safeEntryId, entryMap) = buildPrivateKhataEntryPair(entry, mirrorDetails)
+        for (uid in uids) {
+            batch.set(
+                firestore.collection("khata_accounts")
+                    .document(uid)
+                    .collection("entries")
+                    .document(safeEntryId),
+                entryMap,
+                SetOptions.merge()
+            )
+        }
+    }
+
+    private fun appendPrivateKhataEntryDeleteToBatch(
+        firestore: FirebaseFirestore,
+        batch: WriteBatch,
+        customerId: String,
+        entryId: String
+    ) {
+        val uids = getLinkedUidsForCustomer(customerId)
+        if (uids.isEmpty()) return
+        val safeEntryId = com.example.util.KhataLinkHelper.sanitizeFirestoreDocId(entryId)
+        for (uid in uids) {
+            batch.delete(
+                firestore.collection("khata_accounts")
+                    .document(uid)
+                    .collection("entries")
+                    .document(safeEntryId)
+            )
+        }
     }
 
     private fun handleListenerError(tag: String, error: FirebaseFirestoreException): Boolean {
@@ -517,6 +640,340 @@ class FirestoreManager private constructor(private val appContext: Context) {
         awaitClose { registration.remove() }
     }
 
+    // Snapshot listener for Online Khata access requests (MetadataChanges.EXCLUDE, no polling).
+    // Streams all statuses in a single listener so pending, rejected, and revoked requests stay live.
+    fun streamKhataRequests(): Flow<RemoteSnapshot<List<KhataRequest>>> = callbackFlow {
+        val firestore = db ?: run { close(); return@callbackFlow }
+        val registration = firestore.collection("khata_requests")
+            .addSnapshotListener(snapshotExecutor, MetadataChanges.EXCLUDE) { snapshot, error ->
+                if (error != null) {
+                    if (handleListenerError("KhataRequests", error)) {
+                        close()
+                        return@addSnapshotListener
+                    }
+                    DataSyncManager.recordError("Khata requests sync error: ${error.message}")
+                    return@addSnapshotListener
+                }
+                if (snapshot != null) {
+                    val requests = snapshot.documents
+                        .mapNotNull { docToKhataRequest(it) }
+                        .sortedByDescending { maxOf(it.reviewedAt, it.requestedAt) }
+                    trySend(RemoteSnapshot(requests, snapshot.metadata.isFromCache))
+                }
+            }
+        awaitClose { registration.remove() }
+    }
+
+    // Snapshot listener for APPROVED online customer accounts (MetadataChanges.EXCLUDE, no polling)
+    fun streamApprovedCustomerAccounts(): Flow<RemoteSnapshot<List<CustomerAccountLink>>> = callbackFlow {
+        val firestore = db ?: run { close(); return@callbackFlow }
+        val registration = firestore.collection("customer_accounts")
+            .whereEqualTo("khataStatus", KhataRequest.STATUS_APPROVED)
+            .addSnapshotListener(snapshotExecutor, MetadataChanges.EXCLUDE) { snapshot, error ->
+                if (error != null) {
+                    if (handleListenerError("ApprovedCustomerAccounts", error)) {
+                        close()
+                        return@addSnapshotListener
+                    }
+                    DataSyncManager.recordError("Approved Khata accounts sync error: ${error.message}")
+                    return@addSnapshotListener
+                }
+                if (snapshot != null) {
+                    val links = snapshot.documents.mapNotNull { docToCustomerAccountLink(it) }
+                    updateApprovedCustomerAccountLinks(links)
+                    trySend(RemoteSnapshot(links, snapshot.metadata.isFromCache))
+                }
+            }
+        awaitClose { registration.remove() }
+    }
+
+    private fun docToKhataRequest(doc: DocumentSnapshot): KhataRequest? {
+        val data = doc.data ?: return null
+        val uid = data["uid"]?.toString()?.trim().takeUnless { it.isNullOrBlank() } ?: doc.id
+        return KhataRequest(
+            uid = uid,
+            name = data["name"]?.toString()?.trim().orEmpty().ifBlank { "Customer" },
+            phone = data["phone"]?.toString()?.trim().orEmpty(),
+            email = data["email"]?.toString()?.trim().orEmpty(),
+            status = data["status"]?.toString()?.trim().orEmpty().ifBlank { KhataRequest.STATUS_PENDING },
+            requestedAt = extractTimestampMillis(data["requestedAt"]) ?: 0L,
+            reviewedAt = extractTimestampMillis(data["reviewedAt"]) ?: 0L,
+            reviewedBy = data["reviewedBy"]?.toString()?.trim().orEmpty(),
+            linkedCustomerId = data["linkedCustomerId"]?.toString()?.trim().orEmpty()
+        )
+    }
+
+    private fun docToCustomerAccountLink(doc: DocumentSnapshot): CustomerAccountLink? {
+        val data = doc.data ?: return null
+        val linkedId = data["linkedCustomerId"]?.toString()?.trim().orEmpty()
+        val status = data["khataStatus"]?.toString()?.trim().orEmpty()
+        if (linkedId.isBlank()) return null
+        return CustomerAccountLink(
+            uid = doc.id,
+            name = data["name"]?.toString()?.trim().orEmpty(),
+            phone = data["phone"]?.toString()?.trim().orEmpty(),
+            email = data["email"]?.toString()?.trim().orEmpty(),
+            linkedCustomerId = linkedId,
+            khataStatus = status,
+            updatedAt = extractTimestampMillis(data["updatedAt"]) ?: 0L
+        )
+    }
+
+    /**
+     * Approves a customer's Khata request in two safe phases:
+     * 1. Commits the core 3-document link (`khata_requests/{uid}`, `customer_accounts/{uid}`,
+     *    and `khata_accounts/{uid}` summary) atomically.
+     * 2. Backfills sanitized historical ledger entries into `khata_accounts/{uid}/entries/{entryId}`
+     *    in batches, with per-entry fallback so no single legacy entry can roll back the approval.
+     */
+    suspend fun approveKhataRequestAndBackfill(
+        request: KhataRequest,
+        customer: Customer,
+        customerLedgerEntries: List<LedgerEntry>,
+        reviewedBy: String,
+        mirrorDetailsByEntryId: Map<String, com.example.util.KhataMirrorDetails> = emptyMap()
+    ): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
+        val uid = request.uid.trim()
+        val cleanCustomerId = customer.id.trim()
+        if (uid.isBlank() || cleanCustomerId.isBlank()) {
+            return Result.failure(IllegalArgumentException("Invalid UID or Customer ID"))
+        }
+        return try {
+            val now = System.currentTimeMillis()
+            val safeReviewer = reviewedBy.trim().take(200)
+            val summaryMap = buildPrivateKhataSummaryMap(customer)
+
+            // Phase 1: Core link & summary commit (3 docs, atomic)
+            val coreBatch = firestore.batch()
+            coreBatch.set(
+                firestore.collection("khata_requests").document(uid),
+                mapOf(
+                    "uid" to uid,
+                    "status" to KhataRequest.STATUS_APPROVED,
+                    "linkedCustomerId" to cleanCustomerId,
+                    "reviewedAt" to now,
+                    "reviewedBy" to safeReviewer
+                ),
+                SetOptions.merge()
+            )
+            coreBatch.set(
+                firestore.collection("customer_accounts").document(uid),
+                mapOf(
+                    "linkedCustomerId" to cleanCustomerId,
+                    "khataStatus" to KhataRequest.STATUS_APPROVED,
+                    "updatedAt" to now
+                ),
+                SetOptions.merge()
+            )
+            coreBatch.set(
+                firestore.collection("khata_accounts").document(uid),
+                summaryMap,
+                SetOptions.merge()
+            )
+            coreBatch.commit().await()
+
+            val current = approvedUidsByCustomerId[cleanCustomerId].orEmpty()
+            approvedUidsByCustomerId[cleanCustomerId] = current + uid
+
+            // Phase 2: Sanitized historical entry backfill with per-entry fallback
+            val relevantEntries = customerLedgerEntries.filter {
+                it.partyId == customer.id && com.example.util.KhataLinkHelper.isCustomerLedgerEntry(it)
+            }
+            val preparedEntries = relevantEntries.map { entry ->
+                buildPrivateKhataEntryPair(entry, mirrorDetailsByEntryId[entry.id])
+            }
+            val entriesCollection = firestore.collection("khata_accounts")
+                .document(uid)
+                .collection("entries")
+
+            var failedEntryCount = 0
+            for (chunk in preparedEntries.chunked(350)) {
+                try {
+                    val entryBatch = firestore.batch()
+                    for ((safeEntryId, entryMap) in chunk) {
+                        entryBatch.set(
+                            entriesCollection.document(safeEntryId),
+                            entryMap,
+                            SetOptions.merge()
+                        )
+                    }
+                    entryBatch.commit().await()
+                } catch (batchErr: Exception) {
+                    if (batchErr is CancellationException) throw batchErr
+                    Log.w(TAG, "Khata entry backfill chunk failed (${batchErr.message}); retrying entries individually")
+                    for ((safeEntryId, entryMap) in chunk) {
+                        try {
+                            entriesCollection.document(safeEntryId)
+                                .set(entryMap, SetOptions.merge())
+                                .await()
+                        } catch (entryErr: Exception) {
+                            if (entryErr is CancellationException) throw entryErr
+                            failedEntryCount++
+                            DataSyncManager.recordError(
+                                "Khata entry backfill skipped ($safeEntryId): ${entryErr.message}",
+                                entryErr.stackTraceToString(),
+                                entryErr
+                            )
+                        }
+                    }
+                }
+            }
+            if (failedEntryCount > 0) {
+                Log.w(TAG, "Approved Khata for $uid with $failedEntryCount skipped legacy entries")
+            }
+
+            Result.success(Unit)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DataSyncManager.recordError("Approve Khata request error: ${e.message}", e.stackTraceToString(), e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Rejects a pending Khata request so the customer sees "Please contact the store".
+     */
+    suspend fun rejectKhataRequest(uid: String, reviewedBy: String): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
+        val cleanUid = uid.trim()
+        if (cleanUid.isBlank()) return Result.failure(IllegalArgumentException("Missing UID"))
+        return try {
+            val now = System.currentTimeMillis()
+            val batch = firestore.batch()
+            batch.set(
+                firestore.collection("khata_requests").document(cleanUid),
+                mapOf(
+                    "status" to KhataRequest.STATUS_REJECTED,
+                    "reviewedAt" to now,
+                    "reviewedBy" to reviewedBy
+                ),
+                SetOptions.merge()
+            )
+            batch.set(
+                firestore.collection("customer_accounts").document(cleanUid),
+                mapOf(
+                    "khataStatus" to KhataRequest.STATUS_REJECTED,
+                    "updatedAt" to now
+                ),
+                SetOptions.merge()
+            )
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DataSyncManager.recordError("Reject Khata request error: ${e.message}", e.stackTraceToString(), e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Revokes a customer's Private Online Khata access: clears `linkedCustomerId`,
+     * marks `khataStatus = REVOKED` on `customer_accounts/{uid}` and `khata_requests/{uid}`,
+     * and deletes `khata_accounts/{uid}` plus all its `entries` subcollection docs.
+     */
+    suspend fun revokeCustomerKhataAccess(
+        uid: String,
+        customerId: String,
+        reviewedBy: String
+    ): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
+        val cleanUid = uid.trim()
+        if (cleanUid.isBlank()) return Result.failure(IllegalArgumentException("Missing UID"))
+        return try {
+            val now = System.currentTimeMillis()
+            val entryDocs = runCatching {
+                firestore.collection("khata_accounts")
+                    .document(cleanUid)
+                    .collection("entries")
+                    .get()
+                    .await()
+                    .documents
+            }.getOrDefault(emptyList())
+
+            val ops = mutableListOf<WriteBatch.() -> Unit>()
+            for (doc in entryDocs) {
+                ops.add { delete(doc.reference) }
+            }
+            ops.add {
+                delete(firestore.collection("khata_accounts").document(cleanUid))
+            }
+            ops.add {
+                set(
+                    firestore.collection("customer_accounts").document(cleanUid),
+                    mapOf(
+                        "linkedCustomerId" to "",
+                        "khataStatus" to KhataRequest.STATUS_REVOKED,
+                        "updatedAt" to now
+                    ),
+                    SetOptions.merge()
+                )
+            }
+            ops.add {
+                set(
+                    firestore.collection("khata_requests").document(cleanUid),
+                    mapOf(
+                        "uid" to cleanUid,
+                        "status" to KhataRequest.STATUS_REVOKED,
+                        "linkedCustomerId" to "",
+                        "reviewedAt" to now,
+                        "reviewedBy" to reviewedBy
+                    ),
+                    SetOptions.merge()
+                )
+            }
+
+            for (chunk in ops.chunked(380)) {
+                val batch = firestore.batch()
+                chunk.forEach { applyOp -> batch.applyOp() }
+                batch.commit().await()
+            }
+
+            val cleanCustomerId = customerId.trim()
+            if (cleanCustomerId.isNotBlank()) {
+                val updated = approvedUidsByCustomerId[cleanCustomerId].orEmpty() - cleanUid
+                if (updated.isEmpty()) approvedUidsByCustomerId.remove(cleanCustomerId)
+                else approvedUidsByCustomerId[cleanCustomerId] = updated
+            }
+            Result.success(Unit)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DataSyncManager.recordError("Revoke Khata access error: ${e.message}", e.stackTraceToString(), e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Resets a rejected or revoked Khata request by deleting `khata_requests/{uid}` and clearing
+     * stale `khataStatus` / `linkedCustomerId` on `customer_accounts/{uid}` so the customer can
+     * submit a fresh Khata access request from the web store.
+     */
+    suspend fun resetKhataRequest(uid: String): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
+        val cleanUid = uid.trim()
+        if (cleanUid.isBlank()) return Result.failure(IllegalArgumentException("Missing UID"))
+        return try {
+            val now = System.currentTimeMillis()
+            val batch = firestore.batch()
+            batch.delete(firestore.collection("khata_requests").document(cleanUid))
+            batch.set(
+                firestore.collection("customer_accounts").document(cleanUid),
+                mapOf(
+                    "khataStatus" to "",
+                    "linkedCustomerId" to "",
+                    "updatedAt" to now
+                ),
+                SetOptions.merge()
+            )
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DataSyncManager.recordError("Reset Khata request error: ${e.message}", e.stackTraceToString(), e)
+            Result.failure(e)
+        }
+    }
+
     // Snapshot listeners flow for Incoming Online Orders
     fun streamOrders(): Flow<RemoteSnapshot<List<OnlineOrder>>> = callbackFlow {
         val firestore = db ?: run { close(); return@callbackFlow }
@@ -621,12 +1078,12 @@ class FirestoreManager private constructor(private val appContext: Context) {
     }
 
     /**
-     * Atomically commits an online order completion into a normal POS Sale in ONE Firestore WriteBatch:
-     * - `sales/{saleId}` and `sale_items/{itemId}`
-     * - updated `products/{productId}` stock and `public_catalog/{productId}` mirrors
-     * - for Credit: `customers/{customerId}`, `ledger_entries/{ledgerId}`, and `customers/{customerId}/public_ledger/{ledgerId}`
-     * - `orders/{orderId}` and `order_refs/{refId}` status/payment updates (preserving existing field names)
-     * - `customer_accounts/{customerId}.completedOrderCount` increment (guarded against duplicate completion)
+     * Atomically commits an online order completion into a normal POS Sale in ONE Firestore transaction:
+     * - Reads and rejects if `orders/{orderId}` is already COMPLETED/DELIVERED/CANCELLED/REJECTED or `sales/{saleId}` exists
+     * - Reads live `products/{productId}` stock and deducts safely without ever going negative
+     * - Writes `sales/{saleId}` (with embedded items), updated `products/{productId}` + `public_catalog/{productId}`,
+     *   Customer Khata balance + all `ledger_entries` (credit and/or excess cash adjustment) + public & private mirrors,
+     *   `orders/{orderId}` & `order_refs/{refId}` status/payment updates, and `customer_accounts.completedOrderCount`.
      */
     suspend fun commitOnlineOrderCompletionAtomically(
         plan: com.example.util.OnlineOrderCompletionPlan,
@@ -634,135 +1091,356 @@ class FirestoreManager private constructor(private val appContext: Context) {
     ): Result<Unit> {
         val firestore = db ?: return Result.failure(Exception("Firestore not initialized or user not signed in"))
         return try {
-            // Extra server/cache idempotency guard: if this deterministic saleId already exists in Firestore,
-            // do not double-deduct stock or double-increment completedOrderCount.
+            val orderDocRef = firestore.collection("orders").document(plan.order.id)
             val saleDocRef = firestore.collection("sales").document(plan.sale.id)
-            val existingCloudSale = runCatching { saleDocRef.get().await() }.getOrNull()
-            if (existingCloudSale != null && existingCloudSale.exists()) {
-                val orderUpdates = mapOf<String, Any>(
-                    "status" to "COMPLETED",
-                    "paymentStatus" to plan.orderPaymentStatus,
-                    "paymentMode" to plan.orderPaymentMode,
-                    "updatedAt" to plan.completedAtMs
-                )
-                val repairBatch = firestore.batch()
-                repairBatch.set(
-                    firestore.collection("orders").document(plan.order.id),
-                    orderUpdates,
+            val catalogCol = firestore.collection(
+                com.example.util.OnlineCatalogPublisher.COLLECTION_PUBLIC_CATALOG
+            )
+            val catalogMirrorIds = catalogMirrorProducts.mapNotNull { it.id.takeIf(String::isNotBlank) }.toSet()
+            val customerLinkedUids = plan.updatedCustomer?.let { getLinkedUidsForCustomer(it.id) }.orEmpty()
+            val ledgerLinkedUidsByParty = plan.allLedgerEntries
+                .filter { com.example.util.KhataLinkHelper.isCustomerLedgerEntry(it) }
+                .map { it.partyId }
+                .distinct()
+                .associateWith { getLinkedUidsForCustomer(it) }
+
+            firestore.runTransaction { transaction ->
+                // --- READ PHASE (all transaction.get calls must precede any writes) ---
+                val orderSnap = transaction.get(orderDocRef)
+                val serverOrderStatus = orderSnap.getString("status")?.trim().orEmpty()
+                if (com.example.util.OnlineOrderSaleHelper.isCompletedStatus(serverOrderStatus)) {
+                    throw IllegalStateException("Order #${plan.orderRefId} is already completed.")
+                }
+                if (com.example.util.OnlineOrderSaleHelper.isCancelledOrRejectedStatus(serverOrderStatus)) {
+                    throw IllegalStateException("Order #${plan.orderRefId} is already cancelled.")
+                }
+
+                val saleSnap = transaction.get(saleDocRef)
+                if (saleSnap.exists()) {
+                    throw IllegalStateException("Order #${plan.orderRefId} is already completed.")
+                }
+
+                val resolvedProducts = plan.updatedProducts.map { prod ->
+                    val prodRef = firestore.collection("products").document(prod.id)
+                    val prodSnap = transaction.get(prodRef)
+                    val liveNextStock = if (prodSnap.exists()) {
+                        val serverStock = (prodSnap.get("currentStock") as? Number)?.toDouble() ?: prod.currentStock
+                        val deductBase = plan.productBaseDeductions[prod.id] ?: 0.0
+                        com.example.util.PosCartLogic.roundClean(
+                            (serverStock - deductBase).coerceAtLeast(0.0),
+                            3
+                        )
+                    } else {
+                        prod.currentStock.coerceAtLeast(0.0)
+                    }
+                    prod.copy(currentStock = liveNextStock)
+                }
+
+                val resolvedCustomer = plan.updatedCustomer?.let { cust ->
+                    val custRef = firestore.collection("customers").document(cust.id)
+                    val custSnap = transaction.get(custRef)
+                    val serverBalDouble = (custSnap.get("balance") as? Number)?.toDouble()
+                    if (custSnap.exists() && serverBalDouble != null && serverBalDouble.isFinite()) {
+                        val serverBalPaise = com.example.util.CompleteOrderCheckoutLogic
+                            .rupeesToPaise(serverBalDouble)
+                            .coerceAtLeast(0L)
+                        val nextBalPaise = (serverBalPaise + plan.dueAddedPaise - plan.khataDepositPaise)
+                            .coerceAtLeast(0L)
+                        cust.copy(
+                            balance = com.example.util.CompleteOrderCheckoutLogic.paiseToRupees(nextBalPaise)
+                        )
+                    } else {
+                        cust
+                    }
+                }
+
+                // --- WRITE PHASE (all mutations committed atomically together) ---
+                // 1. Sale (with embedded items)
+                transaction.set(
+                    saleDocRef,
+                    saleToMap(plan.sale, plan.saleItems),
                     SetOptions.merge()
                 )
-                if (plan.orderRefId.isNotBlank()) {
-                    repairBatch.set(
-                        firestore.collection("order_refs").document(plan.orderRefId),
-                        orderUpdates,
+
+                // 2. Deducted Product stock & Public catalog mirror
+                for (product in resolvedProducts) {
+                    transaction.set(
+                        firestore.collection("products").document(product.id),
+                        productToMap(product),
                         SetOptions.merge()
                     )
-                }
-                repairBatch.commit().await()
-                return Result.success(Unit)
-            }
-
-            val batch = firestore.batch()
-
-            // 1. Sale (with embedded items to save Spark write/read quota)
-            batch.set(
-                saleDocRef,
-                saleToMap(plan.sale, plan.saleItems),
-                SetOptions.merge()
-            )
-
-            // 3. Deducted Product stock
-            for (product in plan.updatedProducts) {
-                batch.set(
-                    firestore.collection("products").document(product.id),
-                    productToMap(product),
-                    SetOptions.merge()
-                )
-            }
-
-            // 4. Public catalog stock mirror
-            if (catalogMirrorProducts.isNotEmpty()) {
-                val catalogCol = firestore.collection(
-                    com.example.util.OnlineCatalogPublisher.COLLECTION_PUBLIC_CATALOG
-                )
-                for (catalogProd in catalogMirrorProducts) {
-                    if (catalogProd.id.isNotBlank()) {
-                        batch.set(
-                            catalogCol.document(catalogProd.id),
+                    if (product.id in catalogMirrorIds) {
+                        transaction.set(
+                            catalogCol.document(product.id),
                             com.example.util.OnlineCatalogPublisher.toPublicCatalogMap(
-                                product = catalogProd,
+                                product = product,
                                 updatedAtValue = FieldValue.serverTimestamp()
                             )
                         )
                     }
                 }
-            }
 
-            // 5. Credit Khata customer balance + ledger_entries + public_ledger mirror
-            if (plan.updatedCustomer != null) {
-                batch.set(
-                    firestore.collection("customers").document(plan.updatedCustomer.id),
-                    customerToMap(plan.updatedCustomer),
-                    SetOptions.merge()
+                // 3. Khata customer balance + private khata_accounts summary
+                if (resolvedCustomer != null) {
+                    transaction.set(
+                        firestore.collection("customers").document(resolvedCustomer.id),
+                        customerToMap(resolvedCustomer),
+                        SetOptions.merge()
+                    )
+                    if (customerLinkedUids.isNotEmpty()) {
+                        val summaryMap = buildPrivateKhataSummaryMap(resolvedCustomer)
+                        for (uid in customerLinkedUids) {
+                            transaction.set(
+                                firestore.collection("khata_accounts").document(uid),
+                                summaryMap,
+                                SetOptions.merge()
+                            )
+                        }
+                    }
+                }
+
+                // 4. All Khata ledger entries (SALE_CREDIT and/or PAYMENT_RECEIVED) + public & private mirrors
+                for (entry in plan.allLedgerEntries) {
+                    transaction.set(
+                        firestore.collection("ledger_entries").document(entry.id),
+                        ledgerEntryToMap(entry),
+                        SetOptions.merge()
+                    )
+                    if (com.example.util.KhataLinkHelper.isCustomerLedgerEntry(entry)) {
+                        val mirrorDetails = com.example.util.KhataEntryDetailsHelper.buildForEntry(
+                            entry = entry,
+                            linkedSale = plan.sale,
+                            saleItems = plan.saleItems,
+                            configuredPaymentModes = com.example.data.store.StoreInfoManager.currentPaymentModes,
+                            onlineOrderNumber = plan.order.orderNumber
+                        )
+                        transaction.set(
+                            firestore.collection("customers")
+                                .document(entry.partyId)
+                                .collection("public_ledger")
+                                .document(entry.id),
+                            buildPublicLedgerEntryMap(entry, mirrorDetails),
+                            SetOptions.merge()
+                        )
+                        val linkedUids = ledgerLinkedUidsByParty[entry.partyId].orEmpty()
+                        if (linkedUids.isNotEmpty()) {
+                            val (safeEntryId, entryMap) = buildPrivateKhataEntryPair(entry, mirrorDetails)
+                            for (uid in linkedUids) {
+                                transaction.set(
+                                    firestore.collection("khata_accounts")
+                                        .document(uid)
+                                        .collection("entries")
+                                        .document(safeEntryId),
+                                    entryMap,
+                                    SetOptions.merge()
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 5. Order & order_refs status update
+                val orderUpdates = linkedMapOf<String, Any>(
+                    "status" to "COMPLETED",
+                    "paymentStatus" to plan.orderPaymentStatus,
+                    "paymentMode" to plan.orderPaymentMode,
+                    "discountType" to plan.discountType,
+                    "discountValue" to plan.discountValue,
+                    "discountAmount" to plan.discountAmount,
+                    "discountPaise" to plan.discountPaise,
+                    "discountPercent" to plan.discountPercent,
+                    "deliveryChargePaise" to plan.deliveryChargePaise,
+                    "deliveryChargeWaiveReason" to plan.deliveryChargeWaiveReason,
+                    "roundOffPaise" to plan.roundOffPaise,
+                    "discountReason" to plan.discountReason,
+                    "discountApprovedBy" to plan.discountApprovedBy,
+                    "utrLast4" to plan.utrLast4,
+                    "finalTotal" to plan.finalTotal,
+                    "totalPaise" to com.example.util.CompleteOrderCheckoutLogic.rupeesToPaise(plan.finalTotal),
+                    "updatedAt" to plan.completedAtMs
                 )
-            }
-            if (plan.ledgerEntry != null) {
-                val ledgerMap = ledgerEntryToMap(plan.ledgerEntry)
-                batch.set(
-                    firestore.collection("ledger_entries").document(plan.ledgerEntry.id),
-                    ledgerMap,
-                    SetOptions.merge()
-                )
-                if (com.example.util.KhataLinkHelper.isCustomerLedgerEntry(plan.ledgerEntry)) {
-                    batch.set(
-                        firestore.collection("customers")
-                            .document(plan.ledgerEntry.partyId)
-                            .collection("public_ledger")
-                            .document(plan.ledgerEntry.id),
-                        ledgerMap,
+                transaction.set(orderDocRef, orderUpdates, SetOptions.merge())
+                if (plan.orderRefId.isNotBlank()) {
+                    transaction.set(
+                        firestore.collection("order_refs").document(plan.orderRefId),
+                        orderUpdates,
                         SetOptions.merge()
                     )
                 }
-            }
 
-            // 6. Order & order_refs status update (preserving existing field names)
-            val orderUpdates = mapOf<String, Any>(
-                "status" to "COMPLETED",
-                "paymentStatus" to plan.orderPaymentStatus,
-                "paymentMode" to plan.orderPaymentMode,
-                "updatedAt" to plan.completedAtMs
+                // 6. Customer account completedOrderCount increment
+                if (plan.shouldIncrementCompletedOrderCount && plan.order.customerId.isNotBlank()) {
+                    transaction.set(
+                        firestore.collection("customer_accounts").document(plan.order.customerId),
+                        mapOf(
+                            "completedOrderCount" to FieldValue.increment(1L),
+                            "updatedAt" to plan.completedAtMs
+                        ),
+                        SetOptions.merge()
+                    )
+                }
+
+                null
+            }.await()
+
+            Result.success(Unit)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.e(TAG, "Atomic online order completion transaction error", e)
+            DataSyncManager.recordError("Online order completion error: ${e.message}", e.stackTraceToString(), e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Creates or rotates a read-only `public_bills/{token}` document (strictly customer-safe fields),
+     * revokes any previous token in the same batch, and records the active token on `sales/{saleId}`
+     * and (if present) `orders/{orderId}`.
+     */
+    suspend fun saveOrRotatePublicBill(
+        newToken: String,
+        previousToken: String?,
+        storeName: String,
+        billNo: String,
+        sale: Sale,
+        items: List<SaleItem>,
+        orderId: String? = null
+    ): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized or user not signed in"))
+        val cleanNewToken = newToken.trim()
+        if (cleanNewToken.length < com.example.util.PublicBillHelper.PUBLIC_BILL_TOKEN_LENGTH) {
+            return Result.failure(IllegalArgumentException("Public bill token must be at least 48 characters"))
+        }
+        return try {
+            val batch = firestore.batch()
+            val payload = com.example.util.PublicBillHelper.buildPublicBillDocumentMap(
+                storeName = storeName,
+                billNo = billNo,
+                sale = sale,
+                items = items,
+                createdAtValue = FieldValue.serverTimestamp()
             )
             batch.set(
-                firestore.collection("orders").document(plan.order.id),
-                orderUpdates,
-                SetOptions.merge()
+                firestore.collection(com.example.util.PublicBillHelper.COLLECTION_PUBLIC_BILLS)
+                    .document(cleanNewToken),
+                payload
             )
-            if (plan.orderRefId.isNotBlank()) {
+            val cleanOld = previousToken?.trim().orEmpty()
+            if (cleanOld.isNotBlank() && cleanOld != cleanNewToken) {
                 batch.set(
-                    firestore.collection("order_refs").document(plan.orderRefId),
-                    orderUpdates,
-                    SetOptions.merge()
-                )
-            }
-
-            // 7. Customer account completedOrderCount increment
-            if (plan.shouldIncrementCompletedOrderCount && plan.order.customerId.isNotBlank()) {
-                batch.set(
-                    firestore.collection("customer_accounts").document(plan.order.customerId),
+                    firestore.collection(com.example.util.PublicBillHelper.COLLECTION_PUBLIC_BILLS)
+                        .document(cleanOld),
                     mapOf(
-                        "completedOrderCount" to FieldValue.increment(1L),
-                        "updatedAt" to plan.completedAtMs
+                        "active" to false,
+                        "revoked" to true,
+                        "revokedAt" to FieldValue.serverTimestamp()
                     ),
                     SetOptions.merge()
                 )
             }
-
+            if (sale.id.isNotBlank()) {
+                batch.set(
+                    firestore.collection("sales").document(sale.id),
+                    mapOf("publicBillToken" to cleanNewToken),
+                    SetOptions.merge()
+                )
+            }
+            val cleanOrderId = orderId?.trim().orEmpty()
+            if (cleanOrderId.isNotBlank()) {
+                batch.set(
+                    firestore.collection("orders").document(cleanOrderId),
+                    mapOf("publicBillToken" to cleanNewToken),
+                    SetOptions.merge()
+                )
+            }
             batch.commit().await()
             Result.success(Unit)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            Log.e(TAG, "Atomic online order completion error", e)
-            DataSyncManager.recordError("Online order completion error: ${e.message}", e.stackTraceToString(), e)
+            Log.e(TAG, "Error saving public bill link", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Revokes a `public_bills/{token}` document and clears the active token on the sale & order.
+     */
+    suspend fun revokePublicBill(
+        token: String,
+        saleId: String,
+        orderId: String? = null
+    ): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized or user not signed in"))
+        val cleanToken = token.trim()
+        return try {
+            val batch = firestore.batch()
+            if (cleanToken.isNotBlank()) {
+                batch.set(
+                    firestore.collection(com.example.util.PublicBillHelper.COLLECTION_PUBLIC_BILLS)
+                        .document(cleanToken),
+                    mapOf(
+                        "active" to false,
+                        "revoked" to true,
+                        "revokedAt" to FieldValue.serverTimestamp()
+                    ),
+                    SetOptions.merge()
+                )
+            }
+            if (saleId.isNotBlank()) {
+                batch.set(
+                    firestore.collection("sales").document(saleId),
+                    mapOf("publicBillToken" to ""),
+                    SetOptions.merge()
+                )
+            }
+            val cleanOrderId = orderId?.trim().orEmpty()
+            if (cleanOrderId.isNotBlank()) {
+                batch.set(
+                    firestore.collection("orders").document(cleanOrderId),
+                    mapOf("publicBillToken" to ""),
+                    SetOptions.merge()
+                )
+            }
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.e(TAG, "Error revoking public bill link", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Records ONLY that staff tapped share/copy for the bill link (never claims WhatsApp delivery).
+     */
+    suspend fun recordPublicBillLinkShared(
+        saleId: String,
+        orderId: String? = null,
+        sharedAtMs: Long = System.currentTimeMillis()
+    ): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized or user not signed in"))
+        return try {
+            val batch = firestore.batch()
+            if (saleId.isNotBlank()) {
+                batch.set(
+                    firestore.collection("sales").document(saleId),
+                    mapOf("billLinkSharedAtMs" to sharedAtMs),
+                    SetOptions.merge()
+                )
+            }
+            val cleanOrderId = orderId?.trim().orEmpty()
+            if (cleanOrderId.isNotBlank()) {
+                batch.set(
+                    firestore.collection("orders").document(cleanOrderId),
+                    mapOf("billLinkSharedAtMs" to sharedAtMs),
+                    SetOptions.merge()
+                )
+            }
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.e(TAG, "Error recording public bill link shared timestamp", e)
             Result.failure(e)
         }
     }
@@ -911,7 +1589,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
         }
     }
 
-    // Delete Product + its public_catalog mirror in the same Firestore WriteBatch
+    // Delete Product + its public_catalog mirror + its product_full_images doc in the same Firestore WriteBatch
     suspend fun deleteProduct(id: String): Result<Unit> {
         val firestore = db ?: return Result.failure(Exception("Firestore not initialized or user not signed in"))
         if (id.isBlank()) {
@@ -924,11 +1602,87 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 firestore.collection(com.example.util.OnlineCatalogPublisher.COLLECTION_PUBLIC_CATALOG)
                     .document(id)
             )
+            batch.delete(firestore.collection("product_full_images").document(id))
             batch.commit().await()
             Result.success(Unit)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             DataSyncManager.recordError("Delete product error: ${e.message}", error = e)
+            Result.failure(e)
+        }
+    }
+
+    // Push full-resolution (~1000px) product photo to separate product_full_images/{productId} collection
+    suspend fun pushProductFullImage(
+        productId: String,
+        fullImageData: String,
+        thumbHash: String,
+        width: Int,
+        height: Int
+    ): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized or user not signed in"))
+        if (productId.isBlank() || fullImageData.isBlank()) {
+            return Result.failure(IllegalArgumentException("Product ID or full image data is blank"))
+        }
+        if (fullImageData.length > com.example.util.PhotoCompressor.PRODUCT_FULL_MAX_CHARS) {
+            return Result.failure(IllegalArgumentException("Full image exceeds Firestore safe size limit"))
+        }
+        return try {
+            val payload = hashMapOf<String, Any>(
+                "productId" to productId,
+                "fullImageData" to fullImageData,
+                "thumbHash" to thumbHash,
+                "width" to width,
+                "height" to height,
+                "updatedAt" to System.currentTimeMillis()
+            )
+            firestore.collection("product_full_images")
+                .document(productId)
+                .set(payload, SetOptions.merge())
+                .await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w(TAG, "Push product full image failed for $productId: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    // On-demand single-doc fetch of full-resolution (~1000px) product photo for the preview dialog
+    suspend fun fetchProductFullImage(productId: String): Result<String?> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized or user not signed in"))
+        if (productId.isBlank()) return Result.success(null)
+        return try {
+            val snap = firestore.collection("product_full_images")
+                .document(productId)
+                .get()
+                .await()
+            val data = if (snap.exists()) {
+                snap.getString("fullImageData")?.takeIf { it.isNotBlank() }
+            } else {
+                null
+            }
+            Result.success(data)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w(TAG, "Fetch product full image failed for $productId: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    // Delete separate full-resolution product photo when photo is cleared from a product
+    suspend fun deleteProductFullImage(productId: String): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized or user not signed in"))
+        if (productId.isBlank()) return Result.success(Unit)
+        return try {
+            firestore.collection("product_full_images")
+                .document(productId)
+                .delete()
+                .await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Log.w(TAG, "Delete product full image failed for $productId: ${e.message}")
             Result.failure(e)
         }
     }
@@ -987,7 +1741,8 @@ class FirestoreManager private constructor(private val appContext: Context) {
         items: List<SaleItem>,
         updatedProducts: List<Product>,
         updatedCustomer: Customer?,
-        ledgerEntry: LedgerEntry?,
+        ledgerEntry: LedgerEntry? = null,
+        ledgerEntries: List<LedgerEntry> = emptyList(),
         catalogMirrorProducts: List<Product> = emptyList()
     ): Result<Unit> {
         val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
@@ -1031,24 +1786,37 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     customerToMap(updatedCustomer),
                     SetOptions.merge()
                 )
+                appendPrivateKhataSummaryToBatch(firestore, batch, updatedCustomer)
             }
 
-            if (ledgerEntry != null) {
-                val ledgerMap = ledgerEntryToMap(ledgerEntry)
+            val allEntries = buildList {
+                if (ledgerEntry != null) add(ledgerEntry)
+                addAll(ledgerEntries)
+            }
+            val configuredModes = com.example.data.store.StoreInfoManager.currentPaymentModes
+            for (entry in allEntries) {
+                val ledgerMap = ledgerEntryToMap(entry)
                 batch.set(
-                    firestore.collection("ledger_entries").document(ledgerEntry.id),
+                    firestore.collection("ledger_entries").document(entry.id),
                     ledgerMap,
                     SetOptions.merge()
                 )
-                if (com.example.util.KhataLinkHelper.isCustomerLedgerEntry(ledgerEntry)) {
+                if (com.example.util.KhataLinkHelper.isCustomerLedgerEntry(entry)) {
+                    val mirrorDetails = com.example.util.KhataEntryDetailsHelper.buildForEntry(
+                        entry = entry,
+                        linkedSale = sale,
+                        saleItems = items,
+                        configuredPaymentModes = configuredModes
+                    )
                     batch.set(
                         firestore.collection("customers")
-                            .document(ledgerEntry.partyId)
+                            .document(entry.partyId)
                             .collection("public_ledger")
-                            .document(ledgerEntry.id),
-                        ledgerMap,
+                            .document(entry.id),
+                        buildPublicLedgerEntryMap(entry, mirrorDetails),
                         SetOptions.merge()
                     )
+                    appendPrivateKhataEntryToBatch(firestore, batch, entry, mirrorDetails)
                 }
             }
 
@@ -1111,16 +1879,26 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         .document(resolvedCustomerId)
                         .collection("public_ledger")
                         .document(entryId)
+                    for (uid in getLinkedUidsForCustomer(resolvedCustomerId)) {
+                        refsToDelete += firestore.collection("khata_accounts")
+                            .document(uid)
+                            .collection("entries")
+                            .document(entryId)
+                    }
                 }
             }
 
             val deleteChunks = refsToDelete.chunked(380)
             if (deleteChunks.isEmpty()) {
                 if (updatedCustomer != null) {
-                    firestore.collection("customers")
-                        .document(updatedCustomer.id)
-                        .set(customerToMap(updatedCustomer), SetOptions.merge())
-                        .await()
+                    val batch = firestore.batch()
+                    batch.set(
+                        firestore.collection("customers").document(updatedCustomer.id),
+                        customerToMap(updatedCustomer),
+                        SetOptions.merge()
+                    )
+                    appendPrivateKhataSummaryToBatch(firestore, batch, updatedCustomer)
+                    batch.commit().await()
                 }
             } else {
                 deleteChunks.forEachIndexed { index, chunk ->
@@ -1132,6 +1910,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
                             customerToMap(updatedCustomer),
                             SetOptions.merge()
                         )
+                        appendPrivateKhataSummaryToBatch(firestore, batch, updatedCustomer)
                     }
                     batch.commit().await()
                 }
@@ -1330,16 +2109,26 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         .document(resolvedCustomerId)
                         .collection("public_ledger")
                         .document(entryId)
+                    for (uid in getLinkedUidsForCustomer(resolvedCustomerId)) {
+                        refsToDelete += firestore.collection("khata_accounts")
+                            .document(uid)
+                            .collection("entries")
+                            .document(entryId)
+                    }
                 }
             }
 
             val deleteChunks = refsToDelete.chunked(380)
             if (deleteChunks.isEmpty()) {
                 if (updatedCustomer != null) {
-                    firestore.collection("customers")
-                        .document(updatedCustomer.id)
-                        .set(customerToMap(updatedCustomer), SetOptions.merge())
-                        .await()
+                    val batch = firestore.batch()
+                    batch.set(
+                        firestore.collection("customers").document(updatedCustomer.id),
+                        customerToMap(updatedCustomer),
+                        SetOptions.merge()
+                    )
+                    appendPrivateKhataSummaryToBatch(firestore, batch, updatedCustomer)
+                    batch.commit().await()
                 }
             } else {
                 deleteChunks.forEachIndexed { index, chunk ->
@@ -1351,6 +2140,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
                             customerToMap(updatedCustomer),
                             SetOptions.merge()
                         )
+                        appendPrivateKhataSummaryToBatch(firestore, batch, updatedCustomer)
                     }
                     batch.commit().await()
                 }
@@ -1363,12 +2153,20 @@ class FirestoreManager private constructor(private val appContext: Context) {
         }
     }
 
-    // Push local Customer
+    // Push local Customer (and mirror private khata_accounts summary ONLY if customer is linked)
     suspend fun pushCustomer(customer: Customer): Result<Unit> {
         val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
         return try {
             val map = customerToMap(customer)
-            firestore.collection("customers").document(customer.id).set(map, SetOptions.merge()).await()
+            val linkedUids = getLinkedUidsForCustomer(customer.id)
+            if (linkedUids.isEmpty()) {
+                firestore.collection("customers").document(customer.id).set(map, SetOptions.merge()).await()
+            } else {
+                val batch = firestore.batch()
+                batch.set(firestore.collection("customers").document(customer.id), map, SetOptions.merge())
+                appendPrivateKhataSummaryToBatch(firestore, batch, customer)
+                batch.commit().await()
+            }
             Result.success(Unit)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -1432,6 +2230,8 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 )
             }
 
+            appendPrivateKhataSummaryToBatch(firestore, batch, customer)
+
             batch.commit().await()
             Result.success(Unit)
         } catch (e: Exception) {
@@ -1494,6 +2294,11 @@ class FirestoreManager private constructor(private val appContext: Context) {
             )
 
             val ledgerMap = ledgerEntryToMap(ledgerEntry)
+            val claimMirrorDetails = com.example.util.KhataEntryDetailsHelper.buildForPayment(
+                entry = ledgerEntry,
+                rawPaymentMode = com.example.data.model.PaymentModeRegistry.ID_UPI,
+                configuredPaymentModes = com.example.data.store.StoreInfoManager.currentPaymentModes
+            )
             batch.set(
                 firestore.collection("ledger_entries").document(ledgerEntry.id),
                 ledgerMap,
@@ -1504,7 +2309,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     .document(updatedCustomer.id)
                     .collection("public_ledger")
                     .document(ledgerEntry.id),
-                ledgerMap,
+                buildPublicLedgerEntryMap(ledgerEntry, claimMirrorDetails),
                 SetOptions.merge()
             )
             batch.set(
@@ -1512,6 +2317,8 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 customerToMap(updatedCustomer),
                 SetOptions.merge()
             )
+            appendPrivateKhataSummaryToBatch(firestore, batch, updatedCustomer)
+            appendPrivateKhataEntryToBatch(firestore, batch, ledgerEntry, claimMirrorDetails)
 
             batch.commit().await()
             Result.success(Unit)
@@ -1616,6 +2423,38 @@ class FirestoreManager private constructor(private val appContext: Context) {
         }
     }
 
+    /**
+     * Atomically deletes a purchase document, its linked supplier ledger entries,
+     * and updates the supplier's recalculated balance in a single Firestore WriteBatch.
+     */
+    suspend fun deletePurchaseWithLedgerAtomically(
+        purchaseId: String,
+        linkedLedgerEntries: List<LedgerEntry>,
+        updatedSupplier: Supplier?
+    ): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
+        return try {
+            val batch = firestore.batch()
+            batch.delete(firestore.collection("purchases").document(purchaseId))
+            for (entry in linkedLedgerEntries) {
+                batch.delete(firestore.collection("ledger_entries").document(entry.id))
+            }
+            if (updatedSupplier != null) {
+                batch.set(
+                    firestore.collection("suppliers").document(updatedSupplier.id),
+                    supplierToMap(updatedSupplier),
+                    SetOptions.merge()
+                )
+            }
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DataSyncManager.recordError("Delete purchase with ledger error: ${e.message}", e.stackTraceToString(), e)
+            Result.failure(e)
+        }
+    }
+
     // Push local Expense
     suspend fun pushExpense(expense: Expense): Result<Unit> {
         val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
@@ -1641,7 +2480,10 @@ class FirestoreManager private constructor(private val appContext: Context) {
     }
 
     // Push local Ledger Entry (and mirror customer entries to customers/{id}/public_ledger in same batch)
-    suspend fun pushLedgerEntry(entry: LedgerEntry): Result<Unit> {
+    suspend fun pushLedgerEntry(
+        entry: LedgerEntry,
+        mirrorDetails: com.example.util.KhataMirrorDetails? = null
+    ): Result<Unit> {
         val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
         return try {
             val map = ledgerEntryToMap(entry)
@@ -1657,9 +2499,10 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         .document(entry.partyId)
                         .collection("public_ledger")
                         .document(entry.id),
-                    map,
+                    buildPublicLedgerEntryMap(entry, mirrorDetails),
                     SetOptions.merge()
                 )
+                appendPrivateKhataEntryToBatch(firestore, batch, entry, mirrorDetails)
             }
             batch.commit().await()
             Result.success(Unit)
@@ -1671,12 +2514,14 @@ class FirestoreManager private constructor(private val appContext: Context) {
     }
 
     /**
-     * Atomically updates customer balance, writes `ledger_entries/{id}`, and mirrors
-     * `customers/{id}/public_ledger/{id}` in a single Firestore WriteBatch.
+     * Atomically updates customer balance, writes `ledger_entries/{id}`, mirrors
+     * `customers/{id}/public_ledger/{id}`, and (ONLY for linked customers) mirrors
+     * `khata_accounts/{uid}` + `khata_accounts/{uid}/entries/{id}` in one WriteBatch.
      */
     suspend fun commitCustomerLedgerAndBalanceAtomically(
         updatedCustomer: Customer,
-        entry: LedgerEntry
+        entry: LedgerEntry,
+        mirrorDetails: com.example.util.KhataMirrorDetails? = null
     ): Result<Unit> {
         val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
         return try {
@@ -1686,6 +2531,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 customerToMap(updatedCustomer),
                 SetOptions.merge()
             )
+            appendPrivateKhataSummaryToBatch(firestore, batch, updatedCustomer)
             val ledgerMap = ledgerEntryToMap(entry)
             batch.set(
                 firestore.collection("ledger_entries").document(entry.id),
@@ -1698,9 +2544,10 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         .document(entry.partyId)
                         .collection("public_ledger")
                         .document(entry.id),
-                    ledgerMap,
+                    buildPublicLedgerEntryMap(entry, mirrorDetails),
                     SetOptions.merge()
                 )
+                appendPrivateKhataEntryToBatch(firestore, batch, entry, mirrorDetails)
             }
             batch.commit().await()
             Result.success(Unit)
@@ -1712,12 +2559,84 @@ class FirestoreManager private constructor(private val appContext: Context) {
     }
 
     /**
+     * Atomically updates supplier balance and writes `ledger_entries/{id}` in a single WriteBatch.
+     */
+    suspend fun commitSupplierLedgerAndBalanceAtomically(
+        updatedSupplier: Supplier,
+        entry: LedgerEntry
+    ): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
+        return try {
+            val batch = firestore.batch()
+            batch.set(
+                firestore.collection("suppliers").document(updatedSupplier.id),
+                supplierToMap(updatedSupplier),
+                SetOptions.merge()
+            )
+            batch.set(
+                firestore.collection("ledger_entries").document(entry.id),
+                ledgerEntryToMap(entry),
+                SetOptions.merge()
+            )
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DataSyncManager.recordError("Atomic supplier ledger commit error: ${e.message}", e.stackTraceToString(), e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Commits repaired supplier purchase ledger entries (upserts + duplicate deletions) and
+     * recalculated supplier balances in chunked Firestore WriteBatches.
+     */
+    suspend fun commitSupplierLedgerRepairBatch(
+        entriesToUpsert: List<LedgerEntry>,
+        entriesToDelete: List<LedgerEntry>,
+        updatedSuppliers: List<Supplier>
+    ): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
+        return try {
+            val ops = mutableListOf<com.google.firebase.firestore.WriteBatch.() -> Unit>()
+            for (entry in entriesToUpsert) {
+                val map = ledgerEntryToMap(entry)
+                ops.add {
+                    set(firestore.collection("ledger_entries").document(entry.id), map, SetOptions.merge())
+                }
+            }
+            for (entry in entriesToDelete) {
+                ops.add {
+                    delete(firestore.collection("ledger_entries").document(entry.id))
+                }
+            }
+            for (supplier in updatedSuppliers) {
+                val map = supplierToMap(supplier)
+                ops.add {
+                    set(firestore.collection("suppliers").document(supplier.id), map, SetOptions.merge())
+                }
+            }
+            for (chunk in ops.chunked(400)) {
+                val batch = firestore.batch()
+                chunk.forEach { applyOp -> batch.applyOp() }
+                batch.commit().await()
+            }
+            Result.success(Unit)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DataSyncManager.recordError("Supplier ledger repair sync error: ${e.message}", e.stackTraceToString(), e)
+            Result.failure(e)
+        }
+    }
+
+    /**
      * Atomically deletes a ledger entry, removes its `public_ledger` mirror (if customer),
-     * and updates the customer's balance in a single Firestore WriteBatch.
+     * and updates the customer's or supplier's balance in a single Firestore WriteBatch.
      */
     suspend fun deleteLedgerEntryAtomically(
         entry: LedgerEntry,
-        updatedCustomer: Customer?
+        updatedCustomer: Customer?,
+        updatedSupplier: Supplier? = null
     ): Result<Unit> {
         val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
         return try {
@@ -1730,11 +2649,20 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         .collection("public_ledger")
                         .document(entry.id)
                 )
+                appendPrivateKhataEntryDeleteToBatch(firestore, batch, entry.partyId, entry.id)
             }
             if (updatedCustomer != null) {
                 batch.set(
                     firestore.collection("customers").document(updatedCustomer.id),
                     customerToMap(updatedCustomer),
+                    SetOptions.merge()
+                )
+                appendPrivateKhataSummaryToBatch(firestore, batch, updatedCustomer)
+            }
+            if (updatedSupplier != null) {
+                batch.set(
+                    firestore.collection("suppliers").document(updatedSupplier.id),
+                    supplierToMap(updatedSupplier),
                     SetOptions.merge()
                 )
             }
@@ -1862,12 +2790,15 @@ class FirestoreManager private constructor(private val appContext: Context) {
         address: String,
         upiId: String,
         onlineOrderingEnabled: Boolean,
-        homeDeliveryEnabled: Boolean
+        homeDeliveryEnabled: Boolean,
+        deliveryChargeEnabled: Boolean? = null,
+        deliveryChargePaise: Long? = null,
+        freeDeliveryAbovePaise: Long? = null
     ): Result<Unit> {
         val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
         return try {
             val cleanUpiVpa = com.example.util.UpiQrUrlBuilder.sanitizeValidUpiVpa(upiId)
-            val map = mapOf(
+            val map = linkedMapOf<String, Any>(
                 "storeName" to storeName.trim(),
                 "proprietor" to proprietor.trim(),
                 "phone" to phone.trim(),
@@ -1878,7 +2809,44 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 "homeDeliveryEnabled" to homeDeliveryEnabled,
                 "updatedAt" to System.currentTimeMillis()
             )
+            if (deliveryChargeEnabled != null) {
+                map["deliveryChargeEnabled"] = deliveryChargeEnabled
+            }
+            if (deliveryChargePaise != null) {
+                map["deliveryChargePaise"] = deliveryChargePaise.coerceAtLeast(0L)
+            }
+            if (freeDeliveryAbovePaise != null) {
+                map["freeDeliveryAbovePaise"] = freeDeliveryAbovePaise.coerceAtLeast(0L)
+            }
             // Primary canonical document (`store_settings/main_store_profile`)
+            firestore.collection("store_settings")
+                .document("main_store_profile")
+                .set(map, SetOptions.merge())
+                .await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Merges delivery charge settings (paise integers + enabled flag + updatedAt) into
+     * `store_settings/main_store_profile` so the public web store reads them live.
+     */
+    suspend fun pushDeliveryChargeSettings(
+        deliveryChargeEnabled: Boolean,
+        deliveryChargePaise: Long,
+        freeDeliveryAbovePaise: Long
+    ): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
+        return try {
+            val map = mapOf(
+                "deliveryChargeEnabled" to deliveryChargeEnabled,
+                "deliveryChargePaise" to deliveryChargePaise.coerceAtLeast(0L),
+                "freeDeliveryAbovePaise" to freeDeliveryAbovePaise.coerceAtLeast(0L),
+                "updatedAt" to System.currentTimeMillis()
+            )
             firestore.collection("store_settings")
                 .document("main_store_profile")
                 .set(map, SetOptions.merge())
@@ -1918,6 +2886,47 @@ class FirestoreManager private constructor(private val appContext: Context) {
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             DataSyncManager.recordError("Push categories error: ${e.message}", e.stackTraceToString(), e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Persists custom payment modes + historical behavior mapping inside the single canonical
+     * `store_settings/main_store_profile` document so all counter devices stay in sync with
+     * one Firestore write and zero additional listeners.
+     */
+    suspend fun pushPaymentModes(
+        modes: List<com.example.data.model.PaymentModeOption>,
+        behaviorHistory: Map<String, String>,
+        timeoutMs: Long = TransferBatchPolicy.BATCH_COMMIT_TIMEOUT_MS
+    ): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
+        return try {
+            val normalized = com.example.data.model.PaymentModeRegistry.normalizeModes(modes)
+            val mergedHistory = com.example.data.model.PaymentModeRegistry.buildUpdatedBehaviorHistory(
+                existing = behaviorHistory,
+                modes = normalized
+            )
+            val map = mapOf(
+                "customPaymentModes" to com.example.data.model.PaymentModeRegistry.toFirestoreCustomList(normalized),
+                "paymentModeBehaviorHistory" to mergedHistory,
+                "updatedAt" to System.currentTimeMillis()
+            )
+            withTimeout(timeoutMs) {
+                firestore.collection("store_settings")
+                    .document("main_store_profile")
+                    .set(map, SetOptions.merge())
+                    .await()
+            }
+            Result.success(Unit)
+        } catch (e: TimeoutCancellationException) {
+            val msg = "Payment modes sync timed out after ${timeoutMs / 1000}s"
+            Log.w(TAG, msg, e)
+            DataSyncManager.recordError(msg, e.stackTraceToString(), e)
+            Result.failure(e)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DataSyncManager.recordError("Push payment modes error: ${e.message}", e.stackTraceToString(), e)
             Result.failure(e)
         }
     }
@@ -2022,6 +3031,21 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 val parsedCategories = com.example.util.CategoryPolicy.deduplicateCaseInsensitive(rawCategories)
                 val parsedCustomized = mainProfileDoc?.getBoolean("categoriesCustomized") ?: hasCategoriesList
 
+                val hasPaymentModesMetadata = mainProfileDoc?.contains("customPaymentModes") == true ||
+                    mainProfileDoc?.contains("paymentModeBehaviorHistory") == true
+                val parsedPaymentModes = com.example.data.model.PaymentModeRegistry.fromFirestoreCustomList(
+                    mainProfileDoc?.get("customPaymentModes") as? List<*>
+                )
+                val parsedBehaviorHistory = com.example.data.model.PaymentModeRegistry.fromFirestoreBehaviorHistory(
+                    mainProfileDoc?.get("paymentModeBehaviorHistory")
+                )
+
+                val parsedDeliveryEnabled = if (mainProfileDoc?.contains("deliveryChargeEnabled") == true) {
+                    mainProfileDoc.getBoolean("deliveryChargeEnabled")
+                } else null
+                val parsedDeliveryChargePaise = (mainProfileDoc?.get("deliveryChargePaise") as? Number)?.toLong()?.coerceAtLeast(0L)
+                val parsedFreeDeliveryAbovePaise = (mainProfileDoc?.get("freeDeliveryAbovePaise") as? Number)?.toLong()?.coerceAtLeast(0L)
+
                 val profile = StoreSettingsProfile(
                     storeName = firstNonBlank(listOf("storeName", "store_name", "shopName", "shop_name", "name")),
                     storeNameBn = resolvedStoreNameBn,
@@ -2033,7 +3057,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     isFromCache = isFromCache,
                     productCategories = parsedCategories,
                     categoriesCustomized = parsedCustomized,
-                    hasCategoriesMetadata = hasCategoriesMetadata
+                    hasCategoriesMetadata = hasCategoriesMetadata,
+                    paymentModes = parsedPaymentModes,
+                    paymentModeBehaviorHistory = parsedBehaviorHistory,
+                    hasPaymentModesMetadata = hasPaymentModesMetadata,
+                    deliveryChargeEnabled = parsedDeliveryEnabled,
+                    deliveryChargePaise = parsedDeliveryChargePaise,
+                    freeDeliveryAbovePaise = parsedFreeDeliveryAbovePaise
                 )
                 trySend(profile)
             }
@@ -2483,7 +3513,10 @@ class FirestoreManager private constructor(private val appContext: Context) {
      * `customers/{customerId}/public_ledger/{entryId}` subcollection in safe batches (max 400 ops).
      * Original ledger_entries documents remain completely untouched.
      */
-    suspend fun backfillPublicKhataHistory(entries: List<LedgerEntry>): Result<BackfillResult> {
+    suspend fun backfillPublicKhataHistory(
+        entries: List<LedgerEntry>,
+        mirrorDetailsByEntryId: Map<String, com.example.util.KhataMirrorDetails> = emptyMap()
+    ): Result<BackfillResult> {
         val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
         val customerEntries = entries.filter {
             it.partyType.equals("CUSTOMER", ignoreCase = true) && it.partyId.isNotBlank()
@@ -2506,7 +3539,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         .document(entry.partyId)
                         .collection("public_ledger")
                         .document(entry.id)
-                    val payload = ledgerEntryToMap(entry) + mapOf(
+                    val payload = buildPublicLedgerEntryMap(entry, mirrorDetailsByEntryId[entry.id]) + mapOf(
                         "migratedAt" to migratedAt,
                         "source" to "admin_backfill"
                     )
@@ -2529,6 +3562,62 @@ class FirestoreManager private constructor(private val appContext: Context) {
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             DataSyncManager.recordError("Backfill failed: ${e.message}", e.stackTraceToString(), e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Resumable quota-safe backfill for compact item details on existing customer Khata mirrors.
+     * Writes to `customers/{id}/public_ledger/{entryId}` AND any linked `khata_accounts/{uid}/entries/{entryId}`
+     * using SetOptions.merge() in batches of <= 350 ops.
+     * Returns the exact number of Firestore document writes committed.
+     */
+    suspend fun backfillKhataEntryDetailsBatch(
+        entriesWithDetails: List<Pair<LedgerEntry, com.example.util.KhataMirrorDetails>>
+    ): Result<Int> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
+        if (entriesWithDetails.isEmpty()) return Result.success(0)
+        return try {
+            val ops = mutableListOf<WriteBatch.() -> Unit>()
+            for ((entry, details) in entriesWithDetails) {
+                if (!com.example.util.KhataLinkHelper.isCustomerLedgerEntry(entry)) continue
+                val publicPayload = buildPublicLedgerEntryMap(entry, details)
+                ops.add {
+                    set(
+                        firestore.collection("customers")
+                            .document(entry.partyId)
+                            .collection("public_ledger")
+                            .document(entry.id),
+                        publicPayload,
+                        SetOptions.merge()
+                    )
+                }
+                val uids = getLinkedUidsForCustomer(entry.partyId)
+                if (uids.isNotEmpty()) {
+                    val (safeEntryId, privatePayload) = buildPrivateKhataEntryPair(entry, details)
+                    for (uid in uids) {
+                        ops.add {
+                            set(
+                                firestore.collection("khata_accounts")
+                                    .document(uid)
+                                    .collection("entries")
+                                    .document(safeEntryId),
+                                privatePayload,
+                                SetOptions.merge()
+                            )
+                        }
+                    }
+                }
+            }
+            for (chunk in ops.chunked(350)) {
+                val batch = firestore.batch()
+                chunk.forEach { applyOp -> batch.applyOp() }
+                batch.commit().await()
+            }
+            Result.success(ops.size)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DataSyncManager.recordError("Khata item backfill failed: ${e.message}", e.stackTraceToString(), e)
             Result.failure(e)
         }
     }
@@ -2909,9 +3998,27 @@ class FirestoreManager private constructor(private val appContext: Context) {
             receivedAmount = (data["receivedAmount"] as? Number)?.toDouble() ?: 0.0,
             dueAmount = (data["dueAmount"] as? Number)?.toDouble() ?: 0.0,
             previousBalance = (data["previousBalance"] as? Number)?.toDouble() ?: 0.0,
+            khataDeposit = (data["khataDeposit"] as? Number)?.toDouble() ?: 0.0,
             staffId = data["staffId"]?.toString() ?: "",
             staffName = data["staffName"]?.toString() ?: "",
             dueDate = data["dueDate"]?.toString() ?: "",
+            roundOffPaise = (data["roundOffPaise"] as? Number)?.toLong() ?: 0L,
+            discountReason = data["discountReason"]?.toString() ?: "",
+            discountApprovedBy = data["discountApprovedBy"]?.toString()
+                ?: data["approvedBy"]?.toString()
+                ?: "",
+            utrLast4 = data["utrLast4"]?.toString() ?: "",
+            deliveryChargePaise = (data["deliveryChargePaise"] as? Number)?.toLong() ?: 0L,
+            deliveryChargeWaiveReason = data["deliveryChargeWaiveReason"]?.toString() ?: "",
+            discountPaise = (data["discountPaise"] as? Number)?.toLong()
+                ?: com.example.util.CompleteOrderCheckoutLogic.rupeesToPaise(
+                    (data["discount"] as? Number)?.toDouble() ?: 0.0
+                ),
+            discountPercent = (data["discountPercent"] as? Number)?.toDouble() ?: 0.0,
+            approvedBy = data["approvedBy"]?.toString()?.takeIf { it.isNotBlank() }
+                ?: data["discountApprovedBy"]?.toString()?.takeIf { it.isNotBlank() },
+            publicBillToken = data["publicBillToken"]?.toString() ?: "",
+            billLinkSharedAtMs = (data["billLinkSharedAtMs"] as? Number)?.toLong() ?: 0L,
             needsSync = false
         )
     }
@@ -3124,9 +4231,21 @@ class FirestoreManager private constructor(private val appContext: Context) {
             "receivedAmount" to sale.receivedAmount,
             "dueAmount" to sale.dueAmount,
             "previousBalance" to sale.previousBalance,
+            "khataDeposit" to sale.khataDeposit,
             "staffId" to sale.staffId,
             "staffName" to sale.staffName,
-            "dueDate" to sale.dueDate
+            "dueDate" to sale.dueDate,
+            "roundOffPaise" to sale.roundOffPaise,
+            "discountReason" to sale.discountReason,
+            "discountApprovedBy" to sale.discountApprovedBy,
+            "utrLast4" to sale.utrLast4,
+            "deliveryChargePaise" to sale.deliveryChargePaise,
+            "deliveryChargeWaiveReason" to sale.deliveryChargeWaiveReason,
+            "discountPaise" to sale.discountPaise,
+            "discountPercent" to sale.discountPercent,
+            "approvedBy" to (sale.approvedBy ?: sale.discountApprovedBy.takeIf { it.isNotBlank() }),
+            "publicBillToken" to sale.publicBillToken,
+            "billLinkSharedAtMs" to sale.billLinkSharedAtMs
         )
         if (items.isNotEmpty()) {
             base["items"] = items.map { saleItemToMap(it) }
@@ -3480,8 +4599,22 @@ class FirestoreManager private constructor(private val appContext: Context) {
             paymentMode = data["paymentMode"]?.toString()?.takeIf { it.isNotBlank() }
                 ?: data["paymentMethod"]?.toString()?.takeIf { it.isNotBlank() }
                 ?: "COD",
+            paymentPreference = data["paymentPreference"]?.toString()?.trim().orEmpty(),
             items = parsedItems,
             totalAmount = total,
+            discountType = data["discountType"]?.toString()?.trim().orEmpty(),
+            discountValue = (data["discountValue"] as? Number)?.toDouble() ?: 0.0,
+            discountAmount = (data["discountAmount"] as? Number)?.toDouble() ?: 0.0,
+            deliveryChargePaise = (data["deliveryChargePaise"] as? Number)?.toLong() ?: 0L,
+            deliveryChargeWaiveReason = data["deliveryChargeWaiveReason"]?.toString() ?: "",
+            roundOffPaise = (data["roundOffPaise"] as? Number)?.toLong() ?: 0L,
+            finalTotal = (data["finalTotal"] as? Number)?.toDouble() ?: 0.0,
+            itemsSubtotalPaise = (data["itemsSubtotalPaise"] as? Number)?.toLong() ?: 0L,
+            freeDeliveryApplied = data["freeDeliveryApplied"] as? Boolean ?: false,
+            freeDeliveryThresholdPaise = (data["freeDeliveryThresholdPaise"] as? Number)?.toLong() ?: 0L,
+            chargeSource = data["chargeSource"]?.toString()?.trim().orEmpty(),
+            totalPaise = (data["totalPaise"] as? Number)?.toLong() ?: 0L,
+            chargeLockedAt = (data["chargeLockedAt"] as? Number)?.toLong() ?: 0L,
             createdAt = createdMillis,
             updatedAt = updatedMillis,
             note = data["note"]?.toString()
@@ -3493,7 +4626,9 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 ?: data["cancelReason"]?.toString()?.takeIf { it.isNotBlank() }
                 ?: "",
             latitude = lat,
-            longitude = lng
+            longitude = lng,
+            publicBillToken = data["publicBillToken"]?.toString() ?: "",
+            billLinkSharedAtMs = (data["billLinkSharedAtMs"] as? Number)?.toLong() ?: 0L
         )
     }
 

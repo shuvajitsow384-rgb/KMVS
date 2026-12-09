@@ -42,6 +42,13 @@
         ]
       }
     ],
+    "redirects": [
+      {
+        "source": "/",
+        "destination": "/shop/",
+        "type": 302
+      }
+    ],
     "rewrites": [
       {
         "source": "/shop/**",

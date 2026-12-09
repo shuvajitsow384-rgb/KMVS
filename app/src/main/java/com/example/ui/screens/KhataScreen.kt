@@ -103,12 +103,18 @@ import com.example.data.auth.AuthUser
 import com.example.data.auth.UserRole
 import com.example.data.model.Customer
 import com.example.data.model.LedgerEntry
+import com.example.data.model.Product
+import com.example.data.model.Sale
+import com.example.data.model.SaleItem
 import com.example.data.model.Supplier
 import com.example.ui.components.AddEditCustomerDialog
 import com.example.ui.components.CustomPaymentAndKhataDialog
 import com.example.ui.components.CustomerKhataCard
 import com.example.ui.components.CustomerKhataQrDialog
 import com.example.ui.components.CustomerLedgerDialog
+import com.example.ui.components.DeleteSupplierConfirmDialog
+import com.example.ui.components.DeleteSupplierLedgerEntryDialog
+import com.example.ui.components.EditSupplierLedgerEntryDialog
 import com.example.ui.components.SupplierKhataHistoryDialog
 import com.example.ui.components.SupplierPurchaseBillDialog
 import com.example.ui.screens.expense.AddEditSupplierDialog
@@ -125,7 +131,9 @@ import com.example.ui.theme.isTabletWidth
 import com.example.ui.viewmodel.StoreViewModel
 import com.example.util.KhataLinkHelper
 import com.example.util.KhataUtils
+import com.example.util.SupplierContactHelper
 import com.example.util.SupplierKhataHelper
+import com.example.utils.LedgerCalculator
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -189,11 +197,30 @@ fun KhataScreen(
     val products by viewModel.products.collectAsState()
     val allLedgerEntries by viewModel.ledgerEntries.collectAsState()
     val paymentClaims by viewModel.paymentClaims.collectAsState()
+    val pendingKhataRequests by viewModel.pendingKhataRequests.collectAsState()
+    val rejectedOrRevokedKhataRequests by viewModel.rejectedOrRevokedKhataRequests.collectAsState()
+    val approvedCustomerAccounts by viewModel.approvedCustomerAccounts.collectAsState()
+    val managedCategories by viewModel.managedCategories.collectAsState()
+    val purchaseBillDraft by viewModel.purchaseBillDraft.collectAsState()
+    val signedInStaffUser by com.example.data.auth.AuthManager.getInstance(context).currentUser.collectAsState()
+    val reviewerLabel = remember(signedInStaffUser) {
+        signedInStaffUser?.email?.ifBlank { signedInStaffUser?.displayName.orEmpty() }.orEmpty().ifBlank { "Staff" }
+    }
+    val approvedAccountsByCustomerId = remember(approvedCustomerAccounts) {
+        approvedCustomerAccounts.filter { it.isApproved }.groupBy { it.linkedCustomerId }
+    }
 
     val isTablet = isTabletWidth()
 
-    // Active Tab: 0 = Customer Khata, 1 = Payment Claims, 2 = Supplier Dues, 3 = Transaction History
+    // Active Tab: 0 = Customer Khata, 1 = Payment Claims, 2 = Khata Requests, 3 = Supplier Dues, 4 = Transaction History
     var activeSubTab by rememberSaveable { mutableIntStateOf(0) }
+    val openPaymentClaimsRequested by viewModel.openPaymentClaimsRequested.collectAsState()
+    LaunchedEffect(openPaymentClaimsRequested) {
+        if (openPaymentClaimsRequested) {
+            activeSubTab = 1
+            viewModel.consumeOpenPaymentClaimsRequest()
+        }
+    }
 
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var selectedFilterTag by rememberSaveable { mutableStateOf("ALL") }
@@ -209,13 +236,17 @@ fun KhataScreen(
     var customPaymentSupplier by remember { mutableStateOf<Supplier?>(null) }
     var showAddSupplierDialog by remember { mutableStateOf(false) }
     var supplierToEdit by remember { mutableStateOf<Supplier?>(null) }
-    var showSupplierPurchaseBillDialog by remember { mutableStateOf(false) }
-    var purchaseBillInitialSupplier by remember { mutableStateOf<Supplier?>(null) }
+    var showSupplierPurchaseBillDialog by rememberSaveable { mutableStateOf(false) }
     var selectedSupplierForHistoryId by remember { mutableStateOf<String?>(null) }
     var supplierHistoryInitialTab by remember { mutableIntStateOf(0) }
     var customerPendingLinkRegen by remember { mutableStateOf<Customer?>(null) }
     var customerForQrPopup by remember { mutableStateOf<Customer?>(null) }
     var customerPendingDelete by remember { mutableStateOf<Customer?>(null) }
+    var supplierPendingDelete by remember { mutableStateOf<Supplier?>(null) }
+    var supplierLedgerEntryToEdit by remember { mutableStateOf<LedgerEntry?>(null) }
+    var supplierLedgerEntryToDelete by remember { mutableStateOf<LedgerEntry?>(null) }
+    var busyKhataRequestUid by remember { mutableStateOf<String?>(null) }
+    var accountPendingRevoke by remember { mutableStateOf<Pair<Customer, com.example.data.model.CustomerAccountLink>?>(null) }
 
     val customersById = remember(customers) { customers.associateBy { it.id } }
     val resolvedPaymentClaims = remember(paymentClaims, customersById) {
@@ -299,35 +330,181 @@ fun KhataScreen(
         }
     }
 
-    val sendCustomerReminder: (Customer, Boolean) -> Unit = { cust, viaWhatsApp ->
-        if (!KhataLinkHelper.isValidShareToken(cust.shareToken) || cust.needsSync) {
-            viewModel.ensureCustomerShareLink(cust.id, regenerate = false) { res ->
-                res.onSuccess { syncedCustomer ->
-                    if (viaWhatsApp) {
-                        KhataUtils.sendWhatsAppReminder(context, syncedCustomer, isBn)
-                    } else {
-                        KhataUtils.sendSmsReminder(context, syncedCustomer, isBn)
-                    }
-                }.onFailure { err ->
-                    Toast.makeText(
-                        context,
-                        err.message ?: if (isBn) "খাতা লিঙ্ক সিঙ্ক করা যায়নি" else "Failed to sync Khata link",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-            }
+    fun promptKhataEntryNotification(
+        customer: Customer,
+        type: com.example.util.CustomerNotificationEventType,
+        amount: Double,
+        previousDue: Double,
+        newDue: Double,
+        paymentMode: String = "CASH",
+        note: String = "",
+        entryId: String? = null,
+        label: String
+    ) {
+        if (kotlin.math.abs(newDue - previousDue) <= 0.005 && amount <= 0.005) return
+
+        val existingToken = customer.shareToken.trim()
+            .takeIf { KhataLinkHelper.isValidShareToken(it) && !customer.needsSync }
+
+        fun dispatchWithToken(token: String?) {
+            val event = com.example.util.CustomerNotificationService.buildEventForKhataEntry(
+                context = context,
+                type = type,
+                customer = customer,
+                amount = amount,
+                previousDue = previousDue,
+                newTotalDue = newDue,
+                paymentMode = paymentMode,
+                note = note,
+                shareTokenOverride = token
+            )
+            com.example.util.CustomerNotificationService.dispatchPostEntrySms(
+                context = context,
+                customer = customer,
+                event = event,
+                entryId = entryId,
+                isBn = isBn,
+                label = label
+            )
+        }
+
+        if (existingToken != null || com.example.util.CustomerNotificationService.normalizePhoneNumber(customer.phone) == null || customer.dontSendSms) {
+            dispatchWithToken(existingToken)
         } else {
-            if (viaWhatsApp) {
-                KhataUtils.sendWhatsAppReminder(context, cust, isBn)
+            viewModel.ensureCustomerShareLink(customer.id, regenerate = false) { res ->
+                val ensuredToken = res.getOrNull()?.shareToken?.trim()
+                    ?.takeIf { KhataLinkHelper.isValidShareToken(it) }
+                dispatchWithToken(ensuredToken)
+            }
+        }
+    }
+
+    val sendCustomerReminder: (Customer, Boolean) -> Unit = { cust, viaWhatsApp ->
+        val channel = if (viaWhatsApp) {
+            com.example.util.NotificationChannel.WHATSAPP
+        } else {
+            com.example.util.NotificationChannel.SMS
+        }
+        val existingToken = cust.shareToken.trim()
+            .takeIf { KhataLinkHelper.isValidShareToken(it) && !cust.needsSync }
+
+        fun sendWithToken(target: Customer, token: String?) {
+            val event = com.example.util.CustomerNotificationService.buildEventForKhataEntry(
+                context = context,
+                type = com.example.util.CustomerNotificationEventType.BALANCE_REMINDER,
+                customer = target,
+                amount = 0.0,
+                previousDue = target.balance,
+                newTotalDue = target.balance,
+                shareTokenOverride = token
+            )
+            val shortSms = StorePreferences.isShortKhataSmsEnabled(context)
+            if (!viaWhatsApp && com.example.util.CustomerNotificationService.normalizePhoneNumber(target.phone) != null) {
+                com.example.util.CustomerNotificationService.requestPrompt(
+                    customerName = target.name,
+                    rawPhone = target.phone,
+                    event = event,
+                    isBn = isBn,
+                    label = "KhataReminderSms",
+                    shortSms = shortSms
+                )
             } else {
-                KhataUtils.sendSmsReminder(context, cust, isBn)
+                val msg = com.example.util.CustomerNotificationService.buildMessage(event, shortSms = shortSms && !viaWhatsApp)
+                com.example.util.CustomerNotificationService.send(
+                    context = context,
+                    message = msg,
+                    rawPhone = target.phone,
+                    channel = channel,
+                    isBn = isBn,
+                    label = if (viaWhatsApp) "KhataReminderWhatsApp" else "KhataReminderSms"
+                )
+            }
+        }
+
+        if (existingToken != null) {
+            sendWithToken(cust, existingToken)
+        } else {
+            viewModel.ensureCustomerShareLink(cust.id, regenerate = false) { res ->
+                val synced = res.getOrNull() ?: cust
+                val ensuredToken = synced.shareToken.trim()
+                    .takeIf { KhataLinkHelper.isValidShareToken(it) }
+                // Never abort if share-link sync fails: omit the 🔗 line and still send the message.
+                sendWithToken(synced, ensuredToken)
+            }
+        }
+    }
+
+    val sendCustomerBillNotification: (Customer, Sale, List<SaleItem>, Boolean) -> Unit = { cust, sale, saleItems, viaWhatsApp ->
+        val channel = if (viaWhatsApp) {
+            com.example.util.NotificationChannel.WHATSAPP
+        } else {
+            com.example.util.NotificationChannel.SMS
+        }
+        val existingToken = cust.shareToken.trim()
+            .takeIf { KhataLinkHelper.isValidShareToken(it) && !cust.needsSync }
+
+        fun sendBillWithToken(target: Customer, token: String?) {
+            val event = com.example.util.CustomerNotificationService.buildEventForSale(
+                context = context,
+                sale = sale,
+                items = saleItems,
+                customer = target,
+                customerBalanceOverride = com.example.util.BengaliReceiptTranslator.resolveBillSnapshotBalance(sale),
+                shareTokenOverride = token
+            )
+            val msg = event?.let { com.example.util.CustomerNotificationService.buildMessage(it) }
+                ?: com.example.util.BengaliReceiptTranslator.buildFormattedReceiptText(context, sale, saleItems, isBn)
+            com.example.util.CustomerNotificationService.send(
+                context = context,
+                message = msg,
+                rawPhone = target.phone,
+                channel = channel,
+                isBn = isBn,
+                label = if (viaWhatsApp) "KhataBillWhatsApp" else "KhataBillSms"
+            )
+        }
+
+        if (existingToken != null) {
+            sendBillWithToken(cust, existingToken)
+        } else {
+            viewModel.ensureCustomerShareLink(cust.id, regenerate = false) { res ->
+                val synced = res.getOrNull() ?: cust
+                val ensuredToken = synced.shareToken.trim()
+                    .takeIf { KhataLinkHelper.isValidShareToken(it) }
+                sendBillWithToken(synced, ensuredToken)
             }
         }
     }
 
     // Stat Totals
-    val totalToCollect = remember(customers) { customers.sumOf { it.balance } }
-    val totalToPay = remember(suppliers) { suppliers.sumOf { it.balance } }
+    val failedSmsEntriesByCustomerId = remember(allLedgerEntries) {
+        allLedgerEntries
+            .filter { !KhataUtils.isSupplierParty(it) && it.smsStatus.equals("FAILED", ignoreCase = true) }
+            .sortedByDescending { it.datetime }
+            .groupBy { it.partyId }
+    }
+    val totalFailedSmsCount = remember(failedSmsEntriesByCustomerId) {
+        failedSmsEntriesByCustomerId.values.sumOf { it.size }
+    }
+    val exhaustedFailedSmsCount = remember(failedSmsEntriesByCustomerId) {
+        failedSmsEntriesByCustomerId.values.flatten().count {
+            it.smsRetryCount >= com.example.notifications.KhataSmsRetryWorker.MAX_AUTO_RETRIES
+        }
+    }
+    val totalToCollect = remember(customers) {
+        LedgerCalculator.roundMoney(
+            customers.fold(LedgerCalculator.toMoneyBigDecimal(0.0)) { acc, cust ->
+                acc.add(LedgerCalculator.toMoneyBigDecimal(cust.balance))
+            }.toDouble()
+        )
+    }
+    val totalToPay = remember(suppliers) {
+        LedgerCalculator.roundMoney(
+            suppliers.fold(LedgerCalculator.toMoneyBigDecimal(0.0)) { acc, sup ->
+                acc.add(LedgerCalculator.toMoneyBigDecimal(sup.balance))
+            }.toDouble()
+        )
+    }
 
     val customerAgingMap = remember(customers, allLedgerEntries) {
         customers.associate { cust ->
@@ -335,29 +512,30 @@ fun KhataScreen(
         }
     }
 
-    val dueCustomersCount = remember(customers) { customers.count { it.balance > 0.01 } }
+    val dueCustomersCount = remember(customers) { customers.count { LedgerCalculator.roundMoney(it.balance) > 0.0 } }
     val overdueCount30d = remember(customers, customerAgingMap) {
         customers.count { cust ->
-            cust.balance > 0.01 && (customerAgingMap[cust.id]?.oldestUnpaidDays ?: 0L) >= 30L
+            LedgerCalculator.roundMoney(cust.balance) > 0.0 && (customerAgingMap[cust.id]?.oldestUnpaidDays ?: 0L) >= 30L
         }
     }
     val overdueCount15to29 = remember(customers, customerAgingMap) {
         customers.count { cust ->
-            cust.balance > 0.01 && (customerAgingMap[cust.id]?.oldestUnpaidDays ?: 0L) in 15L..29L
+            LedgerCalculator.roundMoney(cust.balance) > 0.0 && (customerAgingMap[cust.id]?.oldestUnpaidDays ?: 0L) in 15L..29L
         }
     }
     val highBalanceCount = remember(customers) {
-        customers.count { cust -> cust.balance > 0.01 && cust.balance >= 2500.0 }
+        customers.count { cust -> LedgerCalculator.roundMoney(cust.balance) >= 2500.0 }
     }
     val hasAnyAlerts = overdueCount30d > 0 || overdueCount15to29 > 0 || highBalanceCount > 0
     val pendingClaimsCount = remember(resolvedPaymentClaims) {
         resolvedPaymentClaims.count { KhataLinkHelper.isClaimPending(it.status) }
     }
 
-    LaunchedEffect(overdueCount30d, overdueCount15to29, highBalanceCount) {
+    LaunchedEffect(overdueCount30d, overdueCount15to29, highBalanceCount, totalFailedSmsCount) {
         val shouldReset = (selectedFilterTag == "OVERDUE_30D" && overdueCount30d == 0) ||
             (selectedFilterTag == "OVERDUE_15_29D" && overdueCount15to29 == 0) ||
-            (selectedFilterTag == "HIGH_BALANCE" && highBalanceCount == 0)
+            (selectedFilterTag == "HIGH_BALANCE" && highBalanceCount == 0) ||
+            (selectedFilterTag == "FAILED_SMS" && totalFailedSmsCount == 0)
         if (shouldReset) {
             selectedFilterTag = "ALL"
         }
@@ -372,17 +550,19 @@ fun KhataScreen(
         }
     }
 
-    val filteredCustomers = remember(customers, customerAgingMap, searchQuery, selectedFilterTag, sortByRisk) {
+    val filteredCustomers = remember(customers, customerAgingMap, failedSmsEntriesByCustomerId, searchQuery, selectedFilterTag, sortByRisk) {
         val base = customers.filter { cust ->
             val matchesQ = cust.name.contains(searchQuery, ignoreCase = true) || cust.phone.contains(searchQuery)
             val agingDays = customerAgingMap[cust.id]?.oldestUnpaidDays ?: 0L
+            val roundedBal = LedgerCalculator.roundMoney(cust.balance)
             val matchesFilter = when (selectedFilterTag) {
+                "FAILED_SMS" -> failedSmsEntriesByCustomerId[cust.id].orEmpty().isNotEmpty()
                 "ONLINE_LINKS" -> cust.shareToken.isNotBlank()
-                "ALL_DUES" -> cust.balance > 0.01
-                "OVERDUE_30D" -> cust.balance > 0.01 && agingDays >= 30L
-                "OVERDUE_15_29D" -> cust.balance > 0.01 && agingDays in 15L..29L
-                "HIGH_BALANCE" -> cust.balance > 0.01 && cust.balance >= 2500.0
-                "SETTLED" -> cust.balance <= 0.01
+                "ALL_DUES" -> roundedBal > 0.0
+                "OVERDUE_30D" -> roundedBal > 0.0 && agingDays >= 30L
+                "OVERDUE_15_29D" -> roundedBal > 0.0 && agingDays in 15L..29L
+                "HIGH_BALANCE" -> roundedBal >= 2500.0
+                "SETTLED" -> LedgerCalculator.isSettled(cust.balance) || roundedBal <= 0.0
                 else -> true
             }
             matchesQ && matchesFilter
@@ -390,7 +570,7 @@ fun KhataScreen(
         if (sortByRisk) {
             base.sortedWith(
                 compareByDescending<Customer> {
-                    if (it.balance > 0.01) customerAgingMap[it.id]?.oldestUnpaidDays ?: 0L else -1L
+                    if (LedgerCalculator.roundMoney(it.balance) > 0.0) customerAgingMap[it.id]?.oldestUnpaidDays ?: 0L else -1L
                 }.thenByDescending { it.balance }
             )
         } else {
@@ -404,9 +584,10 @@ fun KhataScreen(
             val matchesSearch = searchQuery.isBlank() ||
                 sup.name.contains(searchQuery, ignoreCase = true) ||
                 sup.phone.contains(searchQuery, ignoreCase = true)
+            val roundedBal = LedgerCalculator.roundMoney(sup.balance)
             val matchesFilter = when (selectedSupplierFilter) {
-                "PENDING_DUES" -> sup.balance > 0.0
-                "SETTLED" -> sup.balance <= 0.0
+                "PENDING_DUES" -> roundedBal > 0.0
+                "SETTLED" -> LedgerCalculator.isSettled(sup.balance) || roundedBal <= 0.0
                 else -> true
             }
             matchesSearch && matchesFilter
@@ -479,7 +660,7 @@ fun KhataScreen(
                                     color = MaterialTheme.appColors.textSecondary
                                 )
                                 Text(
-                                    text = "₹${String.format(Locale.US, "%.2f", totalToCollect)}",
+                                    text = "₹${LedgerCalculator.formatMoney(totalToCollect)}",
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.appColors.successGreen
@@ -522,7 +703,7 @@ fun KhataScreen(
                                     color = MaterialTheme.appColors.textSecondary
                                 )
                                 Text(
-                                    text = "₹${String.format(Locale.US, "%.2f", totalToPay)}",
+                                    text = "₹${LedgerCalculator.formatMoney(totalToPay)}",
                                     fontSize = 16.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.appColors.accentMaroon
@@ -714,11 +895,26 @@ fun KhataScreen(
                         onClick = { activeSubTab = 2 },
                         selectedContentColor = MaterialTheme.appColors.navyPrimary,
                         unselectedContentColor = MaterialTheme.appColors.textSecondary,
-                        text = { Text("Supplier Dues", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
+                        modifier = Modifier.testTag("khata_requests_tab"),
+                        text = {
+                            val reqLabel = if (pendingKhataRequests.isNotEmpty()) {
+                                "Khata Requests (${pendingKhataRequests.size})"
+                            } else {
+                                "Khata Requests"
+                            }
+                            Text(reqLabel, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
                     )
                     Tab(
                         selected = activeSubTab == 3,
                         onClick = { activeSubTab = 3 },
+                        selectedContentColor = MaterialTheme.appColors.navyPrimary,
+                        unselectedContentColor = MaterialTheme.appColors.textSecondary,
+                        text = { Text("Supplier Dues", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
+                    )
+                    Tab(
+                        selected = activeSubTab == 4,
+                        onClick = { activeSubTab = 4 },
                         selectedContentColor = MaterialTheme.appColors.navyPrimary,
                         unselectedContentColor = MaterialTheme.appColors.textSecondary,
                         text = {
@@ -741,6 +937,115 @@ fun KhataScreen(
             // 4. Unified Sub-Tab Body Items
             when (activeSubTab) {
                 0 -> {
+                    if (totalFailedSmsCount > 0) {
+                        item(key = "undelivered_sms_banner") {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.appColors.lightRedTint,
+                                border = BorderStroke(1.dp, MaterialTheme.appColors.dangerAccent.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        selectedFilterTag = if (selectedFilterTag == "FAILED_SMS") "ALL" else "FAILED_SMS"
+                                    }
+                                    .testTag("khata_undelivered_sms_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (isBn) {
+                                                "$totalFailedSmsCount টি SMS পৌঁছায়নি"
+                                            } else {
+                                                "$totalFailedSmsCount SMS not delivered"
+                                            },
+                                            fontSize = 12.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = MaterialTheme.appColors.dangerAccent
+                                        )
+                                        Text(
+                                            text = when {
+                                                exhaustedFailedSmsCount > 0 -> if (isBn) {
+                                                    "$exhaustedFailedSmsCount টি ৩ বার চেষ্টার পরও ব্যর্থ — গ্রাহক কার্ড থেকে আবার পাঠান"
+                                                } else {
+                                                    "$exhaustedFailedSmsCount failed after 3 auto-retries — tap to view & retry"
+                                                }
+                                                else -> if (isBn) {
+                                                    "নেটওয়ার্ক থাকলে স্বয়ংক্রিয়ভাবে আবার পাঠানো হবে — দেখতে ট্যাপ করুন"
+                                                } else {
+                                                    "Auto-retry scheduled when signal returns — tap to filter"
+                                                }
+                                            },
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.appColors.textSecondary
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = if (selectedFilterTag == "FAILED_SMS") {
+                                            if (isBn) "সব দেখুন" else "Show All"
+                                        } else {
+                                            if (isBn) "দেখুন ›" else "View ›"
+                                        },
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = MaterialTheme.appColors.dangerAccent
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    if (pendingKhataRequests.isNotEmpty()) {
+                        item(key = "pending_khata_requests_banner") {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.appColors.lightGoldTint,
+                                border = BorderStroke(1.dp, MaterialTheme.appColors.warningAccent.copy(alpha = 0.6f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { activeSubTab = 2 }
+                                    .testTag("khata_requests_pending_banner")
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (isBn) {
+                                            "${pendingKhataRequests.size}টি নতুন অনলাইন খাতা অনুরোধ অপেক্ষমাণ আছে"
+                                        } else {
+                                            "${pendingKhataRequests.size} pending Online Khata request(s) waiting for approval"
+                                        },
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.appColors.warningAccent,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        text = if (isBn) "দেখুন ›" else "Review ›",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        color = MaterialTheme.appColors.navyPrimary
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     item(key = "cust_header_row") {
                         Row(
                             modifier = Modifier
@@ -854,15 +1159,18 @@ fun KhataScreen(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            listOf(
-                                "ONLINE_LINKS" to "🔗 Online Links (${customers.count { it.shareToken.isNotBlank() }})",
-                                "ALL" to "All (${customers.size})",
-                                "ALL_DUES" to "🚨 All Dues ($dueCustomersCount)",
-                                "OVERDUE_30D" to "🔴 30d+ Overdue ($overdueCount30d)",
-                                "OVERDUE_15_29D" to "🟡 15-29d ($overdueCount15to29)",
-                                "HIGH_BALANCE" to "🚨 High Balance ($highBalanceCount)",
-                                "SETTLED" to "✅ Settled (${customers.count { it.balance <= 0.01 }})"
-                            ).forEach { (filterKey, chipText) ->
+                            buildList {
+                                if (totalFailedSmsCount > 0) {
+                                    add("FAILED_SMS" to "⚠️ Failed SMS (${failedSmsEntriesByCustomerId.size})")
+                                }
+                                add("ONLINE_LINKS" to "🔗 Online Links (${customers.count { it.shareToken.isNotBlank() }})")
+                                add("ALL" to "All (${customers.size})")
+                                add("ALL_DUES" to "🚨 All Dues ($dueCustomersCount)")
+                                add("OVERDUE_30D" to "🔴 30d+ Overdue ($overdueCount30d)")
+                                add("OVERDUE_15_29D" to "🟡 15-29d ($overdueCount15to29)")
+                                add("HIGH_BALANCE" to "🚨 High Balance ($highBalanceCount)")
+                                add("SETTLED" to "✅ Settled (${customers.count { it.balance <= 0.01 }})")
+                            }.forEach { (filterKey, chipText) ->
                                 val isSel = selectedFilterTag == filterKey
                                 FilterChip(
                                     selected = isSel,
@@ -927,6 +1235,8 @@ fun KhataScreen(
                                 horizontalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
                                 pair.forEach { customer ->
+                                    val failedSmsEntries = failedSmsEntriesByCustomerId[customer.id].orEmpty()
+                                    val linkedAccounts = approvedAccountsByCustomerId[customer.id].orEmpty()
                                     CustomerKhataCard(
                                         customer = customer,
                                         agingInfo = customerAgingMap[customer.id] ?: KhataUtils.CustomerAgingInfo(0L, null),
@@ -935,6 +1245,23 @@ fun KhataScreen(
                                         modifier = Modifier
                                             .weight(1f)
                                             .fillMaxHeight(),
+                                        failedSmsEntries = failedSmsEntries,
+                                        linkedOnlineAccounts = linkedAccounts,
+                                        onRevokeOnlineKhata = { link -> accountPendingRevoke = customer to link },
+                                        onRetrySmsClick = if (failedSmsEntries.isNotEmpty()) {
+                                            {
+                                                com.example.util.CustomerNotificationService.retryAllFailedSmsForCustomer(
+                                                    context = context,
+                                                    customer = customer,
+                                                    failedEntries = failedSmsEntries,
+                                                    currentTotalDueOverride = customer.balance,
+                                                    isBn = isBn
+                                                )
+                                            }
+                                        } else null,
+                                        onToggleDontSendSms = { newDontSend ->
+                                            viewModel.setCustomerDontSendSms(customer.id, newDontSend)
+                                        },
                                         onCardClick = { selectedCustomerForLedger = customer },
                                         onEditClick = { customerToEdit = customer },
                                         onDeleteRequest = { customerPendingDelete = customer },
@@ -954,6 +1281,8 @@ fun KhataScreen(
                         }
                     } else {
                         items(filteredCustomers, key = { "cust_${it.id}" }) { customer ->
+                            val failedSmsEntries = failedSmsEntriesByCustomerId[customer.id].orEmpty()
+                            val linkedAccounts = approvedAccountsByCustomerId[customer.id].orEmpty()
                             CustomerKhataCard(
                                 customer = customer,
                                 agingInfo = customerAgingMap[customer.id] ?: KhataUtils.CustomerAgingInfo(0L, null),
@@ -962,6 +1291,23 @@ fun KhataScreen(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 14.dp),
+                                failedSmsEntries = failedSmsEntries,
+                                linkedOnlineAccounts = linkedAccounts,
+                                onRevokeOnlineKhata = { link -> accountPendingRevoke = customer to link },
+                                onRetrySmsClick = if (failedSmsEntries.isNotEmpty()) {
+                                    {
+                                        com.example.util.CustomerNotificationService.retryAllFailedSmsForCustomer(
+                                            context = context,
+                                            customer = customer,
+                                            failedEntries = failedSmsEntries,
+                                            currentTotalDueOverride = customer.balance,
+                                            isBn = isBn
+                                        )
+                                    }
+                                } else null,
+                                onToggleDontSendSms = { newDontSend ->
+                                    viewModel.setCustomerDontSendSms(customer.id, newDontSend)
+                                },
                                 onCardClick = { selectedCustomerForLedger = customer },
                                 onEditClick = { customerToEdit = customer },
                                 onDeleteRequest = { customerPendingDelete = customer },
@@ -986,6 +1332,205 @@ fun KhataScreen(
                 }
 
                 2 -> {
+                    item(key = "khata_requests_header") {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = if (isBn) "অনলাইন খাতা অনুরোধ (${pendingKhataRequests.size})" else "Khata Requests (${pendingKhataRequests.size})",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.appColors.textPrimary
+                            )
+                            Text(
+                                text = if (isBn) {
+                                    "গ্রাহকের টাইপ করা নম্বর যাচাইকৃত নয় — অনুমোদন ও লিঙ্ক করার আগে কল বা WhatsApp-এ নিশ্চিত হয়ে নিন।"
+                                } else {
+                                    "Numbers typed by customers are not OTP-verified. Call or WhatsApp to confirm before approving & linking."
+                                },
+                                fontSize = 12.sp,
+                                color = MaterialTheme.appColors.textSecondary
+                            )
+                        }
+                    }
+                    if (pendingKhataRequests.isEmpty()) {
+                        item(key = "khata_requests_empty") {
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.appColors.cardSurface),
+                                border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder)
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
+                                ) {
+                                    Text(
+                                        text = if (isBn) "কোনো অপেক্ষমাণ খাতা অনুরোধ নেই" else "No pending Khata requests",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.appColors.textPrimary
+                                    )
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Text(
+                                        text = if (isBn) {
+                                            "অনলাইন স্টোর থেকে গ্রাহক খাতা অ্যাক্সেস চাইলে এখানে দেখতে পাবেন।"
+                                        } else {
+                                            "When customers request private Khata access from the web store, they will appear here."
+                                        },
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.appColors.textSecondary
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        items(pendingKhataRequests, key = { "kreq_${it.uid}" }) { req ->
+                            com.example.ui.screens.khata.KhataRequestItemCard(
+                                request = req,
+                                customers = customers,
+                                approvedAccounts = approvedCustomerAccounts,
+                                isBn = isBn,
+                                isBusy = busyKhataRequestUid == req.uid,
+                                onApproveLink = { request, customer ->
+                                    busyKhataRequestUid = request.uid
+                                    viewModel.approveKhataRequest(request, customer, reviewerLabel) { res ->
+                                        busyKhataRequestUid = null
+                                        res.onSuccess {
+                                            Toast.makeText(
+                                                context,
+                                                if (isBn) "${customer.name}-এর সাথে খাতা লিঙ্ক ও ব্যাকফিল সম্পন্ন!" else "Approved & linked to ${customer.name}",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }.onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                err.message ?: (if (isBn) "অনুমোদন ব্যর্থ হয়েছে" else "Approval failed"),
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    }
+                                },
+                                onCreateCustomerAndApprove = { request, name, phone, creditLimit ->
+                                    busyKhataRequestUid = request.uid
+                                    viewModel.createCustomerAndApproveKhataRequest(
+                                        request = request,
+                                        customerName = name,
+                                        customerPhone = phone,
+                                        creditLimit = creditLimit,
+                                        reviewedBy = reviewerLabel
+                                    ) { res ->
+                                        busyKhataRequestUid = null
+                                        res.onSuccess { created ->
+                                            Toast.makeText(
+                                                context,
+                                                if (isBn) "${created.name} তৈরি ও অনলাইন খাতায় লিঙ্ক হয়েছে!" else "Created ${created.name} & approved Khata access",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }.onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                err.message ?: (if (isBn) "গ্রাহক তৈরি ব্যর্থ হয়েছে" else "Failed to create & link"),
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    }
+                                },
+                                onReject = { request ->
+                                    busyKhataRequestUid = request.uid
+                                    viewModel.rejectKhataRequest(request.uid, reviewerLabel) { res ->
+                                        busyKhataRequestUid = null
+                                        res.onSuccess {
+                                            Toast.makeText(
+                                                context,
+                                                if (isBn) "খাতা অনুরোধ বাতিল করা হয়েছে" else "Khata request rejected",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }.onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                err.message ?: (if (isBn) "বাতিল ব্যর্থ হয়েছে" else "Reject failed"),
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.padding(horizontal = 14.dp)
+                            )
+                        }
+                    }
+
+                    if (rejectedOrRevokedKhataRequests.isNotEmpty()) {
+                        item(key = "closed_khata_requests_header") {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 14.dp, end = 14.dp, top = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = if (isBn) {
+                                        "বাতিল / প্রত্যাহৃত অনুরোধ (${rejectedOrRevokedKhataRequests.size})"
+                                    } else {
+                                        "Rejected & Revoked Requests (${rejectedOrRevokedKhataRequests.size})"
+                                    },
+                                    fontSize = 14.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.appColors.textPrimary
+                                )
+                                Text(
+                                    text = if (isBn) {
+                                        "গ্রাহককে আবার অনুরোধ পাঠানোর অনুমতি দিতে 'অনুরোধ রিসেট করুন' ট্যাপ করুন।"
+                                    } else {
+                                        "Tap 'Reset request' to remove a rejected or revoked record so the customer can ask again."
+                                    },
+                                    fontSize = 11.5.sp,
+                                    color = MaterialTheme.appColors.textSecondary
+                                )
+                            }
+                        }
+                        items(rejectedOrRevokedKhataRequests, key = { "closed_kreq_${it.uid}" }) { req ->
+                            com.example.ui.screens.khata.ClosedKhataRequestCard(
+                                request = req,
+                                isBn = isBn,
+                                isBusy = busyKhataRequestUid == req.uid,
+                                onResetRequest = { request ->
+                                    busyKhataRequestUid = request.uid
+                                    viewModel.resetKhataRequest(request.uid) { res ->
+                                        busyKhataRequestUid = null
+                                        res.onSuccess {
+                                            Toast.makeText(
+                                                context,
+                                                if (isBn) {
+                                                    "অনুরোধ রিসেট হয়েছে — গ্রাহক এখন আবার অনুরোধ পাঠাতে পারবেন"
+                                                } else {
+                                                    "Request reset — customer can now request Khata access again"
+                                                },
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }.onFailure { err ->
+                                            Toast.makeText(
+                                                context,
+                                                err.message ?: (if (isBn) "রিসেট ব্যর্থ হয়েছে" else "Reset failed"),
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.padding(horizontal = 14.dp)
+                            )
+                        }
+                    }
+                }
+
+                3 -> {
                     item(key = "sup_header_row") {
                         FlowRow(
                             modifier = Modifier
@@ -1039,7 +1584,10 @@ fun KhataScreen(
 
                                 Button(
                                     onClick = {
-                                        purchaseBillInitialSupplier = null
+                                        viewModel.openSupplierPurchaseBillDraft(
+                                            initialSupplier = null,
+                                            defaultSuppliers = suppliers
+                                        )
                                         showSupplierPurchaseBillDialog = true
                                     },
                                     shape = RoundedCornerShape(10.dp),
@@ -1188,14 +1736,13 @@ fun KhataScreen(
                                             context.startActivity(Intent.createChooser(shareIntent, title))
                                         },
                                         onEditClick = { supplierToEdit = supplier },
-                                        onDeleteClick = {
-                                            viewModel.deleteSupplier(supplier.id) {
-                                                Toast.makeText(context, "Supplier Deleted", Toast.LENGTH_SHORT).show()
-                                            }
-                                        },
+                                        onDeleteClick = { supplierPendingDelete = supplier },
                                         onPayClick = { customPaymentSupplier = supplier },
                                         onAddBillClick = {
-                                            purchaseBillInitialSupplier = supplier
+                                            viewModel.openSupplierPurchaseBillDraft(
+                                                initialSupplier = supplier,
+                                                defaultSuppliers = suppliers
+                                            )
                                             showSupplierPurchaseBillDialog = true
                                         }
                                     )
@@ -1236,14 +1783,13 @@ fun KhataScreen(
                                     context.startActivity(Intent.createChooser(shareIntent, title))
                                 },
                                 onEditClick = { supplierToEdit = supplier },
-                                onDeleteClick = {
-                                    viewModel.deleteSupplier(supplier.id) {
-                                        Toast.makeText(context, "Supplier Deleted", Toast.LENGTH_SHORT).show()
-                                    }
-                                },
+                                onDeleteClick = { supplierPendingDelete = supplier },
                                 onPayClick = { customPaymentSupplier = supplier },
                                 onAddBillClick = {
-                                    purchaseBillInitialSupplier = supplier
+                                    viewModel.openSupplierPurchaseBillDraft(
+                                        initialSupplier = supplier,
+                                        defaultSuppliers = suppliers
+                                    )
                                     showSupplierPurchaseBillDialog = true
                                 }
                             )
@@ -1251,11 +1797,21 @@ fun KhataScreen(
                     }
                 }
 
-                3 -> {
+                4 -> {
                     khataTransactionHistoryItems(
                         state = historyState,
                         isBn = isBn,
-                        isTablet = isTablet
+                        isTablet = isTablet,
+                        onRetryFailedSms = { entry, cust ->
+                            val resolvedCustomer = cust ?: customers.find { it.id == entry.partyId }
+                            com.example.util.CustomerNotificationService.retryFailedSms(
+                                context = context,
+                                entry = entry,
+                                customer = resolvedCustomer,
+                                currentTotalDueOverride = resolvedCustomer?.balance,
+                                isBn = isBn
+                            )
+                        }
                     )
                 }
             }
@@ -1267,6 +1823,8 @@ fun KhataScreen(
         currentUser = currentUser,
         isBn = isBn,
         onApproveClaim = { claim, confirmedBy ->
+            val claimCustomer = customers.find { it.id == claim.customerId }
+            val previousDue = claimCustomer?.balance ?: 0.0
             viewModel.approvePaymentClaim(claim, confirmedBy) { res ->
                 res.onSuccess {
                     Toast.makeText(
@@ -1274,6 +1832,21 @@ fun KhataScreen(
                         if (isBn) "পেমেন্ট দাবি অনুমোদিত হয়েছে" else "Claim Approved",
                         Toast.LENGTH_SHORT
                     ).show()
+                    if (claimCustomer != null && claim.claimedAmount > 0.005) {
+                        val newDue = (previousDue - claim.claimedAmount).coerceAtLeast(0.0)
+                        val createdEntryId = viewModel.getLastCreatedLedgerEntryId(claimCustomer.id)
+                        promptKhataEntryNotification(
+                            customer = claimCustomer,
+                            type = com.example.util.CustomerNotificationEventType.PAYMENT_RECEIVED,
+                            amount = claim.claimedAmount,
+                            previousDue = previousDue,
+                            newDue = newDue,
+                            paymentMode = "UPI",
+                            note = claim.note,
+                            entryId = createdEntryId,
+                            label = "KhataApproveClaim"
+                        )
+                    }
                 }.onFailure { err ->
                     Toast.makeText(
                         context,
@@ -1314,6 +1887,7 @@ fun KhataScreen(
             onDismissRequest = { customPaymentCustomer = null },
             onSavePayment = { amount, isCreditGiven, mode, note ->
                 if (amount <= 0.0) return@CustomPaymentAndKhataDialog
+                val previousDue = cust.balance
                 if (isCreditGiven) {
                     val entry = LedgerEntry(
                         id = UUID.randomUUID().toString(),
@@ -1329,6 +1903,17 @@ fun KhataScreen(
                     viewModel.addLedgerEntry(entry) { res ->
                         res.onSuccess {
                             Toast.makeText(context, if (isBn) "এন্ট্রি সফলভাবে সংরক্ষিত হয়েছে" else "Entry Saved Successfully", Toast.LENGTH_SHORT).show()
+                            val newDue = (previousDue + amount).coerceAtLeast(0.0)
+                            promptKhataEntryNotification(
+                                customer = cust,
+                                type = com.example.util.CustomerNotificationEventType.MANUAL_DEBIT,
+                                amount = amount,
+                                previousDue = previousDue,
+                                newDue = newDue,
+                                note = note,
+                                entryId = entry.id,
+                                label = "KhataCardManualDebit"
+                            )
                         }.onFailure { err ->
                             Toast.makeText(context, err.message ?: "Failed to sync entry", Toast.LENGTH_LONG).show()
                         }
@@ -1337,9 +1922,56 @@ fun KhataScreen(
                     viewModel.recordCustomerPayment(cust.id, amount, mode, note) { res ->
                         res.onSuccess {
                             Toast.makeText(context, if (isBn) "পেমেন্ট সফলভাবে সংরক্ষিত হয়েছে" else "Payment Saved Successfully", Toast.LENGTH_SHORT).show()
+                            val newDue = (previousDue - amount).coerceAtLeast(0.0)
+                            val createdEntryId = viewModel.getLastCreatedLedgerEntryId(cust.id)
+                            promptKhataEntryNotification(
+                                customer = cust,
+                                type = com.example.util.CustomerNotificationEventType.PAYMENT_RECEIVED,
+                                amount = amount,
+                                previousDue = previousDue,
+                                newDue = newDue,
+                                paymentMode = mode,
+                                note = note,
+                                entryId = createdEntryId,
+                                label = "KhataCardReceivePayment"
+                            )
                         }.onFailure { err ->
                             Toast.makeText(context, err.message ?: "Failed to sync payment", Toast.LENGTH_LONG).show()
                         }
+                    }
+                }
+                customPaymentCustomer = null
+            },
+            onSaveAdjustment = { amount, note ->
+                if (amount <= 0.0) return@CustomPaymentAndKhataDialog
+                val previousDue = cust.balance
+                val entry = LedgerEntry(
+                    id = UUID.randomUUID().toString(),
+                    partyType = "CUSTOMER",
+                    partyId = cust.id,
+                    partyName = cust.name,
+                    type = "CREDIT_REDUCED",
+                    amount = amount,
+                    datetime = System.currentTimeMillis(),
+                    note = note.ifBlank { "Manual Adjustment" },
+                    needsSync = true
+                )
+                viewModel.addLedgerEntry(entry) { res ->
+                    res.onSuccess {
+                        Toast.makeText(context, if (isBn) "সমন্বয় সংরক্ষিত হয়েছে" else "Adjustment Saved", Toast.LENGTH_SHORT).show()
+                        val newDue = (previousDue - amount).coerceAtLeast(0.0)
+                        promptKhataEntryNotification(
+                            customer = cust,
+                            type = com.example.util.CustomerNotificationEventType.MANUAL_CREDIT,
+                            amount = amount,
+                            previousDue = previousDue,
+                            newDue = newDue,
+                            note = note,
+                            entryId = entry.id,
+                            label = "KhataCardManualCredit"
+                        )
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "Failed to sync adjustment", Toast.LENGTH_LONG).show()
                     }
                 }
                 customPaymentCustomer = null
@@ -1384,21 +2016,24 @@ fun KhataScreen(
         SupplierPurchaseBillDialog(
             suppliers = suppliers,
             products = products,
-            initialSupplier = purchaseBillInitialSupplier,
+            draftState = purchaseBillDraft,
+            onDraftChange = { transform ->
+                viewModel.updateSupplierPurchaseBillDraft(transform)
+            },
+            onClearDraft = {
+                viewModel.clearSupplierPurchaseBillDraft()
+            },
+            managedCategories = managedCategories,
+            onSaveNewProduct = { newProd, onResult ->
+                viewModel.saveProduct(newProd, onResult)
+            },
             onDismissRequest = {
                 showSupplierPurchaseBillDialog = false
-                purchaseBillInitialSupplier = null
             },
-            onSaveNewProduct = { newProd, onSaved ->
-                viewModel.saveProduct(newProd, onSaved)
-            },
-            onSavePurchaseBill = { purchase, items, paidAmt, priceUpdates ->
+            onSavePurchaseBill = { purchase, items, _, priceUpdates ->
                 viewModel.recordPurchase(purchase, items, priceUpdates) {
-                    if (paidAmt > 0) {
-                        viewModel.recordSupplierPayment(purchase.supplierId, paidAmt, "CASH", "Purchase Bill Payment")
-                    }
+                    viewModel.clearSupplierPurchaseBillDraft()
                     showSupplierPurchaseBillDialog = false
-                    purchaseBillInitialSupplier = null
                     Toast.makeText(context, "Purchase Bill Saved Successfully", Toast.LENGTH_SHORT).show()
                 }
             }
@@ -1417,13 +2052,17 @@ fun KhataScreen(
             allLedgerEntries = allLedgerEntries,
             purchases = purchases,
             allPurchaseItems = allPurchaseItems,
+            products = products,
             initialTab = supplierHistoryInitialTab,
             onDismiss = { selectedSupplierForHistoryId = null },
             onPayDuesClick = { sup ->
                 customPaymentSupplier = sup
             },
             onAddBillClick = { sup ->
-                purchaseBillInitialSupplier = sup
+                viewModel.openSupplierPurchaseBillDraft(
+                    initialSupplier = sup,
+                    defaultSuppliers = suppliers
+                )
                 showSupplierPurchaseBillDialog = true
             },
             onShareStatementClick = { sup, statementText ->
@@ -1437,6 +2076,64 @@ fun KhataScreen(
             },
             onEditSupplierClick = { sup ->
                 supplierToEdit = sup
+            },
+            onEditLedgerEntryClick = { entry ->
+                supplierLedgerEntryToEdit = entry
+            },
+            onDeleteLedgerEntryClick = { entry ->
+                supplierLedgerEntryToDelete = entry
+            }
+        )
+    }
+
+    supplierLedgerEntryToEdit?.let { entry ->
+        EditSupplierLedgerEntryDialog(
+            entry = entry,
+            isBn = isBn,
+            onDismiss = { supplierLedgerEntryToEdit = null },
+            onConfirm = { updatedEntry ->
+                viewModel.updateLedgerEntry(updatedEntry) { res ->
+                    res.onSuccess {
+                        supplierLedgerEntryToEdit = null
+                        Toast.makeText(
+                            context,
+                            if (isBn) "লেনদেন এন্ট্রি আপডেট হয়েছে" else "Ledger entry updated",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            err.message ?: if (isBn) "আপডেট ব্যর্থ হয়েছে" else "Failed to update ledger entry",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        )
+    }
+
+    supplierLedgerEntryToDelete?.let { entry ->
+        DeleteSupplierLedgerEntryDialog(
+            entry = entry,
+            isBn = isBn,
+            onDismiss = { supplierLedgerEntryToDelete = null },
+            onConfirmDelete = { target ->
+                viewModel.deleteLedgerEntry(target.id) { res ->
+                    res.onSuccess {
+                        supplierLedgerEntryToDelete = null
+                        Toast.makeText(
+                            context,
+                            if (isBn) "লেনদেন এন্ট্রি মুছে ফেলা হয়েছে" else "Ledger entry deleted",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            err.message ?: if (isBn) "মুছে ফেলা ব্যর্থ হয়েছে" else "Failed to delete ledger entry",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             }
         )
     }
@@ -1452,9 +2149,23 @@ fun KhataScreen(
             onDismiss = { selectedCustomerForLedger = null },
             onRecordPayment = { amount, mode, note ->
                 if (amount <= 0.0) return@CustomerLedgerDialog
+                val previousDue = activeCustomer.balance
                 viewModel.recordCustomerPayment(activeCustomer.id, amount, mode, note) { res ->
                     res.onSuccess {
                         Toast.makeText(context, if (isBn) "পেমেন্ট রেকর্ড হয়েছে" else "Payment Recorded", Toast.LENGTH_SHORT).show()
+                        val newDue = (previousDue - amount).coerceAtLeast(0.0)
+                        val createdEntryId = viewModel.getLastCreatedLedgerEntryId(activeCustomer.id)
+                        promptKhataEntryNotification(
+                            customer = activeCustomer,
+                            type = com.example.util.CustomerNotificationEventType.PAYMENT_RECEIVED,
+                            amount = amount,
+                            previousDue = previousDue,
+                            newDue = newDue,
+                            paymentMode = mode,
+                            note = note,
+                            entryId = createdEntryId,
+                            label = "CustomerLedgerReceivePayment"
+                        )
                     }.onFailure { err ->
                         Toast.makeText(context, err.message ?: "Failed to record payment", Toast.LENGTH_LONG).show()
                     }
@@ -1462,6 +2173,7 @@ fun KhataScreen(
             },
             onAddDebit = { amount, note ->
                 if (amount <= 0.0) return@CustomerLedgerDialog
+                val previousDue = activeCustomer.balance
                 val entry = LedgerEntry(
                     id = UUID.randomUUID().toString(),
                     partyType = "CUSTOMER",
@@ -1474,13 +2186,59 @@ fun KhataScreen(
                     needsSync = true
                 )
                 viewModel.addLedgerEntry(entry) { res ->
-                    res.onFailure { err ->
+                    res.onSuccess {
+                        val newDue = (previousDue + amount).coerceAtLeast(0.0)
+                        promptKhataEntryNotification(
+                            customer = activeCustomer,
+                            type = com.example.util.CustomerNotificationEventType.MANUAL_DEBIT,
+                            amount = amount,
+                            previousDue = previousDue,
+                            newDue = newDue,
+                            note = note,
+                            entryId = entry.id,
+                            label = "CustomerLedgerManualDebit"
+                        )
+                    }.onFailure { err ->
                         Toast.makeText(context, err.message ?: "Failed to add credit entry", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onAddAdjustment = { amount, note ->
+                if (amount <= 0.0) return@CustomerLedgerDialog
+                val previousDue = activeCustomer.balance
+                val entry = LedgerEntry(
+                    id = UUID.randomUUID().toString(),
+                    partyType = "CUSTOMER",
+                    partyId = activeCustomer.id,
+                    partyName = activeCustomer.name,
+                    type = "CREDIT_REDUCED",
+                    amount = amount,
+                    datetime = System.currentTimeMillis(),
+                    note = note.ifBlank { "Manual Adjustment" },
+                    needsSync = true
+                )
+                viewModel.addLedgerEntry(entry) { res ->
+                    res.onSuccess {
+                        Toast.makeText(context, if (isBn) "সমন্বয় সংরক্ষিত হয়েছে" else "Adjustment Saved", Toast.LENGTH_SHORT).show()
+                        val newDue = (previousDue - amount).coerceAtLeast(0.0)
+                        promptKhataEntryNotification(
+                            customer = activeCustomer,
+                            type = com.example.util.CustomerNotificationEventType.MANUAL_CREDIT,
+                            amount = amount,
+                            previousDue = previousDue,
+                            newDue = newDue,
+                            note = note,
+                            entryId = entry.id,
+                            label = "CustomerLedgerManualCredit"
+                        )
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "Failed to save adjustment", Toast.LENGTH_LONG).show()
                     }
                 }
             },
             onApplyInterest = { amount, note ->
                 if (amount <= 0.0) return@CustomerLedgerDialog
+                val previousDue = activeCustomer.balance
                 val entry = LedgerEntry(
                     id = UUID.randomUUID().toString(),
                     partyType = "CUSTOMER",
@@ -1493,7 +2251,19 @@ fun KhataScreen(
                     needsSync = true
                 )
                 viewModel.addLedgerEntry(entry) { res ->
-                    res.onFailure { err ->
+                    res.onSuccess {
+                        val newDue = (previousDue + amount).coerceAtLeast(0.0)
+                        promptKhataEntryNotification(
+                            customer = activeCustomer,
+                            type = com.example.util.CustomerNotificationEventType.MANUAL_DEBIT,
+                            amount = amount,
+                            previousDue = previousDue,
+                            newDue = newDue,
+                            note = note,
+                            entryId = entry.id,
+                            label = "CustomerLedgerInterest"
+                        )
+                    }.onFailure { err ->
                         Toast.makeText(context, err.message ?: "Failed to apply interest", Toast.LENGTH_LONG).show()
                     }
                 }
@@ -1501,7 +2271,18 @@ fun KhataScreen(
             onShareKhataLink = { cust -> shareCustomerKhataLink(cust, false) },
             onRegenerateKhataLink = { cust -> customerPendingLinkRegen = cust },
             onSendSmsReminder = { cust -> sendCustomerReminder(cust, false) },
-            onSendWhatsAppReminder = { cust -> sendCustomerReminder(cust, true) }
+            onSendWhatsAppReminder = { cust -> sendCustomerReminder(cust, true) },
+            onSendBillNotification = { cust, sale, items, viaWhatsApp ->
+                sendCustomerBillNotification(cust, sale, items, viaWhatsApp)
+            },
+            onEnsureShareToken = { customerId, callback ->
+                viewModel.ensureCustomerShareLink(customerId, regenerate = false) { res ->
+                    callback(
+                        res.getOrNull()?.shareToken?.trim()
+                            ?.takeIf { KhataLinkHelper.isValidShareToken(it) }
+                    )
+                }
+            }
         )
     }
 
@@ -1550,6 +2331,60 @@ fun KhataScreen(
             onCopyLink = { copyCustomerKhataLink(qrTarget) },
             onShareLink = { shareCustomerKhataLink(qrTarget, false) },
             onDismiss = { customerForQrPopup = null }
+        )
+    }
+
+    // Confirmation dialog before revoking private Online Khata access
+    if (accountPendingRevoke != null) {
+        val (revokeCust, revokeLink) = accountPendingRevoke!!
+        val acctDesc = revokeLink.email.ifBlank { revokeLink.phone.ifBlank { revokeLink.name } }
+        AlertDialog(
+            onDismissRequest = { accountPendingRevoke = null },
+            title = {
+                Text(
+                    text = if (isBn) "অনলাইন খাতা অ্যাক্সেস বাতিল করবেন?" else "Revoke Online Khata Access?",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    if (isBn) {
+                        "${revokeCust.name}-এর সাথে লিঙ্ক থাকা অনলাইন অ্যাকাউন্ট ($acctDesc)-এর অ্যাক্সেস বাতিল করা হবে এবং তাদের ক্লাউড খাতা কপি মুছে ফেলা হবে।"
+                    } else {
+                        "This removes private Online Khata access for $acctDesc (linked to ${revokeCust.name}) and deletes their private cloud ledger mirror."
+                    }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        accountPendingRevoke = null
+                        viewModel.revokeCustomerKhataAccess(revokeLink, reviewerLabel) { res ->
+                            res.onSuccess {
+                                Toast.makeText(
+                                    context,
+                                    if (isBn) "অনলাইন খাতা অ্যাক্সেস বাতিল হয়েছে" else "Online Khata access revoked",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }.onFailure { err ->
+                                Toast.makeText(
+                                    context,
+                                    err.message ?: (if (isBn) "বাতিল ব্যর্থ হয়েছে" else "Failed to revoke access"),
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.appColors.dangerAccent)
+                ) {
+                    Text(if (isBn) "অ্যাক্সেস বাতিল করুন" else "Revoke Access", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { accountPendingRevoke = null }) {
+                    Text(if (isBn) "ফিরে যান" else "Cancel")
+                }
+            }
         )
     }
 
@@ -1602,6 +2437,33 @@ fun KhataScreen(
             dismissButton = {
                 TextButton(onClick = { customerPendingDelete = null }) {
                     Text(if (isBn) "বাতিল" else "Cancel")
+                }
+            }
+        )
+    }
+
+    // Confirmation dialog before deleting a supplier (with balance/bills warnings & 3s protection)
+    if (supplierPendingDelete != null) {
+        val sup = supplierPendingDelete!!
+        val linkedBillsCount = remember(purchases, sup.id, sup.name) {
+            purchases.count { SupplierKhataHelper.matchesSupplierPurchase(sup, it) }
+        }
+        val linkedLedgerCount = remember(allLedgerEntries, sup.id, sup.name) {
+            allLedgerEntries.count { SupplierKhataHelper.matchesSupplierLedgerEntry(sup, it) }
+        }
+        DeleteSupplierConfirmDialog(
+            supplier = sup,
+            billsCount = linkedBillsCount,
+            paymentHistoryCount = linkedLedgerCount,
+            onDismiss = { supplierPendingDelete = null },
+            onConfirmDelete = {
+                supplierPendingDelete = null
+                viewModel.deleteSupplier(sup.id) {
+                    Toast.makeText(
+                        context,
+                        if (isBn) "সরবরাহকারী মুছে ফেলা হয়েছে" else "Supplier Deleted",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
         )
@@ -1710,6 +2572,15 @@ private fun SupplierCardItem(
     onPayClick: () -> Unit,
     onAddBillClick: () -> Unit
 ) {
+    val context = LocalContext.current
+    val isBn = LanguageManager.isBengali
+    val appColors = MaterialTheme.appColors
+    val displayPhone = remember(supplier.phone) {
+        SupplierContactHelper.formatDisplayPhone(supplier.phone)
+    }
+    val canWhatsApp = remember(supplier.phone) {
+        SupplierContactHelper.buildWhatsAppUriString(supplier.phone) != null
+    }
     Card(
         modifier = modifier
             .fillMaxWidth()
@@ -1717,8 +2588,8 @@ private fun SupplierCardItem(
             .clickable(onClick = onCardClick)
             .testTag("khata_supplier_card_${supplier.id}"),
         shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.appColors.cardSurface),
-        border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder)
+        colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+        border = BorderStroke(1.dp, appColors.cardBorder)
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Row(
@@ -1732,33 +2603,103 @@ private fun SupplierCardItem(
                 ) {
                     Surface(
                         shape = CircleShape,
-                        color = MaterialTheme.appColors.elevatedSurface,
+                        color = appColors.elevatedSurface,
                         modifier = Modifier.size(42.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
-                            Text(supplier.name.take(2).uppercase(), fontWeight = FontWeight.Bold, fontSize = 15.sp, color = MaterialTheme.appColors.textPrimary)
+                            Text(supplier.name.take(2).uppercase(), fontWeight = FontWeight.Bold, fontSize = 15.sp, color = appColors.textPrimary)
                         }
                     }
 
                     Spacer(modifier = Modifier.width(10.dp))
 
-                    Column {
-                        Text(supplier.name, fontWeight = FontWeight.Bold, fontSize = 15.sp, color = MaterialTheme.appColors.textPrimary)
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = if (supplier.phone.isNotBlank()) "Ph: ${supplier.phone}" else "No Phone",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.appColors.textSecondary
+                            text = supplier.name,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 15.sp,
+                            color = appColors.textPrimary,
+                            maxLines = 1
                         )
+                        if (displayPhone.isNotBlank()) {
+                            FlowRow(
+                                modifier = Modifier.padding(top = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Ph: $displayPhone",
+                                    fontSize = 11.sp,
+                                    color = appColors.textSecondary,
+                                    modifier = Modifier
+                                        .align(Alignment.CenterVertically)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .clickable {
+                                            SupplierContactHelper.dialSupplier(context, supplier.phone, isBn)
+                                        }
+                                )
+                                Surface(
+                                    shape = CircleShape,
+                                    color = appColors.infoAccent.copy(alpha = 0.14f),
+                                    modifier = Modifier
+                                        .align(Alignment.CenterVertically)
+                                        .size(if (isTablet) 32.dp else 26.dp)
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            SupplierContactHelper.dialSupplier(context, supplier.phone, isBn)
+                                        }
+                                        .testTag("khata_supplier_call_${supplier.id}")
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Default.Call,
+                                            contentDescription = if (isBn) "${supplier.name}-কে কল করুন" else "Call ${supplier.name}",
+                                            tint = appColors.infoAccent,
+                                            modifier = Modifier.size(if (isTablet) 16.dp else 14.dp)
+                                        )
+                                    }
+                                }
+                                if (canWhatsApp) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = appColors.successGreen.copy(alpha = 0.14f),
+                                        modifier = Modifier
+                                            .align(Alignment.CenterVertically)
+                                            .size(if (isTablet) 32.dp else 26.dp)
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                SupplierContactHelper.openSupplierWhatsApp(context, supplier.phone, isBn)
+                                            }
+                                            .testTag("khata_supplier_whatsapp_${supplier.id}")
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Default.Chat,
+                                                contentDescription = if (isBn) "${supplier.name}-কে হোয়াটসঅ্যাপ করুন" else "WhatsApp ${supplier.name}",
+                                                tint = appColors.successGreen,
+                                                modifier = Modifier.size(if (isTablet) 16.dp else 14.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            Text(
+                                text = if (isBn) "ফোন নম্বর নেই" else "No Phone",
+                                fontSize = 11.sp,
+                                color = appColors.textSecondary
+                            )
+                        }
                     }
                 }
 
                 Column(horizontalAlignment = Alignment.End) {
                     Text("Payable Balance", fontSize = 10.sp, color = MaterialTheme.appColors.textSecondary)
                     Text(
-                        text = "₹${String.format(Locale.US, "%.2f", supplier.balance)}",
+                        text = "₹${LedgerCalculator.formatMoney(supplier.balance)}",
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.appColors.accentMaroon
+                        color = if (LedgerCalculator.isSettled(supplier.balance)) MaterialTheme.appColors.successGreen else MaterialTheme.appColors.accentMaroon
                     )
                 }
             }
@@ -1807,7 +2748,9 @@ private fun SupplierCardItem(
                     }
                     IconButton(
                         onClick = onDeleteClick,
-                        modifier = Modifier.size(if (isTablet) 48.dp else 32.dp)
+                        modifier = Modifier
+                            .size(if (isTablet) 48.dp else 32.dp)
+                            .testTag("khata_supplier_delete_${supplier.id}")
                     ) {
                         Icon(Icons.Default.Delete, contentDescription = "Delete Supplier", tint = MaterialTheme.appColors.dangerAccent, modifier = Modifier.size(16.dp))
                     }

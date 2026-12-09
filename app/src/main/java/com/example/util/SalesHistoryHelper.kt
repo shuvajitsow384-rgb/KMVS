@@ -17,7 +17,7 @@ enum class SalesHistoryPeriod(val enLabel: String, val bnLabel: String) {
 enum class SalesHistoryPaymentFilter(val enLabel: String, val bnLabel: String) {
     ALL("All", "সব"),
     CASH("Cash", "নগদ"),
-    UPI("UPI", "ইউপিআই"),
+    UPI("UPI / Bank", "UPI / ব্যাংক"),
     CREDIT("Credit", "বাকি")
 }
 
@@ -83,29 +83,59 @@ object SalesHistoryHelper {
         customDateMillis: Long? = null,
         duplicatesOnly: Boolean = false,
         suspectedDuplicateIds: Set<String> = emptySet(),
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        customModeFilter: String? = null
     ): List<Sale> {
         val (startMillis, endMillis) = resolvePeriodBounds(period, customDateMillis, nowMillis)
         val query = searchQuery.trim().lowercase()
+        val configuredModes = com.example.data.store.StoreInfoManager.currentPaymentModes
+        val behaviorHistory = com.example.data.store.StoreInfoManager.currentPaymentModeBehaviorHistory
 
         return completedSalesOnly(sales).filter { sale ->
             if (startMillis != null && sale.datetime < startMillis) return@filter false
             if (endMillis != null && sale.datetime > endMillis) return@filter false
 
-            when (paymentFilter) {
-                SalesHistoryPaymentFilter.ALL -> Unit
-                SalesHistoryPaymentFilter.CASH -> if (!sale.paymentMode.equals("CASH", ignoreCase = true)) return@filter false
-                SalesHistoryPaymentFilter.UPI -> if (!sale.paymentMode.equals("UPI", ignoreCase = true)) return@filter false
-                SalesHistoryPaymentFilter.CREDIT -> if (!sale.paymentMode.equals("CREDIT", ignoreCase = true)) return@filter false
+            if (!customModeFilter.isNullOrBlank()) {
+                val saleCanonical = com.example.data.model.PaymentModeRegistry.canonicalStorageKey(
+                    sale.paymentMode,
+                    configuredModes
+                )
+                if (!saleCanonical.equals(customModeFilter.trim(), ignoreCase = true)) {
+                    return@filter false
+                }
+            } else {
+                val behavior = com.example.data.model.PaymentModeRegistry.resolveBehavior(
+                    rawMode = sale.paymentMode,
+                    configuredModes = configuredModes,
+                    behaviorHistory = behaviorHistory
+                )
+                when (paymentFilter) {
+                    SalesHistoryPaymentFilter.ALL -> Unit
+                    SalesHistoryPaymentFilter.CASH -> if (behavior != com.example.data.model.PaymentModeBehavior.CASH_LIKE) return@filter false
+                    SalesHistoryPaymentFilter.UPI -> if (behavior != com.example.data.model.PaymentModeBehavior.UPI_LIKE) return@filter false
+                    SalesHistoryPaymentFilter.CREDIT -> if (behavior != com.example.data.model.PaymentModeBehavior.CREDIT) return@filter false
+                }
             }
 
             if (duplicatesOnly && sale.id !in suspectedDuplicateIds) return@filter false
 
             if (query.isNotBlank()) {
                 val items = itemsBySaleId[sale.id].orEmpty()
+                val modeDisplayEn = com.example.data.model.PaymentModeRegistry.resolveDisplayLabel(
+                    sale.paymentMode,
+                    isBn = false,
+                    configuredModes = configuredModes
+                ).lowercase()
+                val modeDisplayBn = com.example.data.model.PaymentModeRegistry.resolveDisplayLabel(
+                    sale.paymentMode,
+                    isBn = true,
+                    configuredModes = configuredModes
+                ).lowercase()
                 val matchesSaleMeta = sale.customerName.lowercase().contains(query) ||
                     sale.id.lowercase().contains(query) ||
                     sale.paymentMode.lowercase().contains(query) ||
+                    modeDisplayEn.contains(query) ||
+                    modeDisplayBn.contains(query) ||
                     sale.staffName.lowercase().contains(query) ||
                     sale.notes.lowercase().contains(query)
                 val matchesItem = items.any { item ->

@@ -6,8 +6,10 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.util.SizeF
 import android.view.View
 import android.widget.RemoteViews
 import android.widget.Toast
@@ -19,6 +21,34 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+enum class WidgetSizeTier {
+    SMALL,
+    MEDIUM,
+    LARGE
+}
+
+private data class WidgetRenderData(
+    val storeName: String,
+    val bgRes: Int,
+    val dailyGoal: Int,
+    val showProfit: Boolean,
+    val showLowStock: Boolean,
+    val showGoalBar: Boolean,
+    val privacyHidden: Boolean,
+    val todaySales: Double,
+    val deltaAmount: Double,
+    val deltaPct: Int,
+    val billCount: Int,
+    val cashTotal: Double,
+    val upiTotal: Double,
+    val creditTotal: Double,
+    val customModeSummary: String,
+    val profitAmount: Double,
+    val profitMarginPct: Int,
+    val lowStockCount: Int,
+    val updatedLabel: String
+)
 
 class AmarDukanWidgetProvider : AppWidgetProvider() {
 
@@ -66,7 +96,9 @@ class AmarDukanWidgetProvider : AppWidgetProvider() {
             upiTotal: Double,
             profitAmount: Double,
             profitMarginPct: Int,
-            lowStockCount: Int
+            lowStockCount: Int,
+            creditTotal: Double = (todaySales - cashTotal - upiTotal).coerceAtLeast(0.0),
+            customModeSummary: String = ""
         ) {
             context.getSharedPreferences(WIDGET_CACHE_PREFS, Context.MODE_PRIVATE).edit()
                 .putFloat("today_sales", todaySales.toFloat())
@@ -75,6 +107,8 @@ class AmarDukanWidgetProvider : AppWidgetProvider() {
                 .putInt("bill_count", billCount)
                 .putFloat("cash_total", cashTotal.toFloat())
                 .putFloat("upi_total", upiTotal.toFloat())
+                .putFloat("credit_total", creditTotal.toFloat())
+                .putString("custom_mode_summary", customModeSummary)
                 .putFloat("profit_amount", profitAmount.toFloat())
                 .putInt("profit_margin_pct", profitMarginPct)
                 .putInt("low_stock_count", lowStockCount)
@@ -117,6 +151,32 @@ class AmarDukanWidgetProvider : AppWidgetProvider() {
             }
         }
 
+        internal fun mediumHeightCutoffDp(fontScale: Float, isTablet: Boolean): Float {
+            val safeFontScale = fontScale.coerceAtLeast(1.0f)
+            val base = if (isTablet) 205f else 148f
+            return base + (safeFontScale - 1.0f) * 32f
+        }
+
+        internal fun largeHeightCutoffDp(fontScale: Float, isTablet: Boolean): Float {
+            val safeFontScale = fontScale.coerceAtLeast(1.0f)
+            val base = if (isTablet) 258f else 210f
+            return base + (safeFontScale - 1.0f) * 48f
+        }
+
+        internal fun resolveWidgetSizeTier(
+            heightDp: Float,
+            fontScale: Float = 1.0f,
+            isTablet: Boolean = false
+        ): WidgetSizeTier {
+            val largeCutoff = largeHeightCutoffDp(fontScale = fontScale, isTablet = isTablet)
+            val mediumCutoff = mediumHeightCutoffDp(fontScale = fontScale, isTablet = isTablet)
+            return when {
+                heightDp >= largeCutoff -> WidgetSizeTier.LARGE
+                heightDp >= mediumCutoff -> WidgetSizeTier.MEDIUM
+                else -> WidgetSizeTier.SMALL
+            }
+        }
+
         private fun formatRupeeCompact(amount: Double): String {
             val rounded = amount.roundToInt()
             return if (abs(amount - rounded) < 0.05) {
@@ -126,12 +186,7 @@ class AmarDukanWidgetProvider : AppWidgetProvider() {
             }
         }
 
-        private fun updateSingleWidget(
-            context: Context,
-            appWidgetManager: AppWidgetManager,
-            appWidgetId: Int
-        ) {
-            val views = RemoteViews(context.packageName, R.layout.widget_amar_dukan)
+        private fun loadRenderData(context: Context): WidgetRenderData {
             val cache = context.getSharedPreferences(WIDGET_CACHE_PREFS, Context.MODE_PRIVATE)
 
             val storeName = StorePreferences.getStoreName(context)
@@ -147,8 +202,6 @@ class AmarDukanWidgetProvider : AppWidgetProvider() {
                 "SAPPHIRE_BLUE" -> R.drawable.widget_bg_sapphire_blue
                 else -> R.drawable.widget_bg_royal_crimson
             }
-            views.setInt(R.id.widget_root, "setBackgroundResource", bgRes)
-            views.setTextViewText(R.id.widget_store_name, storeName)
 
             val todaySales = cache.getFloat("today_sales", 0f).toDouble()
             val deltaAmount = cache.getFloat("delta_amount", 0f).toDouble()
@@ -156,6 +209,12 @@ class AmarDukanWidgetProvider : AppWidgetProvider() {
             val billCount = cache.getInt("bill_count", 0)
             val cashTotal = cache.getFloat("cash_total", 0f).toDouble()
             val upiTotal = cache.getFloat("upi_total", 0f).toDouble()
+            val creditTotal = if (cache.contains("credit_total")) {
+                cache.getFloat("credit_total", 0f).toDouble().coerceAtLeast(0.0)
+            } else {
+                (todaySales - cashTotal - upiTotal).coerceAtLeast(0.0)
+            }
+            val customModeSummary = cache.getString("custom_mode_summary", "") ?: ""
             val profitAmount = cache.getFloat("profit_amount", 0f).toDouble()
             val profitMarginPct = cache.getInt("profit_margin_pct", 0)
             val lowStockCount = cache.getInt("low_stock_count", 0)
@@ -166,52 +225,127 @@ class AmarDukanWidgetProvider : AppWidgetProvider() {
             } else {
                 "Updated: " + SimpleDateFormat("hh:mm a", Locale.ENGLISH).format(Date(updatedTs))
             }
-            views.setTextViewText(R.id.widget_updated_at, updatedLabel)
+
+            return WidgetRenderData(
+                storeName = storeName,
+                bgRes = bgRes,
+                dailyGoal = dailyGoal,
+                showProfit = showProfit,
+                showLowStock = showLowStock,
+                showGoalBar = showGoalBar,
+                privacyHidden = privacyHidden,
+                todaySales = todaySales,
+                deltaAmount = deltaAmount,
+                deltaPct = deltaPct,
+                billCount = billCount,
+                cashTotal = cashTotal,
+                upiTotal = upiTotal,
+                creditTotal = creditTotal,
+                customModeSummary = customModeSummary,
+                profitAmount = profitAmount,
+                profitMarginPct = profitMarginPct,
+                lowStockCount = lowStockCount,
+                updatedLabel = updatedLabel
+            )
+        }
+
+        private fun updateSingleWidget(
+            context: Context,
+            appWidgetManager: AppWidgetManager,
+            appWidgetId: Int
+        ) {
+            val data = loadRenderData(context)
+            val config = context.resources.configuration
+            val fontScale = config.fontScale.coerceAtLeast(1.0f)
+            val isTablet = config.smallestScreenWidthDp >= 600
+            val options = appWidgetManager.getAppWidgetOptions(appWidgetId)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val sizes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    options.getParcelableArrayList(AppWidgetManager.OPTION_APPWIDGET_SIZES, SizeF::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    options.getParcelableArrayList<SizeF>(AppWidgetManager.OPTION_APPWIDGET_SIZES)
+                }
+
+                if (!sizes.isNullOrEmpty()) {
+                    val viewMapping = sizes.associateWith { size ->
+                        val tier = resolveWidgetSizeTier(
+                            heightDp = size.height,
+                            fontScale = fontScale,
+                            isTablet = isTablet
+                        )
+                        buildRemoteViewsForTier(context, tier, data)
+                    }
+                    appWidgetManager.updateAppWidget(appWidgetId, RemoteViews(viewMapping))
+                    return
+                }
+
+                val mediumH = mediumHeightCutoffDp(fontScale = fontScale, isTablet = isTablet)
+                val largeH = largeHeightCutoffDp(fontScale = fontScale, isTablet = isTablet)
+                val viewMapping = mapOf(
+                    SizeF(160f, 100f) to buildRemoteViewsForTier(context, WidgetSizeTier.SMALL, data),
+                    SizeF(160f, mediumH) to buildRemoteViewsForTier(context, WidgetSizeTier.MEDIUM, data),
+                    SizeF(160f, largeH) to buildRemoteViewsForTier(context, WidgetSizeTier.LARGE, data)
+                )
+                appWidgetManager.updateAppWidget(appWidgetId, RemoteViews(viewMapping))
+                return
+            }
+
+            val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
+            val minH = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0)
+            val maxH = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 0)
+            val effectiveHeightDp = when {
+                isLandscape && minH > 0 -> minH.toFloat()
+                !isLandscape && maxH > 0 -> maxH.toFloat()
+                maxH > 0 -> maxH.toFloat()
+                minH > 0 -> minH.toFloat()
+                else -> largeHeightCutoffDp(fontScale = fontScale, isTablet = isTablet)
+            }
+            val tier = resolveWidgetSizeTier(
+                heightDp = effectiveHeightDp,
+                fontScale = fontScale,
+                isTablet = isTablet
+            )
+            appWidgetManager.updateAppWidget(appWidgetId, buildRemoteViewsForTier(context, tier, data))
+        }
+
+        private fun buildRemoteViewsForTier(
+            context: Context,
+            tier: WidgetSizeTier,
+            data: WidgetRenderData
+        ): RemoteViews {
+            val layoutRes = when (tier) {
+                WidgetSizeTier.SMALL -> R.layout.widget_amar_dukan_small
+                WidgetSizeTier.MEDIUM -> R.layout.widget_amar_dukan_medium
+                WidgetSizeTier.LARGE -> R.layout.widget_amar_dukan
+            }
+            val views = RemoteViews(context.packageName, layoutRes)
+
+            // Common header + Today's Sales + Bills
+            views.setInt(R.id.widget_root, "setBackgroundResource", data.bgRes)
+            views.setTextViewText(R.id.widget_store_name, data.storeName)
+            views.setTextViewText(R.id.widget_updated_at, data.updatedLabel)
 
             views.setTextViewText(
                 R.id.widget_today_sales,
-                if (privacyHidden) "₹••••" else formatRupeeCompact(todaySales)
+                if (data.privacyHidden) "₹••••" else formatRupeeCompact(data.todaySales)
             )
-            val deltaPrefix = if (deltaAmount >= 0) "▲ +" else "▼ -"
-            val signedPct = if (deltaPct >= 0) "+$deltaPct%" else "$deltaPct%"
+            val deltaPrefix = if (data.deltaAmount >= 0) "▲ +" else "▼ -"
+            val signedPct = if (data.deltaPct >= 0) "+${data.deltaPct}%" else "${data.deltaPct}%"
             views.setInt(
                 R.id.widget_delta_pill,
                 "setBackgroundResource",
-                if (deltaAmount >= 0) R.drawable.widget_pill_green else R.drawable.widget_pill_red
+                if (data.deltaAmount >= 0) R.drawable.widget_pill_green else R.drawable.widget_pill_red
             )
             views.setTextViewText(
                 R.id.widget_delta_pill,
-                if (privacyHidden) "••%" else "$deltaPrefix${formatRupeeCompact(abs(deltaAmount))} ($signedPct)"
+                if (data.privacyHidden) "••%" else "$deltaPrefix${formatRupeeCompact(abs(data.deltaAmount))} ($signedPct)"
             )
 
-            views.setTextViewText(R.id.widget_bills_pill, "$billCount Bills")
-            views.setTextViewText(
-                R.id.widget_payment_split_pill,
-                if (privacyHidden) "Cash ₹•• | UPI ₹••" else "Cash ₹${cashTotal.roundToInt()} | UPI ₹${upiTotal.roundToInt()}"
-            )
+            views.setTextViewText(R.id.widget_bills_pill, "${data.billCount} Bills")
 
-            views.setViewVisibility(
-                R.id.widget_secondary_pills_row,
-                if (showProfit || showLowStock) View.VISIBLE else View.GONE
-            )
-            views.setViewVisibility(R.id.widget_profit_pill, if (showProfit) View.VISIBLE else View.GONE)
-            views.setViewVisibility(R.id.widget_low_stock_pill, if (showLowStock) View.VISIBLE else View.GONE)
-
-            views.setTextViewText(
-                R.id.widget_profit_pill,
-                if (privacyHidden) "Profit: ₹•• ($profitMarginPct%)" else "Profit: ₹${profitAmount.roundToInt()} ($profitMarginPct%)"
-            )
-            views.setTextViewText(R.id.widget_low_stock_pill, "⚠ $lowStockCount Low Stock")
-
-            views.setViewVisibility(R.id.widget_goal_container, if (showGoalBar) View.VISIBLE else View.GONE)
-            val goalPct = ((todaySales / dailyGoal.toDouble()) * 100.0).roundToInt().coerceAtLeast(0)
-            views.setTextViewText(
-                R.id.widget_goal_text,
-                if (privacyHidden) "Goal: ₹•• / ₹$dailyGoal ($goalPct%)" else "Goal: ₹${todaySales.roundToInt()} / ₹$dailyGoal ($goalPct%)"
-            )
-            views.setProgressBar(R.id.widget_goal_progress, 100, goalPct.coerceIn(0, 100), false)
-
-            // Privacy toggle broadcast
+            // Privacy eye toggle on every tier
             val toggleIntent = Intent(context, AmarDukanWidgetProvider::class.java).apply {
                 action = ACTION_TOGGLE_PRIVACY
             }
@@ -223,13 +357,74 @@ class AmarDukanWidgetProvider : AppWidgetProvider() {
             )
             views.setOnClickPendingIntent(R.id.widget_privacy_toggle, togglePending)
 
-            // Quick navigation PendingIntents
-            views.setOnClickPendingIntent(R.id.widget_btn_pos, navPendingIntent(context, 101, "POS_BILL"))
-            views.setOnClickPendingIntent(R.id.widget_btn_khata, navPendingIntent(context, 102, "KHATA"))
-            views.setOnClickPendingIntent(R.id.widget_btn_stock, navPendingIntent(context, 103, "STOCK"))
-            views.setOnClickPendingIntent(R.id.widget_btn_pnl, navPendingIntent(context, 104, "PNL"))
+            // Medium & Large: payment split + credit chip + optional custom modes chip + profit/low stock + goal bar
+            if (tier == WidgetSizeTier.MEDIUM || tier == WidgetSizeTier.LARGE) {
+                val upiLabel = if (data.customModeSummary.isNotBlank()) "Bank/UPI" else "UPI"
+                views.setTextViewText(
+                    R.id.widget_payment_split_pill,
+                    if (data.privacyHidden) {
+                        "Cash ₹•• | $upiLabel ₹••"
+                    } else {
+                        "Cash ₹${data.cashTotal.roundToInt()} | $upiLabel ₹${data.upiTotal.roundToInt()}"
+                    }
+                )
+                views.setTextViewText(
+                    R.id.widget_credit_pill,
+                    if (data.privacyHidden) "Credit ₹••" else "Credit ₹${data.creditTotal.roundToInt()}"
+                )
+                val hasCustom = data.customModeSummary.isNotBlank()
+                views.setViewVisibility(
+                    R.id.widget_custom_modes_pill,
+                    if (hasCustom) View.VISIBLE else View.GONE
+                )
+                if (hasCustom) {
+                    views.setTextViewText(
+                        R.id.widget_custom_modes_pill,
+                        if (data.privacyHidden) "Custom: •••" else data.customModeSummary
+                    )
+                }
 
-            appWidgetManager.updateAppWidget(appWidgetId, views)
+                views.setViewVisibility(
+                    R.id.widget_secondary_pills_row,
+                    if (data.showProfit || data.showLowStock) View.VISIBLE else View.GONE
+                )
+                views.setViewVisibility(R.id.widget_profit_pill, if (data.showProfit) View.VISIBLE else View.GONE)
+                views.setViewVisibility(R.id.widget_low_stock_pill, if (data.showLowStock) View.VISIBLE else View.GONE)
+
+                views.setTextViewText(
+                    R.id.widget_profit_pill,
+                    if (data.privacyHidden) {
+                        "Profit: ₹•• (${data.profitMarginPct}%)"
+                    } else {
+                        "Profit: ₹${data.profitAmount.roundToInt()} (${data.profitMarginPct}%)"
+                    }
+                )
+                views.setTextViewText(R.id.widget_low_stock_pill, "⚠ ${data.lowStockCount} Low Stock")
+
+                val goalVis = if (data.showGoalBar) View.VISIBLE else View.GONE
+                views.setViewVisibility(R.id.widget_spacer_before_goal, goalVis)
+                views.setViewVisibility(R.id.widget_goal_container, goalVis)
+                val goalPct = ((data.todaySales / data.dailyGoal.toDouble()) * 100.0).roundToInt().coerceAtLeast(0)
+                views.setTextViewText(
+                    R.id.widget_goal_text,
+                    if (data.privacyHidden) {
+                        "Goal: ₹•• / ₹${data.dailyGoal} ($goalPct%)"
+                    } else {
+                        "Goal: ₹${data.todaySales.roundToInt()} / ₹${data.dailyGoal} ($goalPct%)"
+                    }
+                )
+                views.setProgressBar(R.id.widget_goal_progress, 100, goalPct.coerceIn(0, 100), false)
+            }
+
+            // Large only: bottom quick navigation PendingIntents
+            if (tier == WidgetSizeTier.LARGE) {
+                views.setOnClickPendingIntent(R.id.widget_btn_pos, navPendingIntent(context, 101, "POS_BILL"))
+                views.setOnClickPendingIntent(R.id.widget_btn_khata, navPendingIntent(context, 102, "KHATA"))
+                views.setOnClickPendingIntent(R.id.widget_btn_stock, navPendingIntent(context, 103, "STOCK"))
+                views.setOnClickPendingIntent(R.id.widget_btn_pnl, navPendingIntent(context, 104, "PNL"))
+            }
+
+            return views
         }
 
         private fun navPendingIntent(context: Context, requestCode: Int, tabName: String): PendingIntent {

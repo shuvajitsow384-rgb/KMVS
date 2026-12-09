@@ -39,17 +39,15 @@ data class FormattedRunningBalance(
 )
 
 object LedgerBalanceFormatter {
-    private const val ZERO_EPSILON = 0.005
-
     fun format(
         balance: Double,
         isSupplier: Boolean = false,
         isBn: Boolean = false
     ): FormattedRunningBalance {
-        val normalized = if (abs(balance) < ZERO_EPSILON) 0.0 else balance
-        val amountStr = "₹${String.format(Locale.US, "%.2f", abs(normalized))}"
+        val normalized = com.example.utils.LedgerCalculator.roundMoney(balance)
+        val amountStr = "₹${com.example.utils.LedgerCalculator.formatMoney(abs(normalized))}"
         return when {
-            normalized > ZERO_EPSILON -> {
+            normalized > 0.0 -> {
                 val label = when {
                     isSupplier && isBn -> "দেনা"
                     isSupplier -> "Payable"
@@ -58,7 +56,7 @@ object LedgerBalanceFormatter {
                 }
                 FormattedRunningBalance("$amountStr $label", RunningBalanceStatus.DUE)
             }
-            normalized < -ZERO_EPSILON -> {
+            normalized < 0.0 -> {
                 val label = if (isBn) "অগ্রিম" else "Advance"
                 FormattedRunningBalance("$amountStr $label", RunningBalanceStatus.ADVANCE)
             }

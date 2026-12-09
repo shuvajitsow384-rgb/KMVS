@@ -56,6 +56,9 @@ fun AddEditCustomerDialog(
                 ?: KhataUtils.generateShareToken()
         )
     }
+    var dontSendSms by remember {
+        mutableStateOf(customer?.dontSendSms ?: false)
+    }
 
     var photoUri by remember { mutableStateOf(customer?.photoUri ?: "") }
     val context = androidx.compose.ui.platform.LocalContext.current
@@ -322,6 +325,44 @@ fun AddEditCustomerDialog(
                     }
                 }
 
+                // Per-customer SMS opt-out switch ("Don't send SMS to this customer")
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                    ),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isBn) "এই গ্রাহককে SMS পাঠাবেন না" else "Don't send SMS to this customer",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+                            )
+                            Text(
+                                text = if (isBn) {
+                                    "চালু থাকলে খাতা এন্ট্রি বা বাকি বিক্রির পর এই গ্রাহককে স্বয়ংক্রিয় SMS পাঠানো হবে না"
+                                } else {
+                                    "Skip automatic Khata & credit-sale SMS notifications for this customer"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = dontSendSms,
+                            onCheckedChange = { dontSendSms = it },
+                            modifier = Modifier.testTag("customer_dont_send_sms_switch")
+                        )
+                    }
+                }
+
                 // Public Web Share Link Token
                 Card(
                     colors = CardDefaults.cardColors(
@@ -394,10 +435,11 @@ fun AddEditCustomerDialog(
                     val rate = customRateText.toDoubleOrNull() ?: 0.0
                     val grace = customGraceText.toIntOrNull() ?: 0
 
+                    val normalizedPhone = com.example.util.CustomerNotificationService.normalizePhoneNumber(phone) ?: phone.trim()
                     val newCustomer = Customer(
                         id = customer?.id ?: UUID.randomUUID().toString(),
                         name = name.trim(),
-                        phone = phone.trim(),
+                        phone = normalizedPhone,
                         balance = customer?.balance ?: 0.0,
                         photoUri = photoUri,
                         creditLimit = limit,
@@ -405,6 +447,7 @@ fun AddEditCustomerDialog(
                         interestExempt = interestExempt,
                         customInterestRate = rate,
                         customGracePeriodDays = grace,
+                        dontSendSms = dontSendSms,
                         needsSync = true
                     )
                     onSave(newCustomer)

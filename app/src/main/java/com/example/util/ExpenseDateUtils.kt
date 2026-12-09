@@ -71,6 +71,19 @@ object ExpenseDateUtils {
         return norm == "STOCK LOSS" || norm == "STOCK_LOSS"
     }
 
+    fun isShopUseExpense(expense: Expense): Boolean {
+        return isShopUseCategory(expense.category)
+    }
+
+    fun isShopUseCategory(category: String): Boolean {
+        val norm = category.trim().uppercase(Locale.ROOT)
+        return norm == "SHOP USE" ||
+            norm == "SHOP_USE" ||
+            norm == "SHOP_EXPENSE" ||
+            norm == "SHOP EXPENSE" ||
+            norm == "SHOP EXPENSE USE"
+    }
+
     fun parseExpenseDate(rawDate: String): ParsedExpenseDate? {
         val trimmed = rawDate.trim()
         if (trimmed.isBlank()) return null

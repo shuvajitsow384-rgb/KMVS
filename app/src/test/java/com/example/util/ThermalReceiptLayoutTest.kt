@@ -214,23 +214,24 @@ class ThermalReceiptLayoutTest {
         assertNull("Customer must not be duplicated below totals", doc.creditCustomerBoldLine)
 
         assertEquals(
-            listOf("Received", "Due", "Previous due", "Total due", "Payment Mode"),
+            listOf("Payment Mode", "Received", "Due", "Previous Due", "Current Due"),
             doc.postNetTotals.map { it.label }
         )
 
-        val dueRow = doc.postNetTotals[1]
+        assertEquals("CREDIT", doc.postNetTotals[0].value)
+
+        val dueRow = doc.postNetTotals[2]
         assertEquals("₹170.00", dueRow.value)
         assertTrue("Due row must be bold", dueRow.isBold)
 
-        val prevDueRow = doc.postNetTotals[2]
+        val prevDueRow = doc.postNetTotals[3]
         assertEquals("₹330.00", prevDueRow.value)
         assertFalse("Previous due row is regular weight", prevDueRow.isBold)
 
-        val totalDueRow = doc.postNetTotals[3]
+        val totalDueRow = doc.postNetTotals[4]
         assertEquals("₹500.00", totalDueRow.value)
         assertTrue("Total due row must be bold", totalDueRow.isBold)
 
-        assertEquals("CREDIT", doc.postNetTotals.last().value)
         assertEquals("Items: 1", doc.itemsCountLine)
         assertNull("No savings line when discount & MRP savings are 0", doc.youSavedLine)
 
@@ -243,12 +244,12 @@ class ThermalReceiptLayoutTest {
             customerRunningBalance = 420.0
         )
         assertEquals(
-            listOf("প্রাপ্ত টাকা", "বকেয়া", "পূর্বের বকেয়া", "মোট বকেয়া", "পেমেন্ট মাধ্যম"),
+            listOf("পেমেন্ট মাধ্যম", "প্রাপ্ত টাকা", "বকেয়া", "আগের বকেয়া", "বর্তমান বকেয়া"),
             legacyDoc.postNetTotals.map { it.label }
         )
-        assertEquals("₹২৫০.০০", legacyDoc.postNetTotals[2].value)
-        assertEquals("₹৪২০.০০", legacyDoc.postNetTotals[3].value)
-        assertTrue(legacyDoc.postNetTotals[3].isBold)
+        assertEquals("₹২৫০.০০", legacyDoc.postNetTotals[3].value)
+        assertEquals("₹৪২০.০০", legacyDoc.postNetTotals[4].value)
+        assertTrue(legacyDoc.postNetTotals[4].isBold)
     }
 
     @Test
@@ -534,8 +535,12 @@ class ThermalReceiptLayoutTest {
         assertEquals(30, ThermalPrintingService.normalizeFeedMm(30))
 
         assertEquals(
-            ThermalPrintingService.PaperFeedCommandMode.ESC_J_DOTS,
+            ThermalPrintingService.PaperFeedCommandMode.UNIVERSAL_RASTER_LF,
             ThermalPrintingService.PaperFeedCommandMode.fromKey(null)
+        )
+        assertEquals(
+            ThermalPrintingService.PaperFeedCommandMode.UNIVERSAL_RASTER_LF,
+            ThermalPrintingService.PaperFeedCommandMode.fromKey("UNIVERSAL")
         )
         assertEquals(
             ThermalPrintingService.PaperFeedCommandMode.ESC_J_DOTS,
@@ -742,5 +747,72 @@ class ThermalReceiptLayoutTest {
         assertEquals("₹100.00", doc.items.first().lineTotalRight)
         assertEquals("₹0.00", doc.preNetTotals[2].value) // Round off = ₹0.00
         assertEquals("₹100.00", doc.netTotalRow.value)
+    }
+
+    @Test
+    fun universalRasterLfFeedAppendsBlankRowsWithAnchorAndOmitsCut() {
+        val width = 16 // 2 bytes per row
+        val height = 2
+        val pixels = IntArray(width * height) { 0xFFFFFFFF.toInt() }
+        pixels[0] = 0xFF000000.toInt()
+
+        val feedMm = 20 // 20 * 8 = 160 blank rows -> total height = 162
+        val bytes = ThermalPrintingService.encodeMonoPixelsToEscPos(
+            pixels = pixels,
+            width = width,
+            height = height,
+            feedMm = feedMm,
+            feedCommandMode = ThermalPrintingService.PaperFeedCommandMode.UNIVERSAL_RASTER_LF
+        )
+
+        // Header: ESC @ (2) + ESC a 1 (3) + ESC J topMargin (3) + GS v 0 0 (4) + xL xH yL yH (4)
+        val gsIndex = (0 until bytes.size - 7).first { i ->
+            bytes[i] == 0x1D.toByte() &&
+                bytes[i + 1] == 0x76.toByte() &&
+                bytes[i + 2] == 0x30.toByte() &&
+                bytes[i + 3] == 0x00.toByte()
+        }
+        val xL = bytes[gsIndex + 4].toInt() and 0xFF
+        val xH = bytes[gsIndex + 5].toInt() and 0xFF
+        val yL = bytes[gsIndex + 6].toInt() and 0xFF
+        val yH = bytes[gsIndex + 7].toInt() and 0xFF
+        val encodedWidthBytes = xL + (xH shl 8)
+        val encodedHeight = yL + (yH shl 8)
+        assertEquals(2, encodedWidthBytes)
+        assertEquals(height + (feedMm * 8), encodedHeight)
+
+        // Trailing bytes after raster must be exactly [0x0A, 0x0A] (no GS V 1 auto-cutter bytes)
+        val rasterEnd = gsIndex + 8 + (encodedWidthBytes * encodedHeight)
+        assertEquals(rasterEnd + 2, bytes.size)
+        assertEquals(0x0A.toByte(), bytes[rasterEnd])
+        assertEquals(0x0A.toByte(), bytes[rasterEnd + 1])
+
+        // Bottom-left anchor dot (bit 7 = 0x80) must be set on the very last raster row
+        val lastRowStart = rasterEnd - encodedWidthBytes
+        assertEquals(0x80.toByte(), bytes[lastRowStart])
+        assertEquals(0x00.toByte(), bytes[lastRowStart + 1])
+
+        // Standalone manual Feed Paper in UNIVERSAL_RASTER_LF builds a raster strip of height = mmToDots(feedMm) + LF, LF
+        val standalone = ThermalPrintingService.buildStandalonePaperFeedPayload(
+            feedMm = 20,
+            commandMode = ThermalPrintingService.PaperFeedCommandMode.UNIVERSAL_RASTER_LF,
+            paperWidth = ThermalPrintingService.PaperWidth.WIDTH_58MM
+        )
+        val standaloneGs = (0 until standalone.size - 7).first { i ->
+            standalone[i] == 0x1D.toByte() &&
+                standalone[i + 1] == 0x76.toByte() &&
+                standalone[i + 2] == 0x30.toByte() &&
+                standalone[i + 3] == 0x00.toByte()
+        }
+        val swBytes = (standalone[standaloneGs + 4].toInt() and 0xFF) +
+            ((standalone[standaloneGs + 5].toInt() and 0xFF) shl 8)
+        val shRows = (standalone[standaloneGs + 6].toInt() and 0xFF) +
+            ((standalone[standaloneGs + 7].toInt() and 0xFF) shl 8)
+        assertEquals(ThermalPrintingService.PaperWidth.WIDTH_58MM.dotsWidth / 8, swBytes)
+        assertEquals(160, shRows)
+        val standaloneRasterEnd = standaloneGs + 8 + (swBytes * shRows)
+        assertEquals(0x80.toByte(), standalone[standaloneRasterEnd - swBytes])
+        assertEquals(0x0A.toByte(), standalone[standaloneRasterEnd])
+        assertEquals(0x0A.toByte(), standalone[standaloneRasterEnd + 1])
     }
 }

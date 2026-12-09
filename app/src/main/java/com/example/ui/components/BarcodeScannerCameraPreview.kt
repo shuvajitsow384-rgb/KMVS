@@ -5,8 +5,12 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
+import android.util.Range
 import android.util.Size as AndroidSize
+import android.view.Surface
+import android.view.View
 import androidx.annotation.OptIn
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
@@ -105,15 +109,16 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.ui.theme.appColors
 import com.example.util.BarcodeScannerEngine
 import com.example.util.DecodedBarcodeResult
-import com.example.util.FocusStallDetector
 import com.example.util.LowLightDetector
 import com.google.mlkit.vision.barcode.BarcodeScanning
-import com.google.mlkit.vision.barcode.ZoomSuggestionOptions
 import com.google.mlkit.vision.common.InputImage
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
 enum class ViewfinderFlashState {
@@ -130,30 +135,44 @@ enum class FocusUiState {
     FAILED
 }
 
+private const val LONG_AF_AUTO_CANCEL_MS = 10_000L
+
 private class ActiveCameraHolder {
+    val isActive = AtomicBoolean(true)
+    val isClosedOnce = AtomicBoolean(false)
+    val isResourcesReleased = AtomicBoolean(false)
+    val inFlightTasks = AtomicInteger(0)
     @Volatile var cameraProvider: ProcessCameraProvider? = null
     @Volatile var cameraControl: CameraControl? = null
     @Volatile var cameraInfo: CameraInfo? = null
+    @Volatile var preview: Preview? = null
+    @Volatile var imageAnalysis: ImageAnalysis? = null
     @Volatile var lastDetectionTimestamp: Long = 0L
-    @Volatile var manualZoomUntilMs: Long = 0L
+    @Volatile var openedAtTimestamp: Long = 0L
+    @Volatile var openedElapsedMs: Long = 0L
+    @Volatile var firstDetectionElapsedMs: Long = -1L
+    @Volatile var lastManualInteractionTimestamp: Long = 0L
+    @Volatile var hasTriggeredInitialFocus: Boolean = false
     @Volatile var isMacroMode: Boolean = false
     @Volatile var isAutofocusSupported: Boolean = true
     @Volatile var isFocusing: Boolean = false
     @Volatile var preCloseUpZoomRatio: Float = 1.0f
     @Volatile var lastLumaCheckMs: Long = 0L
+    var fpsWindowStartMs: Long = 0L
+    var fpsFrameCount: Int = 0
 }
 
 /**
  * Reusable CameraX + ML Kit barcode viewfinder with:
- * - BACK camera default (strictly BACK on phones; switchable on tablets)
- * - 1920x1080 ResolutionSelector, STRATEGY_KEEP_ONLY_LATEST, background executor, safe ImageProxy.close()
- * - Restricted 7 barcode formats (EAN-13, EAN-8, UPC-A, UPC-E, Code 128, Code 39, QR)
- * - Centered ROI frame cropping + visible reticle & animated scan line
- * - Continuous AF without periodic focus-reset hunting + tap-to-focus with live status feedback
- * - Hardware-aware Macro close-up mode toggle + minimum-distance guidance
- * - Pinch-to-zoom + 1x/1.5x/2x quick zoom pills + restrained 1.8x ML Kit auto-zoom cap
- * - Torch toggle + default torch + low-light hint
- * - Lifecycle release in onPause/onStop & safe camera-busy retry screen
+ * - Standard main back camera (`CameraSelector.DEFAULT_BACK_CAMERA`, 1.0x default zoom)
+ * - `PreviewView.ImplementationMode.PERFORMANCE`
+ * - 1280x720 ResolutionSelector, FULL-frame zero-copy `InputImage.fromMediaImage`,
+ *   STRATEGY_KEEP_ONLY_LATEST, dedicated single-thread executor, safe ImageProxy.close()
+ * - Camera2Interop 30 fps target AE range + continuous autofocus (no periodic focus-reset loop)
+ * - Restricted 6 POS formats (EAN-13, EAN-8, UPC-A, UPC-E, Code 128, QR)
+ * - At most one initial AF pass + one per tap with long auto-cancel (10 s)
+ * - Torch toggle + low-light hint + optional hidden diagnostics overlay (off by default)
+ * - Lifecycle release in onPause/onStop & safe "ScannerClose" cleanup
  */
 @OptIn(ExperimentalCamera2Interop::class)
 @SuppressLint("UnsafeOptInUsageError")
@@ -166,6 +185,9 @@ fun BarcodeCameraViewfinder(
     onHasFrontCameraChanged: (Boolean) -> Unit,
     flashState: ViewfinderFlashState,
     isBn: Boolean,
+    isClosing: Boolean = false,
+    showDiagnostics: Boolean = false,
+    allowQrCode: Boolean = false,
     onBarcodeDecoded: (DecodedBarcodeResult) -> Unit,
     modifier: Modifier = Modifier,
     bottomOverlayContent: @Composable () -> Unit = {}
@@ -176,17 +198,17 @@ fun BarcodeCameraViewfinder(
     val lifecycleOwner = LocalLifecycleOwner.current
     val currentOnDecoded by rememberUpdatedState(onBarcodeDecoded)
     val currentTorchDesired by rememberUpdatedState(isTorchOn)
+    val currentShowDiagnostics by rememberUpdatedState(showDiagnostics)
     val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     val holder = remember { ActiveCameraHolder() }
     val lowLightDetector = remember { LowLightDetector() }
-    val focusStallDetector = remember { FocusStallDetector() }
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
     val previewView = remember(context) {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
         }
     }
 
@@ -205,8 +227,11 @@ fun BarcodeCameraViewfinder(
     var focusUiState by remember { mutableStateOf(FocusUiState.IDLE) }
     var focusSequence by remember { mutableIntStateOf(0) }
     var isLowLight by remember { mutableStateOf(false) }
+    var showGlareHint by remember { mutableStateOf(false) }
     var cameraErrorMessage by remember { mutableStateOf<String?>(null) }
     var retryCounter by remember { mutableIntStateOf(0) }
+    var diagFirstDetectionMs by remember { mutableStateOf<Long?>(null) }
+    var diagFps by remember { mutableFloatStateOf(0f) }
 
     // Tap-to-focus ring animation state
     var tapFocusOffset by remember { mutableStateOf<Offset?>(null) }
@@ -241,13 +266,18 @@ fun BarcodeCameraViewfinder(
     }
 
     fun applyZoom(targetRatio: Float, isManual: Boolean) {
+        if (!holder.isActive.get()) return
         val ctrl = holder.cameraControl ?: cameraControl ?: return
         val clamped = targetRatio.coerceIn(minZoomRatio, maxZoomRatio)
         if (isManual) {
-            holder.manualZoomUntilMs = System.currentTimeMillis() + 5000L
+            holder.lastManualInteractionTimestamp = System.currentTimeMillis()
         }
         currentZoomRatio = clamped
-        runCatching { ctrl.setZoomRatio(clamped) }
+        try {
+            ctrl.setZoomRatio(clamped)
+        } catch (t: Throwable) {
+            Log.e("ScannerClose", "CameraControl.setZoomRatio failed", t)
+        }
     }
 
     fun triggerFocusAtPoint(
@@ -255,13 +285,13 @@ fun BarcodeCameraViewfinder(
         info: CameraInfo?,
         x: Float,
         y: Float,
-        afMeteringSize: Float = if (holder.isMacroMode) 0.16f else 0.20f,
+        afMeteringSize: Float = if (holder.isMacroMode) 0.16f else 0.22f,
         aeMeteringSize: Float = 0.34f,
-        lockDurationMs: Long = 2000L,
+        lockDurationMs: Long = LONG_AF_AUTO_CANCEL_MS,
         showStatusBadge: Boolean = true,
         isManualTrigger: Boolean = true
     ) {
-        if (!holder.isAutofocusSupported || previewView.width <= 0 || previewView.height <= 0) return
+        if (!holder.isActive.get() || !holder.isAutofocusSupported || previewView.width <= 0 || previewView.height <= 0) return
 
         // Tight AF point right on the barcode + wider AE region so glossy packet glare does not destabilize AF
         val factory = previewView.meteringPointFactory
@@ -282,7 +312,7 @@ fun BarcodeCameraViewfinder(
         }
 
         if (isManualTrigger) {
-            focusStallDetector.onManualFocusOrModeChange(System.currentTimeMillis())
+            holder.lastManualInteractionTimestamp = System.currentTimeMillis()
         }
 
         val reqId = ++focusSequence
@@ -290,18 +320,32 @@ fun BarcodeCameraViewfinder(
         if (showStatusBadge) {
             focusUiState = FocusUiState.FOCUSING
         }
-        val future = runCatching { ctrl.startFocusAndMetering(action) }.getOrNull()
+        val future = try {
+            ctrl.startFocusAndMetering(action)
+        } catch (t: Throwable) {
+            Log.e("ScannerClose", "CameraControl.startFocusAndMetering failed", t)
+            null
+        }
         if (future == null) {
             holder.isFocusing = false
             return
         }
         future.addListener({
+            if (!holder.isActive.get()) {
+                holder.isFocusing = false
+                return@addListener
+            }
             if (focusSequence == reqId) {
                 holder.isFocusing = false
             }
             if (focusSequence != reqId) return@addListener
-            val isSuccess = runCatching { future.get().isFocusSuccessful }.getOrDefault(false)
-            if (showStatusBadge) {
+            val isSuccess = try {
+                future.get().isFocusSuccessful
+            } catch (t: Throwable) {
+                Log.e("ScannerClose", "FocusMetering future failed", t)
+                false
+            }
+            if (holder.isActive.get() && showStatusBadge) {
                 focusUiState = if (isSuccess) FocusUiState.LOCKED else FocusUiState.FAILED
             }
         }, mainExecutor)
@@ -314,10 +358,11 @@ fun BarcodeCameraViewfinder(
      * the scan window while held comfortably outside the lens's physical minimum focus distance.
      */
     fun applyCloseUpMode(ctrl: CameraControl, info: CameraInfo?, closeUpEnabled: Boolean) {
+        if (!holder.isActive.get()) return
         val wasCloseUp = holder.isMacroMode
         holder.isMacroMode = closeUpEnabled
         isMacroMode = closeUpEnabled
-        focusStallDetector.onManualFocusOrModeChange(System.currentTimeMillis())
+        holder.lastManualInteractionTimestamp = System.currentTimeMillis()
 
         if (closeUpEnabled) {
             if (!wasCloseUp) {
@@ -332,68 +377,140 @@ fun BarcodeCameraViewfinder(
         } else {
             val restoreZoom = holder.preCloseUpZoomRatio.coerceIn(minZoomRatio, maxZoomRatio)
             applyZoom(restoreZoom, isManual = true)
-            runCatching { ctrl.cancelFocusAndMetering() }
+            try {
+                ctrl.cancelFocusAndMetering()
+            } catch (t: Throwable) {
+                Log.e("ScannerClose", "CameraControl.cancelFocusAndMetering failed", t)
+            }
         }
 
-        previewView.post {
-            val center = centerRoiOffset() ?: return@post
-            if (closeUpEnabled) {
+        if (closeUpEnabled) {
+            previewView.post {
+                if (!holder.isActive.get()) return@post
+                val center = centerRoiOffset() ?: return@post
                 tapFocusOffset = center
                 lastTapFocusTime = System.currentTimeMillis()
-            }
-            triggerFocusAtPoint(
-                ctrl = ctrl,
-                info = info,
-                x = center.x,
-                y = center.y,
-                afMeteringSize = if (closeUpEnabled) 0.16f else 0.20f,
-                lockDurationMs = if (closeUpEnabled) 2000L else 1500L,
-                showStatusBadge = closeUpEnabled,
-                isManualTrigger = true
-            )
-        }
-    }
-
-    val zoomCallback = remember {
-        ZoomSuggestionOptions.ZoomCallback { suggestedRatio ->
-            val ctrl = holder.cameraControl
-            val info = holder.cameraInfo
-            if (ctrl == null || info == null) {
-                false
-            } else if (holder.isMacroMode || System.currentTimeMillis() < holder.manualZoomUntilMs) {
-                true
-            } else {
-                val zState = info.zoomState.value
-                val minZ = zState?.minZoomRatio ?: 1.0f
-                val maxZ = minOf(zState?.maxZoomRatio ?: BarcodeScannerEngine.MAX_AUTO_ZOOM_RATIO, BarcodeScannerEngine.MAX_AUTO_ZOOM_RATIO)
-                val target = suggestedRatio.coerceIn(minZ, maxZ)
-                val currentZ = zState?.zoomRatio ?: currentZoomRatio
-                if (abs(target - currentZ) >= 0.12f) {
-                    mainHandler.post {
-                        runCatching { ctrl.setZoomRatio(target) }
-                        currentZoomRatio = target
-                    }
-                }
-                true
+                triggerFocusAtPoint(
+                    ctrl = ctrl,
+                    info = info,
+                    x = center.x,
+                    y = center.y,
+                    afMeteringSize = 0.16f,
+                    lockDurationMs = LONG_AF_AUTO_CANCEL_MS,
+                    showStatusBadge = true,
+                    isManualTrigger = true
+                )
             }
         }
     }
 
-    val barcodeScanner = remember {
-        val options = BarcodeScannerEngine.buildScannerOptions(
-            zoomCallback = zoomCallback,
-            maxZoomRatio = BarcodeScannerEngine.MAX_AUTO_ZOOM_RATIO
-        )
-        BarcodeScanning.getClient(options)
+    // Reused single ML Kit scanner client (no digital auto-zoom)
+    val barcodeScanner = remember(allowQrCode) {
+        BarcodeScanning.getClient(BarcodeScannerEngine.buildScannerOptions(includeQrCode = allowQrCode))
     }
 
-    fun releaseCameraNow() {
+    fun releaseExecutorAndMlKitIfIdle() {
+        if (holder.isActive.get()) return
+        if (holder.inFlightTasks.get() > 0) return
+        if (!holder.isResourcesReleased.compareAndSet(false, true)) return
+        try {
+            if (!cameraExecutor.isShutdown) {
+                cameraExecutor.shutdown()
+            }
+        } catch (t: Throwable) {
+            Log.e("ScannerClose", "Error shutting down cameraExecutor", t)
+        }
+        try {
+            barcodeScanner.close()
+        } catch (t: Throwable) {
+            Log.e("ScannerClose", "Error closing ML Kit BarcodeScanner", t)
+        }
+    }
+
+    fun unbindCameraSafely() {
+        try {
+            mainHandler.removeCallbacksAndMessages(null)
+        } catch (t: Throwable) {
+            Log.e("ScannerClose", "Error clearing mainHandler callbacks on pause", t)
+        }
+        holder.isFocusing = false
+        val analysis = holder.imageAnalysis
+        holder.imageAnalysis = null
+        if (analysis != null) {
+            try {
+                analysis.clearAnalyzer()
+            } catch (t: Throwable) {
+                Log.e("ScannerClose", "Error clearing ImageAnalysis analyzer on pause", t)
+            }
+        }
+        val provider = holder.cameraProvider
+        if (provider != null) {
+            try {
+                provider.unbindAll()
+            } catch (t: Throwable) {
+                Log.e("ScannerClose", "Error unbinding CameraProvider on pause", t)
+            }
+        }
+        holder.preview = null
         holder.cameraControl = null
         holder.cameraInfo = null
-        holder.isFocusing = false
         cameraControl = null
         cameraInfoState = null
-        runCatching { holder.cameraProvider?.unbindAll() }
+    }
+
+    fun closeScannerOnce() {
+        // 1. Mark inactive immediately so no more frames, callbacks, or camera controls execute
+        holder.isActive.set(false)
+        if (!holder.isClosedOnce.compareAndSet(false, true)) return
+
+        try {
+            mainHandler.removeCallbacksAndMessages(null)
+        } catch (t: Throwable) {
+            Log.e("ScannerClose", "Error removing mainHandler callbacks during close", t)
+        }
+
+        holder.isFocusing = false
+
+        // 2. Clear ImageAnalysis analyzer
+        val analysis = holder.imageAnalysis
+        holder.imageAnalysis = null
+        holder.preview = null
+        if (analysis != null) {
+            try {
+                analysis.clearAnalyzer()
+            } catch (t: Throwable) {
+                Log.e("ScannerClose", "Error clearing ImageAnalysis analyzer during close", t)
+            }
+        }
+
+        // 3. Unbind all CameraX use cases
+        val provider = holder.cameraProvider
+        holder.cameraProvider = null
+        if (provider != null) {
+            try {
+                provider.unbindAll()
+            } catch (t: Throwable) {
+                Log.e("ScannerClose", "Error unbinding CameraProvider during close", t)
+            }
+        }
+
+        holder.cameraControl = null
+        holder.cameraInfo = null
+        cameraControl = null
+        cameraInfoState = null
+
+        // 4 & 5. Shut down executor & close ML Kit BarcodeScanner once no process() tasks remain in flight
+        releaseExecutorAndMlKitIfIdle()
+    }
+
+    if (isClosing) {
+        holder.isActive.set(false)
+    }
+
+    LaunchedEffect(isClosing) {
+        if (isClosing) {
+            closeScannerOnce()
+        }
     }
 
     // Bind ONLY while resumed; release immediately in onPause / onStop
@@ -401,11 +518,13 @@ fun BarcodeCameraViewfinder(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
-                    isLifecycleResumed = true
+                    if (!holder.isClosedOnce.get()) {
+                        isLifecycleResumed = true
+                    }
                 }
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
                     isLifecycleResumed = false
-                    releaseCameraNow()
+                    unbindCameraSafely()
                 }
                 else -> Unit
             }
@@ -413,32 +532,76 @@ fun BarcodeCameraViewfinder(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            releaseCameraNow()
+            unbindCameraSafely()
         }
     }
 
     // Sync torch whenever user toggles torch button or default torch changes
     LaunchedEffect(isTorchOn, cameraControl, hasFlashUnit) {
+        if (!holder.isActive.get()) return@LaunchedEffect
         val ctrl = cameraControl ?: return@LaunchedEffect
         if (hasFlashUnit) {
-            runCatching { ctrl.enableTorch(isTorchOn) }
+            try {
+                ctrl.enableTorch(isTorchOn)
+            } catch (t: Throwable) {
+                Log.e("ScannerClose", "CameraControl.enableTorch failed", t)
+            }
         }
+    }
+
+    // Keep Preview & ImageAnalysis targetRotation synced if tablet rotates while scanner is open
+    DisposableEffect(previewView) {
+        val listener = View.OnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+            if (!holder.isActive.get()) return@OnLayoutChangeListener
+            val rot = view.display?.rotation ?: return@OnLayoutChangeListener
+            val prev = holder.preview
+            if (prev != null) {
+                try {
+                    if (prev.targetRotation != rot) {
+                        prev.targetRotation = rot
+                    }
+                } catch (t: Throwable) {
+                    Log.e("ScannerClose", "Failed to update Preview targetRotation", t)
+                }
+            }
+            val analysis = holder.imageAnalysis ?: return@OnLayoutChangeListener
+            try {
+                if (analysis.targetRotation != rot) {
+                    analysis.targetRotation = rot
+                }
+            } catch (t: Throwable) {
+                Log.e("ScannerClose", "Failed to update ImageAnalysis targetRotation", t)
+            }
+        }
+        previewView.addOnLayoutChangeListener(listener)
+        onDispose { previewView.removeOnLayoutChangeListener(listener) }
     }
 
     // Bind CameraX whenever visible, lens changes, or user taps Retry
     LaunchedEffect(isLifecycleResumed, lensFacing, retryCounter, lifecycleOwner) {
+        if (!holder.isActive.get()) return@LaunchedEffect
         if (!isLifecycleResumed) {
-            releaseCameraNow()
+            unbindCameraSafely()
             return@LaunchedEffect
         }
         cameraErrorMessage = null
         lowLightDetector.reset()
-        focusStallDetector.reset()
         isLowLight = false
+        showGlareHint = false
+        val nowWall = System.currentTimeMillis()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        holder.openedAtTimestamp = nowWall
+        holder.openedElapsedMs = nowElapsed
+        holder.firstDetectionElapsedMs = -1L
+        holder.fpsWindowStartMs = nowElapsed
+        holder.fpsFrameCount = 0
+        holder.hasTriggeredInitialFocus = false
+        diagFirstDetectionMs = null
+        diagFps = 0f
 
         val cameraProviderFuture = ProcessCameraProvider.getInstance(context)
         cameraProviderFuture.addListener({
-            if (!lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            if (!holder.isActive.get() || !lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                 return@addListener
             }
             val cameraProvider = try {
@@ -459,34 +622,73 @@ fun BarcodeCameraViewfinder(
             }.getOrDefault(false)
             onHasFrontCameraChanged(hasFront)
 
-            val resolutionSelector = ResolutionSelector.Builder()
+            val displayRotation = previewView.display?.rotation ?: Surface.ROTATION_0
+
+            val analysisResolutionSelector = ResolutionSelector.Builder()
                 .setResolutionStrategy(
                     ResolutionStrategy(
                         AndroidSize(
-                            BarcodeScannerEngine.MIN_ANALYSIS_WIDTH,
-                            BarcodeScannerEngine.MIN_ANALYSIS_HEIGHT
+                            BarcodeScannerEngine.TARGET_ANALYSIS_WIDTH,
+                            BarcodeScannerEngine.TARGET_ANALYSIS_HEIGHT
                         ),
-                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
                     )
                 )
                 .build()
 
             val preview = Preview.Builder()
-                .setResolutionSelector(resolutionSelector)
+                .setTargetRotation(displayRotation)
                 .build()
                 .also {
                     it.surfaceProvider = previewView.surfaceProvider
                 }
+            holder.preview = preview
 
             val imageAnalysis = ImageAnalysis.Builder()
-                .setResolutionSelector(resolutionSelector)
+                .setResolutionSelector(analysisResolutionSelector)
+                .setTargetRotation(displayRotation)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
+            holder.imageAnalysis = imageAnalysis
 
             imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
+                val proxyClosed = AtomicBoolean(false)
+                fun closeProxyOnce() {
+                    if (proxyClosed.compareAndSet(false, true)) {
+                        try {
+                            imageProxy.close()
+                        } catch (t: Throwable) {
+                            Log.e("ScannerClose", "Error closing ImageProxy", t)
+                        }
+                    }
+                }
+
+                if (!holder.isActive.get() || !isLifecycleResumed) {
+                    closeProxyOnce()
+                    return@setAnalyzer
+                }
+
                 try {
                     val now = System.currentTimeMillis()
-                    // Periodically sample center luminance (low-light) & ROI sharpness (blur/AF-stall watchdog)
+                    val nowElapsedMs = SystemClock.elapsedRealtime()
+
+                    // Lightweight FPS measurement (UI updated only while hidden diagnostics overlay is ON)
+                    holder.fpsFrameCount++
+                    val fpsElapsed = nowElapsedMs - holder.fpsWindowStartMs
+                    if (fpsElapsed >= 500L) {
+                        val measuredFps = (holder.fpsFrameCount * 1000f) / fpsElapsed.toFloat()
+                        holder.fpsWindowStartMs = nowElapsedMs
+                        holder.fpsFrameCount = 0
+                        if (currentShowDiagnostics && holder.isActive.get()) {
+                            mainHandler.post {
+                                if (holder.isActive.get()) {
+                                    diagFps = measuredFps
+                                }
+                            }
+                        }
+                    }
+
+                    // Periodically sample luminance for low-light torch suggestion
                     if (now - holder.lastLumaCheckMs >= 350L && imageProxy.planes.isNotEmpty()) {
                         holder.lastLumaCheckMs = now
                         val yPlane = imageProxy.planes[0]
@@ -498,135 +700,110 @@ fun BarcodeCameraViewfinder(
                             pixelStride = yPlane.pixelStride
                         )
                         val dark = lowLightDetector.onSample(avgLuma)
-                        if (dark != isLowLight) {
-                            mainHandler.post { isLowLight = dark }
-                        }
-
-                        if (holder.isAutofocusSupported && !holder.isFocusing) {
-                            val sharpness = BarcodeScannerEngine.computeCenterSharpness(
-                                yBuffer = yPlane.buffer,
-                                width = imageProxy.width,
-                                height = imageProxy.height,
-                                rowStride = yPlane.rowStride,
-                                pixelStride = yPlane.pixelStride,
-                                rotationDegrees = imageProxy.imageInfo.rotationDegrees
-                            )
-                            if (focusStallDetector.onSample(sharpness, avgLuma, now)) {
-                                mainHandler.post {
-                                    val ctrl = holder.cameraControl ?: return@post
-                                    val info = holder.cameraInfo
-                                    val center = centerRoiOffset() ?: return@post
-                                    triggerFocusAtPoint(
-                                        ctrl = ctrl,
-                                        info = info,
-                                        x = center.x,
-                                        y = center.y,
-                                        afMeteringSize = if (holder.isMacroMode) 0.16f else 0.20f,
-                                        lockDurationMs = 1400L,
-                                        showStatusBadge = false,
-                                        isManualTrigger = false
-                                    )
+                        if (holder.isActive.get() && dark != isLowLight) {
+                            mainHandler.post {
+                                if (holder.isActive.get()) {
+                                    isLowLight = dark
                                 }
                             }
                         }
                     }
 
-                    // Crop analysis region to the centered scan frame
-                    val croppedFrame = BarcodeScannerEngine.extractCroppedNv21(
-                        imageProxy = imageProxy,
-                        roi = BarcodeScannerEngine.DEFAULT_CENTERED_ROI
-                    )
-
-                    val inputImage: InputImage?
-                    val usedCroppedRoi: Boolean
-                    val uprightWidth: Int
-                    val uprightHeight: Int
-                    val rotation = imageProxy.imageInfo.rotationDegrees
-
-                    if (croppedFrame != null) {
-                        inputImage = InputImage.fromByteArray(
-                            croppedFrame.nv21,
-                            croppedFrame.width,
-                            croppedFrame.height,
-                            croppedFrame.rotationDegrees,
-                            InputImage.IMAGE_FORMAT_NV21
-                        )
-                        usedCroppedRoi = true
-                        val rotated = rotation == 90 || rotation == 270
-                        uprightWidth = if (rotated) croppedFrame.height else croppedFrame.width
-                        uprightHeight = if (rotated) croppedFrame.width else croppedFrame.height
-                    } else {
-                        val mediaImage = imageProxy.image
-                        if (mediaImage != null) {
-                            inputImage = InputImage.fromMediaImage(mediaImage, rotation)
-                            usedCroppedRoi = false
-                            val rotated = rotation == 90 || rotation == 270
-                            uprightWidth = if (rotated) imageProxy.height else imageProxy.width
-                            uprightHeight = if (rotated) imageProxy.width else imageProxy.height
-                        } else {
-                            inputImage = null
-                            usedCroppedRoi = false
-                            uprightWidth = 0
-                            uprightHeight = 0
-                        }
-                    }
-
-                    if (inputImage == null) {
-                        imageProxy.close()
+                    if (!holder.isActive.get() || !isLifecycleResumed) {
+                        closeProxyOnce()
                         return@setAnalyzer
                     }
 
-                    barcodeScanner.process(inputImage)
-                        .addOnSuccessListener(mainExecutor) { barcodes ->
-                            if (barcodes.isEmpty()) return@addOnSuccessListener
-                            val match = barcodes.firstOrNull { barcode ->
-                                val raw = barcode.rawValue?.trim()
-                                if (raw.isNullOrBlank()) return@firstOrNull false
-                                if (!BarcodeScannerEngine.isSupportedFormat(barcode.format)) return@firstOrNull false
-                                if (usedCroppedRoi) {
-                                    true
-                                } else {
-                                    val box = barcode.boundingBox ?: return@firstOrNull true
-                                    BarcodeScannerEngine.isBoundingBoxInsideRoi(
-                                        boxLeft = box.left,
-                                        boxTop = box.top,
-                                        boxRight = box.right,
-                                        boxBottom = box.bottom,
-                                        imageWidth = uprightWidth,
-                                        imageHeight = uprightHeight
-                                    )
-                                }
-                            }
-                            if (match != null) {
-                                val rawValue = match.rawValue?.trim().orEmpty()
-                                if (rawValue.isNotBlank()) {
-                                    val decodedAt = System.currentTimeMillis()
-                                    holder.lastDetectionTimestamp = decodedAt
-                                    focusStallDetector.onBarcodeDecoded(decodedAt)
-                                    currentOnDecoded(
-                                        DecodedBarcodeResult(
-                                            rawValue = rawValue,
-                                            format = match.format,
-                                            formatName = BarcodeScannerEngine.formatName(match.format)
+                    // Zero-copy FULL-frame analysis (no cropping, no NV21 byte copying, no scaling)
+                    val mediaImage = imageProxy.image
+                    if (mediaImage == null) {
+                        closeProxyOnce()
+                        return@setAnalyzer
+                    }
+                    val rotation = imageProxy.imageInfo.rotationDegrees
+                    val inputImage = InputImage.fromMediaImage(mediaImage, rotation)
+
+                    holder.inFlightTasks.incrementAndGet()
+                    if (!holder.isActive.get() || !isLifecycleResumed) {
+                        val remaining = holder.inFlightTasks.decrementAndGet().coerceAtLeast(0)
+                        closeProxyOnce()
+                        if (!holder.isActive.get() && remaining == 0) {
+                            releaseExecutorAndMlKitIfIdle()
+                        }
+                        return@setAnalyzer
+                    }
+
+                    try {
+                        barcodeScanner.process(inputImage)
+                            .addOnSuccessListener(mainExecutor) { barcodes ->
+                                if (!holder.isActive.get() || !isLifecycleResumed) return@addOnSuccessListener
+                                try {
+                                    if (barcodes.isEmpty()) return@addOnSuccessListener
+                                    val match = barcodes.firstOrNull { barcode ->
+                                        val raw = barcode.rawValue?.trim()
+                                        !raw.isNullOrBlank() && BarcodeScannerEngine.isSupportedFormat(
+                                            format = barcode.format,
+                                            includeQrCode = allowQrCode
                                         )
-                                    )
+                                    }
+                                    if (match != null && holder.isActive.get()) {
+                                        val rawValue = match.rawValue?.trim().orEmpty()
+                                        if (rawValue.isNotBlank()) {
+                                            val decodedAt = System.currentTimeMillis()
+                                            holder.lastDetectionTimestamp = decodedAt
+                                            if (holder.firstDetectionElapsedMs < 0L) {
+                                                val elapsedSinceOpen =
+                                                    (SystemClock.elapsedRealtime() - holder.openedElapsedMs).coerceAtLeast(0L)
+                                                holder.firstDetectionElapsedMs = elapsedSinceOpen
+                                                diagFirstDetectionMs = elapsedSinceOpen
+                                            }
+                                            val result = DecodedBarcodeResult(
+                                                rawValue = rawValue,
+                                                format = match.format,
+                                                formatName = BarcodeScannerEngine.formatName(match.format)
+                                            )
+                                            showGlareHint = false
+                                            currentOnDecoded(result)
+                                        }
+                                    }
+                                } catch (t: Throwable) {
+                                    Log.e("ScannerClose", "Error processing decoded barcode callback", t)
                                 }
                             }
+                            .addOnFailureListener(mainExecutor) { e ->
+                                if (holder.isActive.get()) {
+                                    Log.e("ScannerClose", "ML Kit barcode process failed", e)
+                                }
+                            }
+                            .addOnCompleteListener(mainExecutor) {
+                                closeProxyOnce()
+                                val remaining = holder.inFlightTasks.decrementAndGet().coerceAtLeast(0)
+                                if (!holder.isActive.get() && remaining == 0) {
+                                    releaseExecutorAndMlKitIfIdle()
+                                }
+                            }
+                    } catch (t: Throwable) {
+                        Log.e("ScannerClose", "Error invoking ML Kit process()", t)
+                        closeProxyOnce()
+                        val remaining = holder.inFlightTasks.decrementAndGet().coerceAtLeast(0)
+                        if (!holder.isActive.get() && remaining == 0) {
+                            releaseExecutorAndMlKitIfIdle()
                         }
-                        .addOnCompleteListener {
-                            imageProxy.close()
-                        }
+                    }
                 } catch (t: Throwable) {
-                    Log.w("BarcodeScanner", "Analyzer frame error", t)
-                    imageProxy.close()
+                    Log.e("ScannerClose", "Analyzer frame error", t)
+                    closeProxyOnce()
                 }
             }
 
             try {
                 cameraProvider.unbindAll()
-                val selector = CameraSelector.Builder()
-                    .requireLensFacing(lensFacing)
-                    .build()
+                // Always use standard main back camera (or default front if switched on tablet)
+                val selector = if (lensFacing == CameraSelector.LENS_FACING_FRONT) {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_BACK_CAMERA
+                }
                 val camera = cameraProvider.bindToLifecycle(
                     lifecycleOwner,
                     selector,
@@ -645,6 +822,9 @@ fun BarcodeCameraViewfinder(
                 val minFocusDiopters = runCatching {
                     c2Info?.getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE)
                 }.getOrNull()
+                val availableFpsRanges = runCatching {
+                    c2Info?.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                }.getOrNull()
 
                 val afCapable = BarcodeScannerEngine.isAutofocusCapable(
                     availableAfModes = availableAfModes,
@@ -655,32 +835,49 @@ fun BarcodeCameraViewfinder(
                 isAutofocusSupported = afCapable
                 minFocusDistanceCm = resolvedMinFocusCm
 
-                // Clear any stale Camera2 overrides so CameraX's native CONTINUOUS_PICTURE AF +
-                // startFocusAndMetering pipeline works cleanly without getting stuck in one-shot MACRO.
+                // Apply continuous AF + 30 fps target AE range via Camera2Interop so indoor
+                // lighting doesn't drop the sensor to ~7 fps and stall autofocus on tablets
                 runCatching {
                     val c2Control = Camera2CameraControl.from(camera.cameraControl)
                     c2Control.clearCaptureRequestOptions()
+                    val optionsBuilder = CaptureRequestOptions.Builder()
+                    var hasOptions = false
+
                     val preferredContinuousMode =
                         BarcodeScannerEngine.selectPreferredContinuousAfMode(availableAfModes)
-                    if (preferredContinuousMode == BarcodeScannerEngine.AF_MODE_CONTINUOUS_VIDEO) {
-                        c2Control.setCaptureRequestOptions(
-                            CaptureRequestOptions.Builder()
-                                .setCaptureRequestOption(
-                                    CaptureRequest.CONTROL_AF_MODE,
-                                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO
-                                )
-                                .build()
+                    if (preferredContinuousMode != null) {
+                        optionsBuilder.setCaptureRequestOption(
+                            CaptureRequest.CONTROL_AF_MODE,
+                            preferredContinuousMode
                         )
+                        hasOptions = true
                     }
+
+                    val fpsPairs = availableFpsRanges?.map { it.lower to it.upper }
+                    val selectedFps = BarcodeScannerEngine.selectOptimalTargetFpsRange(fpsPairs)
+                    if (selectedFps != null) {
+                        optionsBuilder.setCaptureRequestOption(
+                            CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE,
+                            Range(selectedFps.first, selectedFps.second)
+                        )
+                        hasOptions = true
+                    }
+
+                    if (hasOptions) {
+                        c2Control.setCaptureRequestOptions(optionsBuilder.build())
+                    }
+                }.onFailure { t ->
+                    Log.w("BarcodeScanner", "Camera2Interop continuous AF / 30fps options skipped", t)
                 }
 
                 val flashAvailable = camera.cameraInfo.hasFlashUnit()
                 hasFlashUnit = flashAvailable
                 onHasFlashUnitChanged(flashAvailable)
 
+                // Always start at 1.0x zoom (no default digital zoom, never drop below 1.0x)
                 val zoomState = camera.cameraInfo.zoomState.value
-                minZoomRatio = zoomState?.minZoomRatio ?: 1.0f
-                maxZoomRatio = minOf(zoomState?.maxZoomRatio ?: 4.0f, 3.0f)
+                minZoomRatio = maxOf(zoomState?.minZoomRatio ?: 1.0f, 1.0f)
+                maxZoomRatio = minOf(zoomState?.maxZoomRatio ?: 4.0f, 3.0f).coerceAtLeast(minZoomRatio)
                 currentZoomRatio = if (holder.isMacroMode) {
                     BarcodeScannerEngine.computeCloseUpZoomRatio(
                         minZoomRatio = minZoomRatio,
@@ -698,25 +895,27 @@ fun BarcodeCameraViewfinder(
                     onTorchStateChanged(false)
                 }
 
-                // Single startup center AF pass (short auto-cancel hands back cleanly to continuous AF)
-                if (afCapable) {
+                // At most ONE initial center AF-and-meter pass on open with long auto-cancel (10 s)
+                if (afCapable && holder.isActive.get() && !holder.hasTriggeredInitialFocus) {
+                    holder.hasTriggeredInitialFocus = true
                     previewView.post {
+                        if (!holder.isActive.get()) return@post
                         val center = centerRoiOffset() ?: return@post
                         triggerFocusAtPoint(
                             ctrl = camera.cameraControl,
                             info = camera.cameraInfo,
                             x = center.x,
                             y = center.y,
-                            afMeteringSize = if (holder.isMacroMode) 0.16f else 0.20f,
-                            lockDurationMs = 1800L,
+                            afMeteringSize = if (holder.isMacroMode) 0.16f else 0.22f,
+                            lockDurationMs = LONG_AF_AUTO_CANCEL_MS,
                             showStatusBadge = false,
                             isManualTrigger = false
                         )
                     }
                 }
             } catch (e: Exception) {
-                Log.e("BarcodeScanner", "Camera binding failed", e)
-                releaseCameraNow()
+                Log.e("ScannerClose", "Camera binding failed", e)
+                unbindCameraSafely()
                 cameraErrorMessage = if (isBn) {
                     "ক্যামেরা ব্যস্ত বা অনুপলব্ধ। আবার চেষ্টা করুন।"
                 } else {
@@ -724,6 +923,23 @@ fun BarcodeCameraViewfinder(
                 }
             }
         }, mainExecutor)
+    }
+
+    // Glare hint watchdog ONLY (no periodic focus triggers — continuous AF runs uninterrupted)
+    LaunchedEffect(isLifecycleResumed, cameraControl) {
+        if (cameraControl == null || !isLifecycleResumed || !holder.isActive.get()) return@LaunchedEffect
+        while (isActive && holder.isActive.get()) {
+            delay(500L)
+            if (!isActive || !holder.isActive.get()) break
+            val now = System.currentTimeMillis()
+            val lastActivity = maxOf(holder.openedAtTimestamp, holder.lastDetectionTimestamp)
+            val idleMs = now - lastActivity
+            if (idleMs >= BarcodeScannerEngine.GLARE_HINT_DELAY_MS && !showGlareHint) {
+                showGlareHint = true
+            } else if (idleMs < BarcodeScannerEngine.GLARE_HINT_DELAY_MS && showGlareHint) {
+                showGlareHint = false
+            }
+        }
     }
 
     // Auto-clear focus lock/retry badge cleanly after a short display window
@@ -756,9 +972,7 @@ fun BarcodeCameraViewfinder(
 
     DisposableEffect(Unit) {
         onDispose {
-            releaseCameraNow()
-            runCatching { cameraExecutor.shutdown() }
-            runCatching { barcodeScanner.close() }
+            closeScannerOnce()
         }
     }
 
@@ -805,7 +1019,7 @@ fun BarcodeCameraViewfinder(
                             x = downPos.x,
                             y = downPos.y,
                             afMeteringSize = if (isMacroMode) 0.16f else 0.20f,
-                            lockDurationMs = 2000L,
+                            lockDurationMs = LONG_AF_AUTO_CANCEL_MS,
                             showStatusBadge = true,
                             isManualTrigger = true
                         )
@@ -1018,7 +1232,7 @@ fun BarcodeCameraViewfinder(
                                 x = center.x,
                                 y = center.y,
                                 afMeteringSize = if (isMacroMode) 0.16f else 0.20f,
-                                lockDurationMs = 2000L,
+                                lockDurationMs = LONG_AF_AUTO_CANCEL_MS,
                                 showStatusBadge = true,
                                 isManualTrigger = true
                             )
@@ -1175,11 +1389,68 @@ fun BarcodeCameraViewfinder(
             }
         }
 
+        // Glossy packaging anti-glare hint after ~3 seconds without detection
+        AnimatedVisibility(
+            visible = showGlareHint && !isLowLight && cameraErrorMessage == null,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = if (showFocusStatusBanner) 86.dp else 52.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = Color(0xCC0F172A),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
+                modifier = Modifier
+                    .padding(horizontal = 12.dp)
+                    .testTag("scanner_glare_hint")
+            ) {
+                Text(
+                    text = if (isBn) {
+                        "চকচকে ভাব এড়াতে প্যাকেট একটু কাত করুন, ১৫–২৫ সেমি দূরে ধরুন"
+                    } else {
+                        "Tilt the packet slightly to avoid glare, hold 15–25 cm away"
+                    },
+                    color = Color(0xFFFDE68A),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                )
+            }
+        }
+
+        // Hidden diagnostic overlay (OFF by default; toggled only via long-press on scanner title)
+        if (showDiagnostics && cameraErrorMessage == null) {
+            val firstText = diagFirstDetectionMs?.let { "${it} ms" } ?: "--"
+            val fpsText = String.format(Locale.US, "%.1f", diagFps)
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = Color(0xCC0F172A),
+                border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.65f)),
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 10.dp, top = 52.dp)
+                    .testTag("scanner_diagnostics_overlay")
+            ) {
+                Text(
+                    text = "First: $firstText • FPS: $fpsText",
+                    color = Color(0xFFBAE6FD),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                )
+            }
+        }
+
         // Bottom overlay slot (scan feedback banners / hints)
-        Box(
+        Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(horizontal = 12.dp, vertical = 12.dp)
+                .padding(horizontal = 12.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             bottomOverlayContent()
         }

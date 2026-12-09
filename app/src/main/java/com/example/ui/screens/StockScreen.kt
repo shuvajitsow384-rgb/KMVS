@@ -79,6 +79,13 @@ fun StockScreen(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var selectedCategory by rememberSaveable { mutableStateOf("All Items") }
     var filterOnlyLowStock by rememberSaveable { mutableStateOf(false) }
+    val openLowStockFilterRequested by viewModel.openLowStockFilterRequested.collectAsState()
+    LaunchedEffect(openLowStockFilterRequested) {
+        if (openLowStockFilterRequested) {
+            filterOnlyLowStock = true
+            viewModel.consumeOpenLowStockFilterRequest()
+        }
+    }
     var filterExpiryOnly by rememberSaveable { mutableStateOf(false) }
     var filterDiscountsOnly by rememberSaveable { mutableStateOf(false) }
     var sortMode by rememberSaveable { mutableStateOf("Default") } // Default, Stock Low-High, Cost High-Low, Name A-Z
@@ -427,7 +434,10 @@ fun StockScreen(
         BarcodeScannerDialog(
             onDismissRequest = { showBarcodeScanner = false },
             onBarcodeScanned = { scannedCode ->
-                searchQuery = scannedCode
+                val resolvedMatch = com.example.util.HardwareScannerManager.findProductByBarcode(products, scannedCode)
+                searchQuery = resolvedMatch?.let { m ->
+                    m.variantBarcode.ifBlank { m.product.barcode.ifBlank { m.product.nameEn } }
+                } ?: scannedCode
                 showBarcodeScanner = false
             }
         )
@@ -791,8 +801,11 @@ fun StockScreen(
     }
 
     if (previewPhotoProduct != null) {
-        StockPhotoPreviewDialog(
-            product = previewPhotoProduct!!,
+        val previewProd = previewPhotoProduct!!
+        com.example.ui.components.ProductPhotoPreviewDialog(
+            product = previewProd,
+            isBn = previewProd.nameBn.isNotBlank(),
+            resolveFullImageFile = { viewModel.resolveProductFullImageFile(it) },
             onDismissRequest = { previewPhotoProduct = null }
         )
     }
@@ -1179,7 +1192,7 @@ fun StockScreen(
 
                                     Spacer(modifier = Modifier.width(10.dp))
 
-                                    Column {
+                                    Column(modifier = Modifier.weight(1f)) {
                                         Row(verticalAlignment = Alignment.CenterVertically) {
                                             val restockHeadline = if (isBn) {
                                                 "$lowStockCount টি পণ্য রিস্টক প্রয়োজন"
@@ -2345,99 +2358,6 @@ private fun CompactCardActionChip(
                 maxLines = 1,
                 softWrap = false
             )
-        }
-    }
-}
-
-@Composable
-private fun StockPhotoPreviewDialog(
-    product: Product,
-    onDismissRequest: () -> Unit
-) {
-    val isTablet = isTabletWidth()
-    val displayName = product.nameBn.ifBlank { product.nameEn }
-    Dialog(
-        onDismissRequest = onDismissRequest,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        AdaptiveDialogContainer {
-            Surface(
-                modifier = Modifier
-                    .adaptiveDialogSurface(compactFillFraction = 0.92f)
-                    .padding(16.dp),
-                shape = RoundedCornerShape(20.dp),
-                color = MaterialTheme.appColors.cardSurface,
-                shadowElevation = 8.dp
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = displayName,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 16.sp,
-                            color = MaterialTheme.appColors.navyPrimary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(
-                            onClick = onDismissRequest,
-                            modifier = Modifier.size(if (isTablet) 48.dp else 36.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Close",
-                                tint = MaterialTheme.appColors.textSecondary
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 240.dp, max = 420.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(MaterialTheme.appColors.bottomBarSelectedPill),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (product.imageUri.isNotBlank()) {
-                            com.example.ui.components.SafeBase64OrAsyncImage(
-                                imageData = product.imageUri,
-                                contentDescription = displayName,
-                                contentScale = ContentScale.Fit,
-                                maxDimensionPx = PhotoCompressor.DEFAULT_PREVIEW_MAX_PX,
-                                preferRgb565 = false,
-                                modifier = Modifier.fillMaxSize(),
-                                fallbackContent = {
-                                    Icon(
-                                        imageVector = Icons.Default.Inventory2,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.appColors.textMuted,
-                                        modifier = Modifier.size(64.dp)
-                                    )
-                                }
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.Inventory2,
-                                contentDescription = null,
-                                tint = MaterialTheme.appColors.textMuted,
-                                modifier = Modifier.size(64.dp)
-                            )
-                        }
-                    }
-                }
-            }
         }
     }
 }

@@ -4,14 +4,13 @@ const LANG_STORAGE_KEY = "kmvs_shop_lang_v1";
 export const MAX_CART_ITEMS = 60;
 export const MAX_ORDER_TOTAL = 200000;
 
-const DECIMAL_UNITS = new Set([
-  "kg", "kgs", "kilogram", "kilograms",
-  "l", "lt", "ltr", "litre", "litres", "liter", "liters"
-]);
+const KG_UNITS = new Set(["kg", "kgs", "kilogram", "kilograms"]);
+const GRAM_UNITS = new Set(["g", "gm", "gms", "gram", "grams"]);
+const LITRE_UNITS = new Set(["l", "lt", "ltr", "litre", "litres", "liter", "liters"]);
+const ML_UNITS = new Set(["ml", "millilitre", "millilitres", "milliliter", "milliliters"]);
 
-const VOLUME_UNITS = new Set([
-  "l", "lt", "ltr", "litre", "litres", "liter", "liters"
-]);
+const DECIMAL_UNITS = new Set([...KG_UNITS, ...LITRE_UNITS]);
+const VOLUME_UNITS = new Set([...LITRE_UNITS, ...ML_UNITS]);
 
 export function roundClean(value, decimals = 3) {
   const num = Number(value);
@@ -47,6 +46,71 @@ export function saveLang(lang) {
   }
 }
 
+export function getLooseUnitMeta(unit) {
+  const norm = String(unit || "").trim().toLowerCase();
+  if (KG_UNITS.has(norm)) {
+    return {
+      isLoose: true,
+      kind: "weight",
+      baseIsSmall: false,
+      smallUnit: "g",
+      largeUnit: "kg",
+      smallLabelEn: "g",
+      largeLabelEn: "kg",
+      smallLabelBn: "গ্রাম",
+      largeLabelBn: "কেজি",
+      stepSmallInt: 250
+    };
+  }
+  if (GRAM_UNITS.has(norm)) {
+    return {
+      isLoose: true,
+      kind: "weight",
+      baseIsSmall: true,
+      smallUnit: "g",
+      largeUnit: "kg",
+      smallLabelEn: "g",
+      largeLabelEn: "kg",
+      smallLabelBn: "গ্রাম",
+      largeLabelBn: "কেজি",
+      stepSmallInt: 250
+    };
+  }
+  if (LITRE_UNITS.has(norm)) {
+    return {
+      isLoose: true,
+      kind: "volume",
+      baseIsSmall: false,
+      smallUnit: "ml",
+      largeUnit: "litre",
+      smallLabelEn: "ml",
+      largeLabelEn: "L",
+      smallLabelBn: "মিলি",
+      largeLabelBn: "লিটার",
+      stepSmallInt: 250
+    };
+  }
+  if (ML_UNITS.has(norm)) {
+    return {
+      isLoose: true,
+      kind: "volume",
+      baseIsSmall: true,
+      smallUnit: "ml",
+      largeUnit: "litre",
+      smallLabelEn: "ml",
+      largeLabelEn: "L",
+      smallLabelBn: "মিলি",
+      largeLabelBn: "লিটার",
+      stepSmallInt: 250
+    };
+  }
+  return { isLoose: false, kind: "discrete", baseIsSmall: false, stepSmallInt: 1 };
+}
+
+export function isLooseUnit(unit) {
+  return getLooseUnitMeta(unit).isLoose;
+}
+
 export function isDecimalUnit(unit) {
   return DECIMAL_UNITS.has(String(unit || "").trim().toLowerCase());
 }
@@ -55,23 +119,122 @@ export function isVolumeUnit(unit) {
   return VOLUME_UNITS.has(String(unit || "").trim().toLowerCase());
 }
 
+/**
+ * Converts a base-unit quantity to exact integer grams (weight) or millilitres (volume)
+ * to eliminate IEEE 754 floating-point drift (e.g., 0.1 + 0.2 !== 0.3).
+ */
+export function toSmallIntUnits(qtyInBase, unit) {
+  const meta = getLooseUnitMeta(unit);
+  const num = Number(qtyInBase);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  if (!meta.isLoose) return Math.round(num);
+  return meta.baseIsSmall ? Math.round(num) : Math.round(num * 1000);
+}
+
+/**
+ * Converts integer grams/millilitres back to the product's base unit (kg, g, litre, ml).
+ */
+export function fromSmallIntUnits(smallInt, unit) {
+  const meta = getLooseUnitMeta(unit);
+  const cleanInt = Math.max(0, Math.round(Number(smallInt) || 0));
+  if (!meta.isLoose) return cleanInt;
+  return meta.baseIsSmall ? cleanInt : cleanInt / 1000;
+}
+
+/**
+ * Exact 2-decimal rupee calculation using integer paise and integer grams/ml.
+ */
+export function computeLoosePriceFromSmallInt(smallInt, unit, pricePerBase) {
+  const meta = getLooseUnitMeta(unit);
+  const cleanInt = Math.max(0, Math.round(Number(smallInt) || 0));
+  const ratePaise = Math.max(0, Math.round((Number(pricePerBase) || 0) * 100));
+  if (cleanInt <= 0 || ratePaise <= 0) return 0;
+  if (meta.isLoose && !meta.baseIsSmall) {
+    return Math.round((cleanInt * ratePaise) / 1000) / 100;
+  }
+  return Math.round(cleanInt * ratePaise) / 100;
+}
+
+/**
+ * Computes exact integer grams/ml from a target rupee amount.
+ * E.g. ₹50 of Potato at ₹16/kg -> 3125 g (= 3.125 kg).
+ */
+export function computeSmallIntFromRupees(targetRupees, unit, pricePerBase) {
+  const meta = getLooseUnitMeta(unit);
+  const rupees = Number(targetRupees);
+  const rate = Number(pricePerBase);
+  if (!Number.isFinite(rupees) || !Number.isFinite(rate) || rupees <= 0 || rate <= 0) return 0;
+  if (meta.isLoose && !meta.baseIsSmall) {
+    return Math.max(1, Math.round((rupees * 1000) / rate));
+  }
+  return Math.max(1, Math.round(rupees / rate));
+}
+
+export function formatLooseQtyFromSmallInt(smallInt, unit, lang = "en") {
+  const meta = getLooseUnitMeta(unit);
+  const cleanInt = Math.max(0, Math.round(Number(smallInt) || 0));
+  const fmtNum = (s) => (lang === "bn" ? toBnDigits(s) : String(s));
+  if (!meta.isLoose) {
+    return `${fmtNum(cleanInt)} ${unit}`;
+  }
+  const smallLabel = lang === "bn" ? meta.smallLabelBn : meta.smallLabelEn;
+  const largeLabel = lang === "bn" ? meta.largeLabelBn : meta.largeLabelEn;
+  if (cleanInt < 1000) {
+    return `${fmtNum(cleanInt)} ${smallLabel}`;
+  }
+  const wholeLarge = Math.floor(cleanInt / 1000);
+  const remSmall = cleanInt % 1000;
+  if (remSmall === 0) {
+    return `${fmtNum(wholeLarge)} ${largeLabel}`;
+  }
+  const decStr = String(remSmall).padStart(3, "0").replace(/0+$/, "");
+  return `${fmtNum(`${wholeLarge}.${decStr}`)} ${largeLabel}`;
+}
+
+export function formatLooseQtyLabel(qtyInBase, unit, lang = "en") {
+  const meta = getLooseUnitMeta(unit);
+  if (!meta.isLoose) {
+    const clean = roundClean(qtyInBase, 3);
+    return `${lang === "bn" ? toBnDigits(clean) : String(clean)} ${unit}`;
+  }
+  return formatLooseQtyFromSmallInt(toSmallIntUnits(qtyInBase, unit), unit, lang);
+}
+
 export function getQuickPresets(unit) {
-  const norm = String(unit || "").trim().toLowerCase();
-  if (isVolumeUnit(norm)) {
+  const meta = getLooseUnitMeta(unit);
+  if (!meta.isLoose) return [];
+  const baseDiv = meta.baseIsSmall ? 1 : 1000;
+  if (meta.kind === "volume") {
     return [
-      { qty: 0.25, labelEn: "250 ml", labelBn: "২৫০ মিলি" },
-      { qty: 0.5, labelEn: "500 ml", labelBn: "৫০০ মিলি" },
-      { qty: 1, labelEn: "1 L", labelBn: "১ লি." }
+      { intSmall: 250, qty: 250 / baseDiv, labelEn: "250 ml", labelBn: "২৫০ মিলি" },
+      { intSmall: 500, qty: 500 / baseDiv, labelEn: "500 ml", labelBn: "৫০০ মিলি" },
+      { intSmall: 1000, qty: 1000 / baseDiv, labelEn: "1 L", labelBn: "১ লিটার" }
     ];
   }
-  if (isDecimalUnit(norm)) {
-    return [
-      { qty: 0.25, labelEn: "250 g", labelBn: "২৫০ গ্রাম" },
-      { qty: 0.5, labelEn: "500 g", labelBn: "৫০০ গ্রাম" },
-      { qty: 1, labelEn: "1 kg", labelBn: "১ কেজি" }
-    ];
-  }
-  return [];
+  return [
+    { intSmall: 250, qty: 250 / baseDiv, labelEn: "250 g", labelBn: "২৫০ গ্রাম" },
+    { intSmall: 500, qty: 500 / baseDiv, labelEn: "500 g", labelBn: "৫০০ গ্রাম" },
+    { intSmall: 1000, qty: 1000 / baseDiv, labelEn: "1 kg", labelBn: "১ কেজি" }
+  ];
+}
+
+export function getDialogLoosePresets(unit) {
+  const meta = getLooseUnitMeta(unit);
+  if (!meta.isLoose) return [];
+  const baseDiv = meta.baseIsSmall ? 1 : 1000;
+  const weights = [100, 250, 500, 1000, 2000, 5000];
+  return weights.map((smallInt) => ({
+    intSmall: smallInt,
+    qty: smallInt / baseDiv,
+    labelEn: formatLooseQtyFromSmallInt(smallInt, unit, "en"),
+    labelBn: formatLooseQtyFromSmallInt(smallInt, unit, "bn")
+  }));
+}
+
+export function shouldUseAddDialog(product) {
+  if (!product) return false;
+  if (isLooseUnit(product.unit)) return true;
+  return getPurchaseOptions(product).length > 1;
 }
 
 export function makeLineKey(productId, unit) {
@@ -134,33 +297,45 @@ export function getUsedBaseQtyForProduct(lines, productId, excludeLineKey = "") 
 export function resolveEffectiveLimits(lines, product, option) {
   const unit = String(option.unit || product.unit || "piece").trim();
   const multiplier = Math.max(0.001, roundClean(Number(option.qty) || 1));
+  const looseMeta = multiplier === 1 ? getLooseUnitMeta(unit) : { isLoose: false, baseIsSmall: false, stepSmallInt: 1 };
   const decimalAllowed = multiplier === 1 && isDecimalUnit(unit);
   const lineKey = makeLineKey(product.id, unit);
   const otherBaseQty = getUsedBaseQtyForProduct(lines, product.id, lineKey);
 
   const remainingStockBase = Math.max(0, roundClean((Number(product.availableQty) || 0) - otherBaseQty));
   const rawMaxBase = Math.max(0, roundClean((Number(product.maxOrderQty) || 50) - otherBaseQty));
-  const minBase = Math.max(0.001, roundClean(Number(product.minOrderQty) || 1));
+  const rawMinBase = Math.max(0.001, roundClean(Number(product.minOrderQty) || 1));
+  const minBase = looseMeta.isLoose
+    ? (looseMeta.baseIsSmall ? Math.min(rawMinBase, 1) : (rawMinBase <= 1 ? 0.001 : rawMinBase))
+    : rawMinBase;
 
   const maxStockUnits = decimalAllowed
-    ? roundClean(remainingStockBase / multiplier)
+    ? fromSmallIntUnits(toSmallIntUnits(remainingStockBase / multiplier, unit), unit)
     : Math.floor((remainingStockBase + 1e-9) / multiplier);
 
   const maxOrderUnits = decimalAllowed
-    ? roundClean(rawMaxBase / multiplier)
+    ? fromSmallIntUnits(toSmallIntUnits(rawMaxBase / multiplier, unit), unit)
     : Math.floor((rawMaxBase + 1e-9) / multiplier);
 
   const minUnits = decimalAllowed
     ? roundClean(minBase / multiplier)
     : Math.max(1, Math.ceil((minBase - 1e-9) / multiplier));
 
-  const maxAllowedUnits = roundClean(Math.min(maxStockUnits, maxOrderUnits));
+  const maxAllowedUnits = decimalAllowed
+    ? fromSmallIntUnits(Math.min(toSmallIntUnits(maxStockUnits, unit), toSmallIntUnits(maxOrderUnits, unit)), unit)
+    : Math.min(maxStockUnits, maxOrderUnits);
+
+  const step = looseMeta.isLoose
+    ? (looseMeta.baseIsSmall ? looseMeta.stepSmallInt : looseMeta.stepSmallInt / 1000)
+    : 1;
+
   return {
     lineKey,
     unit,
     multiplier,
     decimalAllowed,
-    step: decimalAllowed ? 0.25 : 1,
+    isLoose: looseMeta.isLoose,
+    step,
     minUnits,
     maxStockUnits,
     maxOrderUnits,
@@ -195,7 +370,9 @@ export function setCartLineQuantity(lines, product, option, requestedQty) {
     return { lines: nextLines, acceptedQty: 0, warningType: "max_items", warningLimit: MAX_CART_ITEMS };
   }
 
-  target = limits.decimalAllowed ? roundClean(target) : Math.round(target);
+  target = limits.decimalAllowed
+    ? fromSmallIntUnits(toSmallIntUnits(target, limits.unit), limits.unit)
+    : Math.round(target);
 
   if (limits.maxAllowedUnits <= 0 || limits.maxStockUnits < limits.minUnits) {
     const type = limits.maxStockUnits <= limits.maxOrderUnits ? "stock" : "max";
@@ -283,14 +460,23 @@ export function removeCartLine(lines, lineKey) {
   return nextLines;
 }
 
+export function computeLineSubtotal(line) {
+  if (!line) return 0;
+  const looseMeta = line.unitQtyInBase === 1 ? getLooseUnitMeta(line.unit) : { isLoose: false };
+  if (looseMeta.isLoose) {
+    return computeLoosePriceFromSmallInt(toSmallIntUnits(line.qty, line.unit), line.unit, line.unitPrice);
+  }
+  return roundMoney((Number(line.qty) || 0) * (Number(line.unitPrice) || 0));
+}
+
 export function computeCartSummary(lines) {
-  let subtotal = 0;
+  let subtotalPaise = 0;
   for (const line of lines) {
-    subtotal = roundMoney(subtotal + roundMoney(line.qty * line.unitPrice));
+    subtotalPaise += Math.round(computeLineSubtotal(line) * 100);
   }
   return {
     lineCount: lines.length,
-    subtotal: roundMoney(subtotal)
+    subtotal: subtotalPaise / 100
   };
 }
 
@@ -450,11 +636,35 @@ export function sanitizeProductImageUrl(raw) {
   return "";
 }
 
+export function extractUpdatedAtMs(rawUpdatedAt) {
+  if (!rawUpdatedAt) return 0;
+  if (typeof rawUpdatedAt === "number" && Number.isFinite(rawUpdatedAt)) {
+    return rawUpdatedAt > 1e12 ? rawUpdatedAt : Math.round(rawUpdatedAt * 1000);
+  }
+  if (typeof rawUpdatedAt?.toMillis === "function") {
+    const ms = rawUpdatedAt.toMillis();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  if (typeof rawUpdatedAt?.seconds === "number") {
+    const nanos = Number(rawUpdatedAt.nanoseconds || 0);
+    return Math.round(rawUpdatedAt.seconds * 1000 + nanos / 1e6);
+  }
+  if (typeof rawUpdatedAt === "string") {
+    const parsed = Date.parse(rawUpdatedAt);
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+  return 0;
+}
+
 export function normalizeProductDoc(docSnap) {
-  const d = docSnap.data() || {};
-  const id = String(d.id || docSnap.id).trim();
+  const d = typeof docSnap?.data === "function" ? (docSnap.data() || {}) : (docSnap || {});
+  const id = String(d.id || docSnap?.id || "").trim();
   const baseUnit = String(d.unit || "piece").trim() || "piece";
-  const minOrderQty = Math.max(0.001, roundClean(Number(d.minOrderQty) || 1));
+  const looseMeta = getLooseUnitMeta(baseUnit);
+  const rawMin = Math.max(0.001, roundClean(Number(d.minOrderQty) || 1));
+  const minOrderQty = looseMeta.isLoose
+    ? (looseMeta.baseIsSmall ? Math.min(rawMin, 1) : (rawMin <= 1 ? 0.001 : rawMin))
+    : rawMin;
   const availableQty = Math.max(0, roundClean(Number(d.availableQty) || 0));
   const packs = Array.isArray(d.packs)
     ? d.packs
@@ -480,7 +690,8 @@ export function normalizeProductDoc(docSnap) {
     minOrderQty,
     maxOrderQty: Math.max(minOrderQty, roundClean(Number(d.maxOrderQty) || 50)),
     visible: d.visible === true,
-    sortKey: String(d.sortKey || "")
+    sortKey: String(d.sortKey || ""),
+    updatedAtMs: extractUpdatedAtMs(d.updatedAtMs ?? d.updatedAt)
   };
 }
 
@@ -525,16 +736,123 @@ export const SHOP_STRINGS = {
   checkoutOpenError: ["Could not open checkout. Please try again.", "চেকআউট খোলা যায়নি। অনুগ্রহ করে আবার চেষ্টা করুন।"],
   cartItemsRemoved: ["{n} unavailable item(s) removed from cart.", "কার্ট থেকে {n}টি অপ্রাপ্য পণ্য সরানো হয়েছে।"],
   cartItemsAdjusted: ["Some cart quantities were adjusted to available stock.", "উপলব্ধ স্টক অনুযায়ী কিছু পরিমাণ সমন্বয় করা হয়েছে।"],
-  showingCount: ["Showing {shown} of {loaded} loaded products", "লোড হওয়া {loaded}টির মধ্যে {shown}টি পণ্য দেখাচ্ছে"],
+  showingCount: ["Showing {shown} of {total} products", "মোট {total}টির মধ্যে {shown}টি পণ্য দেখাচ্ছে"],
+  loadingAllProgress: ["Loading all products… {loaded}/{total}", "সব পণ্য লোড হচ্ছে… {loaded}/{total}"],
+  loadingAllProgressUnknown: ["Loading all products… {loaded}", "সব পণ্য লোড হচ্ছে… {loaded}"],
+  syncingUpdates: ["Checking latest prices & stock…", "সর্বশেষ দাম ও স্টক যাচাই হচ্ছে…"],
   cartLineCount: ["{n} item(s) in cart", "কার্টে {n}টি আইটেম"],
   onlyAvailable: ["Only {qty} {unit} available", "মাত্র {qty} {unit} উপলব্ধ"],
+  onlyAvailableExact: ["Only {qty} available in stock", "স্টকে মাত্র {qty} উপলব্ধ আছে"],
   maxLimit: ["Max order limit: {qty} {unit}", "সর্বোচ্চ অর্ডার সীমা: {qty} {unit}"],
+  maxLimitExact: ["Max order limit: {qty}", "সর্বোচ্চ অর্ডার সীমা: {qty}"],
   maxCartItems: ["Maximum {qty} items allowed per order", "প্রতি অর্ডারে সর্বোচ্চ {qty}টি আইটেম যোগ করা যায়"],
   minAdjusted: ["Minimum order is {qty} {unit}", "সর্বনিম্ন অর্ডার {qty} {unit}"],
   minRemoved: ["Minimum order is {qty} {unit} — item removed", "সর্বনিম্ন অর্ডার {qty} {unit} — সরানো হয়েছে"],
-  viewPhotoLabel: ["View larger photo", "বড় ছবি দেখুন"],
-  closePhotoLabel: ["Close photo preview", "ছবি বন্ধ করুন"]
+  viewPhotoLabel: ["View details & photo", "বিস্তারিত ও ছবি দেখুন"],
+  closePhotoLabel: ["Close product details", "পণ্য বিবরণ বন্ধ করুন"],
+  installAppBtn: ["Install", "ইনস্টল"],
+  installReadyToast: ["App installed on your home screen!", "অ্যাপটি আপনার হোম স্ক্রিনে ইনস্টল হয়েছে!"],
+  heroOpenStatus: ["Open for online orders", "অনলাইন অর্ডার চালু আছে"],
+  heroPausedStatus: ["Ordering paused", "অর্ডার সাময়িকভাবে বন্ধ"],
+  heroPickupOnlyBadge: ["Store Pickup Ready", "স্টোর পিকআপ চালু"],
+  heroDeliveryBadge: ["Pickup & Home Delivery", "পিকআপ ও হোম ডেলিভারি"],
+  heroHeadline: ["Fresh daily groceries at direct store prices", "দোকানের ন্যায্য দামে তাজা দৈনন্দিন মুদি সামগ্রী"],
+  heroSubtext: ["Order online in seconds — pay by Cash or UPI when you collect or receive.", "কয়েক সেকেন্ডেই অনলাইনে অর্ডার করুন — পণ্য নেওয়ার সময় নগদ বা UPI-তে পেমেন্ট করুন।"],
+  heroOffersCta: ["Today's Offers", "আজকের অফার"],
+  heroTrackCta: ["Track Order", "অর্ডার ট্র্যাক"],
+  heroPerkFresh: ["Fresh Daily Stock", "তাজা দৈনিক স্টক"],
+  heroPerkFast: ["Quick Packing", "দ্রুত প্যাকিং"],
+  heroPerkPay: ["Cash / UPI on Handover", "নগদ / UPI পেমেন্ট"],
+  whatsappBtn: ["WhatsApp", "হোয়াটসঅ্যাপ"],
+  whatsappOrderBtn: ["WhatsApp Store", "হোয়াটসঅ্যাপে মেসেজ"],
+  callStoreBtn: ["Call Store", "দোকানে কল করুন"],
+  supportTitle: ["Need help or looking for a bulk item?", "সাহায্য চাই বা পাইকারি/বাল্ক পণ্য খুঁজছেন?"],
+  supportDesc: ["Message us on WhatsApp or call the store directly.", "হোয়াটসঅ্যাপে মেসেজ করুন অথবা সরাসরি দোকানে কল করুন।"],
+  whatsappGreeting: ["Hello, I have a question about an item on the KMVS Online Store.", "নমস্কার, KMVS অনলাইন স্টোরের একটি পণ্য সম্পর্কে জানতে চাই।"],
+  offersOnlyLabel: ["Offers", "অফার"],
+  inStockOnlyLabel: ["In stock", "স্টকে আছে"],
+  sortLabel: ["Sort:", "সাজান:"],
+  sortRecommended: ["Recommended", "প্রস্তাবিত"],
+  sortDiscount: ["Biggest Savings", "সর্বোচ্চ সাশ্রয়"],
+  sortPriceLow: ["Price: Low to High", "দাম: কম থেকে বেশি"],
+  sortPriceHigh: ["Price: High to Low", "দাম: বেশি থেকে কম"],
+  sortNameAsc: ["Name: A–Z", "নাম: A–Z"],
+  clearFiltersBtn: ["Clear filters", "ফিল্টার মুছুন"],
+  lowStockTag: ["Few left", "অল্প বাকি"],
+  inStockTag: ["In Stock", "স্টকে আছে"],
+  viewCartCta: ["View Cart", "কার্ট দেখুন"],
+  stickyItemsCount: ["{n} item(s)", "{n}টি আইটেম"],
+  youSaveBanner: ["You save {amt} on this order!", "এই অর্ডারে আপনার {amt} সাশ্রয় হচ্ছে!"],
+  saveShortBadge: ["Save {amt}", "{amt} সাশ্রয়"],
+  offSuffix: ["% OFF", "% ছাড়"],
+  zoomInBtn: ["2× Zoom", "২× জুম"],
+  zoomOutBtn: ["Reset Zoom", "জুম রিসেট"],
+  noOffersToast: ["No discounted items in catalog right now.", "এই মুহূর্তে ক্যাটালগে কোনো অফার নেই।"],
+  // POS-style Add-Item Dialog strings
+  qtyDialogRatePrefix: ["Rate:", "দর:"],
+  qtyDialogStockPrefix: ["Stock:", "স্টক:"],
+  qtyDialogUnitLabel: ["Choose Unit", "একক বেছে নিন"],
+  qtyDialogTabPresets: ["Quick Presets", "দ্রুত প্রিসেট"],
+  qtyDialogTabExact: ["Exact Qty / Weight", "সঠিক পরিমাণ / ওজন"],
+  qtyDialogTabAmount: ["Buy by Amount (₹)", "টাকা দিয়ে ক্রয় (₹)"],
+  qtyDialogExactWeightHint: ["Enter exact weight", "সঠিক ওজন লিখুন"],
+  qtyDialogExactVolumeHint: ["Enter exact volume", "সঠিক পরিমাণ লিখুন"],
+  qtyDialogAmountHint: ["Enter amount in Rupees (₹)", "টাকার পরিমাণ লিখুন (₹)"],
+  qtyDialogAmountComputed: ["You get ≈ {qty}", "আপনি পাবেন ≈ {qty}"],
+  qtyDialogQuantityLabel: ["Select Quantity", "পরিমাণ নির্বাচন করুন"],
+  qtyDialogSelectedLabel: ["SELECTED QUANTITY", "নির্বাচিত পরিমাণ"],
+  qtyDialogPriceLabel: ["CALCULATED PRICE", "গণনাকৃত মূল্য"],
+  qtyDialogCancel: ["Cancel", "বাতিল"],
+  qtyDialogAdd: ["Add to Cart", "কার্টে যোগ করুন"],
+  qtyDialogUpdate: ["Update Cart", "কার্ট আপডেট করুন"],
+  qtyDialogOverStock: ["Requested quantity exceeds available stock ({stock}).", "নির্বাচিত পরিমাণ উপলব্ধ স্টকের ({stock}) চেয়ে বেশি।"],
+  qtyDialogOverMax: ["Maximum order limit is {max}.", "সর্বোচ্চ অর্ডার সীমা {max}।"],
+  qtyDialogInvalidQty: ["Enter a quantity greater than 0.", "০-এর বেশি পরিমাণ লিখুন।"],
+  qtyDialogEditHint: ["Tap quantity to edit exact weight", "সঠিক ওজন বদলাতে পরিমাণে ট্যাপ করুন"],
+  favoritesOnlyLabel: ["Saved", "পছন্দ"],
+  favAddAria: ["Save to favorites", "পছন্দের তালিকায় যোগ করুন"],
+  favRemoveAria: ["Remove from favorites", "পছন্দের তালিকা থেকে সরান"],
+  favAddedToast: ["Added to saved items", "পছন্দের তালিকায় যোগ হয়েছে"],
+  favRemovedToast: ["Removed from saved items", "পছন্দের তালিকা থেকে সরানো হয়েছে"],
+  emptyFavTitle: ["No saved items yet", "কোনো পছন্দের পণ্য নেই"],
+  emptyFavDesc: ["Tap the heart icon on any product to save it here for quick shopping.", "দ্রুত কেনাকাটার জন্য যেকোনো পণ্যের হার্ট আইকনে ট্যাপ করে এখানে সংরক্ষণ করুন।"],
+  voiceSearchAria: ["Voice search", "ভয়েস সার্চ"],
+  voiceListening: ["Listening… speak product name", "শুনছি… পণ্যের নাম বলুন"],
+  voiceDenied: ["Microphone permission denied. Please allow mic access or type to search.", "মাইক্রোফোন অনুমতি দেওয়া হয়নি। অনুগ্রহ করে টাইপ করে খুঁজুন।"],
+  voiceNoSpeech: ["Didn't catch that. Tap the mic and try again.", "শোনা যায়নি। আবার মাইক ট্যাপ করে বলুন।"],
+  recentSearchesLabel: ["Recent:", "সাম্প্রতিক:"],
+  clearRecentBtn: ["Clear", "মুছুন"],
+  freeDeliveryAbovePill: ["Free delivery above ₹{amt}", "₹{amt}-এর উপরে ফ্রি ডেলিভারি"],
+  reorderAddedToast: ["Added {n} item(s) to cart", "কার্টে {n}টি পণ্য যোগ হয়েছে"],
+  reorderPartialToast: ["Added {n} item(s) to cart ({skipped} unavailable)", "কার্টে {n}টি পণ্য যোগ হয়েছে ({skipped}টি স্টকে নেই)"],
+  reorderAdjustedToast: ["Added {n} item(s) to cart (some quantities adjusted to stock)", "কার্টে {n}টি পণ্য যোগ হয়েছে (স্টক অনুযায়ী কিছু পরিমাণ সমন্বিত)"],
+  reorderEmptyToast: ["Items from this order are currently out of stock.", "এই অর্ডারের পণ্যগুলো বর্তমানে স্টকে নেই।"]
 };
+
+export function computeOptionDiscount(product, option) {
+  const effectiveMrp = option.isBase
+    ? roundMoney(Number(product?.mrp) || 0)
+    : roundMoney((Number(product?.mrp) || 0) * (Number(option?.qty) || 1));
+  const price = roundMoney(Number(option?.price) || 0);
+  const savings = effectiveMrp > price ? roundMoney(effectiveMrp - price) : 0;
+  const discountPct = effectiveMrp > 0 && savings > 0
+    ? Math.max(1, Math.round((savings / effectiveMrp) * 100))
+    : 0;
+  return { effectiveMrp, savings, discountPct };
+}
+
+export function computeCartSavings(lines, productsById) {
+  let totalSavings = 0;
+  for (const line of lines || []) {
+    const product = productsById instanceof Map ? productsById.get(line.productId) : null;
+    if (!product || !(product.mrp > 0)) continue;
+    const effectiveMrp = roundMoney(product.mrp * (Number(line.unitQtyInBase) || 1));
+    if (effectiveMrp > line.unitPrice) {
+      totalSavings = roundMoney(totalSavings + roundMoney((effectiveMrp - line.unitPrice) * line.qty));
+    }
+  }
+  return roundMoney(totalSavings);
+}
 
 export const ORDER_FILTER_KEYS = ["ALL", "PENDING", "IN_PROGRESS", "COMPLETED"];
 

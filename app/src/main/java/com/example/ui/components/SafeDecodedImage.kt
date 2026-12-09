@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -31,6 +32,7 @@ fun SafeBase64OrAsyncImage(
     contentScale: ContentScale = ContentScale.Crop,
     maxDimensionPx: Int = PhotoCompressor.DEFAULT_THUMB_MAX_PX,
     preferRgb565: Boolean = true,
+    filterQuality: FilterQuality = FilterQuality.Medium,
     fallbackContent: (@Composable () -> Unit)? = null
 ) {
     val trimmed = imageData.trim()
@@ -69,6 +71,7 @@ fun SafeBase64OrAsyncImage(
                 bitmap = bmp.asImageBitmap(),
                 contentDescription = contentDescription,
                 contentScale = contentScale,
+                filterQuality = filterQuality,
                 modifier = modifier
             )
         } else {
@@ -84,6 +87,7 @@ fun SafeBase64OrAsyncImage(
                 .build(),
             contentDescription = contentDescription,
             contentScale = contentScale,
+            filterQuality = filterQuality,
             modifier = modifier
         )
     }

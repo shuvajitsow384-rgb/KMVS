@@ -48,6 +48,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -126,6 +127,9 @@ data class WidgetTodaySnapshot(
     val billCount: Int,
     val cashTotal: Double,
     val upiTotal: Double,
+    val creditTotal: Double = 0.0,
+    val customModeSummary: String = "",
+    val hasCustomModesToday: Boolean = false,
     val profitAmount: Double,
     val profitMarginPct: Int,
     val lowStockCount: Int,
@@ -140,7 +144,9 @@ fun computeTodayWidgetSnapshot(
     products: List<Product>,
     lowStockProducts: List<Product>,
     dailyGoal: Int,
-    nowMillis: Long = System.currentTimeMillis()
+    nowMillis: Long = System.currentTimeMillis(),
+    configuredModes: List<com.example.data.model.PaymentModeOption> = com.example.data.store.StoreInfoManager.currentPaymentModes,
+    behaviorHistory: Map<String, String> = com.example.data.store.StoreInfoManager.currentPaymentModeBehaviorHistory
 ): WidgetTodaySnapshot {
     val cal = Calendar.getInstance().apply { timeInMillis = nowMillis }
     cal.set(Calendar.HOUR_OF_DAY, 0)
@@ -154,12 +160,20 @@ fun computeTodayWidgetSnapshot(
 
     val yesterdayStart = todayStart - 24L * 60L * 60L * 1000L
 
-    val completedSales = sales.filter { !it.isHeld }
+    val completedSales = sales.filter { !it.isHeld && !it.paymentMode.equals("HOLD", ignoreCase = true) }
     val todaySales = completedSales.filter { it.datetime in todayStart until tomorrowStart }
     val yesterdaySales = completedSales.filter { it.datetime in yesterdayStart until todayStart }
 
-    val todayTotal = todaySales.sumOf { it.finalAmount }
-    val yesterdayTotal = yesterdaySales.sumOf { it.finalAmount }
+    val paymentSummary = com.example.data.model.PaymentModeRegistry.summarizeSales(
+        sales = todaySales,
+        configuredModes = configuredModes,
+        behaviorHistory = behaviorHistory
+    )
+    // Invariant: todayTotal == cashTotal + upiTotal + creditTotal
+    val todayTotal = paymentSummary.grandTotal
+    val yesterdayTotal = yesterdaySales.sumOf {
+        if (it.finalAmount > 0.0 || it.totalAmount <= 0.0) it.finalAmount else (it.totalAmount - it.discount).coerceAtLeast(0.0)
+    }
     val deltaAmount = todayTotal - yesterdayTotal
     val deltaPct = when {
         yesterdayTotal > 0.0 -> ((deltaAmount / yesterdayTotal) * 100.0).roundToInt()
@@ -167,16 +181,17 @@ fun computeTodayWidgetSnapshot(
         else -> 0
     }
 
-    val cashTotal = todaySales.sumOf { sale ->
-        when {
-            sale.paymentMode.equals("CASH", ignoreCase = true) -> sale.finalAmount
-            sale.paymentMode.equals("CREDIT", ignoreCase = true) && sale.receivedAmount > 0.0 -> sale.receivedAmount
-            else -> 0.0
+    val cashTotal = paymentSummary.cashLikeTotal
+    val upiTotal = paymentSummary.upiLikeTotal
+    val creditTotal = paymentSummary.creditTotal
+    val customEntriesToday = paymentSummary.entries.filter { !it.isBuiltIn && it.amount > 0.005 }
+    val customModeSummary = if (customEntriesToday.isNotEmpty()) {
+        customEntriesToday.joinToString(" • ") { entry ->
+            "${entry.displayNameEn} ${formatRupee(entry.amount)}"
         }
+    } else {
+        ""
     }
-    val upiTotal = todaySales
-        .filter { it.paymentMode.equals("UPI", ignoreCase = true) }
-        .sumOf { it.finalAmount }
 
     val todaySaleIds = todaySales.mapTo(HashSet()) { it.id }
     val itemsBySaleId = saleItems.filter { it.saleId in todaySaleIds }.groupBy { it.saleId }
@@ -217,6 +232,9 @@ fun computeTodayWidgetSnapshot(
         billCount = todaySales.size,
         cashTotal = cashTotal,
         upiTotal = upiTotal,
+        creditTotal = creditTotal,
+        customModeSummary = customModeSummary,
+        hasCustomModesToday = customEntriesToday.isNotEmpty(),
         profitAmount = profitAmount,
         profitMarginPct = profitMarginPct,
         lowStockCount = effectiveLowStockCount,
@@ -269,13 +287,24 @@ fun WidgetStudioCard(
         mutableStateOf(StorePreferences.isWidgetPrivacyHidden(context))
     }
 
-    val snapshot = remember(sales, saleItems, products, lowStockProducts, dailyGoal) {
+    val storeInfoState by com.example.data.store.StoreInfoManager.state.collectAsState()
+    val snapshot = remember(
+        sales,
+        saleItems,
+        products,
+        lowStockProducts,
+        dailyGoal,
+        storeInfoState.paymentModes,
+        storeInfoState.paymentModeBehaviorHistory
+    ) {
         computeTodayWidgetSnapshot(
             sales = sales,
             saleItems = saleItems,
             products = products,
             lowStockProducts = lowStockProducts,
-            dailyGoal = dailyGoal
+            dailyGoal = dailyGoal,
+            configuredModes = storeInfoState.paymentModes,
+            behaviorHistory = storeInfoState.paymentModeBehaviorHistory
         )
     }
 
@@ -290,7 +319,9 @@ fun WidgetStudioCard(
             upiTotal = snapshot.upiTotal,
             profitAmount = snapshot.profitAmount,
             profitMarginPct = snapshot.profitMarginPct,
-            lowStockCount = snapshot.lowStockCount
+            lowStockCount = snapshot.lowStockCount,
+            creditTotal = snapshot.creditTotal,
+            customModeSummary = snapshot.customModeSummary
         )
         AmarDukanWidgetProvider.updateAllWidgets(context)
     }
@@ -332,7 +363,9 @@ fun WidgetStudioCard(
                         upiTotal = snapshot.upiTotal,
                         profitAmount = snapshot.profitAmount,
                         profitMarginPct = snapshot.profitMarginPct,
-                        lowStockCount = snapshot.lowStockCount
+                        lowStockCount = snapshot.lowStockCount,
+                        creditTotal = snapshot.creditTotal,
+                        customModeSummary = snapshot.customModeSummary
                     )
                     AmarDukanWidgetProvider.updateAllWidgets(context)
                     Toast.makeText(
@@ -544,6 +577,37 @@ fun WidgetStudioCard(
                                 color = Color.White
                             )
                         }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color.Black.copy(alpha = 0.28f)
+                    ) {
+                        Text(
+                            text = if (privacyHidden) "Credit ₹••" else "Credit ₹${snapshot.creditTotal.roundToInt()}",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFFFDE68A),
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+
+                if (snapshot.customModeSummary.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = Color.Black.copy(alpha = 0.24f)
+                    ) {
+                        Text(
+                            text = if (privacyHidden) "Custom: •••" else snapshot.customModeSummary,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFFE0F2FE),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        )
                     }
                 }
 

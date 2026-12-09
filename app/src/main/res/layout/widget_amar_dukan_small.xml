@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/widget_bg_royal_crimson"
+    android:orientation="vertical"
+    android:paddingStart="@dimen/widget_padding"
+    android:paddingTop="@dimen/widget_padding_top"
+    android:paddingEnd="@dimen/widget_padding"
+    android:paddingBottom="@dimen/widget_padding_bottom">
+
+    <!-- Header: Store Name & Privacy Toggle -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/widget_store_name"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:text="Kali Mata Variety Store"
+            android:textColor="#FFFFFF"
+            android:textSize="@dimen/widget_store_title_size"
+            android:textStyle="bold" />
+
+        <ImageButton
+            android:id="@+id/widget_privacy_toggle"
+            android:layout_width="@dimen/widget_privacy_btn_size"
+            android:layout_height="@dimen/widget_privacy_btn_size"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/widget_pill_dark"
+            android:contentDescription="Toggle Privacy"
+            android:padding="@dimen/widget_privacy_btn_pad"
+            android:scaleType="fitCenter"
+            android:src="@android:drawable/ic_menu_view"
+            android:tint="#FFFFFF" />
+    </LinearLayout>
+
+    <!-- Label + Updated -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:includeFontPadding="false"
+            android:letterSpacing="0.04"
+            android:maxLines="1"
+            android:text="TODAY'S SALES"
+            android:textColor="#CCFFFFFF"
+            android:textSize="@dimen/widget_label_size"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/widget_updated_at"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:ellipsize="end"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:text="Updated: Just now"
+            android:textColor="#BBFFFFFF"
+            android:textSize="@dimen/widget_label_size" />
+    </LinearLayout>
+
+    <!-- Total Sales & Delta Pill -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="2dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/widget_today_sales"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:text="₹0"
+            android:textColor="#FFFFFF"
+            android:textSize="@dimen/widget_hero_sales_size"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:layout_weight="1"
+            android:orientation="horizontal">
+
+            <TextView
+                android:id="@+id/widget_delta_pill"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:background="@drawable/widget_pill_green"
+                android:ellipsize="end"
+                android:includeFontPadding="false"
+                android:maxLines="1"
+                android:paddingStart="@dimen/widget_pill_pad_h"
+                android:paddingTop="@dimen/widget_pill_pad_v"
+                android:paddingEnd="@dimen/widget_pill_pad_h"
+                android:paddingBottom="@dimen/widget_pill_pad_v"
+                android:text="▲ +₹0 (0%)"
+                android:textColor="#FFFFFF"
+                android:textSize="@dimen/widget_delta_text_size"
+                android:textStyle="bold" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Flexible Spacer -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:minHeight="@dimen/widget_min_flex_gap" />
+
+    <!-- Bills Pill -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/widget_bills_pill"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="@drawable/widget_pill_yellow"
+            android:ellipsize="end"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:paddingStart="@dimen/widget_pill_pad_h"
+            android:paddingTop="@dimen/widget_pill_pad_v"
+            android:paddingEnd="@dimen/widget_pill_pad_h"
+            android:paddingBottom="@dimen/widget_pill_pad_v"
+            android:text="0 Bills"
+            android:textColor="#111827"
+            android:textSize="@dimen/widget_pill_text_size"
+            android:textStyle="bold" />
+    </LinearLayout>
+</LinearLayout>

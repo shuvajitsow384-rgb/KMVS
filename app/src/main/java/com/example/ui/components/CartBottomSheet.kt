@@ -55,11 +55,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -73,8 +75,11 @@ import androidx.compose.ui.unit.sp
 import com.example.data.auth.AuthUser
 import com.example.data.auth.UserRole
 import com.example.data.model.Customer
+import com.example.data.model.PaymentModeBehavior
+import com.example.data.model.PaymentModeRegistry
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
+import com.example.data.store.StoreInfoManager
 import com.example.ui.i18n.LanguageManager
 import com.example.ui.model.CartItem
 import com.example.ui.theme.TABLET_DIALOG_MAX_WIDTH
@@ -450,35 +455,66 @@ fun CartBottomSheet(
             )
             Spacer(modifier = Modifier.height(6.dp))
 
-            Row(
+            val storeInfoState by StoreInfoManager.state.collectAsState()
+            val visibleModes = remember(storeInfoState.paymentModes) {
+                PaymentModeRegistry.visibleModes(storeInfoState.paymentModes)
+            }
+            val selectedBehavior = remember(selectedPaymentMode, storeInfoState.paymentModes, storeInfoState.paymentModeBehaviorHistory) {
+                PaymentModeRegistry.resolveBehavior(
+                    rawMode = selectedPaymentMode,
+                    configuredModes = storeInfoState.paymentModes,
+                    behaviorHistory = storeInfoState.paymentModeBehaviorHistory
+                )
+            }
+
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                listOf("CASH" to "💵 Cash", "UPI" to "📱 UPI", "CREDIT" to "📖 Khata").forEach { (mode, label) ->
-                    val isSelected = selectedPaymentMode == mode
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (isSelected) appColors.primaryButtonBg else appColors.elevatedSurface,
-                        modifier = Modifier
-                            .weight(1f)
-                            .clickable {
-                                if (mode == "CREDIT" && selectedCustomer == null) {
-                                    permissionWarningMessage = if (isBn) "বাকি খাতার জন্য একজন ক্রেতা নির্বাচন করতে হবে।" else "Please select a customer for Khata credit billing."
-                                } else {
-                                    selectedPaymentMode = mode
+                visibleModes.chunked(3).forEach { rowModes ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        rowModes.forEach { option ->
+                            val mode = option.storageKey
+                            val isSelected = selectedPaymentMode.equals(mode, ignoreCase = true)
+                            val label = when (option.id) {
+                                PaymentModeRegistry.ID_CASH -> "💵 ${option.displayLabel(isBn)}"
+                                PaymentModeRegistry.ID_UPI -> "📱 ${option.displayLabel(isBn)}"
+                                PaymentModeRegistry.ID_CREDIT -> "📖 ${if (isBn) "বাকি (খাতা)" else "Khata"}"
+                                else -> option.displayLabel(isBn)
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isSelected) appColors.primaryButtonBg else appColors.elevatedSurface,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable {
+                                        if (option.behavior == PaymentModeBehavior.CREDIT && selectedCustomer == null) {
+                                            permissionWarningMessage = if (isBn) "বাকি খাতার জন্য একজন ক্রেতা নির্বাচন করতে হবে।" else "Please select a customer for Khata credit billing."
+                                        } else {
+                                            selectedPaymentMode = mode
+                                        }
+                                    }
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = label,
+                                        color = if (isSelected) Color.White else appColors.textPrimary,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 11.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.padding(vertical = 8.dp)
-                        ) {
-                            Text(
-                                text = label,
-                                color = if (isSelected) Color.White else appColors.textPrimary,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 11.sp
-                            )
+                        }
+                        repeat(3 - rowModes.size) {
+                            Spacer(modifier = Modifier.weight(1f))
                         }
                     }
                 }
@@ -487,8 +523,8 @@ fun CartBottomSheet(
             Spacer(modifier = Modifier.height(10.dp))
 
             // Payment Mode Specific Details
-            when (selectedPaymentMode) {
-                "CASH" -> {
+            when (selectedBehavior) {
+                PaymentModeBehavior.CASH_LIKE -> {
                     Column {
                         // Quick Cash Chips
                         LazyRow(
@@ -572,7 +608,7 @@ fun CartBottomSheet(
                     }
                 }
 
-                "UPI" -> {
+                PaymentModeBehavior.UPI_LIKE -> {
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = appColors.infoTint,
@@ -588,7 +624,21 @@ fun CartBottomSheet(
                                 val sheetContext = androidx.compose.ui.platform.LocalContext.current
                                 val savedUpiVpa = com.example.data.store.StoreInfoManager
                                     .getReceiptStoreProfile(sheetContext).upiVpa
-                                Text(if (isBn) "ইউপিআই কিউআর কোড" else "UPI / QR Payment", fontWeight = FontWeight.Bold, fontSize = 12.sp, color = appColors.infoAccent)
+                                val modeLabel = PaymentModeRegistry.resolveDisplayLabel(
+                                    selectedPaymentMode,
+                                    isBn,
+                                    storeInfoState.paymentModes
+                                )
+                                Text(
+                                    text = if (selectedPaymentMode.equals("UPI", ignoreCase = true)) {
+                                        if (isBn) "ইউপিআই কিউআর কোড" else "UPI / QR Payment"
+                                    } else {
+                                        "$modeLabel (${if (isBn) "ব্যাংক/UPI পরিশোধিত" else "Bank/UPI Paid"})"
+                                    },
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    color = appColors.infoAccent
+                                )
                                 Text(
                                     text = if (savedUpiVpa.isNotBlank()) {
                                         "ID: $savedUpiVpa"
@@ -603,7 +653,7 @@ fun CartBottomSheet(
                     }
                 }
 
-                "CREDIT" -> {
+                PaymentModeBehavior.CREDIT -> {
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = appColors.lightGoldTint,
@@ -715,17 +765,15 @@ fun CartBottomSheet(
                         val saleId = UUID.randomUUID().toString()
                         val saleItems = cartItems.map { itToSaleItem(it, saleId) }
 
-                        val dueAmt = if (selectedPaymentMode == "CREDIT") finalTotal else 0.0
-                        val rcvdAmt = when (selectedPaymentMode) {
-                            "CASH" -> cashTendered
-                            "UPI" -> finalTotal
-                            else -> 0.0
-                        }
-
-                        val cleanPaymentMode = when (selectedPaymentMode.uppercase()) {
-                            "UPI" -> "UPI"
-                            "CREDIT" -> "CREDIT"
-                            else -> "CASH"
+                        val cleanPaymentMode = PaymentModeRegistry.canonicalStorageKey(
+                            rawMode = selectedPaymentMode,
+                            configuredModes = storeInfoState.paymentModes
+                        )
+                        val dueAmt = if (selectedBehavior == PaymentModeBehavior.CREDIT) finalTotal else 0.0
+                        val rcvdAmt = when (selectedBehavior) {
+                            PaymentModeBehavior.CASH_LIKE -> cashTendered
+                            PaymentModeBehavior.UPI_LIKE -> finalTotal
+                            PaymentModeBehavior.CREDIT -> 0.0
                         }
 
                         val sale = Sale(

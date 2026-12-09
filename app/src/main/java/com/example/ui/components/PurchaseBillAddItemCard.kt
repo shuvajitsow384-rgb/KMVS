@@ -124,9 +124,12 @@ fun PurchaseBillAddItemCard(
         PurchaseBillHelper.filterCatalogProducts(products, productSearchQuery, limit = 40)
     }
 
-    val costVal = itemCostInput.toDoubleOrNull() ?: 0.0
-    val mrpVal = itemMrpInput.toDoubleOrNull() ?: 0.0
-    val sellingVal = itemSellingPriceInput.toDoubleOrNull() ?: 0.0
+    val unitAllowsDecimals = remember(selectedProduct?.unitType) {
+        PurchaseBillHelper.allowsDecimalQuantity(selectedProduct?.unitType)
+    }
+    val costVal = PurchaseBillHelper.parseDecimalOrZero(itemCostInput)
+    val mrpVal = PurchaseBillHelper.parseDecimalOrZero(itemMrpInput)
+    val sellingVal = PurchaseBillHelper.parseDecimalOrZero(itemSellingPriceInput)
     val marginPreview = remember(costVal, mrpVal, sellingVal) {
         PurchaseBillHelper.computeMarginPreview(costVal, mrpVal, sellingVal)
     }
@@ -391,7 +394,7 @@ fun PurchaseBillAddItemCard(
                                         Spacer(modifier = Modifier.height(3.dp))
                                         val mrpText = if (prod.mrp > 0.0) "₹${ProductFormValidator.formatCleanNumber(prod.mrp)}" else "—"
                                         val sellText = if (prod.sellingPrice > 0.0) "₹${ProductFormValidator.formatCleanNumber(prod.sellingPrice)}" else "—"
-                                        val costText = if (prod.costPrice > 0.0) "₹${ProductFormValidator.formatCleanNumber(prod.costPrice)}" else "—"
+                                        val costText = if (prod.costPrice > 0.0) "₹${PurchaseBillHelper.formatCostNumber(prod.costPrice)}" else "—"
                                         Text(
                                             text = "Cost: $costText  •  MRP: $mrpText  •  Sell: $sellText",
                                             fontSize = 11.sp,
@@ -469,9 +472,25 @@ fun PurchaseBillAddItemCard(
             ) {
                 OutlinedTextField(
                     value = itemQtyInput,
-                    onValueChange = { onQtyChange(PurchaseBillHelper.sanitizeDecimalInput(it, maxDecimals = 3)) },
-                    label = { Text("Qty (${selectedProduct?.unitType ?: "pcs"})", fontSize = 12.sp) },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    onValueChange = {
+                        onQtyChange(
+                            PurchaseBillHelper.sanitizeQuantityInput(
+                                raw = it,
+                                unitType = selectedProduct?.unitType
+                            )
+                        )
+                    },
+                    label = {
+                        Text(
+                            text = "Qty (${selectedProduct?.unitType ?: "pcs"})",
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = if (unitAllowsDecimals) KeyboardType.Decimal else KeyboardType.Number
+                    ),
                     singleLine = true,
                     modifier = Modifier
                         .weight(1f)
@@ -481,8 +500,15 @@ fun PurchaseBillAddItemCard(
 
                 OutlinedTextField(
                     value = itemCostInput,
-                    onValueChange = { onCostChange(PurchaseBillHelper.sanitizeDecimalInput(it)) },
-                    label = { Text(if (isBn) "ক্রয় মূল্য (₹)" else "Cost (₹)", fontSize = 12.sp) },
+                    onValueChange = { onCostChange(PurchaseBillHelper.sanitizeCostInput(it)) },
+                    label = {
+                        Text(
+                            text = if (isBn) "ক্রয় মূল্য (₹)" else "Cost (₹)",
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true,
                     modifier = Modifier
@@ -502,7 +528,14 @@ fun PurchaseBillAddItemCard(
                 OutlinedTextField(
                     value = itemMrpInput,
                     onValueChange = { onMrpChange(PurchaseBillHelper.sanitizeDecimalInput(it)) },
-                    label = { Text(if (isBn) "নতুন MRP (₹)" else "New MRP (₹)", fontSize = 12.sp) },
+                    label = {
+                        Text(
+                            text = if (isBn) "নতুন MRP (₹)" else "New MRP (₹)",
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
                     placeholder = { Text("0.00", fontSize = 12.sp) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true,
@@ -515,7 +548,14 @@ fun PurchaseBillAddItemCard(
                 OutlinedTextField(
                     value = itemSellingPriceInput,
                     onValueChange = { onSellingPriceChange(PurchaseBillHelper.sanitizeDecimalInput(it)) },
-                    label = { Text(if (isBn) "নতুন বিক্রয় দাম (₹)" else "New Selling Price (₹)", fontSize = 12.sp) },
+                    label = {
+                        Text(
+                            text = if (isBn) "নতুন বিক্রয় দাম (₹)" else "New Selling Price (₹)",
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
                     placeholder = { Text("0.00", fontSize = 12.sp) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true,
@@ -665,7 +705,7 @@ fun PurchaseBillAddItemCard(
                             onSearchOpenChange(true)
                             return@Button
                         }
-                        val qty = itemQtyInput.toDoubleOrNull()
+                        val qty = PurchaseBillHelper.parseDecimalOrNull(itemQtyInput)
                         if (qty == null || qty <= 0.0) {
                             Toast.makeText(
                                 context,
@@ -674,17 +714,34 @@ fun PurchaseBillAddItemCard(
                             ).show()
                             return@Button
                         }
-                        val cost = itemCostInput.toDoubleOrNull() ?: prod.costPrice
+                        if (!unitAllowsDecimals && kotlin.math.abs(qty - qty.toLong()) > 1e-6) {
+                            val unitName = prod.unitType.ifBlank { "this unit" }
+                            Toast.makeText(
+                                context,
+                                if (isBn) "$unitName এর জন্য পূর্ণ সংখ্যা দিন" else "Whole numbers only for $unitName",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                            return@Button
+                        }
+                        val cost = PurchaseBillHelper.parseDecimalOrNull(itemCostInput) ?: prod.costPrice
                         if (cost < 0.0) {
                             Toast.makeText(context, "Cost cannot be negative", Toast.LENGTH_SHORT).show()
                             return@Button
                         }
-                        val newMrp = itemMrpInput.toDoubleOrNull() ?: prod.mrp
-                        val newSell = itemSellingPriceInput.toDoubleOrNull() ?: prod.sellingPrice
+                        val newMrp = PurchaseBillHelper.parseDecimalOrNull(itemMrpInput) ?: prod.mrp
+                        val newSell = PurchaseBillHelper.parseDecimalOrNull(itemSellingPriceInput) ?: prod.sellingPrice
 
                         val normalizedExpiry = ExpiryDetailHelper.normalizeToIso(expiryInputText)
                             ?: expiryInputText.trim()
                         val existingId = editingIndex?.let { idx -> billLines.getOrNull(idx)?.purchaseItem?.id }
+                        val lineSubtotal = PurchaseBillHelper.computeLineSubtotal(
+                            quantityInput = itemQtyInput,
+                            unitCostInput = itemCostInput,
+                            fallbackCost = prod.costPrice
+                        )
+                        val preservedCostInput = itemCostInput.trim().trimEnd('.').ifBlank {
+                            PurchaseBillHelper.formatCostNumber(cost)
+                        }
                         val line = PurchaseBillLineDraft(
                             purchaseItem = PurchaseItem(
                                 id = existingId ?: UUID.randomUUID().toString(),
@@ -693,14 +750,15 @@ fun PurchaseBillAddItemCard(
                                 productName = prod.nameEn.ifBlank { prod.nameBn },
                                 quantity = qty,
                                 unitCost = cost,
-                                subtotal = qty * cost,
+                                subtotal = lineSubtotal,
                                 batchNumber = batchNumberInput.trim(),
                                 expiryDate = normalizedExpiry
                             ),
                             unitType = prod.unitType,
                             newMrp = newMrp,
                             newSellingPrice = newSell,
-                            mfgDate = mfgDateInput.trim()
+                            mfgDate = mfgDateInput.trim(),
+                            unitCostInput = preservedCostInput
                         )
                         onAddOrUpdateLine(line)
                     },
@@ -781,17 +839,17 @@ fun PurchaseBillAddItemCard(
                                         )
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(
-                                            text = "₹${String.format(Locale.US, "%.2f", item.subtotal)}",
+                                            text = "₹${PurchaseBillHelper.formatCurrency(item.subtotal)}",
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Bold,
                                             color = appColors.accentMaroon
                                         )
                                     }
 
-                                    val qtyLabel = ProductFormValidator.formatCleanNumber(item.quantity).ifEmpty { "0" }
-                                    val costLabel = ProductFormValidator.formatCleanNumber(item.unitCost).ifEmpty { "0" }
-                                    val mrpLabel = if (draft.newMrp > 0.0) "MRP ₹${ProductFormValidator.formatCleanNumber(draft.newMrp)}" else null
-                                    val sellLabel = if (draft.newSellingPrice > 0.0) "Sell ₹${ProductFormValidator.formatCleanNumber(draft.newSellingPrice)}" else null
+                                    val qtyLabel = PurchaseBillHelper.formatQtyInput(item.quantity, draft.unitType).ifEmpty { "0" }
+                                    val costLabel = PurchaseBillHelper.formatCostNumber(item.unitCost).ifEmpty { "0" }
+                                    val mrpLabel = if (draft.newMrp > 0.0) "MRP ₹${PurchaseBillHelper.formatInputNumber(draft.newMrp)}" else null
+                                    val sellLabel = if (draft.newSellingPrice > 0.0) "Sell ₹${PurchaseBillHelper.formatInputNumber(draft.newSellingPrice)}" else null
                                     val metaParts = listOfNotNull(
                                         "$qtyLabel ${draft.unitType} × ₹$costLabel",
                                         mrpLabel,

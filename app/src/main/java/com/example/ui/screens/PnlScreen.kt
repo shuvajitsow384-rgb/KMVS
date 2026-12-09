@@ -84,7 +84,13 @@ fun PnlScreen(
     val allReturnItems by viewModel.allReturnItems.collectAsState()
     val activeStaffId by viewModel.activeStaffId.collectAsState()
     val activeStaffName by viewModel.activeStaffName.collectAsState()
+    val ownerTempUnlocked by viewModel.ownerTempUnlocked.collectAsState()
     val isOwnerActive = activeStaffId == com.example.util.StaffAccessEngine.OWNER_PROFILE_ID
+    val isAdminAuth = currentUser == null ||
+        currentUser.role == com.example.data.auth.UserRole.ADMIN ||
+        currentUser.isPermanentAdmin
+    val isOwnerOrAdmin = (isOwnerActive && isAdminAuth) || ownerTempUnlocked
+    val canOpenDailyDiscountReport = com.example.util.DailyDiscountReportEngine.canAccessDailyDiscountReport(isOwnerOrAdmin)
     val pnlStaffId = if (isOwnerActive) (currentUser?.email ?: "") else activeStaffId
     val pnlStaffName = if (isOwnerActive) (currentUser?.displayName?.ifBlank { activeStaffName } ?: activeStaffName) else activeStaffName
     val products by viewModel.products.collectAsState()
@@ -136,7 +142,10 @@ fun PnlScreen(
     var showSalesHistoryDialog by remember { mutableStateOf(false) }
     var showRepaymentDetailsDialog by remember { mutableStateOf(false) }
     var showReorderHubDialog by remember { mutableStateOf(false) }
+    var showDailyDiscountReportDialog by remember { mutableStateOf(false) }
     var stockInProduct by remember { mutableStateOf<Product?>(null) }
+
+    val storeInfoState by com.example.data.store.StoreInfoManager.state.collectAsState()
 
     val snapshot = remember(
         selectedRange,
@@ -154,6 +163,8 @@ fun PnlScreen(
         salaryDues,
         salaryPayments,
         employeeAdvances,
+        storeInfoState.paymentModes,
+        storeInfoState.paymentModeBehaviorHistory,
         isBn
     ) {
         PnlCalculations.buildSnapshot(
@@ -350,6 +361,11 @@ fun PnlScreen(
             onProcessReturn = { saleReturn, returnItems ->
                 viewModel.recordSaleReturn(saleReturn, returnItems)
             },
+            onEnsureShareToken = { customerId, callback ->
+                viewModel.ensureCustomerShareLink(customerId, regenerate = false) { res ->
+                    callback(res.getOrNull()?.shareToken?.trim()?.takeIf { com.example.util.KhataLinkHelper.isValidShareToken(it) })
+                }
+            },
             onDismissRequest = { showDailySalesDialog = false }
         )
     }
@@ -398,6 +414,11 @@ fun PnlScreen(
             },
             onProcessReturn = { saleReturn, returnItems ->
                 viewModel.recordSaleReturn(saleReturn, returnItems)
+            },
+            onEnsureShareToken = { customerId, callback ->
+                viewModel.ensureCustomerShareLink(customerId, regenerate = false) { res ->
+                    callback(res.getOrNull()?.shareToken?.trim()?.takeIf { com.example.util.KhataLinkHelper.isValidShareToken(it) })
+                }
             },
             onDismissRequest = { showSalesHistoryDialog = false }
         )
@@ -459,6 +480,16 @@ fun PnlScreen(
                 stockInProduct = null
             },
             onDismissRequest = { stockInProduct = null }
+        )
+    }
+
+    if (showDailyDiscountReportDialog && canOpenDailyDiscountReport) {
+        com.example.ui.screens.pnl.DailyDiscountReportDialog(
+            viewModel = viewModel,
+            products = products,
+            isOwnerOrAdmin = isOwnerOrAdmin,
+            isBn = isBn,
+            onDismiss = { showDailyDiscountReportDialog = false }
         )
     }
 
@@ -564,6 +595,16 @@ fun PnlScreen(
                         ChannelBreakdownCard(snapshot = snapshot, isBn = isBn)
                     }
                 )
+            }
+
+            // 7b. Owner/Admin-only Daily Discount Report ("Discounts by Staff")
+            if (canOpenDailyDiscountReport) {
+                item {
+                    com.example.ui.screens.pnl.DiscountsByStaffEntryCard(
+                        isBn = isBn,
+                        onOpenClick = { showDailyDiscountReportDialog = true }
+                    )
+                }
             }
 
             // 8 & 9. Shop Operating Expense + Stock-Out / Wastage Cost Report
@@ -687,13 +728,24 @@ fun shareFullBusinessReport(
             appendLine("💰 মোট বিক্রি (Revenue): ${PnlCalculations.formatInr(snapshot.totalRevenue)} (${snapshot.completedSalesCount} বিল)")
             appendLine("📦 বিক্রীত পণ্যের ক্রয়মূল্য (COGS): ${PnlCalculations.formatInr(snapshot.cogs)}")
             appendLine("📊 মোট মুনাফা (Gross Profit): ${PnlCalculations.formatInr(snapshot.grossProfit)}")
+            if (snapshot.deliveryIncome > 0.005) {
+                appendLine("🚚 ডেলিভারি আয় (Delivery Income): +${PnlCalculations.formatInr(snapshot.deliveryIncome)}")
+            }
             appendLine("🏪 দোকানের খরচ (ব্যক্তিগত বাদে): ${PnlCalculations.formatInr(snapshot.shopExpensesTotal)}")
+            if (snapshot.shopExpenseStockOutTotal > 0.0) {
+                appendLine("   ↳ এর মধ্যে দোকান ব্যবহার (Shop Expense Use): ${PnlCalculations.formatInr(snapshot.shopExpenseStockOutTotal)}")
+            }
             appendLine("🗑️ স্টক ক্ষতি (Stock Loss): ${PnlCalculations.formatInr(snapshot.stockLossTotal)}")
             appendLine("✨ নিট লাভ (NET PROFIT): ${PnlCalculations.formatInr(snapshot.netProfit)} (${String.format(Locale.US, "%.1f", snapshot.netMarginPct)}%)")
             appendLine("👤 মালিকের উত্তোলন (Owner's Drawing, নিট লাভের বাইরে): ${PnlCalculations.formatInr(snapshot.ownersDrawingTotal)}")
             appendLine("------------------------------------------")
             appendLine("🛒 চ্যানেল: Online ${snapshot.onlineOrdersCount} (${PnlCalculations.formatInr(snapshot.onlineRevenue)}) | Walk-in ${snapshot.walkInOrdersCount} (${PnlCalculations.formatInr(snapshot.walkInRevenue)})")
-            appendLine("💵 নগদ: ${PnlCalculations.formatInr(snapshot.cashSales)} | UPI: ${PnlCalculations.formatInr(snapshot.upiSales)} | বাকি: ${PnlCalculations.formatInr(snapshot.creditSales)}")
+            val customBreakdown = snapshot.paymentModeSummary.entries
+                .filter { !it.isBuiltIn && kotlin.math.abs(it.amount) > 0.005 }
+            appendLine("💵 নগদ/নগদ-ধরনের: ${PnlCalculations.formatInr(snapshot.cashSales)} | ব্যাংক/UPI: ${PnlCalculations.formatInr(snapshot.upiSales)} | বাকি: ${PnlCalculations.formatInr(snapshot.creditSales)}")
+            if (customBreakdown.isNotEmpty()) {
+                appendLine("   ↳ কাস্টম মাধ্যম: ${customBreakdown.joinToString(" | ") { "${it.displayLabel(true)} ${PnlCalculations.formatInr(it.amount)}" }}")
+            }
             appendLine("🤝 বাকি আদায়: ${PnlCalculations.formatInr(snapshot.khataRepaidInPeriod)}")
             appendLine("📦 স্টক মূল্যায়ন (Cost): ${PnlCalculations.formatInr(snapshot.inventoryCostValuation)}")
             appendLine("📋 গ্রাহক পাওনা: ${PnlCalculations.formatInr(snapshot.customerReceivables)} | সাপ্লায়ার দেনা: ${PnlCalculations.formatInr(snapshot.supplierPayables)}")
@@ -703,13 +755,24 @@ fun shareFullBusinessReport(
             appendLine("💰 Total Sales Revenue: ${PnlCalculations.formatInr(snapshot.totalRevenue)} (${snapshot.completedSalesCount} Bills)")
             appendLine("📦 Cost of Goods Sold (COGS): -${PnlCalculations.formatInr(snapshot.cogs)}")
             appendLine("📊 Gross Profit: ${PnlCalculations.formatInr(snapshot.grossProfit)}")
+            if (snapshot.deliveryIncome > 0.005) {
+                appendLine("🚚 Delivery Income (separate from product margin): +${PnlCalculations.formatInr(snapshot.deliveryIncome)}")
+            }
             appendLine("🏪 Shop Expenses (excl. personal): -${PnlCalculations.formatInr(snapshot.shopExpensesTotal)}")
+            if (snapshot.shopExpenseStockOutTotal > 0.0) {
+                appendLine("   ↳ Includes Shop Expense Use (Stock-OUT): ${PnlCalculations.formatInr(snapshot.shopExpenseStockOutTotal)}")
+            }
             appendLine("🗑️ Stock Loss: -${PnlCalculations.formatInr(snapshot.stockLossTotal)}")
             appendLine("✨ NET PROFIT: ${PnlCalculations.formatInr(snapshot.netProfit)} (${String.format(Locale.US, "%.1f", snapshot.netMarginPct)}% Margin)")
             appendLine("👤 Owner's Drawing (outside Net Profit): ${PnlCalculations.formatInr(snapshot.ownersDrawingTotal)}")
             appendLine("------------------------------------------")
             appendLine("🛒 Channels: Online ${snapshot.onlineOrdersCount} (${PnlCalculations.formatInr(snapshot.onlineRevenue)}) | Walk-in ${snapshot.walkInOrdersCount} (${PnlCalculations.formatInr(snapshot.walkInRevenue)})")
-            appendLine("💵 Payments: Cash ${PnlCalculations.formatInr(snapshot.cashSales)} | UPI ${PnlCalculations.formatInr(snapshot.upiSales)} | Credit ${PnlCalculations.formatInr(snapshot.creditSales)}")
+            val customBreakdownEn = snapshot.paymentModeSummary.entries
+                .filter { !it.isBuiltIn && kotlin.math.abs(it.amount) > 0.005 }
+            appendLine("💵 Payments: Cash/Cash-like ${PnlCalculations.formatInr(snapshot.cashSales)} | Bank/UPI ${PnlCalculations.formatInr(snapshot.upiSales)} | Credit ${PnlCalculations.formatInr(snapshot.creditSales)}")
+            if (customBreakdownEn.isNotEmpty()) {
+                appendLine("   ↳ Custom Modes: ${customBreakdownEn.joinToString(" | ") { "${it.displayLabel(false)} ${PnlCalculations.formatInr(it.amount)}" }}")
+            }
             appendLine("🤝 Khata Repaid This Period: +${PnlCalculations.formatInr(snapshot.khataRepaidInPeriod)} (${snapshot.khataRepaidCountInPeriod} payments)")
             appendLine("📦 Inventory Valuation (Cost): ${PnlCalculations.formatInr(snapshot.inventoryCostValuation)}")
             appendLine("📋 Customer Receivables: ${PnlCalculations.formatInr(snapshot.customerReceivables)} | Supplier Payables: ${PnlCalculations.formatInr(snapshot.supplierPayables)}")

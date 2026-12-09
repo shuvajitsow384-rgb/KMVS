@@ -19,6 +19,7 @@ enum class StockOutReasonType(
     EXPIRED("EXPIRED", "Expired", "মেয়াদ উত্তীর্ণ"),
     WASTAGE("WASTAGE", "Wastage", "অপচয় / নষ্ট"),
     PERSONAL("PERSONAL", "Personal Use", "ব্যক্তিগত ব্যবহার"),
+    SHOP_EXPENSE("SHOP_EXPENSE", "Shop Expense Use", "দোকান খরচ"),
     OTHER("OTHER", "Other", "অন্যান্য");
 
     companion object {
@@ -28,10 +29,12 @@ enum class StockOutReasonType(
             return entries.firstOrNull {
                 it.id == norm ||
                     it.enLabel.uppercase(Locale.ROOT) == norm ||
+                    it.bnLabel == raw.trim() ||
                     (norm.contains("DAMAG") && it == DAMAGED) ||
                     (norm.contains("EXPIR") && it == EXPIRED) ||
                     ((norm.contains("WAST") || norm.contains("SPOIL")) && it == WASTAGE) ||
                     ((norm.contains("PERSONAL") || norm.contains("OWNER")) && it == PERSONAL) ||
+                    ((norm == "SHOP_EXPENSE" || norm == "SHOP EXPENSE" || norm == "SHOP EXPENSE USE" || norm == "SHOP_USE" || norm == "SHOP USE" || norm.contains("SHOP_EXPENSE") || norm.contains("SHOP EXPENSE")) && it == SHOP_EXPENSE) ||
                     (norm == "OTHER" && it == OTHER)
             }
         }
@@ -53,6 +56,7 @@ data class StockOutPlan(
 object StockOutAccountingHelper {
     const val CATEGORY_STOCK_LOSS = "Stock Loss"
     const val CATEGORY_OWNERS_DRAWING = "Owner's Drawing"
+    const val CATEGORY_SHOP_USE = "Shop Use"
 
     private val DECIMAL_UNITS = setOf(
         "kg", "g", "gm", "gram", "grams",
@@ -140,7 +144,7 @@ object StockOutAccountingHelper {
     }
 
     /**
-     * Always calculates stock loss / owner's drawing using cost price, never selling price.
+     * Always calculates stock loss / shop use / owner's drawing using cost price, never selling price.
      */
     fun calculateLossValue(quantity: Double, costPrice: Double): Double {
         val safeQty = quantity.coerceAtLeast(0.0)
@@ -167,6 +171,20 @@ object StockOutAccountingHelper {
         }
     }
 
+    fun buildShopUseExpenseNote(
+        userNotes: String,
+        productName: String,
+        quantity: Double
+    ): String {
+        val base = "Stock-OUT: $productName × ${formatCleanQty(quantity)}"
+        val trimmedNotes = userNotes.trim()
+        return if (trimmedNotes.isNotBlank()) {
+            "$base • $trimmedNotes"
+        } else {
+            base
+        }
+    }
+
     fun buildStockOutPlan(
         product: Product,
         quantity: Double,
@@ -188,20 +206,27 @@ object StockOutAccountingHelper {
             StockOutReasonType.DAMAGED,
             StockOutReasonType.EXPIRED,
             StockOutReasonType.WASTAGE,
-            StockOutReasonType.PERSONAL -> true
+            StockOutReasonType.PERSONAL,
+            StockOutReasonType.SHOP_EXPENSE -> true
             StockOutReasonType.OTHER -> countAsShopExpenseForOther
         }
 
-        val countsAsBusinessStockLoss = when (reasonType) {
+        val countsAsBusinessExpense = when (reasonType) {
             StockOutReasonType.DAMAGED,
             StockOutReasonType.EXPIRED,
-            StockOutReasonType.WASTAGE -> true
+            StockOutReasonType.WASTAGE,
+            StockOutReasonType.SHOP_EXPENSE -> true
             StockOutReasonType.OTHER -> countAsShopExpenseForOther
             StockOutReasonType.PERSONAL -> false
         }
 
         val expenseId = if (shouldCreateExpense) "stockout_$stockMovementId" else ""
         val dateStr = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(Date(nowMillis))
+        val storedReason = if (reasonType == StockOutReasonType.SHOP_EXPENSE) {
+            reasonType.id
+        } else {
+            reasonType.enLabel
+        }
 
         val entry = StockOutEntry(
             id = stockMovementId,
@@ -209,30 +234,35 @@ object StockOutAccountingHelper {
             productName = prodName,
             quantity = quantity,
             unitType = unit,
-            reason = reasonType.enLabel,
+            reason = storedReason,
             datetime = nowMillis,
             note = trimmedNotes,
             staffId = staffId,
             staffName = staffName,
             costPrice = product.costPrice,
             costValue = lossValue,
-            countAsExpense = countsAsBusinessStockLoss,
+            countAsExpense = countsAsBusinessExpense,
             linkedExpenseId = expenseId,
             needsSync = false
         )
 
         val linkedExpense = if (shouldCreateExpense) {
-            val category = if (reasonType == StockOutReasonType.PERSONAL) {
-                CATEGORY_OWNERS_DRAWING
+            val category = when (reasonType) {
+                StockOutReasonType.PERSONAL -> CATEGORY_OWNERS_DRAWING
+                StockOutReasonType.SHOP_EXPENSE -> CATEGORY_SHOP_USE
+                else -> CATEGORY_STOCK_LOSS
+            }
+            val expenseNote = if (reasonType == StockOutReasonType.SHOP_EXPENSE) {
+                buildShopUseExpenseNote(trimmedNotes, prodName, quantity)
             } else {
-                CATEGORY_STOCK_LOSS
+                buildExpenseNote(trimmedNotes, prodName, quantity, unit)
             }
             Expense(
                 id = expenseId,
                 date = dateStr,
                 category = category,
                 amount = lossValue,
-                note = buildExpenseNote(trimmedNotes, prodName, quantity, unit),
+                note = expenseNote,
                 isRecurring = false,
                 billPhotoUri = "",
                 stockMovementId = stockMovementId,

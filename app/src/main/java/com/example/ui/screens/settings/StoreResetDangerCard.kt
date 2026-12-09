@@ -130,7 +130,7 @@ internal fun DangerZoneStoreResetCard(
                     text = if (isBn) {
                         "মুছে ফেলা হবে: সব পণ্য, ব্যাচ, অনলাইন ক্যাটালগ, অফার, POS বিল, রিটার্ন, স্টক-আউট, পারচেজ, সাপ্লায়ার, খাতা/গ্রাহক ও লেজার, খরচ এবং অনলাইন অর্ডার। রিসেটের পর দোকান ০ আইটেমে খালি থাকবে (কোনো নমুনা পণ্য আসবে না)।"
                     } else {
-                        "Will permanently delete: all products, batches, online web catalog (kalimatastore.web.app), offers, POS bills, returns, stock-out logs, purchases, suppliers, khata customers & ledgers, expenses, and online orders. Your store will stay empty at 0 items."
+                        "Will permanently delete: all products, batches, online web catalog (${com.example.util.KhataLinkHelper.WEB_BASE_URL}), offers, POS bills, returns, stock-out logs, purchases, suppliers, khata customers & ledgers, expenses, and online orders. Your store will stay empty at 0 items."
                     },
                     fontSize = 12.sp,
                     lineHeight = 17.sp,

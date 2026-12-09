@@ -366,6 +366,37 @@ object ProductVariantParser {
     }
 
     /**
+     * Losslessly serializes raw parsed variant & bulk records back into `barcodeVariantsJson`,
+     * preserving every field verbatim (used by idempotent repair passes).
+     */
+    fun serializeRawRecords(records: List<ProductVariantRecord>): String {
+        if (records.isEmpty()) return "[]"
+        val maps = records.map { rec ->
+            val entry = linkedMapOf<String, Any>(
+                "barcode" to rec.barcode.trim(),
+                "name" to rec.name.trim(),
+                "unitPrice" to rec.unitPrice,
+                "costPrice" to rec.costPrice,
+                "mrp" to rec.mrp,
+                "packQty" to rec.effectivePackQty(),
+                "tierType" to if (rec.isBulkTier) TIER_TYPE_BULK else TIER_TYPE_VARIANT
+            )
+            if (rec.unitLabel.isNotBlank()) {
+                entry["unitLabel"] = rec.unitLabel.trim()
+            }
+            if (rec.isBulkTier) {
+                entry["isPrimaryBulk"] = rec.isPrimaryBulk
+            }
+            entry
+        }
+        return try {
+            listAdapter.toJson(maps)
+        } catch (_: Exception) {
+            "[]"
+        }
+    }
+
+    /**
      * Checks whether a product has any variant or bulk tier barcodes or selectable variants.
      */
     fun hasAnyBarcodeVariants(product: Product): Boolean {

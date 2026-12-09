@@ -40,6 +40,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AssignmentReturn
 import androidx.compose.material.icons.filled.Clear
@@ -79,6 +80,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.TabRowDefaults
@@ -124,6 +126,7 @@ import androidx.compose.runtime.LaunchedEffect
 import com.example.data.auth.AuthManager
 import com.example.data.auth.UserRole
 import com.example.data.model.Customer
+import com.example.data.model.LedgerEntry
 import com.example.data.model.Product
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
@@ -141,6 +144,7 @@ import com.example.ui.components.ItemQuantityModal
 import com.example.ui.components.ManageCategoriesDialog
 import com.example.ui.components.OfflineLocalModeDialog
 import com.example.ui.components.OrdersDialog
+import com.example.ui.components.PosKhataSummaryCard
 import com.example.ui.components.ReceiptModal
 import com.example.ui.components.ReturnsDialog
 import com.example.ui.components.SalesHistoryDialog
@@ -162,6 +166,7 @@ import com.example.util.HardwareScannerManager
 import com.example.util.InsufficientStockLine
 import com.example.util.PhotoCompressor
 import com.example.util.PnlCalculations
+import com.example.util.PosKhataBreakdownCalculator
 import com.example.util.PosCardTapOutcome
 import com.example.util.PosCartLogic
 import com.example.util.PosScanResolution
@@ -225,6 +230,7 @@ fun PosScreen(
     val saleReturns by viewModel.saleReturns.collectAsState()
     val allReturnItems by viewModel.allReturnItems.collectAsState()
     val ledgerEntries by viewModel.ledgerEntries.collectAsState()
+    val customerLedgerBalances by viewModel.customerLedgerBalances.collectAsState()
     val expenses by viewModel.expenses.collectAsState()
     val stockOutEntries by viewModel.stockOutEntries.collectAsState()
     val syncStatus by viewModel.syncStatus.collectAsState()
@@ -253,11 +259,13 @@ fun PosScreen(
     val cartItems = viewModel.posCartItems
     var isGlobalWholesaleMode by viewModel.posIsGlobalWholesaleMode
     var selectedCustomer by viewModel.posSelectedCustomer
+    val selectedCustomerLiveDue = selectedCustomer?.let { customerLedgerBalances[it.id] ?: 0.0 } ?: 0.0
     var selectedPaymentMode by viewModel.posSelectedPaymentMode
     var cashReceivedInput by viewModel.posCashReceivedInput
     var discountInput by viewModel.posDiscountInput
     var isPercentDiscount by viewModel.posIsPercentDiscount
     var isRoundOffEnabled by viewModel.posIsRoundOffEnabled
+    var depositExtraToKhata by viewModel.posDepositExtraToKhata
     var isCompletingSale by viewModel.posIsCompletingSale
     val highlightCustomerError by viewModel.posHighlightCustomerError
     val pendingCreditLimitWarning by viewModel.posPendingCreditLimitWarning
@@ -315,7 +323,6 @@ fun PosScreen(
         barcodeToCreateProduct != null ||
         showManageCategoriesDialog ||
         showBarcodeScanner ||
-        showOrdersDialog ||
         showReturnsDialog ||
         showOffersDialog ||
         showSalesHistory ||
@@ -329,8 +336,10 @@ fun PosScreen(
         onDispose { }
     }
 
+    val latestShowOrdersDialog by androidx.compose.runtime.rememberUpdatedState(showOrdersDialog)
     LaunchedEffect(products, isGlobalWholesaleMode, isBn) {
         HardwareScannerManager.scanEvents.collect { scannedBarcode ->
+            if (latestShowOrdersDialog) return@collect
             when (
                 val outcome = BarcodeScannerEngine.resolveAndAddPosScan(
                     products = products,
@@ -487,16 +496,17 @@ fun PosScreen(
             notes = PosCreditSaleLogic.encodeHeldBillNotes(selectedPaymentMode),
             receivedAmount = 0.0,
             dueAmount = 0.0,
-            previousBalance = selectedCustomer?.balance ?: 0.0,
+            previousBalance = selectedCustomerLiveDue,
             staffId = billStaffId,
             staffName = billStaffName,
             dueDate = ""
         )
         viewModel.recordSale(heldSale, saleItemList) {
             cartItems.clear()
-            cashReceivedInput = ""
+            cashReceivedInput = null
             discountInput = "0"
             isPercentDiscount = false
+            depositExtraToKhata = true
             viewModel.onPosCustomerSelected(null)
             viewModel.onPosPaymentModeChanged(PosCreditSaleLogic.PAYMENT_MODE_CASH)
             selectedPosTab = 0
@@ -535,33 +545,51 @@ fun PosScreen(
                 if (saleItemList.isNotEmpty()) {
                     completedSaleReceipt = finalSale to saleItemList
                 }
-                // Fire Credit (Udhar) SMS ONLY after the Firestore batch has succeeded.
-                // Runs on CreditSmsManager's application-level scope so a failed SMS never blocks or undoes the sale.
-                val isCreditSale = !autoSwitchedToCash && (
-                    finalSale.paymentMode.equals(PosCreditSaleLogic.PAYMENT_MODE_CREDIT, ignoreCase = true) ||
-                        finalSale.dueAmount > 0.005
-                    )
-                if (isCreditSale && StorePreferences.isAutoSendKhataSmsEnabled(context)) {
+                // Dispatch automatic background SMS (or fallback dialog only if Auto-send is OFF or SEND_SMS permission is missing)
+                // after ANY sale where Khata balance changed (Credit sale OR Cash/UPI sale with Khata deposit).
+                val linkedCustomer = customers.find { it.id == finalSale.customerId }
+                    ?: selectedCustomerSnapshot
+                val khataDeposit = com.example.util.CustomerNotificationService.resolveSaleKhataDeposit(finalSale)
+                if (linkedCustomer != null && finalSale.customerId.isNotBlank() &&
+                    (finalSale.dueAmount > 0.005 || khataDeposit > 0.005)
+                ) {
                     runCatching {
-                        val customerPhone = customers.find { it.id == finalSale.customerId }?.phone
-                            ?: selectedCustomerSnapshot?.phone
-                        val shopName = StorePreferences.getReceiptStoreProfile(context).storeName
-                            .ifBlank { StorePreferences.getStoreName(context) }
-                        val smsIsBn = StorePreferences.getSmsNotificationLang(context)
-                            .equals("BN", ignoreCase = true)
-                        val updatedTotalDue = finalSale.previousBalance + finalSale.dueAmount
-                        com.example.util.CreditSmsManager.requestSendCreditSaleSms(
-                            context = context,
-                            rawPhone = customerPhone,
-                            shopName = shopName,
-                            customerName = finalSale.customerName,
-                            billAmount = finalSale.finalAmount,
-                            totalDue = updatedTotalDue,
-                            timestampMillis = finalSale.datetime,
-                            isBn = smsIsBn
-                        )
+                        val createdEntryId = viewModel.getLastCreatedLedgerEntryId(finalSale.customerId)
+                        val existingToken = linkedCustomer.shareToken.trim()
+                            .takeIf { com.example.util.KhataLinkHelper.isValidShareToken(it) }
+
+                        fun dispatchSaleSms(resolvedToken: String?) {
+                            val event = com.example.util.CustomerNotificationService.buildEventForSale(
+                                context = context,
+                                sale = finalSale,
+                                items = saleItemList,
+                                customer = linkedCustomer,
+                                shareTokenOverride = resolvedToken
+                            ) ?: return
+                            com.example.util.CustomerNotificationService.dispatchPostEntrySms(
+                                context = context,
+                                customer = linkedCustomer,
+                                event = event,
+                                entryId = createdEntryId,
+                                isBn = isBn,
+                                label = "PosSaleCheckout"
+                            )
+                        }
+
+                        if (existingToken != null || com.example.util.CustomerNotificationService.normalizePhoneNumber(linkedCustomer.phone) == null || linkedCustomer.dontSendSms) {
+                            dispatchSaleSms(existingToken)
+                        } else {
+                            viewModel.ensureCustomerShareLink(
+                                customerId = finalSale.customerId,
+                                regenerate = false
+                            ) { linkResult ->
+                                val ensuredToken = linkResult.getOrNull()?.shareToken?.trim()
+                                    ?.takeIf { com.example.util.KhataLinkHelper.isValidShareToken(it) }
+                                dispatchSaleSms(ensuredToken)
+                            }
+                        }
                     }.onFailure { err ->
-                        android.util.Log.e("PosScreen", "Non-fatal error scheduling Credit SMS", err)
+                        android.util.Log.e("PosScreen", "Non-fatal error dispatching sale notification SMS", err)
                     }
                 }
             },
@@ -577,8 +605,9 @@ fun PosScreen(
             Toast.makeText(context, if (isBn) "কার্ট খালি" else "Cart is empty", Toast.LENGTH_SHORT).show()
             return@onCompleteSaleActionLabel
         }
+        val dueBeforePay = (finalTotal - effectiveCashReceived).coerceAtLeast(0.0)
         // Validate missing Credit customer via ViewModel Pay handler first (before stock prompt)
-        if (PosCreditSaleLogic.isCreditMissingCustomer(selectedPaymentMode, selectedCustomer)) {
+        if ((dueBeforePay > 0.005 || PosCreditSaleLogic.isCreditMissingCustomer(selectedPaymentMode, selectedCustomer)) && selectedCustomer == null) {
             executeCompleteSale(false)
             return@onCompleteSaleActionLabel
         }
@@ -1246,10 +1275,12 @@ fun PosScreen(
                 customers = customers,
                 currentUser = currentUser,
                 selectedCustomer = selectedCustomer,
+                selectedCustomerPreviousDue = selectedCustomerLiveDue,
                 selectedPaymentMode = selectedPaymentMode,
                 cashReceivedInput = cashReceivedInput,
                 discountInput = discountInput,
                 isRoundOffEnabled = isRoundOffEnabled,
+                depositExtraToKhata = depositExtraToKhata,
                 rawSubtotal = rawSubtotal,
                 calculatedDiscount = calculatedDiscount,
                 finalTotal = finalTotal,
@@ -1261,8 +1292,14 @@ fun PosScreen(
                 highlightCustomerError = highlightCustomerError ||
                     PosCreditSaleLogic.isCreditMissingCustomer(selectedPaymentMode, selectedCustomer),
                 onBackToProducts = { selectedPosTab = 0 },
-                onSelectPaymentMode = { viewModel.onPosPaymentModeChanged(it) },
+                onSelectPaymentMode = { mode ->
+                    viewModel.onPosPaymentModeChanged(mode)
+                    if (mode.equals(PosCreditSaleLogic.PAYMENT_MODE_CREDIT, ignoreCase = true) && selectedCustomer == null) {
+                        showSelectCustomerDialog = true
+                    }
+                },
                 onCashReceivedChange = { cashReceivedInput = it },
+                onToggleDepositExtraToKhata = { depositExtraToKhata = it },
                 onOpenCashCalculator = { showCashCalculator = true },
                 onOpenSelectCustomer = { showSelectCustomerDialog = true },
                 onOpenAddCustomer = { showAddCustomerModal = true },
@@ -1322,10 +1359,11 @@ fun PosScreen(
                 },
                 onClearCart = {
                     cartItems.clear()
-                    cashReceivedInput = ""
+                    cashReceivedInput = null
                     discountInput = "0"
                     isPercentDiscount = false
                     isRoundOffEnabled = false
+                    depositExtraToKhata = true
                     viewModel.onPosCustomerSelected(null)
                     viewModel.onPosPaymentModeChanged(PosCreditSaleLogic.PAYMENT_MODE_CASH)
                 },
@@ -1680,11 +1718,14 @@ fun PosScreen(
         )
     }
 
-    // Dialog: Product Photo Preview
+    // Dialog: Product Photo Preview (loads full-resolution ~1000px image with thumbnail placeholder)
     if (previewProductPhoto != null) {
-        ProductPhotoPreviewDialog(
-            product = previewProductPhoto!!,
+        val previewProd = previewProductPhoto!!
+        com.example.ui.components.ProductPhotoPreviewDialog(
+            product = previewProd,
             isBn = isBn,
+            resolveFullImageFile = { viewModel.resolveProductFullImageFile(it) },
+            subtitleText = "₹${"%.2f".format(previewProd.sellingPrice)} / ${previewProd.unitType} • Stock: ${formatPosStockValue(previewProd.currentStock)} ${previewProd.unitType}",
             onDismissRequest = { previewProductPhoto = null }
         )
     }
@@ -1707,12 +1748,30 @@ fun PosScreen(
         SelectCustomerDialog(
             customers = customers,
             selectedCustomer = selectedCustomer,
+            customerBalances = customerLedgerBalances,
             onSelectCustomer = { cust ->
                 viewModel.onPosCustomerSelected(cust)
             },
             onAddNewCustomer = { newCust ->
                 viewModel.saveCustomer(newCust) { res ->
-                    res.onFailure { err ->
+                    res.onSuccess { saved ->
+                        if (saved.balance > 0.005) {
+                            viewModel.addLedgerEntry(
+                                LedgerEntry(
+                                    id = UUID.randomUUID().toString(),
+                                    partyType = "CUSTOMER",
+                                    partyId = saved.id,
+                                    partyName = saved.name,
+                                    type = "OPENING_BALANCE",
+                                    amount = saved.balance,
+                                    datetime = System.currentTimeMillis(),
+                                    note = if (isBn) "প্রারম্ভিক বকেয়া" else "Opening Due",
+                                    referenceId = "OPENING",
+                                    needsSync = true
+                                )
+                            )
+                        }
+                    }.onFailure { err ->
                         Toast.makeText(
                             context,
                             err.message ?: "Failed to sync customer",
@@ -1732,7 +1791,24 @@ fun PosScreen(
             onDismissRequest = { showAddCustomerModal = false },
             onSaveCustomer = { newCust ->
                 viewModel.saveCustomer(newCust) { res ->
-                    res.onFailure { err ->
+                    res.onSuccess { saved ->
+                        if (saved.balance > 0.005) {
+                            viewModel.addLedgerEntry(
+                                LedgerEntry(
+                                    id = UUID.randomUUID().toString(),
+                                    partyType = "CUSTOMER",
+                                    partyId = saved.id,
+                                    partyName = saved.name,
+                                    type = "OPENING_BALANCE",
+                                    amount = saved.balance,
+                                    datetime = System.currentTimeMillis(),
+                                    note = if (isBn) "প্রারম্ভিক বকেয়া" else "Opening Due",
+                                    referenceId = "OPENING",
+                                    needsSync = true
+                                )
+                            )
+                        }
+                    }.onFailure { err ->
                         Toast.makeText(
                             context,
                             err.message ?: "Failed to sync customer",
@@ -1746,7 +1822,7 @@ fun PosScreen(
         )
     }
 
-    // Dialog: Rebuilt POS Barcode Scanner (Continuous Auto-Focus, ROI Crop, Zoom, Low-Light & Out-of-Stock Guard)
+    // Dialog: POS Barcode & QR Scanner (720p, Continuous Auto-Focus, Center Crop, Instant Local Lookup)
     if (showBarcodeScanner) {
         BarcodeScannerDialog(
             onDismissRequest = { showBarcodeScanner = false },
@@ -1762,6 +1838,13 @@ fun PosScreen(
             onAddNewProduct = { unknownBarcode ->
                 showBarcodeScanner = false
                 barcodeToCreateProduct = unknownBarcode
+            },
+            preCheckSuccessForBeep = { scannedCode ->
+                BarcodeScannerEngine.previewPosScanIsSuccess(
+                    products = products,
+                    cartItems = cartItems,
+                    scannedCode = scannedCode
+                )
             },
             onScanWithFeedback = { scannedCode, isMultiScan ->
                 when (
@@ -1849,6 +1932,11 @@ fun PosScreen(
             onProcessReturn = { saleReturn, returnItems ->
                 viewModel.recordSaleReturn(saleReturn, returnItems)
             },
+            onEnsureShareToken = { customerId, callback ->
+                viewModel.ensureCustomerShareLink(customerId, regenerate = false) { res ->
+                    callback(res.getOrNull()?.shareToken?.trim()?.takeIf { com.example.util.KhataLinkHelper.isValidShareToken(it) })
+                }
+            },
             onDismissRequest = { showDailySummary = false }
         )
     }
@@ -1898,6 +1986,11 @@ fun PosScreen(
             },
             onProcessReturn = { saleReturn, returnItems ->
                 viewModel.recordSaleReturn(saleReturn, returnItems)
+            },
+            onEnsureShareToken = { customerId, callback ->
+                viewModel.ensureCustomerShareLink(customerId, regenerate = false) { res ->
+                    callback(res.getOrNull()?.shareToken?.trim()?.takeIf { com.example.util.KhataLinkHelper.isValidShareToken(it) })
+                }
             },
             onDismissRequest = { showSalesHistory = false }
         )
@@ -2115,7 +2208,13 @@ fun PosScreen(
             sale = sale,
             items = items,
             customerPhone = customer?.phone ?: "",
-            customerBalance = customer?.balance,
+            customerBalance = com.example.util.BengaliReceiptTranslator.resolveBillSnapshotBalance(sale),
+            customer = customer,
+            onEnsureShareToken = { customerId, callback ->
+                viewModel.ensureCustomerShareLink(customerId, regenerate = false) { res ->
+                    callback(res.getOrNull()?.shareToken?.trim()?.takeIf { com.example.util.KhataLinkHelper.isValidShareToken(it) })
+                }
+            },
             onDismissRequest = { completedSaleReceipt = null }
         )
     }
@@ -3101,112 +3200,6 @@ private fun BarcodeVariantSelectorDialog(
     }
 }
 
-@Composable
-private fun ProductPhotoPreviewDialog(
-    product: Product,
-    isBn: Boolean,
-    onDismissRequest: () -> Unit
-) {
-    val appColors = MaterialTheme.appColors
-    val isTablet = isTabletWidth()
-    Dialog(
-        onDismissRequest = onDismissRequest,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        AdaptiveDialogContainer {
-            Surface(
-                modifier = Modifier
-                    .adaptiveDialogSurface(compactFillFraction = 0.92f)
-                    .padding(16.dp),
-                shape = RoundedCornerShape(20.dp),
-                color = appColors.cardSurface,
-                shadowElevation = 8.dp
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val displayName = if (isBn && product.nameBn.isNotBlank()) product.nameBn else product.nameEn
-                        Text(
-                            text = displayName.ifBlank { product.nameBn },
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 16.sp,
-                            color = appColors.textPrimary,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(
-                            onClick = onDismissRequest,
-                            modifier = Modifier.size(if (isTablet) 48.dp else 36.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Close",
-                                tint = appColors.textSecondary
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 240.dp, max = 420.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(appColors.elevatedSurface),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (product.imageUri.isNotBlank()) {
-                            com.example.ui.components.SafeBase64OrAsyncImage(
-                                imageData = product.imageUri,
-                                contentDescription = product.nameEn,
-                                contentScale = ContentScale.Fit,
-                                maxDimensionPx = PhotoCompressor.DEFAULT_PREVIEW_MAX_PX,
-                                preferRgb565 = false,
-                                modifier = Modifier.fillMaxSize(),
-                                fallbackContent = {
-                                    Icon(
-                                        imageVector = Icons.Default.Inventory2,
-                                        contentDescription = null,
-                                        tint = appColors.textMuted,
-                                        modifier = Modifier.size(64.dp)
-                                    )
-                                }
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.Inventory2,
-                                contentDescription = null,
-                                tint = appColors.textMuted,
-                                modifier = Modifier.size(64.dp)
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    Text(
-                        text = "₹${"%.2f".format(product.sellingPrice)} / ${product.unitType} • Stock: ${formatPosStockValue(product.currentStock)} ${product.unitType}",
-                        fontSize = adaptiveBodySize(13.sp, 14.sp),
-                        fontWeight = FontWeight.Medium,
-                        color = appColors.textSecondary,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            }
-        }
-    }
-}
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PosCartView(
@@ -3214,10 +3207,12 @@ private fun PosCartView(
     customers: List<Customer>,
     currentUser: com.example.data.auth.AuthUser?,
     selectedCustomer: Customer?,
+    selectedCustomerPreviousDue: Double = 0.0,
     selectedPaymentMode: String,
-    cashReceivedInput: String,
+    cashReceivedInput: String?,
     discountInput: String,
     isRoundOffEnabled: Boolean,
+    depositExtraToKhata: Boolean = true,
     rawSubtotal: Double,
     calculatedDiscount: Double,
     finalTotal: Double,
@@ -3229,7 +3224,8 @@ private fun PosCartView(
     highlightCustomerError: Boolean = false,
     onBackToProducts: () -> Unit,
     onSelectPaymentMode: (String) -> Unit,
-    onCashReceivedChange: (String) -> Unit,
+    onCashReceivedChange: (String?) -> Unit,
+    onToggleDepositExtraToKhata: (Boolean) -> Unit = {},
     onOpenCashCalculator: () -> Unit,
     onOpenSelectCustomer: () -> Unit,
     onOpenAddCustomer: () -> Unit,
@@ -3672,50 +3668,82 @@ private fun PosCartView(
         ) {
             Column(modifier = Modifier.padding(12.dp)) {
 
-                // 3 Payment Mode Buttons: Cash (green when selected) | UPI | Credit
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    val modes = listOf(
-                        Triple("CASH", if (isBn) "নগদ" else "Cash", Icons.Default.Payments),
-                        Triple("UPI", "UPI", Icons.Default.QrCode),
-                        Triple("CREDIT", if (isBn) "বাকি" else "Credit", Icons.Default.PointOfSale)
-                    )
+                // Payment Mode Buttons: Built-in (Cash, UPI, Credit) + Custom Modes from Settings
+                val storeInfoState by com.example.data.store.StoreInfoManager.state.collectAsState()
+                val visiblePaymentModes = remember(storeInfoState.paymentModes) {
+                    com.example.data.model.PaymentModeRegistry.visibleModes(storeInfoState.paymentModes)
+                }
 
-                    modes.forEach { (modeKey, label, icon) ->
-                        val isSelected = selectedPaymentMode == modeKey
-                        val selectedColor = if (modeKey == "CASH") PosSuccessGreen else MaterialTheme.colorScheme.primary
-                        val selectedContentColor = if (modeKey == "CASH") Color.White else MaterialTheme.colorScheme.onPrimary
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (isSelected) selectedColor else appColors.elevatedSurface,
-                            border = BorderStroke(
-                                1.dp,
-                                if (isSelected) selectedColor else appColors.cardBorder
-                            ),
-                            modifier = Modifier
-                                .weight(1f)
-                                .clickable { onSelectPaymentMode(modeKey) }
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    visiblePaymentModes.chunked(3).forEach { rowModes ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.padding(vertical = 8.dp),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    imageVector = icon,
-                                    contentDescription = null,
-                                    tint = if (isSelected) selectedContentColor else appColors.textPrimary,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = label,
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 12.5.sp,
-                                    color = if (isSelected) selectedContentColor else appColors.textPrimary
-                                )
+                            rowModes.forEach { option ->
+                                val modeKey = option.storageKey
+                                val label = when {
+                                    option.id == com.example.data.model.PaymentModeRegistry.ID_CASH ->
+                                        if (isBn) "নগদ" else "Cash"
+                                    option.id == com.example.data.model.PaymentModeRegistry.ID_UPI -> "UPI"
+                                    option.id == com.example.data.model.PaymentModeRegistry.ID_CREDIT ->
+                                        if (isBn) "বাকি" else "Credit"
+                                    else -> option.displayLabel(isBn)
+                                }
+                                val icon = when {
+                                    option.behavior == com.example.data.model.PaymentModeBehavior.CREDIT ->
+                                        Icons.Default.PointOfSale
+                                    option.id == com.example.data.model.PaymentModeRegistry.ID_UPI ->
+                                        Icons.Default.QrCode
+                                    option.behavior == com.example.data.model.PaymentModeBehavior.UPI_LIKE ->
+                                        Icons.Default.AccountBalance
+                                    else -> Icons.Default.Payments
+                                }
+                                val isSelected = selectedPaymentMode.equals(modeKey, ignoreCase = true)
+                                val isCashLike = option.behavior == com.example.data.model.PaymentModeBehavior.CASH_LIKE
+                                val selectedColor = if (isCashLike) PosSuccessGreen else MaterialTheme.colorScheme.primary
+                                val selectedContentColor = if (isCashLike) Color.White else MaterialTheme.colorScheme.onPrimary
+
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (isSelected) selectedColor else appColors.elevatedSurface,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isSelected) selectedColor else appColors.cardBorder
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clickable { onSelectPaymentMode(modeKey) }
+                                        .testTag("pos_payment_mode_${option.id}")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = icon,
+                                            contentDescription = null,
+                                            tint = if (isSelected) selectedContentColor else appColors.textPrimary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = label,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            color = if (isSelected) selectedContentColor else appColors.textPrimary
+                                        )
+                                    }
+                                }
+                            }
+                            repeat(3 - rowModes.size) {
+                                Spacer(modifier = Modifier.weight(1f))
                             }
                         }
                     }
@@ -3723,12 +3751,38 @@ private fun PosCartView(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
+                val isCreditMode = selectedPaymentMode.equals(PosCreditSaleLogic.PAYMENT_MODE_CREDIT, ignoreCase = true)
+                val creditOrange = Color(0xFFEA580C)
+                val due = (finalTotal - effectiveCashReceived).coerceAtLeast(0.0)
+                val excess = (effectiveCashReceived - finalTotal).coerceAtLeast(0.0)
+                val hasDue = due > 0.005
+                val hasExcess = excess > 0.005
+                val khataBreakdown = PosKhataBreakdownCalculator.calculate(
+                    previousDue = selectedCustomerPreviousDue,
+                    netPayable = finalTotal,
+                    paidNow = effectiveCashReceived,
+                    depositExtraToKhata = depositExtraToKhata
+                )
+                val isDepositingExtra = selectedCustomer != null && hasExcess && depositExtraToKhata
+                val effectiveChangeToReturn = if (isDepositingExtra) 0.0 else excess
+                val projectedBalanceAfterSale = khataBreakdown.rawProjectedBalance
+
                 val settlementPreview = PosCreditSaleLogic.calculateSettlementPreview(
                     effectiveReceived = effectiveCashReceived,
                     netPayable = finalTotal
                 )
 
-                // Recv Cash Input Box with Calc Button + Customer + Add Customer
+                if (isCreditMode) {
+                    Text(
+                        text = if (isBn) "নগদ জমা / ডাউন পেমেন্ট" else "Down Payment / Cash Paid",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = appColors.textSecondary,
+                        modifier = Modifier.padding(bottom = 4.dp)
+                    )
+                }
+
+                // Recv / Paid Cash Input Box with Calc Button + Customer + Add Customer
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -3740,12 +3794,13 @@ private fun PosCartView(
                         border = BorderStroke(
                             1.dp,
                             when {
+                                isCreditMode && hasDue -> creditOrange
                                 settlementPreview.hasChangeToReturn -> appColors.successGreen
                                 settlementPreview.hasBalanceDue -> appColors.dangerAccent
                                 else -> appColors.cardBorder
                             }
                         ),
-                        modifier = Modifier.weight(1.5f)
+                        modifier = Modifier.weight(1.35f)
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
@@ -3756,22 +3811,45 @@ private fun PosCartView(
                                 Icon(
                                     imageVector = Icons.Default.Payments,
                                     contentDescription = null,
-                                    tint = if (settlementPreview.hasBalanceDue) appColors.dangerAccent else appColors.successGreen,
+                                    tint = when {
+                                        isCreditMode -> creditOrange
+                                        settlementPreview.hasBalanceDue -> appColors.dangerAccent
+                                        else -> appColors.successGreen
+                                    },
                                     modifier = Modifier.size(15.dp)
                                 )
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Recv: ₹${"%.2f".format(effectiveCashReceived)}",
+                                        text = if (isCreditMode) {
+                                            "Paid: ₹${PosKhataBreakdownCalculator.formatAmount(effectiveCashReceived)}"
+                                        } else {
+                                            "Recv: ₹${PosKhataBreakdownCalculator.formatAmount(effectiveCashReceived)}"
+                                        },
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = appColors.textPrimary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    if (settlementPreview.hasChangeToReturn) {
+                                    if (isDepositingExtra) {
+                                        val isAdvance = projectedBalanceAfterSale < -0.005
                                         Text(
-                                            text = "${if (isBn) "ফেরত:" else "Change:"} ₹${"%.2f".format(settlementPreview.changeToReturn)}",
+                                            text = if (isAdvance) {
+                                                "New Adv: ₹${PosKhataBreakdownCalculator.formatAmount(khataBreakdown.newAdvanceBalance)}"
+                                            } else {
+                                                "New Due: ₹${PosKhataBreakdownCalculator.formatAmount(khataBreakdown.newTotalDue)}"
+                                            },
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            color = if (isAdvance || !khataBreakdown.hasNewDue) appColors.successGreen else creditOrange,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.testTag("pos_recv_inline_change")
+                                        )
+                                    } else if (effectiveChangeToReturn > 0.005) {
+                                        Text(
+                                            text = "${if (isBn) "ফেরত:" else "Change:"} ₹${PosKhataBreakdownCalculator.formatAmount(effectiveChangeToReturn)}",
                                             fontSize = 10.5.sp,
                                             fontWeight = FontWeight.ExtraBold,
                                             color = appColors.successGreen,
@@ -3779,12 +3857,12 @@ private fun PosCartView(
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.testTag("pos_recv_inline_change")
                                         )
-                                    } else if (settlementPreview.hasBalanceDue) {
+                                    } else if (hasDue || isCreditMode) {
                                         Text(
-                                            text = "${if (isBn) "বাকি:" else "Due:"} ₹${"%.2f".format(settlementPreview.balanceDue)}",
+                                            text = "Due: ₹${PosKhataBreakdownCalculator.formatAmount(due)}",
                                             fontSize = 10.5.sp,
                                             fontWeight = FontWeight.ExtraBold,
-                                            color = appColors.dangerAccent,
+                                            color = if (isCreditMode) creditOrange else appColors.dangerAccent,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.testTag("pos_recv_inline_due")
@@ -3810,8 +3888,10 @@ private fun PosCartView(
                         }
                     }
 
-                    val isCreditMode = selectedPaymentMode.equals(PosCreditSaleLogic.PAYMENT_MODE_CREDIT, ignoreCase = true)
                     val showRedCustomerBorder = highlightCustomerError || (isCreditMode && selectedCustomer == null)
+                    val customerDueSuffix = selectedCustomer?.let {
+                        PosKhataBreakdownCalculator.formatDueSuffix(selectedCustomerPreviousDue, isBn)
+                    }
 
                     Surface(
                         shape = RoundedCornerShape(10.dp),
@@ -3821,7 +3901,7 @@ private fun PosCartView(
                             if (showRedCustomerBorder) appColors.dangerAccent else appColors.cardBorder
                         ),
                         modifier = Modifier
-                            .weight(1.1f)
+                            .weight(1.35f)
                             .clickable { onOpenSelectCustomer() }
                             .testTag("pos_customer_selector")
                     ) {
@@ -3829,7 +3909,12 @@ private fun PosCartView(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(imageVector = Icons.Default.Person, contentDescription = null, tint = appColors.dangerAccent, modifier = Modifier.size(14.dp))
+                            Icon(
+                                imageVector = Icons.Default.Person,
+                                contentDescription = null,
+                                tint = if (selectedCustomerPreviousDue > 0.005 || showRedCustomerBorder) appColors.dangerAccent else MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(14.dp)
+                            )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = selectedCustomer?.name ?: (if (isBn) "গ্রাহক" else "Customer"),
@@ -3837,8 +3922,20 @@ private fun PosCartView(
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                color = if (showRedCustomerBorder) appColors.dangerAccent else appColors.textPrimary
+                                color = if (showRedCustomerBorder) appColors.dangerAccent else appColors.textPrimary,
+                                modifier = Modifier.weight(1f, fill = false)
                             )
+                            if (customerDueSuffix != null) {
+                                Text(
+                                    text = customerDueSuffix,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    color = if (selectedCustomerPreviousDue > 0.005) appColors.dangerAccent else appColors.successGreen,
+                                    modifier = Modifier.testTag("pos_customer_selector_due_badge")
+                                )
+                            }
                         }
                     }
 
@@ -3856,44 +3953,67 @@ private fun PosCartView(
                     }
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
+                // Live compact Khata Summary breakdown directly under Customer/Paid row
+                // Shown whenever a customer is selected across ALL payment tabs (Cash, UPI, Credit).
+                // Walk-in Cash/UPI sales show no card.
+                if (selectedCustomer != null) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    PosKhataSummaryCard(
+                        breakdown = khataBreakdown,
+                        isBn = isBn,
+                        onToggleDepositExtraToKhata = onToggleDepositExtraToKhata
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
 
                 // Quick Cash Denomination Chips
                 LazyRow(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    val isCreditMode = selectedPaymentMode.equals(PosCreditSaleLogic.PAYMENT_MODE_CREDIT, ignoreCase = true)
-                    val chips = buildList {
-                        if (isCreditMode) {
-                            add("₹0" to 0.0)
-                        }
-                        add("Exact ₹${"%.2f".format(finalTotal)}" to finalTotal)
-                        add("₹100" to 100.0)
-                        add("₹500" to 500.0)
-                        add("₹1000" to 1000.0)
-                        add("₹2000" to 2000.0)
-                        add("₹5000" to 5000.0)
+                    val chips = if (isCreditMode) {
+                        listOf(
+                            "Full Credit (₹0)" to 0.0,
+                            "₹100 Paid" to 100.0,
+                            "₹500 Paid" to 500.0,
+                            "₹1000 Paid" to 1000.0
+                        )
+                    } else {
+                        listOf(
+                            "Exact ₹${"%.2f".format(finalTotal)}" to finalTotal,
+                            "₹100" to 100.0,
+                            "₹500" to 500.0,
+                            "₹1000" to 1000.0,
+                            "₹2000" to 2000.0,
+                            "₹5000" to 5000.0
+                        )
                     }
 
                     items(chips) { (label, value) ->
                         val isSelected = kotlin.math.abs(effectiveCashReceived - value) < 0.01
+                        val chipActiveBorder = if (isCreditMode) creditOrange else appColors.successGreen
+                        val chipActiveText = if (isCreditMode) creditOrange else appColors.successGreen
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = if (isSelected) appColors.selectedQuickCashBg else appColors.elevatedSurface,
                             border = BorderStroke(
                                 1.dp,
-                                if (isSelected) appColors.successGreen else appColors.cardBorder
+                                if (isSelected) chipActiveBorder else appColors.cardBorder
                             ),
                             modifier = Modifier.clickable {
-                                onCashReceivedChange(if (value % 1.0 == 0.0) "${value.toInt()}" else "$value")
+                                if (!isCreditMode && kotlin.math.abs(value - finalTotal) < 0.005) {
+                                    onCashReceivedChange(null)
+                                } else {
+                                    onCashReceivedChange(if (value % 1.0 == 0.0) "${value.toInt()}" else "$value")
+                                }
                             }
                         ) {
                             Text(
                                 text = label,
                                 fontSize = 11.sp,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (isSelected) appColors.successGreen else appColors.textPrimary,
+                                color = if (isSelected) chipActiveText else appColors.textPrimary,
                                 modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
                             )
                         }
@@ -3989,7 +4109,9 @@ private fun PosCartView(
                     )
                 }
 
-                if (settlementPreview.hasChangeToReturn) {
+                // Walk-in settlement banners (for selected customers, PosKhataSummaryCard above shows
+                // the complete live breakdown + inline "To Khata / Return Cash" toggle compactly)
+                if (selectedCustomer == null && hasExcess) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Surface(
                         shape = RoundedCornerShape(10.dp),
@@ -4015,26 +4137,33 @@ private fun PosCartView(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = if (isBn) "গ্রাহককে ফেরত দিন:" else "Change to Return:",
+                                    text = if (isBn) {
+                                        "ফেরত দিতে হবে: ₹${"%.2f".format(excess)}"
+                                    } else {
+                                        "Change to Return: ₹${"%.2f".format(excess)}"
+                                    },
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp,
                                     color = appColors.successGreen
                                 )
                             }
                             Text(
-                                text = "₹${"%.2f".format(settlementPreview.changeToReturn)}",
+                                text = "₹${"%.2f".format(excess)}",
                                 fontWeight = FontWeight.ExtraBold,
                                 fontSize = 16.sp,
                                 color = appColors.successGreen
                             )
                         }
                     }
-                } else if (settlementPreview.hasBalanceDue) {
+                } else if (selectedCustomer == null && hasDue) {
                     Spacer(modifier = Modifier.height(6.dp))
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = appColors.lightRedTint,
-                        border = BorderStroke(1.dp, appColors.dangerAccent.copy(alpha = 0.45f)),
+                        border = BorderStroke(
+                            1.dp,
+                            (if (isCreditMode) creditOrange else appColors.dangerAccent).copy(alpha = 0.45f)
+                        ),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("pos_balance_due_banner")
@@ -4050,30 +4179,34 @@ private fun PosCartView(
                                 Icon(
                                     imageVector = Icons.Default.Payments,
                                     contentDescription = null,
-                                    tint = appColors.dangerAccent,
+                                    tint = if (isCreditMode) creditOrange else appColors.dangerAccent,
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = if (isBn) "বাকি থাকবে (Balance Due):" else "Balance Due:",
+                                    text = if (isCreditMode) {
+                                        "Due: ₹${"%.2f".format(due)}"
+                                    } else {
+                                        if (isBn) "বাকি থাকবে (Balance Due):" else "Balance Due:"
+                                    },
                                     fontWeight = FontWeight.Bold,
                                     fontSize = 13.sp,
-                                    color = appColors.dangerAccent
+                                    color = if (isCreditMode) creditOrange else appColors.dangerAccent
                                 )
                             }
                             Text(
-                                text = "₹${"%.2f".format(settlementPreview.balanceDue)}",
+                                text = "₹${"%.2f".format(due)}",
                                 fontWeight = FontWeight.ExtraBold,
                                 fontSize = 16.sp,
-                                color = appColors.dangerAccent
+                                color = if (isCreditMode) creditOrange else appColors.dangerAccent
                             )
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(8.dp))
 
-                // Two Bottom Actions: Cancel & Primary ✓ ₹amount Pay (Hold stays as Held (n) chip at top)
+                // Two Bottom Actions: Cancel & Primary ✓ ₹amount Pay / Credit Sale
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -4086,7 +4219,7 @@ private fun PosCartView(
                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .then(if (isTablet) Modifier.heightIn(min = 48.dp) else Modifier)
+                            .heightIn(min = 48.dp)
                     ) {
                         Icon(imageVector = Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(15.dp))
                         Spacer(modifier = Modifier.width(4.dp))
@@ -4099,34 +4232,47 @@ private fun PosCartView(
                         )
                     }
 
-                    val isCreditMissingCustomer =
-                        PosCreditSaleLogic.isCreditMissingCustomer(selectedPaymentMode, selectedCustomer)
-
                     Button(
                         enabled = !isCompletingSale,
                         onClick = onCompleteSale,
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isCreditMissingCustomer) Color(0xFFD97706) else MaterialTheme.colorScheme.primary,
-                            contentColor = if (isCreditMissingCustomer) Color.White else MaterialTheme.colorScheme.onPrimary
+                            containerColor = if (isCreditMode) creditOrange else MaterialTheme.colorScheme.primary,
+                            contentColor = if (isCreditMode) Color.White else MaterialTheme.colorScheme.onPrimary
                         ),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                         modifier = Modifier
                             .weight(1.8f)
-                            .then(if (isTablet) Modifier.heightIn(min = 48.dp) else Modifier)
+                            .heightIn(min = 48.dp)
                             .testTag("pos_pay_button")
                     ) {
-                        Text(
-                            text = when {
-                                isCompletingSale -> if (isBn) "সংরক্ষণ হচ্ছে..." else "Saving..."
-                                isCreditMissingCustomer -> if (isBn) "গ্রাহক নির্বাচন করুন" else "Select Customer"
-                                else -> "✓ ₹${"%.2f".format(finalTotal)} ${if (isBn) "পরিশোধ" else "Pay"}"
-                            },
-                            fontWeight = FontWeight.Bold,
-                            fontSize = if (isTablet) 14.sp else 13.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = when {
+                                    isCompletingSale -> if (isBn) "সংরক্ষণ হচ্ছে..." else "Saving..."
+                                    isCreditMode -> "✓ ₹${"%.2f".format(finalTotal)} Credit Sale"
+                                    else -> "✓ ₹${"%.2f".format(finalTotal)} Pay"
+                                },
+                                fontWeight = FontWeight.Bold,
+                                fontSize = if (isTablet) 14.sp else 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (isCreditMode && !isCompletingSale && selectedCustomer != null) {
+                                Text(
+                                    text = PosKhataBreakdownCalculator.formatCreditButtonDueSubLine(
+                                        newTotalDue = khataBreakdown.newTotalDue,
+                                        isBn = isBn
+                                    ),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = Color.White.copy(alpha = 0.92f),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.testTag("pos_credit_button_due_subline")
+                                )
+                            }
+                        }
                     }
                 }
             }

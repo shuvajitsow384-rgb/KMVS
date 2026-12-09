@@ -254,6 +254,7 @@ object BackupExporter {
                     put("receivedAmount", s.receivedAmount)
                     put("dueAmount", s.dueAmount)
                     put("previousBalance", s.previousBalance)
+                    put("khataDeposit", s.khataDeposit)
                     put("staffId", s.staffId)
                     put("staffName", s.staffName)
                     put("dueDate", s.dueDate)
@@ -622,6 +623,7 @@ object BackupExporter {
                             receivedAmount = o.optDouble("receivedAmount", 0.0).let { if (it.isNaN()) 0.0 else it },
                             dueAmount = o.optDouble("dueAmount", 0.0).let { if (it.isNaN()) 0.0 else it },
                             previousBalance = o.optDouble("previousBalance", 0.0).let { if (it.isNaN()) 0.0 else it },
+                            khataDeposit = o.optDouble("khataDeposit", 0.0).let { if (it.isNaN()) 0.0 else it },
                             staffId = o.optString("staffId"),
                             staffName = o.optString("staffName"),
                             dueDate = o.optString("dueDate"),

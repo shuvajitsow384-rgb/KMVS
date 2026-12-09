@@ -60,6 +60,7 @@ data class Customer(
     val interestExempt: Boolean = false,
     val customInterestRate: Double = 0.0,
     val customGracePeriodDays: Int = 0,
+    val dontSendSms: Boolean = false,
     val needsSync: Boolean = false
 )
 
@@ -93,9 +94,21 @@ data class Sale(
     val receivedAmount: Double = 0.0,
     val dueAmount: Double = 0.0,
     val previousBalance: Double = 0.0,
+    val khataDeposit: Double = 0.0,
     val staffId: String = "",
     val staffName: String = "",
     val dueDate: String = "",
+    val roundOffPaise: Long = 0L,
+    val discountReason: String = "",
+    val discountApprovedBy: String = "",
+    val utrLast4: String = "",
+    val deliveryChargePaise: Long = 0L,
+    val deliveryChargeWaiveReason: String = "",
+    val discountPaise: Long = 0L,
+    val discountPercent: Double = 0.0,
+    val approvedBy: String? = null,
+    val publicBillToken: String = "",
+    val billLinkSharedAtMs: Long = 0L,
     val needsSync: Boolean = false
 )
 
@@ -209,6 +222,10 @@ data class LedgerEntry(
     val note: String = "",
     val referenceId: String = "",
     val dueDate: String = "",
+    val smsStatus: String = "", // "", "SENDING", "SENT", "FAILED", "SKIPPED"
+    val smsSentAt: Long = 0L,
+    val smsError: String = "",
+    val smsRetryCount: Int = 0,
     val needsSync: Boolean = false
 )
 

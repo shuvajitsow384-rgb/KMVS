@@ -60,6 +60,7 @@ fun StockOutDialog(
     val isBn = LanguageManager.isBengali
     val appColors = MaterialTheme.appColors
     val personalAccent = if (appColors.isDark) Color(0xFFA78BFA) else Color(0xFF7C3AED)
+    val shopExpenseAccent = if (appColors.isDark) Color(0xFF2DD4BF) else Color(0xFF0D9488)
 
     val unitLabel = product.unitType.ifBlank { "piece" }
     val allowsDecimal = remember(unitLabel) { StockOutAccountingHelper.allowsDecimalQuantity(unitLabel) }
@@ -112,6 +113,12 @@ fun StockOutDialog(
                 title = "Personal Use / নিজস্ব ব্যবহার",
                 description = "Owner or family consumption — Owner's Drawing (not a business expense)",
                 icon = Icons.Default.Person
+            ),
+            StockOutReasonOption(
+                type = StockOutReasonType.SHOP_EXPENSE,
+                title = "Shop Expense Use / দোকান খরচ",
+                description = "Used for the shop itself — packaging, cleaning, staff tea/snacks, display (Shop Expense)",
+                icon = Icons.Default.Storefront
             ),
             StockOutReasonOption(
                 type = StockOutReasonType.OTHER,
@@ -526,11 +533,21 @@ fun StockOutDialog(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Column {
+                                        val valuePrefix = when (selectedReason) {
+                                            StockOutReasonType.SHOP_EXPENSE -> "Shop expense value"
+                                            StockOutReasonType.PERSONAL -> "Drawing value"
+                                            else -> "Loss value"
+                                        }
+                                        val valueColor = when (selectedReason) {
+                                            StockOutReasonType.PERSONAL -> personalAccent
+                                            StockOutReasonType.SHOP_EXPENSE -> shopExpenseAccent
+                                            else -> appColors.dangerAccent
+                                        }
                                         Text(
-                                            text = "Loss value: ₹${String.format(Locale.US, "%.2f", lossValue)}",
+                                            text = "$valuePrefix: ₹${String.format(Locale.US, "%.2f", lossValue)}",
                                             fontSize = 15.sp,
                                             fontWeight = FontWeight.ExtraBold,
-                                            color = if (selectedReason == StockOutReasonType.PERSONAL) personalAccent else appColors.dangerAccent
+                                            color = valueColor
                                         )
                                         val accountingHint = when (selectedReason) {
                                             StockOutReasonType.DAMAGED,
@@ -539,6 +556,8 @@ fun StockOutDialog(
                                                 "Recorded as 'Stock Loss' expense (${StockOutAccountingHelper.formatCleanQty(displayQty)} × ₹${String.format(Locale.US, "%.2f", product.costPrice)} cost)"
                                             StockOutReasonType.PERSONAL ->
                                                 "Recorded as 'Owner's Drawing' at cost — does NOT reduce net profit"
+                                            StockOutReasonType.SHOP_EXPENSE ->
+                                                "Recorded as 'Shop Use' business expense (${StockOutAccountingHelper.formatCleanQty(displayQty)} × ₹${String.format(Locale.US, "%.2f", product.costPrice)} cost) — reduces net profit, not Stock Loss"
                                             StockOutReasonType.OTHER ->
                                                 if (countOtherAsShopExpense) {
                                                     "Recorded as 'Stock Loss' expense at cost price"
@@ -567,7 +586,11 @@ fun StockOutDialog(
 
                         reasons.forEach { option ->
                             val isSelected = selectedReason == option.type
-                            val optionAccent = if (option.type == StockOutReasonType.PERSONAL) personalAccent else appColors.dangerAccent
+                            val optionAccent = when (option.type) {
+                                StockOutReasonType.PERSONAL -> personalAccent
+                                StockOutReasonType.SHOP_EXPENSE -> shopExpenseAccent
+                                else -> appColors.dangerAccent
+                            }
                             Card(
                                 modifier = Modifier
                                     .fillMaxWidth()

@@ -50,7 +50,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -67,8 +69,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.data.ai.AiAdvisorErrorKind
 import com.example.data.ai.AiAdvisorUiState
 import com.example.data.model.LedgerEntry
+import com.example.ui.screens.StorePreferences
 import com.example.ui.theme.AdaptiveDialogContainer
 import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.adaptiveDialogSurface
@@ -76,6 +80,7 @@ import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
 import com.example.util.PnlCalculations
 import com.example.util.PnlSnapshot
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -93,9 +98,30 @@ fun AiBusinessAdvisorDialog(
     val currentText = when (state) {
         is AiAdvisorUiState.Streaming -> state.partialText
         is AiAdvisorUiState.Success -> state.adviceText
-        is AiAdvisorUiState.Idle -> savedAnalysis?.adviceText.orEmpty()
+        is AiAdvisorUiState.Idle,
+        is AiAdvisorUiState.Error -> savedAnalysis?.adviceText.orEmpty()
         else -> ""
     }
+
+    val errorState = state as? AiAdvisorUiState.Error
+    var remainingCooldownSec by remember(errorState?.failedAtMillis, errorState?.retryAfterSeconds) {
+        mutableIntStateOf(errorState?.remainingCooldownSeconds() ?: 0)
+    }
+    LaunchedEffect(errorState?.failedAtMillis, errorState?.retryAfterSeconds) {
+        if (errorState != null && errorState.retryAfterSeconds > 0) {
+            while (true) {
+                val rem = errorState.remainingCooldownSeconds()
+                remainingCooldownSec = rem
+                if (rem <= 0) break
+                delay(1_000L)
+            }
+        } else {
+            remainingCooldownSec = 0
+        }
+    }
+
+    val isBusy = state is AiAdvisorUiState.Loading || state is AiAdvisorUiState.Streaming
+    val canRetryNow = !isBusy && remainingCooldownSec <= 0
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -153,7 +179,11 @@ fun AiBusinessAdvisorDialog(
                                     fontSize = 17.sp
                                 )
                                 Text(
-                                    text = if (isBn) "লাইভ স্টোর ডাটার উপর ভিত্তি করে" else "Gemini 3.8 Flash • ${snapshot.period.enLabel}",
+                                    text = if (isBn) {
+                                        "Gemini 3.5 Flash-Lite • ${snapshot.period.bnLabel}"
+                                    } else {
+                                        "Gemini 3.5 Flash-Lite • ${snapshot.period.enLabel}"
+                                    },
                                     color = Color.White.copy(alpha = 0.85f),
                                     fontSize = 12.sp
                                 )
@@ -251,38 +281,178 @@ fun AiBusinessAdvisorDialog(
                         }
 
                         is AiAdvisorUiState.Error -> {
-                            Card(
-                                modifier = Modifier.fillMaxWidth().align(Alignment.Center),
-                                shape = RoundedCornerShape(16.dp),
-                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.appColors.lightRedTint),
-                                border = BorderStroke(1.dp, MaterialTheme.appColors.dangerAccent.copy(alpha = 0.5f))
-                            ) {
+                            val isWarningKind = state.kind == AiAdvisorErrorKind.RATE_LIMIT ||
+                                state.kind == AiAdvisorErrorKind.HIGH_DEMAND
+                            val bannerBg = if (isWarningKind) {
+                                MaterialTheme.appColors.lightGoldTint
+                            } else {
+                                MaterialTheme.appColors.lightRedTint
+                            }
+                            val bannerAccent = if (isWarningKind) {
+                                MaterialTheme.appColors.warningAccent
+                            } else {
+                                PnlBrightRed
+                            }
+                            val retryButtonLabel = if (remainingCooldownSec > 0) {
+                                if (isBn) "${remainingCooldownSec} সেকেন্ড পর আবার চেষ্টা করুন" else "Retry in ${remainingCooldownSec}s"
+                            } else {
+                                if (isBn) "আবার চেষ্টা করুন" else "Retry Analysis"
+                            }
+
+                            if (savedAnalysis != null && currentText.isNotBlank()) {
+                                // Keep saved analysis visible underneath a compact error + countdown banner
                                 Column(
-                                    modifier = Modifier.padding(18.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.ErrorOutline,
-                                        contentDescription = null,
-                                        tint = PnlBrightRed,
-                                        modifier = Modifier.size(36.dp)
-                                    )
-                                    Spacer(modifier = Modifier.height(10.dp))
-                                    Text(
-                                        text = state.message,
-                                        color = PnlBrightRed,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium
-                                    )
-                                    Spacer(modifier = Modifier.height(14.dp))
-                                    Button(
-                                        onClick = onRetry,
-                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF6D28D9), contentColor = Color.White),
-                                        modifier = Modifier.testTag("ai_advisor_retry_button")
+                                    Card(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("ai_advisor_error_banner"),
+                                        shape = RoundedCornerShape(14.dp),
+                                        colors = CardDefaults.cardColors(containerColor = bannerBg),
+                                        border = BorderStroke(1.dp, bannerAccent.copy(alpha = 0.45f))
                                     ) {
-                                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(if (isBn) "আবার চেষ্টা করুন" else "Retry Analysis")
+                                        Column(
+                                            modifier = Modifier.padding(14.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.ErrorOutline,
+                                                    contentDescription = null,
+                                                    tint = bannerAccent,
+                                                    modifier = Modifier.size(22.dp)
+                                                )
+                                                Text(
+                                                    text = state.message,
+                                                    color = PnlDarkInk,
+                                                    fontSize = 12.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = if (isBn) {
+                                                        "সর্বশেষ সংরক্ষিত বিশ্লেষণ নিচে দেখানো হচ্ছে"
+                                                    } else {
+                                                        "Showing your last saved analysis below"
+                                                    },
+                                                    fontSize = 11.sp,
+                                                    color = PnlSlate
+                                                )
+                                                Button(
+                                                    onClick = onRetry,
+                                                    enabled = canRetryNow,
+                                                    colors = ButtonDefaults.buttonColors(
+                                                        containerColor = Color(0xFF6D28D9),
+                                                        contentColor = Color.White
+                                                    ),
+                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                                    modifier = Modifier
+                                                        .defaultMinSize(minHeight = 36.dp)
+                                                        .testTag("ai_advisor_retry_button")
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.Refresh,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(retryButtonLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    Surface(
+                                        shape = RoundedCornerShape(16.dp),
+                                        color = PnlSubtleSurface,
+                                        border = BorderStroke(1.dp, PnlPurpleBorder),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(modifier = Modifier.padding(16.dp)) {
+                                            if (savedAnalysis.generatedAtMillis > 0L) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = PnlPurpleChipBg
+                                                ) {
+                                                    Text(
+                                                        text = if (isBn) {
+                                                            "সংরক্ষিত • ${StorePreferences.formatTimestamp(savedAnalysis.generatedAtMillis)}"
+                                                        } else {
+                                                            "Saved • ${StorePreferences.formatTimestamp(savedAnalysis.generatedAtMillis)}"
+                                                        },
+                                                        fontSize = 10.5.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = PnlPurpleInk,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                    )
+                                                }
+                                                Spacer(modifier = Modifier.height(10.dp))
+                                            }
+                                            Text(
+                                                text = currentText.replace("**", ""),
+                                                fontSize = 13.5.sp,
+                                                lineHeight = 21.sp,
+                                                color = PnlDarkInk
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                Card(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .align(Alignment.Center)
+                                        .testTag("ai_advisor_error_banner"),
+                                    shape = RoundedCornerShape(16.dp),
+                                    colors = CardDefaults.cardColors(containerColor = bannerBg),
+                                    border = BorderStroke(1.dp, bannerAccent.copy(alpha = 0.5f))
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(18.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.ErrorOutline,
+                                            contentDescription = null,
+                                            tint = bannerAccent,
+                                            modifier = Modifier.size(36.dp)
+                                        )
+                                        Spacer(modifier = Modifier.height(10.dp))
+                                        Text(
+                                            text = state.message,
+                                            color = PnlDarkInk,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                        Spacer(modifier = Modifier.height(14.dp))
+                                        Button(
+                                            onClick = onRetry,
+                                            enabled = canRetryNow,
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = Color(0xFF6D28D9),
+                                                contentColor = Color.White
+                                            ),
+                                            modifier = Modifier
+                                                .defaultMinSize(minHeight = 48.dp)
+                                                .testTag("ai_advisor_retry_button")
+                                        ) {
+                                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(retryButtonLabel, fontWeight = FontWeight.SemiBold)
+                                        }
                                     }
                                 }
                             }
@@ -342,8 +512,14 @@ fun AiBusinessAdvisorDialog(
                         .padding(14.dp),
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
+                    val footerRefreshLabel = if (remainingCooldownSec > 0) {
+                        if (isBn) "পুনরায় (${remainingCooldownSec}s)" else "Refresh (${remainingCooldownSec}s)"
+                    } else {
+                        if (isBn) "পুনরায় বিশ্লেষণ" else "Refresh"
+                    }
                     OutlinedButton(
                         onClick = onRetry,
+                        enabled = canRetryNow,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
                             .weight(1f)
@@ -351,7 +527,7 @@ fun AiBusinessAdvisorDialog(
                     ) {
                         Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (isBn) "পুনরায় বিশ্লেষণ" else "Refresh", fontWeight = FontWeight.SemiBold)
+                        Text(footerRefreshLabel, fontWeight = FontWeight.SemiBold)
                     }
 
                     if (currentText.isNotBlank()) {

@@ -207,6 +207,37 @@ class ProductRecoveryAndPhotoTest {
     }
 
     @Test
+    fun `photo compressor center-crops to 1 to 1 square up to 800px without upscaling and keeps JPEG under 120KB for public_catalog imageUrl`() {
+        // 1. Larger rectangular image (1200x1600) -> center-cropped & resized to 800x800
+        val largeRect = Bitmap.createBitmap(1200, 1600, Bitmap.Config.ARGB_8888)
+        val square800 = PhotoCompressor.centerCropAndResizeSquare(largeRect)
+        assertEquals(800, square800.width)
+        assertEquals(800, square800.height)
+
+        val encodedLarge = PhotoCompressor.compressBitmapToBase64(largeRect)
+        assertNotNull(encodedLarge)
+        assertTrue(encodedLarge!!.startsWith("data:image/jpeg;base64,"))
+        val rawBytes = Base64.decode(encodedLarge.substringAfter("base64,"), Base64.DEFAULT)
+        assertTrue("Expected JPEG <= 120 KB, got ${rawBytes.size} bytes", rawBytes.size <= 120 * 1024)
+
+        // Verify public_catalog uses the exact same data:image/jpeg;base64 string in imageUrl
+        val product = Product(id = "p_img", nameEn = "Sharp Item", sellingPrice = 50.0, imageUri = encodedLarge)
+        val catalogMap = OnlineCatalogPublisher.toPublicCatalogMap(product, "TS")
+        assertEquals(encodedLarge, catalogMap["imageUrl"])
+
+        square800.recycle()
+        largeRect.recycle()
+
+        // 2. Smaller rectangular image (400x600) -> center-cropped to 400x400, never upscaled
+        val smallRect = Bitmap.createBitmap(400, 600, Bitmap.Config.ARGB_8888)
+        val square400 = PhotoCompressor.centerCropAndResizeSquare(smallRect)
+        assertEquals(400, square400.width)
+        assertEquals(400, square400.height)
+        square400.recycle()
+        smallRect.recycle()
+    }
+
+    @Test
     fun `previewRecoverableCount ignores legitimately out-of-stock products without batches`() {
         val outOfStockHealthy = Product(
             id = "p_oos",
@@ -312,5 +343,88 @@ class ProductRecoveryAndPhotoTest {
         val repairedById = report.repairedProducts.associateBy { it.id }
         val afterSave = allProducts.map { repairedById[it.id] ?: it }
         assertEquals(0, ProductRecoveryEngine.previewRecoverableCount(afterSave, emptyList()))
+    }
+
+    @Test
+    fun `dual product photo compression produces 1000px full image and 300px thumbnail preserving aspect ratio without upscaling`() {
+        // 1. High-res rectangular source (2400x1800, 4:3)
+        val highRes = Bitmap.createBitmap(2400, 1800, Bitmap.Config.ARGB_8888)
+        val dual = PhotoCompressor.compressBitmapToDualProductPhotos(highRes)
+        assertNotNull(dual)
+        assertEquals(1000, dual!!.fullWidth)
+        assertEquals(750, dual.fullHeight)
+        assertTrue(dual.fullBase64.startsWith("data:image/jpeg;base64,"))
+        assertTrue(dual.thumbnailBase64.startsWith("data:image/jpeg;base64,"))
+        assertTrue(dual.fullBase64.length <= PhotoCompressor.PRODUCT_FULL_MAX_CHARS)
+        assertTrue(dual.thumbnailBase64.length <= PhotoCompressor.PRODUCT_THUMB_MAX_CHARS)
+
+        val fullBytes = PhotoCompressor.decodeBase64ToBytes(dual.fullBase64)
+        val thumbBytes = PhotoCompressor.decodeBase64ToBytes(dual.thumbnailBase64)
+        assertNotNull(fullBytes)
+        assertNotNull(thumbBytes)
+        assertTrue(fullBytes!!.size <= PhotoCompressor.PRODUCT_FULL_MAX_BYTES)
+        assertTrue(thumbBytes!!.size <= PhotoCompressor.PRODUCT_THUMB_MAX_BYTES)
+
+        val progressiveThumb = PhotoCompressor.scaleBitmapProgressive(highRes, PhotoCompressor.PRODUCT_THUMB_MAX_DIMENSION_PX)
+        assertEquals(300, progressiveThumb.width)
+        assertEquals(225, progressiveThumb.height)
+        progressiveThumb.recycle()
+        highRes.recycle()
+
+        // 2. Small source (240x180) must never upscale
+        val smallSrc = Bitmap.createBitmap(240, 180, Bitmap.Config.ARGB_8888)
+        val smallDual = PhotoCompressor.compressBitmapToDualProductPhotos(smallSrc)
+        assertNotNull(smallDual)
+        assertEquals(240, smallDual!!.fullWidth)
+        assertEquals(180, smallDual.fullHeight)
+        smallSrc.recycle()
+    }
+
+    @Test
+    fun `product full image store stages bytes without re-encoding and invalidates stale cache when thumbnail changes`() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val src = Bitmap.createBitmap(1200, 900, Bitmap.Config.ARGB_8888)
+        val dual = PhotoCompressor.compressBitmapToDualProductPhotos(src)!!
+        src.recycle()
+
+        val stagedFile = ProductFullImageStore.stagePendingUpload(
+            context = context,
+            productId = "prod_dual_test_1",
+            thumbUri = dual.thumbnailBase64,
+            fullBase64 = dual.fullBase64,
+            width = dual.fullWidth,
+            height = dual.fullHeight
+        )
+        assertNotNull(stagedFile)
+        assertTrue(stagedFile!!.exists() && stagedFile.length() > 0L)
+
+        // Matching thumbnail returns cached full file
+        val hit = ProductFullImageStore.getLocalFullImageFile(
+            context = context,
+            productId = "prod_dual_test_1",
+            currentThumbUri = dual.thumbnailBase64
+        )
+        assertNotNull(hit)
+        assertEquals(stagedFile.absolutePath, hit!!.absolutePath)
+
+        // Pending upload payload preserves dimensions & stays within Firestore 1 MB budget
+        val payload = ProductFullImageStore.readPendingUploadPayload(context, "prod_dual_test_1")
+        assertNotNull(payload)
+        assertEquals(1000, payload!!.width)
+        assertEquals(750, payload.height)
+        assertTrue(payload.fullImageData.length <= PhotoCompressor.PRODUCT_FULL_MAX_CHARS)
+
+        ProductFullImageStore.markUploadComplete(context, "prod_dual_test_1")
+        assertNull(ProductFullImageStore.readPendingUploadPayload(context, "prod_dual_test_1"))
+
+        // If thumbnail changes on another device, stale local full-res cache auto-invalidates
+        val missAfterReplace = ProductFullImageStore.getLocalFullImageFile(
+            context = context,
+            productId = "prod_dual_test_1",
+            currentThumbUri = "data:image/jpeg;base64,DIFFERENT_THUMBNAIL_DATA_1234567890"
+        )
+        assertNull(missAfterReplace)
+
+        ProductFullImageStore.removeLocalCacheOnly(context, "prod_dual_test_1")
     }
 }

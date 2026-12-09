@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.util.Base64
 import android.util.LruCache
+import androidx.core.content.FileProvider
 import coil.Coil
 import coil.request.CachePolicy
 import coil.request.ImageRequest
@@ -21,8 +22,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.UUID
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 data class CatalogPhotoNormalizationResult(
     val resolvedUri: String,
@@ -30,12 +33,37 @@ data class CatalogPhotoNormalizationResult(
     val hadUnreadableSource: Boolean
 )
 
+data class DualProductPhotoResult(
+    val thumbnailBase64: String,
+    val fullBase64: String,
+    val fullWidth: Int,
+    val fullHeight: Int
+)
+
 object PhotoCompressor {
 
+    const val MAX_PRODUCT_IMAGE_DIMENSION_PX = 800
+    const val DEFAULT_JPEG_QUALITY = 80
+    const val MAX_PRODUCT_IMAGE_BYTES = 120 * 1024
+    val QUALITY_STEPS = intArrayOf(80, 75, 70, 65)
+
+    // Dual-resolution product photo constants (always resized from the ORIGINAL file)
+    const val PRODUCT_THUMB_MAX_DIMENSION_PX = 300
+    const val PRODUCT_THUMB_JPEG_QUALITY = 75
+    const val PRODUCT_THUMB_MAX_BYTES = 45 * 1024
+    const val PRODUCT_THUMB_MAX_CHARS = 70_000
+    val PRODUCT_THUMB_QUALITY_STEPS = intArrayOf(75, 70, 65)
+
+    const val PRODUCT_FULL_MAX_DIMENSION_PX = 1000
+    const val PRODUCT_FULL_JPEG_QUALITY = 84
+    const val PRODUCT_FULL_MAX_BYTES = 450 * 1024
+    const val PRODUCT_FULL_MAX_CHARS = 700_000
+    val PRODUCT_FULL_QUALITY_STEPS = intArrayOf(84, 80, 75, 70)
+
     const val CATALOG_MAX_IMAGE_CHARS = 220_000
-    const val LOCAL_ROOM_MAX_IMAGE_CHARS = 48_000
-    const val DEFAULT_THUMB_MAX_PX = 256
-    const val DEFAULT_PREVIEW_MAX_PX = 768
+    const val LOCAL_ROOM_MAX_IMAGE_CHARS = 170_000
+    const val DEFAULT_THUMB_MAX_PX = 300
+    const val DEFAULT_PREVIEW_MAX_PX = 1200
 
     private val decodeSemaphore = java.util.concurrent.Semaphore(3)
 
@@ -55,66 +83,131 @@ object PhotoCompressor {
     }
 
     /**
-     * Compacts an oversized inline Base64 data URL (e.g. > 48 KB) into a crisp, memory-safe
-     * JPEG data URL (max ~32 KB / 44,000 chars) so 500+ products in Room never exceed CursorWindow
-     * or heap limits. Returns null if [rawUri] does not need compaction or cannot be decoded.
+     * Center-crops [bitmap] to a 1:1 square and resizes so the longest side is at most [maxDimension]
+     * (default 800 px), never upscaling a smaller image.
      */
-    fun compactInlineBase64ForRoom(
-        rawUri: String?,
-        targetMaxChars: Int = 44_000
-    ): String? {
-        val trimmed = rawUri?.trim().orEmpty()
-        if (trimmed.length <= LOCAL_ROOM_MAX_IMAGE_CHARS) return null
-        if (trimmed.startsWith("https://", ignoreCase = true) ||
-            trimmed.startsWith("http://", ignoreCase = true) ||
-            trimmed.startsWith("content://", ignoreCase = true) ||
-            trimmed.startsWith("file://", ignoreCase = true) ||
-            trimmed.startsWith("/")
-        ) {
-            return null
+    fun centerCropAndResizeSquare(
+        bitmap: Bitmap,
+        maxDimension: Int = MAX_PRODUCT_IMAGE_DIMENSION_PX
+    ): Bitmap {
+        val width = bitmap.width
+        val height = bitmap.height
+        val cropSide = min(width, height)
+        val cropX = (width - cropSide) / 2
+        val cropY = (height - cropSide) / 2
+
+        val cropped = if (cropX == 0 && cropY == 0 && width == height) {
+            bitmap
+        } else {
+            Bitmap.createBitmap(bitmap, cropX, cropY, cropSide, cropSide)
         }
-        return try {
-            val bmp = decodeUncachedBase64Bitmap(
-                dataString = trimmed,
-                maxDimensionPx = 360,
-                preferRgb565 = false
-            ) ?: return null
-            try {
-                val compressed = compressBitmapToBase64(
-                    bitmap = bmp,
-                    maxDimension = 340,
-                    quality = 65,
-                    maxChars = targetMaxChars
-                )
-                if (!compressed.isNullOrBlank() && compressed.length < trimmed.length) {
-                    compressed
-                } else {
-                    null
-                }
-            } finally {
-                if (!bmp.isRecycled) {
-                    bmp.recycle()
-                }
+
+        val targetSide = min(cropSide, maxDimension.coerceAtLeast(1))
+        val finalBitmap = if (targetSide < cropSide) {
+            Bitmap.createScaledBitmap(cropped, targetSide, targetSide, true)
+        } else {
+            cropped
+        }
+
+        if (cropped !== bitmap && cropped !== finalBitmap && !cropped.isRecycled) {
+            cropped.recycle()
+        }
+        return finalBitmap
+    }
+
+    /**
+     * Preserves aspect ratio and downscales [bitmap] so its longest side is at most [maxLongestSide]
+     * using two-step / progressive filtered downscaling ([Bitmap.createScaledBitmap] with filter = true).
+     * Never upscales a smaller bitmap.
+     */
+    fun scaleBitmapProgressive(
+        bitmap: Bitmap,
+        maxLongestSide: Int
+    ): Bitmap {
+        val safeMax = maxLongestSide.coerceAtLeast(1)
+        val srcW = bitmap.width
+        val srcH = bitmap.height
+        if (srcW <= 0 || srcH <= 0) return bitmap
+
+        val longest = max(srcW, srcH)
+        if (longest <= safeMax) return bitmap
+
+        val scale = safeMax.toFloat() / longest.toFloat()
+        val targetW = (srcW * scale).roundToInt().coerceAtLeast(1)
+        val targetH = (srcH * scale).roundToInt().coerceAtLeast(1)
+
+        var current = bitmap
+        while (current.width / 2 >= targetW && current.height / 2 >= targetH) {
+            val nextW = (current.width / 2).coerceAtLeast(targetW)
+            val nextH = (current.height / 2).coerceAtLeast(targetH)
+            val stepped = Bitmap.createScaledBitmap(current, nextW, nextH, true)
+            if (current !== bitmap && current !== stepped && !current.isRecycled) {
+                current.recycle()
             }
+            current = stepped
+        }
+
+        if (current.width == targetW && current.height == targetH) {
+            return current
+        }
+
+        val finalBitmap = Bitmap.createScaledBitmap(current, targetW, targetH, true)
+        if (current !== bitmap && current !== finalBitmap && !current.isRecycled) {
+            current.recycle()
+        }
+        return finalBitmap
+    }
+
+    /**
+     * Creates a temp JPEG file inside `cacheDir/product_photos` and its FileProvider [Uri]
+     * for full-resolution `ActivityResultContracts.TakePicture` camera capture.
+     */
+    fun createProductCameraTempFile(context: Context): Pair<File, Uri> {
+        val dir = File(context.cacheDir, "product_photos")
+        if (!dir.exists()) {
+            dir.mkdirs()
+        }
+        val file = File(dir, "prod_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(8)}.jpg")
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        return file to uri
+    }
+
+    /**
+     * Decodes a `data:image/...;base64,...` or raw Base64 string into raw image bytes without re-encoding.
+     */
+    fun decodeBase64ToBytes(dataString: String): ByteArray? {
+        return try {
+            val commaIdx = dataString.indexOf(',')
+            val payload = if (commaIdx >= 0) dataString.substring(commaIdx + 1) else dataString
+            if (payload.isEmpty()) return null
+            val hasUrlSafeChars = payload.indexOf('-') >= 0 || payload.indexOf('_') >= 0
+            val decodedBytes = try {
+                Base64.decode(payload, if (hasUrlSafeChars) Base64.URL_SAFE else Base64.DEFAULT)
+            } catch (_: IllegalArgumentException) {
+                val cleaned = payload.filterNot { it.isWhitespace() }
+                    .replace('-', '+')
+                    .replace('_', '/')
+                if (cleaned.isEmpty()) return null
+                Base64.decode(cleaned, Base64.DEFAULT)
+            }
+            if (decodedBytes.size < 4 || !hasImageMagicHeader(decodedBytes)) null else decodedBytes
         } catch (_: Throwable) {
             null
         }
     }
 
     /**
-     * Compresses image from Uri into an efficient Base64 data URL:
-     * "data:image/jpeg;base64,..."
-     * Scales max dimension to 480px and adapts quality/size to stay safely under [maxChars].
+     * Produces BOTH a sharp full-resolution product image (longest side <= 1000px, JPEG 84)
+     * and a lightweight grid thumbnail (longest side <= 300px, JPEG 75) directly from the
+     * ORIGINAL [uri] after fixing EXIF orientation. Neither copy is ever compressed from the other.
      */
-    fun compressUriToBase64(
+    fun compressUriToDualProductPhotos(
         context: Context,
-        uri: Uri,
-        maxDimension: Int = 380,
-        quality: Int = 70,
-        maxChars: Int = LOCAL_ROOM_MAX_IMAGE_CHARS
-    ): String? {
+        uri: Uri
+    ): DualProductPhotoResult? {
         return try {
-            val targetMaxSample = (maxDimension.coerceAtLeast(256)) * 2
+            // Keep at least 2x full target during initial power-of-2 sampling so progressive scaling stays sharp
+            val decodeFloorPx = PRODUCT_FULL_MAX_DIMENSION_PX * 2
             var decodedViaBitmapFactory = false
             var originalBitmap: Bitmap? = null
 
@@ -128,7 +221,9 @@ object PhotoCompressor {
                 val srcW = boundsOptions.outWidth
                 val srcH = boundsOptions.outHeight
                 if (srcW > 0 && srcH > 0) {
-                    while ((srcW / sampleSize) > targetMaxSample || (srcH / sampleSize) > targetMaxSample) {
+                    while ((srcW / (sampleSize * 2)) >= decodeFloorPx &&
+                        (srcH / (sampleSize * 2)) >= decodeFloorPx
+                    ) {
                         sampleSize *= 2
                     }
                 }
@@ -155,7 +250,223 @@ object PhotoCompressor {
                         val w = info.size.width
                         val h = info.size.height
                         var sample = 1
-                        while ((w / sample) > targetMaxSample || (h / sample) > targetMaxSample) {
+                        while ((w / (sample * 2)) >= decodeFloorPx &&
+                            (h / (sample * 2)) >= decodeFloorPx
+                        ) {
+                            sample *= 2
+                        }
+                        if (sample > 1) {
+                            decoder.setTargetSampleSize(sample)
+                        }
+                    }
+                } catch (_: Throwable) {
+                    null
+                }
+            }
+
+            val loadedBitmap = originalBitmap ?: return null
+            val orientedBitmap = if (decodedViaBitmapFactory) {
+                fixOrientation(context, uri, loadedBitmap)
+            } else {
+                loadedBitmap
+            }
+
+            try {
+                compressBitmapToDualProductPhotos(orientedBitmap)
+            } finally {
+                if (orientedBitmap !== loadedBitmap && !orientedBitmap.isRecycled) {
+                    orientedBitmap.recycle()
+                }
+                if (!loadedBitmap.isRecycled) {
+                    loadedBitmap.recycle()
+                }
+            }
+        } catch (e: Throwable) {
+            e.printStackTrace()
+            null
+        }
+    }
+
+    /**
+     * Encodes both the 1000px JPEG-84 full image and the 300px JPEG-75 thumbnail independently
+     * from the same original oriented [originalBitmap].
+     */
+    fun compressBitmapToDualProductPhotos(
+        originalBitmap: Bitmap
+    ): DualProductPhotoResult? {
+        if (originalBitmap.width <= 0 || originalBitmap.height <= 0) return null
+        return try {
+            val fullBmp = scaleBitmapProgressive(originalBitmap, PRODUCT_FULL_MAX_DIMENSION_PX)
+            val fullWidth = fullBmp.width
+            val fullHeight = fullBmp.height
+            val fullBase64 = try {
+                encodeBitmapToJpegDataUrl(
+                    bitmap = fullBmp,
+                    qualitySteps = PRODUCT_FULL_QUALITY_STEPS,
+                    maxBytes = PRODUCT_FULL_MAX_BYTES,
+                    maxChars = PRODUCT_FULL_MAX_CHARS
+                )
+            } finally {
+                if (fullBmp !== originalBitmap && !fullBmp.isRecycled) {
+                    fullBmp.recycle()
+                }
+            } ?: return null
+
+            val thumbBmp = scaleBitmapProgressive(originalBitmap, PRODUCT_THUMB_MAX_DIMENSION_PX)
+            val thumbBase64 = try {
+                encodeBitmapToJpegDataUrl(
+                    bitmap = thumbBmp,
+                    qualitySteps = PRODUCT_THUMB_QUALITY_STEPS,
+                    maxBytes = PRODUCT_THUMB_MAX_BYTES,
+                    maxChars = PRODUCT_THUMB_MAX_CHARS
+                )
+            } finally {
+                if (thumbBmp !== originalBitmap && !thumbBmp.isRecycled) {
+                    thumbBmp.recycle()
+                }
+            } ?: return null
+
+            DualProductPhotoResult(
+                thumbnailBase64 = thumbBase64,
+                fullBase64 = fullBase64,
+                fullWidth = fullWidth,
+                fullHeight = fullHeight
+            )
+        } catch (e: Throwable) {
+            e.printStackTrace()
+            null
+        }
+    }
+
+    private fun encodeBitmapToJpegDataUrl(
+        bitmap: Bitmap,
+        qualitySteps: IntArray,
+        maxBytes: Int,
+        maxChars: Int
+    ): String? {
+        var lastEncoded: String? = null
+        for (stepQuality in qualitySteps) {
+            val safeQuality = stepQuality.coerceIn(30, 95)
+            val byteArray = ByteArrayOutputStream().use { out ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, safeQuality, out)
+                out.toByteArray()
+            }
+            val encoded = "data:image/jpeg;base64,${Base64.encodeToString(byteArray, Base64.NO_WRAP)}"
+            lastEncoded = encoded
+            if (byteArray.size <= maxBytes && encoded.length <= maxChars) {
+                return encoded
+            }
+        }
+        return lastEncoded
+    }
+
+    /**
+     * Compacts an oversized inline Base64 data URL into a crisp 800x800 1:1 JPEG data URL
+     * under 120 KB using quality steps (80, 75, 70, 65). Returns null if [rawUri] does not
+     * need compaction or cannot be decoded.
+     */
+    fun compactInlineBase64ForRoom(
+        rawUri: String?,
+        targetMaxChars: Int = LOCAL_ROOM_MAX_IMAGE_CHARS
+    ): String? {
+        val trimmed = rawUri?.trim().orEmpty()
+        if (trimmed.length <= LOCAL_ROOM_MAX_IMAGE_CHARS) return null
+        if (trimmed.startsWith("https://", ignoreCase = true) ||
+            trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("content://", ignoreCase = true) ||
+            trimmed.startsWith("file://", ignoreCase = true) ||
+            trimmed.startsWith("/")
+        ) {
+            return null
+        }
+        return try {
+            val bmp = decodeUncachedBase64Bitmap(
+                dataString = trimmed,
+                maxDimensionPx = MAX_PRODUCT_IMAGE_DIMENSION_PX,
+                preferRgb565 = false
+            ) ?: return null
+            try {
+                val compressed = compressBitmapToBase64(
+                    bitmap = bmp,
+                    maxDimension = MAX_PRODUCT_IMAGE_DIMENSION_PX,
+                    quality = DEFAULT_JPEG_QUALITY,
+                    maxChars = targetMaxChars
+                )
+                if (!compressed.isNullOrBlank() && compressed.length < trimmed.length) {
+                    compressed
+                } else {
+                    null
+                }
+            } finally {
+                if (!bmp.isRecycled) {
+                    bmp.recycle()
+                }
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Compresses image from Uri into a Base64 JPEG data URL:
+     * "data:image/jpeg;base64,..."
+     * Center-crops to 1:1 square, resizes longest side to at most 800px (never upscaling),
+     * and compresses at JPEG quality 80 (stepping down 80, 75, 70, 65 to keep under 120 KB).
+     */
+    fun compressUriToBase64(
+        context: Context,
+        uri: Uri,
+        maxDimension: Int = MAX_PRODUCT_IMAGE_DIMENSION_PX,
+        quality: Int = DEFAULT_JPEG_QUALITY,
+        maxChars: Int = LOCAL_ROOM_MAX_IMAGE_CHARS
+    ): String? {
+        return try {
+            val safeTargetDim = maxDimension.coerceAtLeast(256)
+            var decodedViaBitmapFactory = false
+            var originalBitmap: Bitmap? = null
+
+            try {
+                val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, boundsOptions)
+                }
+
+                var sampleSize = 1
+                val srcW = boundsOptions.outWidth
+                val srcH = boundsOptions.outHeight
+                if (srcW > 0 && srcH > 0) {
+                    while ((srcW / (sampleSize * 2)) >= safeTargetDim &&
+                        (srcH / (sampleSize * 2)) >= safeTargetDim
+                    ) {
+                        sampleSize *= 2
+                    }
+                }
+
+                val decodeOptions = BitmapFactory.Options().apply {
+                    inSampleSize = sampleSize
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                originalBitmap = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, decodeOptions)
+                }
+                if (originalBitmap != null) {
+                    decodedViaBitmapFactory = true
+                }
+            } catch (_: Throwable) {
+                originalBitmap = null
+            }
+
+            if (originalBitmap == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                originalBitmap = try {
+                    val source = ImageDecoder.createSource(context.contentResolver, uri)
+                    ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                        decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                        val w = info.size.width
+                        val h = info.size.height
+                        var sample = 1
+                        while ((w / (sample * 2)) >= safeTargetDim &&
+                            (h / (sample * 2)) >= safeTargetDim
+                        ) {
                             sample *= 2
                         }
                         if (sample > 1) {
@@ -193,14 +504,16 @@ object PhotoCompressor {
     }
 
     /**
-     * Compresses an in-memory Bitmap (e.g. from camera capture) into an efficient Base64 data URL:
+     * Compresses an in-memory Bitmap into a Base64 JPEG data URL:
      * "data:image/jpeg;base64,..."
-     * Steps down dimensions and JPEG quality if needed to stay within [maxChars].
+     * Center-crops to 1:1 square, resizes longest side to at most 800px (never upscaling),
+     * and compresses as JPEG at quality 80, lowering quality in steps (80, 75, 70, 65)
+     * if needed to keep the saved image under 120 KB.
      */
     fun compressBitmapToBase64(
         bitmap: Bitmap,
-        maxDimension: Int = 380,
-        quality: Int = 70,
+        maxDimension: Int = MAX_PRODUCT_IMAGE_DIMENSION_PX,
+        quality: Int = DEFAULT_JPEG_QUALITY,
         maxChars: Int = LOCAL_ROOM_MAX_IMAGE_CHARS
     ): String? {
         return try {
@@ -208,40 +521,30 @@ object PhotoCompressor {
             val height = bitmap.height
             if (width <= 0 || height <= 0) return null
 
-            val passes = listOf(
-                maxDimension to quality,
-                340 to 62,
-                280 to 52,
-                220 to 44,
-                180 to 38
-            )
-            var lastEncoded: String? = null
-            for ((passDim, passQuality) in passes) {
-                val safeDim = passDim.coerceAtLeast(96)
-                val safeQuality = passQuality.coerceIn(30, 95)
-                val scale = safeDim.toFloat() / max(width, height)
-                val scaledBitmap = if (scale < 1.0f) {
-                    Bitmap.createScaledBitmap(
-                        bitmap,
-                        max(1, (width * scale).toInt()),
-                        max(1, (height * scale).toInt()),
-                        true
-                    )
-                } else {
-                    bitmap
-                }
+            val squareBitmap = centerCropAndResizeSquare(bitmap, maxDimension.coerceAtLeast(96))
+            val qualitySteps = if (quality == DEFAULT_JPEG_QUALITY) {
+                QUALITY_STEPS
+            } else {
+                intArrayOf(quality.coerceIn(30, 95), 75, 70, 65).distinct().toIntArray()
+            }
 
-                val byteArray = ByteArrayOutputStream().use { out ->
-                    scaledBitmap.compress(Bitmap.CompressFormat.JPEG, safeQuality, out)
-                    out.toByteArray()
+            var lastEncoded: String? = null
+            try {
+                for (stepQuality in qualitySteps) {
+                    val safeQuality = stepQuality.coerceIn(30, 95)
+                    val byteArray = ByteArrayOutputStream().use { out ->
+                        squareBitmap.compress(Bitmap.CompressFormat.JPEG, safeQuality, out)
+                        out.toByteArray()
+                    }
+                    val encoded = "data:image/jpeg;base64,${Base64.encodeToString(byteArray, Base64.NO_WRAP)}"
+                    lastEncoded = encoded
+                    if (byteArray.size <= MAX_PRODUCT_IMAGE_BYTES && encoded.length <= maxChars) {
+                        return encoded
+                    }
                 }
-                if (scaledBitmap !== bitmap && !scaledBitmap.isRecycled) {
-                    scaledBitmap.recycle()
-                }
-                val encoded = "data:image/jpeg;base64,${Base64.encodeToString(byteArray, Base64.NO_WRAP)}"
-                lastEncoded = encoded
-                if (encoded.length <= maxChars) {
-                    return encoded
+            } finally {
+                if (squareBitmap !== bitmap && !squareBitmap.isRecycled) {
+                    squareBitmap.recycle()
                 }
             }
             lastEncoded
@@ -276,11 +579,10 @@ object PhotoCompressor {
         if (sanitized.isNotEmpty() &&
             (sanitized.startsWith("https://", ignoreCase = true) || sanitized.length <= maxChars)
         ) {
-            // If it's an inline Base64 photo larger than LOCAL_ROOM_MAX_IMAGE_CHARS, compact it so Room stays fast
             if (!sanitized.startsWith("https://", ignoreCase = true) &&
                 sanitized.length > LOCAL_ROOM_MAX_IMAGE_CHARS
             ) {
-                val compacted = compactInlineBase64ForRoom(sanitized, targetMaxChars = min(maxChars, 44_000))
+                val compacted = compactInlineBase64ForRoom(sanitized, targetMaxChars = min(maxChars, LOCAL_ROOM_MAX_IMAGE_CHARS))
                 if (!compacted.isNullOrEmpty()) {
                     return CatalogPhotoNormalizationResult(
                         resolvedUri = compacted,
@@ -315,7 +617,7 @@ object PhotoCompressor {
             }
             else -> {
                 // Inline data URI (oversized / alternate MIME) or raw Base64 string
-                decodeUncachedBase64Bitmap(trimmed, maxDimensionPx = 480, preferRgb565 = false)?.let { bmp ->
+                decodeUncachedBase64Bitmap(trimmed, maxDimensionPx = MAX_PRODUCT_IMAGE_DIMENSION_PX, preferRgb565 = false)?.let { bmp ->
                     val recompressed = compressBitmapToBase64(bmp, maxChars = effectiveMaxChars)
                     if (!bmp.isRecycled) bmp.recycle()
                     recompressed
@@ -366,7 +668,7 @@ object PhotoCompressor {
                 .diskCachePolicy(CachePolicy.READ_ONLY)
                 .networkCachePolicy(CachePolicy.DISABLED)
                 .allowHardware(false)
-                .size(960)
+                .size(1600)
                 .build()
             val result = loader.execute(request) as? SuccessResult ?: return@withContext null
             val (bitmap, shouldRecycle) = drawableToSoftwareBitmap(result.drawable) ?: return@withContext null
@@ -581,6 +883,16 @@ object PhotoCompressor {
                 ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
                 ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
                 ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.postRotate(90f)
+                    matrix.postScale(-1f, 1f)
+                }
+                ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.postRotate(270f)
+                    matrix.postScale(-1f, 1f)
+                }
                 else -> return bitmap
             }
 

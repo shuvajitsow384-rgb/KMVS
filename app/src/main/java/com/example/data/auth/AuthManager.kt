@@ -233,6 +233,19 @@ class AuthManager private constructor(private val appContext: Context) {
         return hasActiveFirebaseSession() && _authState.value is AuthUiState.Authenticated
     }
 
+    fun isOwnerOrAdminDevice(): Boolean {
+        if (!isAuthorizedStaff()) return false
+        val user = (_authState.value as? AuthUiState.Authenticated)?.user ?: _currentUser.value
+        return user != null && (user.role == UserRole.ADMIN || user.isPermanentAdmin)
+    }
+
+    suspend fun verifyOwnerOrAdminDevice(): Boolean {
+        if (!isInitialCheckComplete.value) {
+            isInitialCheckComplete.first { it }
+        }
+        return isOwnerOrAdminDevice()
+    }
+
     suspend fun verifyAuthorizedStaff(): Boolean {
         if (!isInitialCheckComplete.value) {
             isInitialCheckComplete.first { it }
@@ -1301,6 +1314,7 @@ class AuthManager private constructor(private val appContext: Context) {
         // Stop Firestore sync and background workers immediately BEFORE signing out to avoid PERMISSION_DENIED races
         StoreRepository.stopSyncIfInitialized()
         SyncWorker.cancelPeriodicSync(appContext)
+        com.example.notifications.LowStockSummaryWorker.cancelDaily(appContext)
         clearCachedUser()
         _currentUser.value = null
         _authState.value = AuthUiState.Idle

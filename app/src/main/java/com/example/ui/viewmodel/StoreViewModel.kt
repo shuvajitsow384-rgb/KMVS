@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.ai.AiAdvisorUiState
 import com.example.data.ai.AiBusinessAdvisorService
 import com.example.data.model.Customer
+import com.example.data.model.CustomerAccountLink
 import com.example.data.model.Employee
 import com.example.data.model.EmployeeAdvance
 import com.example.data.model.EmployeeAttendance
@@ -13,6 +14,7 @@ import com.example.data.model.EmployeeSalaryDue
 import com.example.data.model.EmployeeSalaryPayment
 import com.example.util.RestoredBackupData
 import com.example.data.model.Expense
+import com.example.data.model.KhataRequest
 import com.example.data.model.LedgerEntry
 import com.example.data.model.OnlineOrder
 import com.example.data.model.PaymentClaim
@@ -43,6 +45,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -70,9 +73,11 @@ import com.example.util.FullStoreTransferBundle
 import com.example.util.MergeConflictPolicy
 import com.example.util.MergeSummaryReport
 import com.example.util.PosCreditSaleLogic
+import com.example.util.PurchaseBillHelper
 import com.example.util.QuotaResetCalculator
 import com.example.util.SaleCostCalculator
 import com.example.util.StaffAccessEngine
+import com.example.util.SupplierPurchaseBillDraftState
 import com.example.util.TransferCloudCancelHandle
 import com.example.util.TransferScopeSelection
 import kotlinx.coroutines.flow.combine
@@ -114,14 +119,19 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     val posIsGlobalWholesaleMode = mutableStateOf(false)
     val posSelectedCustomer = mutableStateOf<Customer?>(null)
     val posSelectedPaymentMode = mutableStateOf(PosCreditSaleLogic.PAYMENT_MODE_CASH)
-    val posCashReceivedInput = mutableStateOf("")
+    val posCashReceivedInput = mutableStateOf<String?>(null)
     val posDiscountInput = mutableStateOf("0")
     val posIsPercentDiscount = mutableStateOf(false)
     val posIsRoundOffEnabled = mutableStateOf(false)
     val posIsCompletingSale = mutableStateOf(false)
+    val posDepositExtraToKhata = mutableStateOf(true)
+    val posDueDate = mutableStateOf("")
     val posHighlightCustomerError = mutableStateOf(false)
     val posPendingCreditLimitWarning =
         mutableStateOf<PosCreditSaleLogic.PayValidationResult.CreditLimitExceeded?>(null)
+
+    private val _purchaseBillDraft = MutableStateFlow(SupplierPurchaseBillDraftState())
+    val purchaseBillDraft: StateFlow<SupplierPurchaseBillDraftState> = _purchaseBillDraft.asStateFlow()
 
     init {
         // Schedule periodic background sync only when signed in and authorized
@@ -132,6 +142,10 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
             repository.remoteWipeAppliedEvents.collect {
                 clearTransientUiSession()
             }
+        }
+        viewModelScope.launch {
+            repository.repairUnscaledVariantCosts()
+            repository.repairSupplierPurchaseLedgers()
         }
     }
 
@@ -193,6 +207,15 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     val ledgerEntries: StateFlow<List<LedgerEntry>> = repository.ledgerEntries
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    /**
+     * Single source of truth for live customer balances computed directly from ledger entries
+     * (never from cached Customer.balance), shared across POS Bill screen and customer selectors.
+     */
+    val customerLedgerBalances: StateFlow<Map<String, Double>> = ledgerEntries
+        .map { entries -> com.example.utils.LedgerCalculator.calculateAllCustomerBalances(entries) }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+
     val lowStockProducts: StateFlow<List<Product>> = combine(products) { (productList) ->
         productList.filter { it.currentStock <= it.lowStockThreshold }.sortedBy { it.currentStock }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -223,6 +246,10 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
 
     val paymentClaims: StateFlow<List<PaymentClaim>> = repository.paymentClaims
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val pendingKhataRequests: StateFlow<List<KhataRequest>> = repository.pendingKhataRequests
+    val rejectedOrRevokedKhataRequests: StateFlow<List<KhataRequest>> = repository.rejectedOrRevokedKhataRequests
+    val approvedCustomerAccounts: StateFlow<List<CustomerAccountLink>> = repository.approvedCustomerAccounts
 
     val employees: StateFlow<List<Employee>> = repository.employees
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -322,6 +349,28 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         _openOrdersDialogRequested.value = false
     }
 
+    private val _openPaymentClaimsRequested = MutableStateFlow(false)
+    val openPaymentClaimsRequested: StateFlow<Boolean> = _openPaymentClaimsRequested.asStateFlow()
+
+    fun requestOpenPaymentClaims() {
+        _openPaymentClaimsRequested.value = true
+    }
+
+    fun consumeOpenPaymentClaimsRequest() {
+        _openPaymentClaimsRequested.value = false
+    }
+
+    private val _openLowStockFilterRequested = MutableStateFlow(false)
+    val openLowStockFilterRequested: StateFlow<Boolean> = _openLowStockFilterRequested.asStateFlow()
+
+    fun requestOpenLowStockFilter() {
+        _openLowStockFilterRequested.value = true
+    }
+
+    fun consumeOpenLowStockFilterRequest() {
+        _openLowStockFilterRequested.value = false
+    }
+
     private val _aiAdvisorState = MutableStateFlow<AiAdvisorUiState>(AiAdvisorUiState.Idle)
     val aiAdvisorState: StateFlow<AiAdvisorUiState> = _aiAdvisorState.asStateFlow()
 
@@ -417,6 +466,10 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
             val res = repository.saveProduct(product)
             onResult(res)
         }
+    }
+
+    suspend fun resolveProductFullImageFile(product: Product): java.io.File? {
+        return repository.resolveProductFullImageFile(product)
     }
 
     fun seedSampleProducts() {
@@ -594,6 +647,28 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateLedgerEntrySmsStatus(
+        entryId: String,
+        status: String,
+        sentAt: Long = System.currentTimeMillis()
+    ) {
+        viewModelScope.launch {
+            repository.updateLedgerEntrySmsStatus(entryId, status, sentAt)
+        }
+    }
+
+    fun setCustomerDontSendSms(
+        customerId: String,
+        dontSendSms: Boolean
+    ) {
+        viewModelScope.launch {
+            repository.setCustomerDontSendSms(customerId, dontSendSms)
+        }
+    }
+
+    fun getLastCreatedLedgerEntryId(customerId: String): String? =
+        repository.getLastCreatedLedgerEntryId(customerId)
+
     fun approvePaymentClaim(
         claim: PaymentClaim,
         confirmedBy: String,
@@ -676,6 +751,46 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
             repository.recordSupplierPayment(supplierId, amount, paidVia, note)
             onComplete()
         }
+    }
+
+    fun openSupplierPurchaseBillDraft(
+        initialSupplier: Supplier?,
+        defaultSuppliers: List<Supplier>
+    ) {
+        val current = _purchaseBillDraft.value
+        if (current.isActive) {
+            if (initialSupplier != null && !current.hasUnsavedChanges() && current.selectedSupplierId != initialSupplier.id) {
+                _purchaseBillDraft.value = current.copy(
+                    selectedSupplierId = initialSupplier.id,
+                    selectedSupplierFallback = initialSupplier
+                )
+            }
+            return
+        }
+        val resolvedSup = initialSupplier ?: defaultSuppliers.firstOrNull()
+        _purchaseBillDraft.value = SupplierPurchaseBillDraftState(
+            isActive = true,
+            selectedSupplierId = resolvedSup?.id,
+            selectedSupplierFallback = resolvedSup,
+            billDateMillis = System.currentTimeMillis()
+        )
+    }
+
+    fun updateSupplierPurchaseBillDraft(
+        transform: (SupplierPurchaseBillDraftState) -> SupplierPurchaseBillDraftState
+    ) {
+        _purchaseBillDraft.value = transform(_purchaseBillDraft.value)
+    }
+
+    fun applyCreatedProductToPurchaseBill(createdProduct: Product) {
+        _purchaseBillDraft.value = PurchaseBillHelper.applyCreatedProductToDraft(
+            draft = _purchaseBillDraft.value,
+            createdProduct = createdProduct
+        )
+    }
+
+    fun clearSupplierPurchaseBillDraft() {
+        _purchaseBillDraft.value = SupplierPurchaseBillDraftState()
     }
 
     fun recordPurchase(
@@ -838,10 +953,31 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun pushDeliveryChargeSettingsToCloud(
+        deliveryChargeEnabled: Boolean,
+        deliveryChargePaise: Long,
+        freeDeliveryAbovePaise: Long,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.pushDeliveryChargeSettingsToCloud(
+                deliveryChargeEnabled = deliveryChargeEnabled,
+                deliveryChargePaise = deliveryChargePaise,
+                freeDeliveryAbovePaise = freeDeliveryAbovePaise
+            )
+            onResult(res)
+        }
+    }
+
     fun onPosPaymentModeChanged(newMode: String) {
         posSelectedPaymentMode.value = newMode
-        // Reset Recv input whenever switching modes so CREDIT defaults to ₹0 and CASH/UPI to netPayable
-        posCashReceivedInput.value = ""
+        if (newMode.equals(PosCreditSaleLogic.PAYMENT_MODE_CREDIT, ignoreCase = true)) {
+            posCashReceivedInput.value = "0"
+        } else {
+            if (posCashReceivedInput.value == "0") {
+                posCashReceivedInput.value = null
+            }
+        }
         posPendingCreditLimitWarning.value = null
         posHighlightCustomerError.value =
             PosCreditSaleLogic.isCreditMissingCustomer(newMode, posSelectedCustomer.value)
@@ -857,7 +993,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     fun onPosHeldBillRestored(restoredMode: String, restoredCustomer: Customer?) {
         posSelectedPaymentMode.value = restoredMode
         posSelectedCustomer.value = restoredCustomer
-        posCashReceivedInput.value = ""
+        posCashReceivedInput.value = if (restoredMode.equals(PosCreditSaleLogic.PAYMENT_MODE_CREDIT, ignoreCase = true)) "0" else null
         posPendingCreditLimitWarning.value = null
         posHighlightCustomerError.value =
             PosCreditSaleLogic.isCreditMissingCustomer(restoredMode, restoredCustomer)
@@ -886,12 +1022,28 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         onSuccess: (Sale, List<SaleItem>, Boolean) -> Unit = { _, _, _ -> },
         onFailure: (String) -> Unit = {}
     ) {
+        if (posCartItems.isEmpty()) {
+            onEmptyCart()
+            return
+        }
         if (posIsCompletingSale.value) return
 
         val selected = posSelectedCustomer.value
         val latestCustomer = if (selected != null) {
-            customers.value.find { it.id == selected.id } ?: selected
+            val baseCustomer = customers.value.find { it.id == selected.id } ?: selected
+            val liveBalance = com.example.utils.LedgerCalculator.calculateCustomerBalance(
+                baseCustomer.id,
+                ledgerEntries.value
+            )
+            baseCustomer.copy(balance = liveBalance)
         } else null
+
+        val effectiveReceived = PosCreditSaleLogic.resolveEffectiveReceivedAmount(
+            paymentMode = posSelectedPaymentMode.value,
+            rawReceivedInput = posCashReceivedInput.value,
+            netPayable = finalTotal
+        )
+        val excess = (effectiveReceived - finalTotal).coerceAtLeast(0.0)
 
         val validation = PosCreditSaleLogic.validateSaleSubmission(
             cartNotEmpty = posCartItems.isNotEmpty(),
@@ -956,6 +1108,19 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                     billDiscountAmount = roundedDiscount
                 )
 
+                val resolvedDueDate = posDueDate.value.trim().ifBlank {
+                    (timestamp + 7L * 24 * 60 * 60 * 1000).toString()
+                }
+
+                val extraToDeposit = if (posDepositExtraToKhata.value && customer != null && excess > 0.005) {
+                    BillDiscountCalculator.round2(excess)
+                } else 0.0
+                val persistedReceivedAmount = when {
+                    extraToDeposit > 0.005 -> BillDiscountCalculator.round2(finalTotal + extraToDeposit)
+                    effectiveReceived > finalTotal + 0.005 && resolved.dueAmount <= 0.005 -> BillDiscountCalculator.round2(effectiveReceived)
+                    else -> resolved.receivedAmount
+                }
+
                 val finalSale = Sale(
                     id = saleId,
                     datetime = timestamp,
@@ -969,26 +1134,31 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                     customerName = customer?.name ?: "Walk-in Customer",
                     isHeld = false,
                     notes = "",
-                    receivedAmount = resolved.receivedAmount,
+                    receivedAmount = persistedReceivedAmount,
                     dueAmount = resolved.dueAmount,
                     previousBalance = customer?.balance ?: 0.0,
+                    khataDeposit = extraToDeposit,
                     staffId = staffId,
                     staffName = staffName,
-                    dueDate = ""
+                    dueDate = resolvedDueDate
                 )
 
                 viewModelScope.launch {
                     val result = repository.recordSale(
                         sale = finalSale,
                         items = saleItemList,
-                        selectedCustomerFallback = customer
+                        selectedCustomerFallback = customer,
+                        depositExtraToKhata = posDepositExtraToKhata.value,
+                        excessAmount = extraToDeposit
                     )
                     if (result.isSuccess) {
                         posCartItems.clear()
-                        posCashReceivedInput.value = ""
+                        posCashReceivedInput.value = null
                         posDiscountInput.value = "0"
                         posIsPercentDiscount.value = false
                         posIsRoundOffEnabled.value = false
+                        posDepositExtraToKhata.value = true
+                        posDueDate.value = ""
                         posSelectedCustomer.value = null
                         posSelectedPaymentMode.value = PosCreditSaleLogic.PAYMENT_MODE_CASH
                         posHighlightCustomerError.value = false
@@ -1156,8 +1326,23 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    val khataItemsBackfillProgress: StateFlow<com.example.util.KhataItemsBackfillProgress> =
+        repository.khataItemsBackfillProgress
+
     suspend fun backfillPublicKhataHistory(): Result<com.example.data.firestore.BackfillResult> {
         return repository.backfillPublicKhataHistory()
+    }
+
+    fun refreshKhataItemsBackfillProgress() {
+        viewModelScope.launch {
+            repository.refreshKhataItemsBackfillProgress()
+        }
+    }
+
+    suspend fun runKhataItemsBackfillBatch(
+        maxWritesPerRun: Int = 200
+    ): Result<com.example.util.KhataItemsBackfillProgress> {
+        return repository.runKhataItemsBackfillBatch(maxWritesPerRun)
     }
 
     fun publishOnlineCatalog(
@@ -1247,10 +1432,22 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun completeOnlineOrder(
+        request: com.example.util.OnlineOrderCompletionRequest,
+        onResult: (Result<com.example.data.repository.OnlineOrderCompletionResult>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.completeOnlineOrderAsSale(request)
+            onResult(res)
+        }
+    }
+
+    fun completeOnlineOrder(
         order: OnlineOrder,
         paymentMode: String,
         selectedCustomer: Customer?,
         staffName: String = "",
+        discountType: com.example.util.BillDiscountType = com.example.util.BillDiscountType.AMOUNT,
+        discountValue: Double = 0.0,
         onResult: (Result<com.example.data.repository.OnlineOrderCompletionResult>) -> Unit = {}
     ) {
         viewModelScope.launch {
@@ -1258,8 +1455,154 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                 order = order,
                 paymentMode = paymentMode,
                 selectedCustomer = selectedCustomer,
-                staffName = staffName
+                staffName = staffName,
+                discountType = discountType,
+                discountValue = discountValue
             )
+            onResult(res)
+        }
+    }
+
+    fun ensureOrRotatePublicBillLink(
+        sale: Sale,
+        items: List<SaleItem>,
+        storeName: String,
+        orderId: String? = null,
+        forceRegenerate: Boolean = false,
+        onResult: (Result<Pair<String, String>>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.ensureOrRotatePublicBillLink(
+                sale = sale,
+                items = items,
+                storeName = storeName,
+                orderId = orderId,
+                forceRegenerate = forceRegenerate
+            )
+            onResult(res)
+        }
+    }
+
+    fun revokePublicBillLink(
+        saleId: String,
+        token: String,
+        orderId: String? = null,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.revokePublicBillLink(
+                saleId = saleId,
+                token = token,
+                orderId = orderId
+            )
+            onResult(res)
+        }
+    }
+
+    fun markPublicBillLinkShared(
+        saleId: String,
+        orderId: String? = null,
+        onResult: (Result<Long>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.markPublicBillLinkShared(
+                saleId = saleId,
+                orderId = orderId
+            )
+            onResult(res)
+        }
+    }
+
+    /**
+     * Strictly Room-only query for the Owner/Admin Daily Discount Report.
+     * Performs ZERO Firestore reads, writes, or listeners.
+     */
+    fun loadRoomSalesForDiscountReport(
+        dayStartMs: Long,
+        dayEndMs: Long,
+        baselineStartMs: Long,
+        onResult: (Triple<List<Sale>, List<Sale>, Map<String, List<SaleItem>>>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val data = repository.loadRoomSalesForDiscountReport(
+                dayStartMs = dayStartMs,
+                dayEndMs = dayEndMs,
+                baselineStartMs = baselineStartMs
+            )
+            onResult(data)
+        }
+    }
+
+    fun saveCustomPaymentModes(
+        modes: List<com.example.data.model.PaymentModeOption>,
+        onResult: (Result<Boolean>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.saveCustomPaymentModes(modes)
+            onResult(res)
+        }
+    }
+
+    fun approveKhataRequest(
+        request: KhataRequest,
+        customer: Customer,
+        reviewedBy: String,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.approveKhataRequest(request, customer, reviewedBy)
+            onResult(res)
+        }
+    }
+
+    fun createCustomerAndApproveKhataRequest(
+        request: KhataRequest,
+        customerName: String,
+        customerPhone: String,
+        creditLimit: Double,
+        reviewedBy: String,
+        onResult: (Result<Customer>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.createCustomerAndApproveKhataRequest(
+                request = request,
+                customerName = customerName,
+                customerPhone = customerPhone,
+                creditLimit = creditLimit,
+                reviewedBy = reviewedBy
+            )
+            onResult(res)
+        }
+    }
+
+    fun rejectKhataRequest(
+        uid: String,
+        reviewedBy: String,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.rejectKhataRequest(uid, reviewedBy)
+            onResult(res)
+        }
+    }
+
+    fun revokeCustomerKhataAccess(
+        link: CustomerAccountLink,
+        reviewedBy: String,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.revokeCustomerKhataAccess(link, reviewedBy)
+            onResult(res)
+        }
+    }
+
+    fun resetKhataRequest(
+        uid: String,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.resetKhataRequest(uid)
             onResult(res)
         }
     }
@@ -1360,13 +1703,16 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         posIsGlobalWholesaleMode.value = false
         posSelectedCustomer.value = null
         posSelectedPaymentMode.value = PosCreditSaleLogic.PAYMENT_MODE_CASH
-        posCashReceivedInput.value = ""
+        posCashReceivedInput.value = null
         posDiscountInput.value = "0"
         posIsPercentDiscount.value = false
         posIsRoundOffEnabled.value = false
+        posDepositExtraToKhata.value = true
+        posDueDate.value = ""
         posIsCompletingSale.value = false
         posHighlightCustomerError.value = false
         posPendingCreditLimitWarning.value = null
+        clearSupplierPurchaseBillDraft()
         _lastCatalogPublishResult.value = null
         _lastCatalogPublishedTimestamp.value = 0L
         _savedAiAnalyses.value = emptyMap()

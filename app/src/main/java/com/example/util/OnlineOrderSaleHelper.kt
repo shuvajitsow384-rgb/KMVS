@@ -4,6 +4,8 @@ import com.example.data.model.Customer
 import com.example.data.model.LedgerEntry
 import com.example.data.model.OnlineOrder
 import com.example.data.model.OnlineOrderItem
+import com.example.data.model.PaymentModeOption
+import com.example.data.model.PaymentModeRegistry
 import com.example.data.model.Product
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
@@ -57,8 +59,27 @@ data class OnlineOrderCompletionPlan(
     val shouldIncrementCompletedOrderCount: Boolean,
     val totalCost: Double,
     val grossProfit: Double,
-    val completedAtMs: Long
-)
+    val completedAtMs: Long,
+    val discountType: String = "",
+    val discountValue: Double = 0.0,
+    val discountAmount: Double = 0.0,
+    val finalTotal: Double = sale.finalAmount,
+    val extraLedgerEntries: List<LedgerEntry> = emptyList(),
+    val productBaseDeductions: Map<String, Double> = emptyMap(),
+    val roundOffPaise: Long = 0L,
+    val deliveryChargePaise: Long = 0L,
+    val deliveryChargeWaiveReason: String = "",
+    val discountPaise: Long = 0L,
+    val discountPercent: Double = 0.0,
+    val discountReason: String = "",
+    val discountApprovedBy: String = "",
+    val utrLast4: String = "",
+    val dueAddedPaise: Long = 0L,
+    val khataDepositPaise: Long = 0L
+) {
+    val allLedgerEntries: List<LedgerEntry>
+        get() = listOfNotNull(ledgerEntry) + extraLedgerEntries
+}
 
 /**
  * Pure domain logic for:
@@ -72,6 +93,7 @@ object OnlineOrderSaleHelper {
     const val WARNING_BADGE_LABEL = "Price changed / Out of stock"
     const val ONLINE_SALE_ID_PREFIX = "online_sale_"
     const val ONLINE_LEDGER_ID_PREFIX = "online_ledger_"
+    const val ONLINE_DEPOSIT_LEDGER_ID_PREFIX = "online_deposit_"
     const val ONLINE_STORE_STAFF_ID = "online_store"
 
     private const val PRICE_TOLERANCE = 0.015
@@ -88,6 +110,9 @@ object OnlineOrderSaleHelper {
 
     fun deterministicLedgerId(orderId: String): String =
         "$ONLINE_LEDGER_ID_PREFIX${orderId.trim()}"
+
+    fun deterministicDepositLedgerId(orderId: String): String =
+        "$ONLINE_DEPOSIT_LEDGER_ID_PREFIX${orderId.trim()}"
 
     fun deterministicSaleItemId(saleId: String, index: Int): String =
         "${saleId}_item_$index"
@@ -273,10 +298,29 @@ object OnlineOrderSaleHelper {
         existingProductsMap: Map<String, Product>,
         existingCustomerLedgerEntries: List<LedgerEntry> = emptyList(),
         staffName: String = "",
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        discountType: BillDiscountType = BillDiscountType.AMOUNT,
+        discountValue: Double = 0.0,
+        configuredPaymentModes: List<PaymentModeOption> = emptyList(),
+        roundOffPaise: Long = 0L,
+        receivedAmountPaise: Long? = null,
+        dueAmountPaise: Long? = null,
+        khataDepositPaise: Long = 0L,
+        discountReason: String = "",
+        discountApprovedBy: String = "",
+        utrLast4: String = "",
+        discountPaiseOverride: Long? = null,
+        deliveryChargePaise: Long = 0L,
+        deliveryChargeWaiveReason: String = "",
+        staffId: String = ""
     ): Result<OnlineOrderCompletionPlan> {
         if (order.id.isBlank()) {
             return Result.failure(IllegalArgumentException("Order ID is missing."))
+        }
+        if (isCompletedStatus(order.status)) {
+            return Result.failure(
+                IllegalStateException("Order #${order.orderNumber.ifBlank { order.id }} is already completed.")
+            )
         }
         if (isCancelledOrRejectedStatus(order.status)) {
             return Result.failure(IllegalStateException("Cancelled or rejected orders cannot be completed."))
@@ -285,16 +329,12 @@ object OnlineOrderSaleHelper {
             return Result.failure(IllegalArgumentException("Cannot complete an order with no items."))
         }
 
-        val normalizedMode = when (paymentMode.trim().uppercase(Locale.ROOT)) {
-            PosCreditSaleLogic.PAYMENT_MODE_UPI -> PosCreditSaleLogic.PAYMENT_MODE_UPI
-            PosCreditSaleLogic.PAYMENT_MODE_CREDIT -> PosCreditSaleLogic.PAYMENT_MODE_CREDIT
-            PosCreditSaleLogic.PAYMENT_MODE_CASH -> PosCreditSaleLogic.PAYMENT_MODE_CASH
-            else -> return Result.failure(IllegalArgumentException("Invalid payment mode: $paymentMode"))
+        val rawModeTrimmed = paymentMode.trim()
+        if (rawModeTrimmed.isBlank() || rawModeTrimmed.equals("HOLD", ignoreCase = true)) {
+            return Result.failure(IllegalArgumentException("Invalid payment mode: $paymentMode"))
         }
-
-        if (normalizedMode == PosCreditSaleLogic.PAYMENT_MODE_CREDIT && selectedCustomer == null) {
-            return Result.failure(IllegalArgumentException(PosCreditSaleLogic.CREDIT_CUSTOMER_REQUIRED_MESSAGE_EN))
-        }
+        val normalizedMode = PaymentModeRegistry.canonicalStorageKey(rawModeTrimmed, configuredPaymentModes)
+        val isCreditMode = PaymentModeRegistry.isCreditMode(normalizedMode)
 
         val saleId = deterministicSaleId(order.id)
         val orderRefId = order.orderNumber.trim().ifBlank { order.id.trim() }
@@ -302,6 +342,7 @@ object OnlineOrderSaleHelper {
 
         val originalProductsMap = linkedMapOf<String, Product>()
         val updatedProductsMap = linkedMapOf<String, Product>()
+        val productBaseDeductions = linkedMapOf<String, Double>()
 
         val saleItems = order.items.mapIndexed { index, item ->
             val currentProd = updatedProductsMap[item.productId]
@@ -350,6 +391,10 @@ object OnlineOrderSaleHelper {
             if (currentProd != null) {
                 val baseMultiplier = PosCartLogic.toBaseMultiplier(currentProd, item.unitType)
                 val deductBaseQty = item.quantity.coerceAtLeast(0.0) * baseMultiplier
+                productBaseDeductions[currentProd.id] = PosCartLogic.roundClean(
+                    (productBaseDeductions[currentProd.id] ?: 0.0) + deductBaseQty,
+                    3
+                )
                 val nextStock = PosCartLogic.roundClean(
                     (currentProd.currentStock - deductBaseQty).coerceAtLeast(0.0),
                     3
@@ -363,46 +408,163 @@ object OnlineOrderSaleHelper {
             normalizedItem
         }
 
-        val itemsSubtotal = BillDiscountCalculator.round2(saleItems.sumOf { it.subtotal })
-        val finalAmount = BillDiscountCalculator.round2(
-            if (order.totalAmount > 0.0) order.totalAmount else itemsSubtotal
+        // Pure integer paise totals: Subtotal - Discount = Amount before round-off; + RoundOff = Payable.
+        val itemsSubtotalPaise = saleItems.sumOf { CompleteOrderCheckoutLogic.rupeesToPaise(it.subtotal) }
+        val orderSubtotalPaise = CompleteOrderCheckoutLogic.computeOrderSubtotalPaise(order)
+        val effectiveSubtotalPaise = if (orderSubtotalPaise > 0L) orderSubtotalPaise else itemsSubtotalPaise
+        val orderSubtotal = CompleteOrderCheckoutLogic.paiseToRupees(effectiveSubtotalPaise)
+
+        if (!discountValue.isFinite() || discountValue < 0.0) {
+            return Result.failure(IllegalArgumentException("Discount cannot be negative."))
+        }
+        if (discountType == BillDiscountType.PERCENT && discountValue > 100.0 + 0.005) {
+            return Result.failure(IllegalArgumentException("Discount percentage cannot exceed 100%."))
+        }
+        if (discountType == BillDiscountType.AMOUNT &&
+            discountPaiseOverride == null &&
+            discountValue > orderSubtotal + 0.005
+        ) {
+            return Result.failure(
+                IllegalArgumentException(
+                    "Discount (₹${BillDiscountCalculator.format2(discountValue)}) cannot exceed subtotal (₹${BillDiscountCalculator.format2(orderSubtotal)})."
+                )
+            )
+        }
+
+        val explicitDiscountPaise = when {
+            discountPaiseOverride != null -> discountPaiseOverride.coerceIn(0L, effectiveSubtotalPaise)
+            discountType == BillDiscountType.AMOUNT -> {
+                CompleteOrderCheckoutLogic.rupeesToPaise(discountValue).coerceIn(0L, effectiveSubtotalPaise)
+            }
+            else -> {
+                val bps = CompleteOrderCheckoutLogic.rupeesToPaise(discountValue).coerceIn(0L, 10_000L)
+                ((effectiveSubtotalPaise * bps) + 5_000L) / 10_000L
+            }
+        }
+
+        val safeDeliveryChargePaise = if (order.isDeliveryOrder) {
+            deliveryChargePaise.coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        val cleanDeliveryWaiveReason = deliveryChargeWaiveReason.trim()
+
+        // Totals order: Item subtotal - Discount + Delivery charge, then Round-off = Payable.
+        val itemTotalAfterDiscountPaise = (effectiveSubtotalPaise - explicitDiscountPaise).coerceAtLeast(0L)
+        val amountBeforeRoundOffPaise = (itemTotalAfterDiscountPaise + safeDeliveryChargePaise).coerceAtLeast(0L)
+        val payablePaise = (amountBeforeRoundOffPaise + roundOffPaise).coerceAtLeast(0L)
+
+        // Keep deliveryChargePaise & roundOffPaise strictly separate from discount and item prices!
+        val explicitDiscountAmount = CompleteOrderCheckoutLogic.paiseToRupees(explicitDiscountPaise)
+        val finalAmount = CompleteOrderCheckoutLogic.paiseToRupees(payablePaise)
+        val storedDiscountType = if (explicitDiscountPaise > 0L) discountType.storageKey else ""
+        val storedDiscountValue = if (explicitDiscountPaise > 0L) BillDiscountCalculator.round2(discountValue) else 0.0
+        val computedDiscountPercent = if (effectiveSubtotalPaise > 0L && explicitDiscountPaise > 0L) {
+            java.math.BigDecimal.valueOf(explicitDiscountPaise)
+                .multiply(java.math.BigDecimal.valueOf(100L))
+                .divide(java.math.BigDecimal.valueOf(effectiveSubtotalPaise), 2, java.math.RoundingMode.HALF_UP)
+                .toDouble()
+        } else {
+            0.0
+        }
+
+        val effectiveSaleSubtotal = CompleteOrderCheckoutLogic.paiseToRupees(
+            if (itemsSubtotalPaise >= effectiveSubtotalPaise - 1L) itemsSubtotalPaise else effectiveSubtotalPaise
         )
-        val discount = BillDiscountCalculator.round2((itemsSubtotal - finalAmount).coerceAtLeast(0.0))
-        val discountedItems = if (discount > 0.005) {
-            BillDiscountCalculator.applyProportionalDiscountToSaleItems(saleItems, discount)
+        val discountedItems = if (explicitDiscountPaise > 0L) {
+            BillDiscountCalculator.applyProportionalDiscountToSaleItems(saleItems, explicitDiscountAmount)
         } else {
             saleItems
         }
 
         val totalCost = discountedItems.sumOf { it.totalCost }
-        val grossProfit = BillDiscountCalculator.round2(finalAmount - totalCost)
+        val productRevenueForGrossProfit = CompleteOrderCheckoutLogic.paiseToRupees(
+            (payablePaise - safeDeliveryChargePaise).coerceAtLeast(0L)
+        )
+        val grossProfit = BillDiscountCalculator.round2(productRevenueForGrossProfit - totalCost)
 
-        val isCredit = normalizedMode == PosCreditSaleLogic.PAYMENT_MODE_CREDIT
+        // Resolve paid / due / excess-adjusted-to-due strictly in paise
+        val resolvedDuePaise = when {
+            dueAmountPaise != null -> dueAmountPaise.coerceIn(0L, payablePaise)
+            isCreditMode -> payablePaise
+            else -> 0L
+        }
+        val resolvedAppliedPaidPaise = when {
+            receivedAmountPaise != null -> receivedAmountPaise.coerceAtLeast(0L)
+            isCreditMode -> 0L
+            else -> (payablePaise - resolvedDuePaise).coerceAtLeast(0L)
+        }
+
+        val creditLedgerId = deterministicLedgerId(order.id)
+        val depositLedgerId = deterministicDepositLedgerId(order.id)
+        val entriesWithoutSelf = existingCustomerLedgerEntries.filterNot {
+            it.id == creditLedgerId || it.id == depositLedgerId
+        }
+        val preSaleBalanceDouble = if (selectedCustomer != null) {
+            if (entriesWithoutSelf.isNotEmpty()) {
+                LedgerCalculator.calculateCustomerBalance(selectedCustomer.id, entriesWithoutSelf)
+            } else {
+                selectedCustomer.balance.coerceAtLeast(0.0)
+            }
+        } else {
+            0.0
+        }
+        val preSaleBalancePaise = CompleteOrderCheckoutLogic.rupeesToPaise(preSaleBalanceDouble).coerceAtLeast(0L)
+        // Adjust-to-due is strictly capped at customer's previous due
+        val effectiveKhataDepositPaise = if (selectedCustomer != null && preSaleBalancePaise > 0L) {
+            khataDepositPaise.coerceIn(0L, preSaleBalancePaise)
+        } else {
+            0L
+        }
+
+        val needsCustomer = isCreditMode || resolvedDuePaise > 0L || effectiveKhataDepositPaise > 0L
+        if (needsCustomer && selectedCustomer == null) {
+            return Result.failure(IllegalArgumentException(PosCreditSaleLogic.CREDIT_CUSTOMER_REQUIRED_MESSAGE_EN))
+        }
+
         val resolvedCustomerName = when {
             selectedCustomer != null && selectedCustomer.name.isNotBlank() -> selectedCustomer.name
             order.customerName.isNotBlank() -> order.customerName.trim()
             else -> "Online Customer"
         }
 
+        val persistedReceivedPaise = when {
+            effectiveKhataDepositPaise > 0L -> maxOf(resolvedAppliedPaidPaise, payablePaise + effectiveKhataDepositPaise)
+            else -> resolvedAppliedPaidPaise
+        }
+        val cleanDiscountReason = discountReason.trim()
+        val cleanApprovedBy = discountApprovedBy.trim()
+        val cleanUtrLast4 = CompleteOrderCheckoutLogic.sanitizeUtrLast4(utrLast4)
+
         val sale = Sale(
             id = saleId,
             datetime = nowMs,
-            totalAmount = itemsSubtotal,
-            discount = discount,
-            discountType = if (discount > 0.005) BillDiscountType.AMOUNT.name else "",
-            discountValue = discount,
+            totalAmount = effectiveSaleSubtotal,
+            discount = explicitDiscountAmount,
+            discountType = storedDiscountType,
+            discountValue = storedDiscountValue,
             finalAmount = finalAmount,
             paymentMode = normalizedMode,
             customerId = selectedCustomer?.id ?: "",
             customerName = resolvedCustomerName,
             isHeld = false,
             notes = onlineOrderLabel,
-            receivedAmount = if (isCredit) 0.0 else finalAmount,
-            dueAmount = if (isCredit) finalAmount else 0.0,
-            previousBalance = if (isCredit) (selectedCustomer?.balance ?: 0.0) else 0.0,
-            staffId = ONLINE_STORE_STAFF_ID,
+            receivedAmount = CompleteOrderCheckoutLogic.paiseToRupees(persistedReceivedPaise),
+            dueAmount = CompleteOrderCheckoutLogic.paiseToRupees(resolvedDuePaise),
+            previousBalance = if (needsCustomer) preSaleBalanceDouble else 0.0,
+            khataDeposit = CompleteOrderCheckoutLogic.paiseToRupees(effectiveKhataDepositPaise),
+            staffId = staffId.trim().ifBlank { ONLINE_STORE_STAFF_ID },
             staffName = staffName.trim().ifBlank { "Online Store" },
             dueDate = "",
+            roundOffPaise = roundOffPaise,
+            discountReason = cleanDiscountReason,
+            discountApprovedBy = cleanApprovedBy,
+            utrLast4 = cleanUtrLast4,
+            deliveryChargePaise = safeDeliveryChargePaise,
+            deliveryChargeWaiveReason = cleanDeliveryWaiveReason,
+            discountPaise = explicitDiscountPaise,
+            discountPercent = computedDiscountPercent,
+            approvedBy = cleanApprovedBy.ifBlank { null },
             needsSync = true
         )
 
@@ -411,36 +573,70 @@ object OnlineOrderSaleHelper {
             return Result.failure(repoValidation.exceptionOrNull() ?: IllegalArgumentException("Invalid sale"))
         }
 
-        var ledgerEntry: LedgerEntry? = null
+        var creditLedgerEntry: LedgerEntry? = null
+        val extraLedgers = mutableListOf<LedgerEntry>()
         var updatedCustomer: Customer? = null
-        if (isCredit && selectedCustomer != null && finalAmount > 0.005) {
-            val ledgerId = deterministicLedgerId(order.id)
-            val entry = LedgerEntry(
-                id = ledgerId,
-                partyType = "CUSTOMER",
-                partyId = selectedCustomer.id,
-                partyName = selectedCustomer.name,
-                type = "SALE_CREDIT",
-                amount = finalAmount,
-                datetime = nowMs,
-                note = "$onlineOrderLabel (Credit)",
-                referenceId = saleId,
-                dueDate = "",
-                needsSync = true
-            )
-            val entriesWithoutSelf = existingCustomerLedgerEntries.filterNot { it.id == ledgerId }
-            val newBalance = LedgerCalculator.calculateCustomerBalance(
-                selectedCustomer.id,
-                entriesWithoutSelf + entry
-            )
-            ledgerEntry = entry
+
+        if (selectedCustomer != null && (resolvedDuePaise > 0L || effectiveKhataDepositPaise > 0L)) {
+            if (resolvedDuePaise > 0L) {
+                val creditNote = if (resolvedAppliedPaidPaise > 0L) {
+                    "$onlineOrderLabel (Split Credit)"
+                } else {
+                    "$onlineOrderLabel (Credit)"
+                }
+                creditLedgerEntry = LedgerEntry(
+                    id = creditLedgerId,
+                    partyType = "CUSTOMER",
+                    partyId = selectedCustomer.id,
+                    partyName = selectedCustomer.name,
+                    type = "SALE_CREDIT",
+                    amount = CompleteOrderCheckoutLogic.paiseToRupees(resolvedDuePaise),
+                    datetime = nowMs,
+                    note = creditNote,
+                    referenceId = saleId,
+                    dueDate = "",
+                    needsSync = true
+                )
+            }
+            if (effectiveKhataDepositPaise > 0L) {
+                extraLedgers.add(
+                    LedgerEntry(
+                        id = depositLedgerId,
+                        partyType = "CUSTOMER",
+                        partyId = selectedCustomer.id,
+                        partyName = selectedCustomer.name,
+                        type = "PAYMENT_RECEIVED",
+                        amount = CompleteOrderCheckoutLogic.paiseToRupees(effectiveKhataDepositPaise),
+                        datetime = nowMs,
+                        note = "Adjusted excess cash from $onlineOrderLabel",
+                        referenceId = saleId,
+                        dueDate = "",
+                        needsSync = true
+                    )
+                )
+            }
+            val newEntries = listOfNotNull(creditLedgerEntry) + extraLedgers
+            val newBalance = if (entriesWithoutSelf.isNotEmpty()) {
+                LedgerCalculator.calculateCustomerBalance(
+                    selectedCustomer.id,
+                    entriesWithoutSelf + newEntries
+                )
+            } else {
+                CompleteOrderCheckoutLogic.paiseToRupees(
+                    (preSaleBalancePaise + resolvedDuePaise - effectiveKhataDepositPaise).coerceAtLeast(0L)
+                )
+            }
             updatedCustomer = selectedCustomer.copy(
                 balance = newBalance,
                 needsSync = true
             )
         }
 
-        val orderPaymentStatus = if (isCredit) "CREDIT" else "PAID"
+        val orderPaymentStatus = when {
+            resolvedDuePaise > 0L && resolvedAppliedPaidPaise > 0L -> "PARTIAL"
+            resolvedDuePaise > 0L || isCreditMode -> "CREDIT"
+            else -> "PAID"
+        }
         val shouldIncrementCompletedCount =
             !isCompletedStatus(order.status) && order.customerId.isNotBlank()
 
@@ -451,16 +647,32 @@ object OnlineOrderSaleHelper {
                 saleItems = discountedItems,
                 originalProducts = originalProductsMap.values.toList(),
                 updatedProducts = updatedProductsMap.values.toList(),
-                originalCustomer = if (isCredit) selectedCustomer else null,
+                originalCustomer = if (updatedCustomer != null) selectedCustomer else null,
                 updatedCustomer = updatedCustomer,
-                ledgerEntry = ledgerEntry,
+                ledgerEntry = creditLedgerEntry,
                 orderPaymentStatus = orderPaymentStatus,
                 orderPaymentMode = normalizedMode,
                 orderRefId = orderRefId,
                 shouldIncrementCompletedOrderCount = shouldIncrementCompletedCount,
                 totalCost = totalCost,
                 grossProfit = grossProfit,
-                completedAtMs = nowMs
+                completedAtMs = nowMs,
+                discountType = storedDiscountType,
+                discountValue = storedDiscountValue,
+                discountAmount = explicitDiscountAmount,
+                finalTotal = finalAmount,
+                extraLedgerEntries = extraLedgers,
+                productBaseDeductions = productBaseDeductions,
+                roundOffPaise = roundOffPaise,
+                deliveryChargePaise = safeDeliveryChargePaise,
+                deliveryChargeWaiveReason = cleanDeliveryWaiveReason,
+                discountPaise = explicitDiscountPaise,
+                discountPercent = computedDiscountPercent,
+                discountReason = cleanDiscountReason,
+                discountApprovedBy = cleanApprovedBy,
+                utrLast4 = cleanUtrLast4,
+                dueAddedPaise = resolvedDuePaise,
+                khataDepositPaise = effectiveKhataDepositPaise
             )
         )
     }

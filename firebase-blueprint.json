@@ -47,6 +47,19 @@
         "isOnlineVisible": { "type": "boolean" }
       }
     },
+    "ProductFullImage": {
+      "title": "ProductFullImage",
+      "description": "High-resolution (~1000px) product preview image stored separately from products/{productId} so catalog reads stay lightweight.",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string" },
+        "fullImageData": { "type": "string", "description": "Base64 JPEG data URI (max ~450 KB raw / < 1 MB doc limit)" },
+        "thumbHash": { "type": "string", "description": "Thumbnail fingerprint for local cache invalidation" },
+        "width": { "type": "number" },
+        "height": { "type": "number" },
+        "updatedAt": { "type": "number", "description": "Epoch milliseconds" }
+      }
+    },
     "Customer": {
       "title": "Customer",
       "description": "Customer Khata account and credit balance.",
@@ -175,6 +188,10 @@
     "/public_catalog/{productId}": {
       "schema": { "$ref": "#/entities/Product" },
       "description": "Online catalog mirror of products."
+    },
+    "/product_full_images/{productId}": {
+      "schema": { "$ref": "#/entities/ProductFullImage" },
+      "description": "Full-resolution (~1000px) product photos fetched on demand by the photo preview dialog."
     },
     "/offers/{offerId}": {
       "schema": { "$ref": "#/entities/StoreRecord" },

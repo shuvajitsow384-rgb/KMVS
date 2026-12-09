@@ -100,10 +100,11 @@ sealed class PosScanResolution {
  */
 object BarcodeScannerEngine {
 
-    const val SAME_BARCODE_DEBOUNCE_MS = 1500L
+    const val SAME_BARCODE_DEBOUNCE_MS = 1200L
     const val IDLE_REFOCUS_INTERVAL_MS = 2000L
-    const val MIN_ANALYSIS_WIDTH = 1920
-    const val MIN_ANALYSIS_HEIGHT = 1080
+    const val GLARE_HINT_DELAY_MS = 3000L
+    const val TARGET_ANALYSIS_WIDTH = 1280
+    const val TARGET_ANALYSIS_HEIGHT = 720
     const val MAX_AUTO_ZOOM_RATIO = 1.8f
 
     const val LOW_LIGHT_ENTER_LUMA = 52.0
@@ -125,7 +126,7 @@ object BarcodeScannerEngine {
     const val AUTO_REFOCUS_COOLDOWN_MS = 3500L
 
     /**
-     * Exact set of 7 supported retail & QR formats (never FORMAT_ALL_FORMATS).
+     * Supported 1D product barcode formats only (QR and all other 2D formats are disabled).
      */
     val SUPPORTED_MLKIT_FORMATS: IntArray = intArrayOf(
         Barcode.FORMAT_EAN_13,
@@ -134,8 +135,47 @@ object BarcodeScannerEngine {
         Barcode.FORMAT_UPC_E,
         Barcode.FORMAT_CODE_128,
         Barcode.FORMAT_CODE_39,
-        Barcode.FORMAT_QR_CODE
+        Barcode.FORMAT_ITF
     )
+
+    /**
+     * Picks the best hardware-supported 30 fps AE target range from Camera2
+     * `CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES` so low light does not throttle the camera
+     * down to ~7 fps and starve continuous autofocus.
+     *
+     * Priority:
+     * 1. Exact fixed [30, 30] if supported
+     * 2. Variable range whose upper bound is 30 with the highest lower bound (e.g. [24, 30] or [15, 30])
+     * 3. Any range containing 30 (lower <= 30 <= upper) with highest lower bound and lowest upper bound
+     * 4. Range with upper closest to 30
+     */
+    fun selectOptimalTargetFpsRange(availableRanges: List<Pair<Int, Int>>?): Pair<Int, Int>? {
+        if (availableRanges.isNullOrEmpty()) return null
+        val valid = availableRanges.filter { (minFps, maxFps) -> minFps > 0 && maxFps >= minFps }
+        if (valid.isEmpty()) return null
+
+        // 1. Fixed 30 fps
+        valid.firstOrNull { (minFps, maxFps) -> minFps == 30 && maxFps == 30 }?.let { return it }
+
+        // 2. Upper == 30 with highest lower bound (keeps frame rate high in indoor lighting)
+        val upper30 = valid.filter { (_, maxFps) -> maxFps == 30 }
+        if (upper30.isNotEmpty()) {
+            return upper30.maxByOrNull { (minFps, _) -> minFps }
+        }
+
+        // 3. Contains 30 (e.g. [15, 60] or [24, 60]) — prefer highest lower, then smallest upper
+        val containing30 = valid.filter { (minFps, maxFps) -> minFps <= 30 && maxFps >= 30 }
+        if (containing30.isNotEmpty()) {
+            return containing30.sortedWith(
+                compareByDescending<Pair<Int, Int>> { it.first }.thenBy { it.second }
+            ).first()
+        }
+
+        // 4. Fallback: highest upper bound closest to 30
+        return valid.minWithOrNull(
+            compareBy<Pair<Int, Int>> { abs(it.second - 30) }.thenByDescending { it.first }
+        )
+    }
 
     /**
      * Centered scan frame in upright preview coordinates (78% width x 42% height, centered).
@@ -147,22 +187,49 @@ object BarcodeScannerEngine {
         bottom = 0.71f
     )
 
-    fun isSupportedFormat(format: Int): Boolean = format in SUPPORTED_MLKIT_FORMATS
+    /**
+     * Slightly padded center crop around [DEFAULT_CENTERED_ROI] (retained for compatibility helpers).
+     */
+    val ANALYSIS_CROP_ROI = NormalizedScanRect(
+        left = 0.06f,
+        top = 0.18f,
+        right = 0.94f,
+        bottom = 0.82f
+    )
+
+    fun isSupportedFormat(format: Int, includeQrCode: Boolean = false): Boolean {
+        if (includeQrCode && format == Barcode.FORMAT_QR_CODE) return true
+        return format in SUPPORTED_MLKIT_FORMATS
+    }
 
     fun buildScannerOptions(
         zoomCallback: ZoomSuggestionOptions.ZoomCallback? = null,
-        maxZoomRatio: Float = MAX_AUTO_ZOOM_RATIO
+        maxZoomRatio: Float = MAX_AUTO_ZOOM_RATIO,
+        includeQrCode: Boolean = false
     ): BarcodeScannerOptions {
         val builder = BarcodeScannerOptions.Builder()
-            .setBarcodeFormats(
+        if (includeQrCode) {
+            builder.setBarcodeFormats(
                 Barcode.FORMAT_EAN_13,
                 Barcode.FORMAT_EAN_8,
                 Barcode.FORMAT_UPC_A,
                 Barcode.FORMAT_UPC_E,
                 Barcode.FORMAT_CODE_128,
                 Barcode.FORMAT_CODE_39,
+                Barcode.FORMAT_ITF,
                 Barcode.FORMAT_QR_CODE
             )
+        } else {
+            builder.setBarcodeFormats(
+                Barcode.FORMAT_EAN_13,
+                Barcode.FORMAT_EAN_8,
+                Barcode.FORMAT_UPC_A,
+                Barcode.FORMAT_UPC_E,
+                Barcode.FORMAT_CODE_128,
+                Barcode.FORMAT_CODE_39,
+                Barcode.FORMAT_ITF
+            )
+        }
         if (zoomCallback != null) {
             builder.setZoomSuggestionOptions(
                 ZoomSuggestionOptions.Builder(zoomCallback)
@@ -180,6 +247,7 @@ object BarcodeScannerEngine {
         Barcode.FORMAT_UPC_E -> "UPC-E"
         Barcode.FORMAT_CODE_128 -> "Code 128"
         Barcode.FORMAT_CODE_39 -> "Code 39"
+        Barcode.FORMAT_ITF -> "ITF"
         Barcode.FORMAT_QR_CODE -> "QR Code"
         else -> "Unknown ($format)"
     }
@@ -248,7 +316,8 @@ object BarcodeScannerEngine {
      */
     fun extractCroppedNv21(
         imageProxy: ImageProxy,
-        roi: NormalizedScanRect = DEFAULT_CENTERED_ROI
+        roi: NormalizedScanRect = ANALYSIS_CROP_ROI,
+        reuseBuffer: ByteArray? = null
     ): CroppedNv21Frame? {
         if (imageProxy.format != ImageFormat.YUV_420_888 || imageProxy.planes.size < 3) {
             return null
@@ -275,7 +344,8 @@ object BarcodeScannerEngine {
             vBuffer = vPlane.buffer.duplicate(),
             vRowStride = vPlane.rowStride,
             vPixelStride = vPlane.pixelStride,
-            crop = crop
+            crop = crop,
+            reuseBuffer = reuseBuffer
         ) ?: return null
 
         return CroppedNv21Frame(
@@ -299,7 +369,8 @@ object BarcodeScannerEngine {
         vBuffer: ByteBuffer,
         vRowStride: Int,
         vPixelStride: Int,
-        crop: PixelCropRect
+        crop: PixelCropRect,
+        reuseBuffer: ByteArray? = null
     ): ByteArray? {
         val cropW = crop.width
         val cropH = crop.height
@@ -308,7 +379,12 @@ object BarcodeScannerEngine {
         val yLimit = yBuffer.limit()
         val uLimit = uBuffer.limit()
         val vLimit = vBuffer.limit()
-        val out = ByteArray(cropW * cropH * 3 / 2)
+        val neededSize = cropW * cropH * 3 / 2
+        val out = if (reuseBuffer != null && reuseBuffer.size == neededSize) {
+            reuseBuffer
+        } else {
+            ByteArray(neededSize)
+        }
 
         // Copy Y plane
         var dstPos = 0
@@ -576,8 +652,36 @@ object BarcodeScannerEngine {
     }
 
     /**
-     * Resolves a scanned barcode in POS mode:
-     * - Checks main barcode and every barcode variant / pack barcode.
+     * Fast read-only pre-check to determine whether a scanned 1D barcode will add to cart
+     * (true -> success beep) or fail/out-of-stock (false -> nack tone), allowing immediate
+     * feedback before UI state mutations.
+     */
+    fun previewPosScanIsSuccess(
+        products: List<Product>,
+        cartItems: List<CartItem>,
+        scannedCode: String
+    ): Boolean {
+        val cleanCode = scannedCode.trim()
+        if (cleanCode.isEmpty()) return false
+        val match = HardwareScannerManager.findProductByBarcode(products, cleanCode) ?: return false
+        val product = match.product
+        val resolvedUnit = if (match.variantBarcode.isBlank()) {
+            PosCartLogic.resolveQuickAddUnit(product)
+        } else {
+            match.unitType
+        }
+        val addBaseUnits = PosCartLogic.toBaseMultiplier(product, resolvedUnit, match.variantBarcode)
+        val existingBaseUnits = cartItems
+            .asSequence()
+            .filter { it.product.id == product.id && !PosCartLogic.isFreeGiftLine(it) }
+            .sumOf { it.quantity * PosCartLogic.toBaseMultiplier(product, it.unitType, it.variantBarcode) }
+        val availableStock = product.currentStock.coerceAtLeast(0.0)
+        return availableStock > 1e-6 && (existingBaseUnits + addBaseUnits) <= availableStock + 1e-6
+    }
+
+    /**
+     * Resolves a scanned product barcode in POS mode:
+     * - Checks exact product barcode (primary, variant, or bulk pack barcode).
      * - Blocks out-of-stock products without adding them to the cart.
      * - Adds +1 of the matched unit (or pack/box variant unit) using existing PosCartLogic.
      */
@@ -639,7 +743,7 @@ object BarcodeScannerEngine {
         val cartTotal = BillDiscountCalculator.round2(cartItems.sumOf { it.subtotal })
 
         return PosScanResolution.AddedToCart(
-            barcode = cleanCode,
+            barcode = match.variantBarcode.ifBlank { product.barcode.ifBlank { cleanCode } },
             product = product,
             displayName = displayName,
             cartItem = updatedItem,

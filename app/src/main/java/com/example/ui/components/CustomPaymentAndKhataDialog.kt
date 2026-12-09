@@ -74,13 +74,16 @@ fun CustomPaymentAndKhataDialog(
     currentDueBalance: Double,
     isSupplier: Boolean = false,
     onDismissRequest: () -> Unit,
-    onSavePayment: (amount: Double, isCreditGiven: Boolean, paymentMode: String, note: String) -> Unit
+    onSavePayment: (amount: Double, isCreditGiven: Boolean, paymentMode: String, note: String) -> Unit,
+    onSaveAdjustment: ((amount: Double, note: String) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val isBn = LanguageManager.isBengali
 
-    // Entry type: false = Payment Received / Made (- Due), true = Give Credit / Due Added (+ Due)
-    var isCreditEntry by remember { mutableStateOf(false) }
+    // Entry type: 0 = Payment Received / Made (- Due), 1 = Give Credit / Due Added (+ Due), 2 = Manual Adjustment (- Due)
+    var selectedEntryType by remember { mutableStateOf(0) }
+    val isCreditEntry = selectedEntryType == 1
+    val isAdjustmentEntry = selectedEntryType == 2
 
     var amountInputText by remember { mutableStateOf("") }
     var selectedPaymentMode by remember { mutableStateOf("CASH") }
@@ -89,12 +92,8 @@ fun CustomPaymentAndKhataDialog(
     val parsedAmount = amountInputText.trim().toDoubleOrNull() ?: 0.0
     val isAmountValid = parsedAmount > 0.0
 
-    val formattedDue = String.format(Locale.US, "%.2f", currentDueBalance)
-    val fullDueChipLabel = if (currentDueBalance % 1.0 == 0.0) {
-        "Full Due (₹${currentDueBalance.toInt()})"
-    } else {
-        "Full Due (₹${String.format(Locale.US, "%.2f", currentDueBalance)})"
-    }
+    val formattedDue = com.example.utils.LedgerCalculator.formatMoney(currentDueBalance)
+    val fullDueChipLabel = "Full Due (₹$formattedDue)"
 
     val appColors = MaterialTheme.appColors
 
@@ -221,14 +220,16 @@ fun CustomPaymentAndKhataDialog(
                         // Option 1: Payment Received / Made (- Due)
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = if (!isCreditEntry) appColors.lightGreenTint else appColors.cardSurface,
+                            color = if (selectedEntryType == 0) appColors.lightGreenTint else appColors.cardSurface,
                             border = BorderStroke(
                                 1.dp,
-                                if (!isCreditEntry) appColors.successGreen else appColors.cardBorder
+                                if (selectedEntryType == 0) appColors.successGreen else appColors.cardBorder
                             ),
                             modifier = Modifier
                                 .weight(1f)
-                                .clickable { isCreditEntry = false }
+                                .heightIn(min = 48.dp)
+                                .clickable { selectedEntryType = 0 }
+                                .testTag("khata_entry_type_payment")
                         ) {
                             Row(
                                 modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
@@ -255,14 +256,16 @@ fun CustomPaymentAndKhataDialog(
                         // Option 2: Give Credit / Due Added (+ Due)
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = if (isCreditEntry) appColors.lightRedTint else appColors.cardSurface,
+                            color = if (selectedEntryType == 1) appColors.lightRedTint else appColors.cardSurface,
                             border = BorderStroke(
                                 1.dp,
-                                if (isCreditEntry) appColors.dangerAccent else appColors.cardBorder
+                                if (selectedEntryType == 1) appColors.dangerAccent else appColors.cardBorder
                             ),
                             modifier = Modifier
                                 .weight(1f)
-                                .clickable { isCreditEntry = true }
+                                .heightIn(min = 48.dp)
+                                .clickable { selectedEntryType = 1 }
+                                .testTag("khata_entry_type_debit")
                         ) {
                             Row(
                                 modifier = Modifier.padding(vertical = 10.dp, horizontal = 8.dp),
@@ -282,6 +285,43 @@ fun CustomPaymentAndKhataDialog(
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = appColors.dangerAccent
+                                )
+                            }
+                        }
+                    }
+
+                    if (!isSupplier && onSaveAdjustment != null) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isAdjustmentEntry) appColors.navyPrimary.copy(alpha = 0.12f) else appColors.cardSurface,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isAdjustmentEntry) appColors.navyPrimary else appColors.cardBorder
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clickable { selectedEntryType = 2 }
+                                .testTag("khata_entry_type_adjustment")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(vertical = 10.dp, horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = null,
+                                    tint = appColors.navyPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isBn) "জমা / সমন্বয় (- বাকি)" else "Manual Credit / Adjustment (- Due)",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = appColors.navyPrimary
                                 )
                             }
                         }
@@ -509,7 +549,11 @@ fun CustomPaymentAndKhataDialog(
                                 if (amt <= 0.0) {
                                     return@Button
                                 }
-                                onSavePayment(amt, isCreditEntry, selectedPaymentMode, noteText)
+                                if (isAdjustmentEntry && onSaveAdjustment != null) {
+                                    onSaveAdjustment(amt, noteText)
+                                } else {
+                                    onSavePayment(amt, isCreditEntry, selectedPaymentMode, noteText)
+                                }
                             },
                             enabled = isAmountValid,
                             shape = RoundedCornerShape(10.dp),

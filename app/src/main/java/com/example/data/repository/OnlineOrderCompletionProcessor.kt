@@ -6,9 +6,11 @@ import com.example.data.database.AppDatabase
 import com.example.data.model.Customer
 import com.example.data.model.LedgerEntry
 import com.example.data.model.OnlineOrder
+import com.example.data.model.PaymentModeOption
 import com.example.data.model.Product
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
+import com.example.util.BillDiscountType
 import com.example.util.OnlineOrderCompletionPlan
 import com.example.util.OnlineOrderSaleHelper
 import java.util.concurrent.ConcurrentHashMap
@@ -71,8 +73,8 @@ class RoomOnlineOrderLocalStore(
             for (prod in plan.updatedProducts) {
                 database.productDao().insertProduct(prod)
             }
-            if (plan.ledgerEntry != null) {
-                database.ledgerDao().insertLedgerEntry(plan.ledgerEntry)
+            for (entry in plan.allLedgerEntries) {
+                database.ledgerDao().insertLedgerEntry(entry)
             }
             if (plan.updatedCustomer != null) {
                 database.customerDao().insertCustomer(plan.updatedCustomer)
@@ -86,8 +88,8 @@ class RoomOnlineOrderLocalStore(
             for (prod in plan.updatedProducts) {
                 database.productDao().insertProduct(prod.copy(needsSync = false))
             }
-            if (plan.ledgerEntry != null) {
-                database.ledgerDao().insertLedgerEntry(plan.ledgerEntry.copy(needsSync = false))
+            for (entry in plan.allLedgerEntries) {
+                database.ledgerDao().insertLedgerEntry(entry.copy(needsSync = false))
             }
             if (plan.updatedCustomer != null) {
                 database.customerDao().insertCustomer(plan.updatedCustomer.copy(needsSync = false))
@@ -102,8 +104,8 @@ class RoomOnlineOrderLocalStore(
             for (origProd in plan.originalProducts) {
                 database.productDao().insertProduct(origProd)
             }
-            if (plan.ledgerEntry != null) {
-                database.ledgerDao().deleteLedgerEntryById(plan.ledgerEntry.id)
+            for (entry in plan.allLedgerEntries) {
+                database.ledgerDao().deleteLedgerEntryById(entry.id)
             }
             if (plan.originalCustomer != null) {
                 database.customerDao().insertCustomer(plan.originalCustomer)
@@ -150,11 +152,30 @@ class OnlineOrderCompletionProcessor(
         paymentMode: String,
         selectedCustomer: Customer?,
         staffName: String = "",
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        discountType: BillDiscountType = BillDiscountType.AMOUNT,
+        discountValue: Double = 0.0,
+        configuredPaymentModes: List<PaymentModeOption> = emptyList(),
+        roundOffPaise: Long = 0L,
+        receivedAmountPaise: Long? = null,
+        dueAmountPaise: Long? = null,
+        khataDepositPaise: Long = 0L,
+        discountReason: String = "",
+        discountApprovedBy: String = "",
+        utrLast4: String = "",
+        discountPaiseOverride: Long? = null,
+        deliveryChargePaise: Long = 0L,
+        deliveryChargeWaiveReason: String = "",
+        staffId: String = ""
     ): Result<OnlineOrderCompletionResult> = withContext(Dispatchers.IO) {
         val cleanOrderId = order.id.trim()
         if (cleanOrderId.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("Order ID is missing."))
+        }
+        if (OnlineOrderSaleHelper.isCompletedStatus(order.status)) {
+            return@withContext Result.failure(
+                IllegalStateException("Order #${order.orderNumber.ifBlank { cleanOrderId }} is already completed.")
+            )
         }
         if (OnlineOrderSaleHelper.isCancelledOrRejectedStatus(order.status)) {
             return@withContext Result.failure(
@@ -201,12 +222,6 @@ class OnlineOrderCompletionProcessor(
                 )
             }
 
-            if (OnlineOrderSaleHelper.isCompletedStatus(order.status)) {
-                return@withContext Result.failure(
-                    IllegalStateException("Order #${order.orderNumber.ifBlank { cleanOrderId }} is already completed.")
-                )
-            }
-
             // 2. Load fresh local products & customer ledger entries
             val productMap = linkedMapOf<String, Product>()
             for (item in order.items) {
@@ -237,7 +252,21 @@ class OnlineOrderCompletionProcessor(
                 existingProductsMap = productMap,
                 existingCustomerLedgerEntries = existingCustomerLedger,
                 staffName = staffName,
-                nowMs = nowMs
+                nowMs = nowMs,
+                discountType = discountType,
+                discountValue = discountValue,
+                configuredPaymentModes = configuredPaymentModes,
+                roundOffPaise = roundOffPaise,
+                receivedAmountPaise = receivedAmountPaise,
+                dueAmountPaise = dueAmountPaise,
+                khataDepositPaise = khataDepositPaise,
+                discountReason = discountReason,
+                discountApprovedBy = discountApprovedBy,
+                utrLast4 = utrLast4,
+                discountPaiseOverride = discountPaiseOverride,
+                deliveryChargePaise = deliveryChargePaise,
+                deliveryChargeWaiveReason = deliveryChargeWaiveReason,
+                staffId = staffId
             )
             val plan = planResult.getOrElse { err ->
                 return@withContext Result.failure(err)

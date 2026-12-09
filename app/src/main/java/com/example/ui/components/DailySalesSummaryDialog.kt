@@ -48,6 +48,7 @@ import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -135,6 +136,7 @@ fun DailySalesSummaryDialog(
     onDeleteSale: (String) -> Unit = {},
     onDeleteReturn: ((String) -> Unit)? = null,
     onProcessReturn: ((SaleReturn, List<ReturnItem>) -> Unit)? = null,
+    onEnsureShareToken: ((String, (String?) -> Unit) -> Unit)? = null,
     onDismissRequest: () -> Unit
 ) {
     val context = LocalContext.current
@@ -246,10 +248,26 @@ fun DailySalesSummaryDialog(
 
     val netProfit = totalProfit - periodShopExpenses - periodStockLoss
 
-    // Payment Mode Aggregations & Debt Repaid (Khata Collection)
-    val cashTotal = filteredSales.filter { it.paymentMode.equals("CASH", ignoreCase = true) }.sumOf { PnlCalculations.resolveSaleRevenue(it) } + returnPnlAdj.cashAdjustment
-    val upiTotal = filteredSales.filter { it.paymentMode.equals("UPI", ignoreCase = true) }.sumOf { PnlCalculations.resolveSaleRevenue(it) } + returnPnlAdj.upiAdjustment
-    val creditTotal = filteredSales.filter { it.paymentMode.equals("CREDIT", ignoreCase = true) }.sumOf { PnlCalculations.resolveSaleRevenue(it) } + returnPnlAdj.creditAdjustment
+    // Payment Mode Aggregations grouped by behavior type (Cash-like, Bank/UPI-like, Credit)
+    // Guarantees cashTotal + upiTotal + creditTotal == totalRevenue across built-in, custom, and split bills.
+    val storeInfoState by com.example.data.store.StoreInfoManager.state.collectAsState()
+    val paymentSummary = remember(
+        filteredSales,
+        returnPnlAdj.modeAdjustments,
+        storeInfoState.paymentModes,
+        storeInfoState.paymentModeBehaviorHistory
+    ) {
+        com.example.data.model.PaymentModeRegistry.summarizeSales(
+            sales = filteredSales,
+            configuredModes = storeInfoState.paymentModes,
+            behaviorHistory = storeInfoState.paymentModeBehaviorHistory,
+            saleRevenueResolver = { PnlCalculations.resolveSaleRevenue(it) },
+            returnModeAdjustments = returnPnlAdj.modeAdjustments
+        )
+    }
+    val cashTotal = paymentSummary.cashLikeTotal
+    val upiTotal = paymentSummary.upiLikeTotal
+    val creditTotal = paymentSummary.creditTotal
 
     val filteredRepayments = remember(ledgerEntries, selectedTimeTab, todayStart, yesterdayStart) {
         ledgerEntries.filter { entry ->
@@ -623,21 +641,96 @@ fun DailySalesSummaryDialog(
                             )
                             Spacer(modifier = Modifier.height(10.dp))
 
+                            val hasCustomSales = paymentSummary.hasCustomModesWithSales
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Column {
-                                    Text("💵 Cash", fontSize = 11.sp, color = appColors.textSecondary)
+                                    Text(
+                                        text = if (hasCustomSales) {
+                                            if (isBn) "💵 নগদ/নগদ-ধরনের" else "💵 Cash / Cash-like"
+                                        } else {
+                                            if (isBn) "💵 নগদ" else "💵 Cash"
+                                        },
+                                        fontSize = 11.sp,
+                                        color = appColors.textSecondary
+                                    )
                                     Text("₹${"%.2f".format(cashTotal)}", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = appColors.successGreen)
                                 }
                                 Column {
-                                    Text("📱 UPI Digital", fontSize = 11.sp, color = appColors.textSecondary)
+                                    Text(
+                                        text = if (hasCustomSales) {
+                                            if (isBn) "📱 ব্যাংক / UPI" else "📱 Bank / UPI"
+                                        } else {
+                                            if (isBn) "📱 UPI ডিজিটাল" else "📱 UPI Digital"
+                                        },
+                                        fontSize = 11.sp,
+                                        color = appColors.textSecondary
+                                    )
                                     Text("₹${"%.2f".format(upiTotal)}", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = appColors.infoAccent)
                                 }
                                 Column {
-                                    Text("📖 Credit (Khata)", fontSize = 11.sp, color = appColors.textSecondary)
+                                    Text(
+                                        text = if (isBn) "📖 বাকি (খাতা)" else "📖 Credit (Khata)",
+                                        fontSize = 11.sp,
+                                        color = appColors.textSecondary
+                                    )
                                     Text("₹${"%.2f".format(creditTotal)}", fontSize = 14.sp, fontWeight = FontWeight.Bold, color = appColors.dangerAccent)
+                                }
+                            }
+
+                            if (hasCustomSales) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                val activeEntries = paymentSummary.entries.filter { kotlin.math.abs(it.amount) > 0.005 }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = appColors.elevatedSurface,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Text(
+                                            text = if (isBn) "মাধ্যম অনুযায়ী বিবরণ (ধরন অনুযায়ী)" else "Breakdown by Payment Mode",
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = appColors.textSecondary
+                                        )
+                                        activeEntries.forEach { entry ->
+                                            val groupTag = when (entry.behavior) {
+                                                com.example.data.model.PaymentModeBehavior.CASH_LIKE -> if (isBn) "নগদ" else "Cash-like"
+                                                com.example.data.model.PaymentModeBehavior.UPI_LIKE -> if (isBn) "ব্যাংক/UPI" else "Bank/UPI"
+                                                com.example.data.model.PaymentModeBehavior.CREDIT -> if (isBn) "বাকি" else "Credit"
+                                            }
+                                            val amtColor = when (entry.behavior) {
+                                                com.example.data.model.PaymentModeBehavior.CASH_LIKE -> appColors.successGreen
+                                                com.example.data.model.PaymentModeBehavior.UPI_LIKE -> appColors.infoAccent
+                                                com.example.data.model.PaymentModeBehavior.CREDIT -> appColors.dangerAccent
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "${entry.displayLabel(isBn)} ($groupTag)",
+                                                    fontSize = 11.5.sp,
+                                                    color = appColors.textPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Text(
+                                                    text = "₹${"%.2f".format(entry.amount)}",
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = amtColor
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
 
@@ -829,20 +922,30 @@ fun DailySalesSummaryDialog(
                                                         verticalAlignment = Alignment.CenterVertically,
                                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                                     ) {
+                                                        val badgeBehavior = com.example.data.model.PaymentModeRegistry.resolveBehavior(
+                                                            rawMode = sale.paymentMode,
+                                                            configuredModes = storeInfoState.paymentModes,
+                                                            behaviorHistory = storeInfoState.paymentModeBehaviorHistory
+                                                        )
+                                                        val badgeText = com.example.data.model.PaymentModeRegistry.resolveDisplayLabel(
+                                                            rawMode = sale.paymentMode,
+                                                            isBn = isBn,
+                                                            configuredModes = storeInfoState.paymentModes
+                                                        )
                                                         Surface(
                                                             shape = RoundedCornerShape(6.dp),
-                                                            color = when (sale.paymentMode.uppercase()) {
-                                                                "CASH" -> appColors.lightGreenTint
-                                                                "UPI" -> appColors.infoTint
-                                                                else -> appColors.lightRedTint
+                                                            color = when (badgeBehavior) {
+                                                                com.example.data.model.PaymentModeBehavior.CASH_LIKE -> appColors.lightGreenTint
+                                                                com.example.data.model.PaymentModeBehavior.UPI_LIKE -> appColors.infoTint
+                                                                com.example.data.model.PaymentModeBehavior.CREDIT -> appColors.lightRedTint
                                                             }
                                                         ) {
                                                             Text(
-                                                                text = sale.paymentMode.uppercase(),
-                                                                color = when (sale.paymentMode.uppercase()) {
-                                                                    "CASH" -> appColors.successGreen
-                                                                    "UPI" -> appColors.infoAccent
-                                                                    else -> appColors.dangerAccent
+                                                                text = badgeText,
+                                                                color = when (badgeBehavior) {
+                                                                    com.example.data.model.PaymentModeBehavior.CASH_LIKE -> appColors.successGreen
+                                                                    com.example.data.model.PaymentModeBehavior.UPI_LIKE -> appColors.infoAccent
+                                                                    com.example.data.model.PaymentModeBehavior.CREDIT -> appColors.dangerAccent
                                                                 },
                                                                 fontSize = 10.sp,
                                                                 fontWeight = FontWeight.Bold,
@@ -1241,65 +1344,67 @@ fun DailySalesSummaryDialog(
                                 contentColor = Color.White
                             )
                         ) {
-                            Text(if (isBn) "বন্ধ করুন" else "Close", fontWeight = FontWeight.Bold, fontSize = adaptiveBodySize(14.sp))
                         }
                     }
                 }
             }
-        }
-    }
 
-    val reprintTarget = receiptSaleToReprint
-    if (reprintTarget != null && reprintTarget.second.isNotEmpty()) {
-        val (sale, items) = reprintTarget
-        val customer = customerMap[sale.customerId]
-        ReceiptModal(
-            sale = sale,
-            items = items,
-            customerPhone = customer?.phone ?: "",
-            customerBalance = customer?.balance,
-            onDismissRequest = { receiptSaleToReprint = null }
-        )
-    }
-
-    val voucherTarget = selectedReturnVoucher
-    if (voucherTarget != null) {
-        val voucherItems = remember(voucherTarget.id, allReturnItems) {
-            allReturnItems.filter { it.returnId == voucherTarget.id }
-        }
-        val phone = customerMap[voucherTarget.customerId]?.phone.orEmpty()
-        ReturnVoucherDetailDialog(
-            saleReturn = voucherTarget,
-            returnItems = voucherItems,
-            customerPhone = phone,
-            justCreated = false,
-            canDeleteReturn = canDeleteReturns,
-            onDeleteReturn = onDeleteReturn,
-            onDismissRequest = { selectedReturnVoucher = null }
-        )
-    }
-
-    if (showSalesHistoryModal) {
-        SalesHistoryDialog(
-            sales = sales,
-            allSaleItems = allSaleItems,
-            products = products,
-            customers = customers,
-            saleReturns = returns,
-            allReturnItems = allReturnItems,
-            staffId = staffId,
-            staffName = staffName,
-            initialSaleId = salesHistoryInitialSaleId,
-            canDeleteSales = canDeleteSales,
-            canDeleteReturns = canDeleteReturns,
-            onDeleteSale = onDeleteSale,
-            onDeleteReturn = onDeleteReturn,
-            onProcessReturn = onProcessReturn,
-            onDismissRequest = {
-                showSalesHistoryModal = false
-                salesHistoryInitialSaleId = null
+            val reprintTarget = receiptSaleToReprint
+            if (reprintTarget != null && reprintTarget.second.isNotEmpty()) {
+                val (sale, items) = reprintTarget
+                val customer = customerMap[sale.customerId]
+                ReceiptModal(
+                    sale = sale,
+                    items = items,
+                    customerPhone = customer?.phone ?: "",
+                    customerBalance = com.example.util.BengaliReceiptTranslator.resolveBillSnapshotBalance(sale),
+                    customer = customer,
+                    onEnsureShareToken = onEnsureShareToken,
+                    onDismissRequest = { receiptSaleToReprint = null }
+                )
             }
-        )
+
+            val voucherTarget = selectedReturnVoucher
+            if (voucherTarget != null) {
+                val voucherItems = remember(voucherTarget.id, allReturnItems) {
+                    allReturnItems.filter { it.returnId == voucherTarget.id }
+                }
+                val phone = customerMap[voucherTarget.customerId]?.phone.orEmpty()
+                ReturnVoucherDetailDialog(
+                    saleReturn = voucherTarget,
+                    returnItems = voucherItems,
+                    customerPhone = phone,
+                    justCreated = false,
+                    canDeleteReturn = canDeleteReturns,
+                    onDeleteReturn = onDeleteReturn,
+                    onDismissRequest = { selectedReturnVoucher = null }
+                )
+            }
+
+            if (showSalesHistoryModal) {
+                SalesHistoryDialog(
+                    sales = sales,
+                    allSaleItems = allSaleItems,
+                    products = products,
+                    customers = customers,
+                    saleReturns = returns,
+                    allReturnItems = allReturnItems,
+                    staffId = staffId,
+                    staffName = staffName,
+                    initialSaleId = salesHistoryInitialSaleId,
+                    canDeleteSales = canDeleteSales,
+                    canDeleteReturns = canDeleteReturns,
+                    onDeleteSale = onDeleteSale,
+                    onDeleteReturn = onDeleteReturn,
+                    onProcessReturn = onProcessReturn,
+                    onEnsureShareToken = onEnsureShareToken,
+                    onDismissRequest = {
+                        showSalesHistoryModal = false
+                        salesHistoryInitialSaleId = null
+                    }
+                )
+            }
+        }
     }
 }
 

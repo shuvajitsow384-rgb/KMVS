@@ -52,6 +52,47 @@ object UpiQrUrlBuilder {
     }
 
     /**
+     * Builds the compact dynamic UPI payment URL for bill checkout and thermal receipt QR codes
+     * using exact integer paise (no floating-point rounding drift).
+     *
+     * Contains ONLY: `pa`, `pn`, `am`, `cu=INR`, `tn`.
+     * Returns null when [upiVpa] is blank, invalid, or a placeholder, or when [amountPaise] <= 0.
+     */
+    fun buildBillCheckoutUpiPayUrl(
+        upiVpa: String,
+        storeName: String,
+        amountPaise: Long,
+        billNo: String,
+        isDuePayment: Boolean = false,
+        customNote: String? = null
+    ): String? {
+        val cleanVpa = sanitizeValidUpiVpa(upiVpa)
+        if (cleanVpa.isBlank()) return null
+        if (amountPaise <= 0L) return null
+
+        val cleanStoreName = storeName.trim().ifBlank { BengaliReceiptTranslator.STORE_NAME_EN }.take(50)
+        val rawBillRef = billNo.trim().removePrefix("#").trim()
+        val normalizedBillRef = rawBillRef.replace(Regex("[^A-Za-z0-9_-]"), "").ifBlank { "BILL" }.take(20)
+
+        val note = customNote?.trim()?.takeIf { it.isNotBlank() }?.take(30)
+            ?: "Bill $normalizedBillRef"
+
+        val rupees = amountPaise / 100L
+        val remPaise = amountPaise % 100L
+        val formattedAmount = "$rupees.${remPaise.toString().padStart(2, '0')}"
+
+        val queryParams = listOf(
+            "pa" to cleanVpa,
+            "pn" to encodeQueryValue(cleanStoreName),
+            "am" to formattedAmount,
+            "cu" to CURRENCY_INR,
+            "tn" to encodeQueryValue(note)
+        )
+
+        return "upi://pay?" + queryParams.joinToString("&") { (k, v) -> "$k=$v" }
+    }
+
+    /**
      * Builds the compact dynamic UPI payment URL for bill checkout and thermal receipt QR codes.
      *
      * Contains ONLY: `pa`, `pn`, `am`, `cu=INR`, `tn`.
@@ -66,31 +107,16 @@ object UpiQrUrlBuilder {
         isDuePayment: Boolean = false,
         customNote: String? = null
     ): String? {
-        val cleanVpa = sanitizeValidUpiVpa(upiVpa)
-        if (cleanVpa.isBlank()) return null
-
         if (!amount.isFinite()) return null
-        val roundedAmount = round(amount * 100.0) / 100.0
-        if (roundedAmount <= 0.0) return null
-
-        val cleanStoreName = storeName.trim().ifBlank { BengaliReceiptTranslator.STORE_NAME_EN }.take(50)
-        val rawBillRef = billNo.trim().removePrefix("#").trim()
-        val normalizedBillRef = rawBillRef.replace(Regex("[^A-Za-z0-9_-]"), "").ifBlank { "BILL" }.take(20)
-
-        val note = customNote?.trim()?.takeIf { it.isNotBlank() }?.take(30)
-            ?: "Bill $normalizedBillRef"
-
-        val formattedAmount = String.format(Locale.US, "%.2f", roundedAmount)
-
-        val queryParams = listOf(
-            "pa" to cleanVpa,
-            "pn" to encodeQueryValue(cleanStoreName),
-            "am" to formattedAmount,
-            "cu" to CURRENCY_INR,
-            "tn" to encodeQueryValue(note)
+        val amountPaise = round(amount * 100.0).toLong()
+        return buildBillCheckoutUpiPayUrl(
+            upiVpa = upiVpa,
+            storeName = storeName,
+            amountPaise = amountPaise,
+            billNo = billNo,
+            isDuePayment = isDuePayment,
+            customNote = customNote
         )
-
-        return "upi://pay?" + queryParams.joinToString("&") { (k, v) -> "$k=$v" }
     }
 
     private fun encodeQueryValue(value: String): String =

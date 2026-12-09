@@ -116,10 +116,12 @@ import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
 import com.example.util.BulkTierInputSnapshot
 import com.example.util.CategoryPolicy
+import com.example.util.DualProductPhotoResult
 import com.example.util.FormSectionTarget
 import com.example.util.PhotoCompressor
 import com.example.util.ProductFormErrorField
 import com.example.util.ProductFormValidator
+import com.example.util.ProductFullImageStore
 import com.example.util.ProductVariantParser
 import com.example.util.ProductVariantRecord
 import com.example.util.VariantInputSnapshot
@@ -127,6 +129,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
 import java.util.UUID
 
@@ -157,7 +160,7 @@ fun AddEditProductDialog(
 ) {
     val overlayHost = LocalFullScreenOverlayHost.current
     val currentView = LocalView.current
-    val isHostedInsideDialog = (currentView.parent as? DialogWindowProvider) != null
+    val isHostedInsideDialog = findDialogWindowProvider(currentView) != null
 
     if (overlayHost != null && !isHostedInsideDialog) {
         val overlayToken = remember { Any() }
@@ -207,7 +210,7 @@ fun AddEditProductDialog(
         ) {
             val view = LocalView.current
             DisposableEffect(view) {
-                val dialogWindow = (view.parent as? DialogWindowProvider)?.window
+                val dialogWindow = findDialogWindowProvider(view)?.window ?: (view.parent as? DialogWindowProvider)?.window
                 if (dialogWindow != null) {
                     dialogWindow.setBackgroundDrawable(ColorDrawable(android.graphics.Color.TRANSPARENT))
                     dialogWindow.setLayout(
@@ -402,7 +405,7 @@ fun AddEditProductFormContent(
         }
     }
     var unitType by remember { mutableStateOf(initialProduct?.unitType?.ifBlank { "piece" } ?: "piece") }
-    var costPrice by remember { mutableStateOf(ProductFormValidator.formatCleanNumber(initialProduct?.costPrice ?: 0.0)) }
+    var costPrice by remember { mutableStateOf(ProductFormValidator.formatCostCleanNumber(initialProduct?.costPrice ?: 0.0)) }
     var sellingPrice by remember { mutableStateOf(ProductFormValidator.formatCleanNumber(initialProduct?.sellingPrice ?: 0.0)) }
     var mrp by remember { mutableStateOf(ProductFormValidator.formatCleanNumber(initialProduct?.mrp ?: 0.0)) }
     var currentStock by remember {
@@ -454,14 +457,21 @@ fun AddEditProductFormContent(
     }
     val extraBulkTiers = remember {
         mutableStateListOf<EditableBulkTier>().apply {
+            val initSell = initialProduct?.sellingPrice ?: 0.0
+            val initMrp = initialProduct?.mrp ?: 0.0
             initialParsedBulkTiers.filter { !it.isPrimaryBulk }.forEach { tier ->
+                val tQty = tier.effectivePackQty()
                 add(
                     EditableBulkTier(
                         unitType = tier.unitLabel.ifBlank { tier.name },
-                        quantityText = ProductFormValidator.formatCleanNumber(tier.effectivePackQty()),
+                        quantityText = ProductFormValidator.formatCleanNumber(tQty),
                         priceText = ProductFormValidator.formatCleanNumber(tier.unitPrice),
                         mrpText = ProductFormValidator.formatCleanNumber(tier.mrp),
-                        barcode = tier.barcode
+                        barcode = tier.barcode,
+                        isPriceAutoScaled = tier.unitPrice <= 0.0 ||
+                            com.example.util.VariantPackSizeHelper.matchesScaledPrice(tier.unitPrice, initSell, tQty),
+                        isMrpAutoScaled = tier.mrp <= 0.0 ||
+                            com.example.util.VariantPackSizeHelper.matchesScaledPrice(tier.mrp, initMrp, tQty)
                     )
                 )
             }
@@ -493,18 +503,20 @@ fun AddEditProductFormContent(
 
     val variants = remember {
         mutableStateListOf<EditableBarcodeVariant>().apply {
+            val initBaseUnit = initialProduct?.unitType?.trim()?.ifBlank { "piece" } ?: "piece"
+            val initSell = initialProduct?.sellingPrice ?: 0.0
+            val initCost = initialProduct?.costPrice ?: 0.0
+            val initMrp = initialProduct?.mrp ?: 0.0
             ProductVariantParser.parseRawJson(initialProduct?.barcodeVariantsJson)
                 .filter { !it.isBulkTier }
                 .forEach { rec ->
                     add(
-                        EditableBarcodeVariant(
-                            barcode = rec.barcode,
-                            name = rec.name,
-                            sellingPriceText = ProductFormValidator.formatCleanNumber(rec.unitPrice),
-                            costPriceText = ProductFormValidator.formatCleanNumber(rec.costPrice),
-                            mrpText = ProductFormValidator.formatCleanNumber(rec.mrp),
-                            packQtyText = ProductFormValidator.formatCleanNumber(rec.effectivePackQty()).ifBlank { "1" },
-                            unitLabel = rec.unitLabel
+                        EditableBarcodeVariant.fromRecord(
+                            rec = rec,
+                            baseUnit = initBaseUnit,
+                            baseSell = initSell,
+                            baseCost = initCost,
+                            baseMrp = initMrp
                         )
                     )
                 }
@@ -776,17 +788,33 @@ fun AddEditProductFormContent(
         }
     }
 
-    // Launchers: Gallery (zero-permission PickVisualMedia) & Camera Preview (runtime CAMERA permission)
+    // Dual-resolution photo staging: holds the sharp 1000px full image generated from the ORIGINAL
+    // camera/gallery file until Save commits it to ProductFullImageStore + Firestore product_full_images.
+    var pendingFullPhoto by remember(initialProduct?.id, formResetKey) {
+        mutableStateOf<DualProductPhotoResult?>(null)
+    }
+    var pendingCameraCapture by remember { mutableStateOf<Pair<File, Uri>?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            pendingCameraCapture?.first?.let { tempFile ->
+                runCatching { tempFile.delete() }
+            }
+        }
+    }
+
+    // Launchers: Gallery (zero-permission PickVisualMedia) & Full-Resolution Camera (TakePicture via FileProvider)
     val photoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
         if (uri != null) {
             coroutineScope.launch {
-                val base64 = withContext(Dispatchers.IO) {
-                    PhotoCompressor.compressUriToBase64(context, uri)
+                val dual = withContext(Dispatchers.IO) {
+                    PhotoCompressor.compressUriToDualProductPhotos(context, uri)
                 }
-                if (!base64.isNullOrEmpty()) {
-                    imageUri = base64
+                if (dual != null) {
+                    imageUri = dual.thumbnailBase64
+                    pendingFullPhoto = dual
                     cameraPermissionNotice = null
                 } else {
                     cameraPermissionNotice = if (isBn) {
@@ -799,16 +827,23 @@ fun AddEditProductFormContent(
         }
     }
 
-    val cameraPreviewLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicturePreview()
-    ) { bitmap ->
-        if (bitmap != null) {
+    val cameraCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val capture = pendingCameraCapture
+        pendingCameraCapture = null
+        if (success && capture != null) {
             coroutineScope.launch {
-                val base64 = withContext(Dispatchers.IO) {
-                    PhotoCompressor.compressBitmapToBase64(bitmap)
+                val dual = withContext(Dispatchers.IO) {
+                    try {
+                        PhotoCompressor.compressUriToDualProductPhotos(context, capture.second)
+                    } finally {
+                        runCatching { capture.first.delete() }
+                    }
                 }
-                if (!base64.isNullOrEmpty()) {
-                    imageUri = base64
+                if (dual != null) {
+                    imageUri = dual.thumbnailBase64
+                    pendingFullPhoto = dual
                     cameraPermissionNotice = null
                 } else {
                     cameraPermissionNotice = if (isBn) {
@@ -818,6 +853,24 @@ fun AddEditProductFormContent(
                     }
                 }
             }
+        } else if (capture != null) {
+            runCatching { capture.first.delete() }
+        }
+    }
+
+    val launchFullResCamera = {
+        pendingCameraCapture?.first?.let { oldFile -> runCatching { oldFile.delete() } }
+        val created = runCatching { PhotoCompressor.createProductCameraTempFile(context) }.getOrNull()
+        if (created != null) {
+            pendingCameraCapture = created
+            cameraPermissionNotice = null
+            cameraCaptureLauncher.launch(created.second)
+        } else {
+            cameraPermissionNotice = if (isBn) {
+                "ক্যামেরার জন্য ফাইল তৈরি করা যায়নি। আবার চেষ্টা করুন।"
+            } else {
+                "Could not prepare camera file. Please try again."
+            }
         }
     }
 
@@ -825,8 +878,7 @@ fun AddEditProductFormContent(
         contract = ActivityResultContracts.RequestPermission()
     ) { isGranted ->
         if (isGranted) {
-            cameraPermissionNotice = null
-            cameraPreviewLauncher.launch(null)
+            launchFullResCamera()
         } else {
             cameraPermissionNotice = if (isBn) {
                 "ক্যামেরা দিয়ে ছবি তুলতে অনুমতির প্রয়োজন।"
@@ -842,8 +894,7 @@ fun AddEditProductFormContent(
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
-            cameraPermissionNotice = null
-            cameraPreviewLauncher.launch(null)
+            launchFullResCamera()
         } else {
             cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
@@ -1020,6 +1071,20 @@ fun AddEditProductFormContent(
             needsSync = true
         )
 
+        val stagedFull = pendingFullPhoto
+        if (stagedFull != null && savedProduct.imageUri.isNotBlank()) {
+            ProductFullImageStore.stagePendingUpload(
+                context = context,
+                productId = savedProduct.id,
+                thumbUri = savedProduct.imageUri,
+                fullBase64 = stagedFull.fullBase64,
+                width = stagedFull.fullWidth,
+                height = stagedFull.fullHeight
+            )
+        } else if (savedProduct.imageUri.isBlank() && !initialProduct?.imageUri.isNullOrBlank()) {
+            ProductFullImageStore.clearLocalAndMarkDelete(context, savedProduct.id)
+        }
+
         if (saveAndAddAnother && onSaveAndAddAnother != null) {
             onSaveAndAddAnother(savedProduct)
             // Clear form fields while preserving Category and Primary Unit selection
@@ -1034,6 +1099,7 @@ fun AddEditProductFormContent(
             lowStockThreshold = "5"
             barcode = ""
             imageUri = ""
+            pendingFullPhoto = null
             expiryDate = ""
             secondaryUnitType = ""
             secondaryUnitRatio = ""
@@ -1606,7 +1672,7 @@ fun AddEditProductFormContent(
                             CompactOutlinedTextField(
                                 value = sellingPrice,
                                 onValueChange = {
-                                    sellingPrice = it
+                                    sellingPrice = com.example.util.PurchaseBillHelper.sanitizeDecimalInput(it)
                                     errorMessage = null
                                 },
                                 label = if (isBn) "বিক্রি দাম ₹ / $cleanBaseUnit *" else "Selling ₹ / $cleanBaseUnit *",
@@ -1621,7 +1687,7 @@ fun AddEditProductFormContent(
                             CompactOutlinedTextField(
                                 value = mrp,
                                 onValueChange = {
-                                    mrp = it
+                                    mrp = com.example.util.PurchaseBillHelper.sanitizeDecimalInput(it)
                                     errorMessage = null
                                 },
                                 label = if (isBn) "MRP ₹ / $cleanBaseUnit" else "MRP ₹ / $cleanBaseUnit",
@@ -1642,7 +1708,7 @@ fun AddEditProductFormContent(
                             CompactOutlinedTextField(
                                 value = costPrice,
                                 onValueChange = {
-                                    costPrice = it
+                                    costPrice = com.example.util.PurchaseBillHelper.sanitizeCostInput(it)
                                     errorMessage = null
                                 },
                                 label = if (isBn) "কেনা দাম ₹ / $cleanBaseUnit" else "Cost ₹ / $cleanBaseUnit",
@@ -1657,7 +1723,7 @@ fun AddEditProductFormContent(
                             CompactOutlinedTextField(
                                 value = currentStock,
                                 onValueChange = {
-                                    currentStock = it
+                                    currentStock = com.example.util.PurchaseBillHelper.sanitizeQuantityInput(it, unitType)
                                     errorMessage = null
                                 },
                                 label = if (isBn) "স্টক ($pluralBaseUnit)" else "Stock ($pluralBaseUnit)",
@@ -1819,7 +1885,10 @@ fun AddEditProductFormContent(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                                 )
                             },
-                            onClearPhoto = { imageUri = "" }
+                            onClearPhoto = {
+                                imageUri = ""
+                                pendingFullPhoto = null
+                            }
                         )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                         OnlineVisibilityQuickToggleRow(
@@ -1935,6 +2004,7 @@ fun AddEditProductFormContent(
                             sellingPrice = parsedSelling,
                             costPrice = parsedCost,
                             currentStock = parsedStock,
+                            mrp = parsedMrp,
                             secondaryUnitType = secondaryUnitType,
                             onSecondaryUnitTypeChange = {
                                 secondaryUnitType = it
@@ -2085,6 +2155,15 @@ fun AddEditProductFormContent(
                                     )
                                     variants[idx] = variants[idx].copy(barcode = newCode)
                                 }
+                            },
+                            onGenerateNewVariantBarcode = {
+                                val excluded = (variants.map { it.barcode } +
+                                    extraBulkTiers.map { it.barcode } +
+                                    barcode + bulkBarcode).toSet()
+                                ProductFormValidator.generateUniqueBarcode(
+                                    existingProducts = existingProducts,
+                                    extraExcluded = excluded
+                                )
                             },
                             onScanVariantBarcode = { idx -> showScannerForVariantIndex = idx },
                             resetKey = formResetKey,

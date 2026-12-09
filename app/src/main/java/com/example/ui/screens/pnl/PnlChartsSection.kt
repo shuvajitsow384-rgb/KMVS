@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.defaultMinSize
@@ -881,11 +882,14 @@ fun PnlLowStockBanner(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(14.dp),
+                .padding(12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
                     color = PnlCardSurface,
@@ -901,13 +905,27 @@ fun PnlLowStockBanner(
                     }
                 }
                 Spacer(modifier = Modifier.width(10.dp))
-                Column {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        val restockHeadline = if (isBn) {
+                            "${snapshot.lowStockTotalCount} টি পণ্য স্টক কম"
+                        } else if (snapshot.lowStockTotalCount == 1) {
+                            "1 Item Needs Restocking"
+                        } else {
+                            "${snapshot.lowStockTotalCount} Items Need Restocking"
+                        }
                         Text(
-                            text = if (isBn) "${snapshot.lowStockTotalCount} টি পণ্য স্টক কম" else "${snapshot.lowStockTotalCount} Items Need Restocking",
+                            text = restockHeadline,
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp,
-                            color = PnlBrightRed
+                            lineHeight = 17.sp,
+                            color = PnlBrightRed,
+                            modifier = Modifier.weight(1f, fill = false),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         if (snapshot.outOfStockCount > 0) {
                             Spacer(modifier = Modifier.width(6.dp))
@@ -916,20 +934,29 @@ fun PnlLowStockBanner(
                                 color = PnlFilledRed
                             ) {
                                 Text(
-                                    text = "${snapshot.outOfStockCount} OUT",
+                                    text = if (isBn) "${snapshot.outOfStockCount} শেষ" else "${snapshot.outOfStockCount} OUT",
                                     fontSize = 9.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = Color.White,
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                 )
                             }
                         }
                     }
+                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = "Est. Reorder Cost: ${PnlCalculations.formatInr(snapshot.estReorderCost)}",
+                        text = if (isBn) {
+                            "আনুমানিক রিস্টক খরচ: ${PnlCalculations.formatInr(snapshot.estReorderCost)}"
+                        } else {
+                            "Est. Reorder Cost: ${PnlCalculations.formatInr(snapshot.estReorderCost)}"
+                        },
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = PnlBrightRed
+                        color = PnlBrightRed,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     if (previewText.isNotBlank()) {
                         Text(
@@ -948,14 +975,17 @@ fun PnlLowStockBanner(
                 onClick = onOpenReorderHub,
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = PnlFilledRed, contentColor = Color.White),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
+                    .defaultMinSize(minWidth = 1.dp, minHeight = 44.dp)
                     .testTag("pnl_reorder_hub_button")
             ) {
                 Text(
                     text = if (isBn) "রি-অর্ডার হাব" else "Reorder Hub",
                     fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    softWrap = false
                 )
                 Icon(Icons.Default.ChevronRight, contentDescription = null, modifier = Modifier.size(15.dp))
             }

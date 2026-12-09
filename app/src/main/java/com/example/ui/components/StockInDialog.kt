@@ -51,9 +51,24 @@ fun StockInDialog(
     val isBn = LanguageManager.isBengali
     val appColors = MaterialTheme.appColors
 
-    var addQtyInput by remember { mutableStateOf(if (presetQty > 0) (if (presetQty % 1.0 == 0.0) presetQty.toInt().toString() else presetQty.toString()) else "") }
-    var costPriceInput by remember { mutableStateOf(if (product.costPrice > 0) product.costPrice.toString() else "20.0") }
-    var sellingPriceInput by remember { mutableStateOf(if (product.sellingPrice > 0) product.sellingPrice.toString() else "22.0") }
+    var addQtyInput by remember {
+        mutableStateOf(
+            if (presetQty > 0) com.example.util.PurchaseBillHelper.formatQtyInput(presetQty, product.unitType).ifEmpty { "1" }
+            else ""
+        )
+    }
+    var costPriceInput by remember {
+        mutableStateOf(
+            if (product.costPrice > 0) com.example.util.PurchaseBillHelper.formatCostNumber(product.costPrice)
+            else "20"
+        )
+    }
+    var sellingPriceInput by remember {
+        mutableStateOf(
+            if (product.sellingPrice > 0) com.example.util.PurchaseBillHelper.formatInputNumber(product.sellingPrice)
+            else "22"
+        )
+    }
     var expiryDateInput by remember {
         mutableStateOf(ExpiryDetailHelper.normalizeToIso(product.expiryDate) ?: "")
     }
@@ -108,9 +123,20 @@ fun StockInDialog(
                     // Add Stock Quantity Input Box
                     OutlinedTextField(
                         value = addQtyInput,
-                        onValueChange = { addQtyInput = it },
+                        onValueChange = {
+                            addQtyInput = com.example.util.PurchaseBillHelper.sanitizeQuantityInput(
+                                raw = it,
+                                unitType = product.unitType
+                            )
+                        },
                         placeholder = { Text("Add Stock Quantity (${product.unitType})", fontSize = 13.sp, color = appColors.textMuted) },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = if (com.example.util.PurchaseBillHelper.allowsDecimalQuantity(product.unitType)) {
+                                KeyboardType.Decimal
+                            } else {
+                                KeyboardType.Number
+                            }
+                        ),
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedContainerColor = appColors.cardSurface,
                             unfocusedContainerColor = appColors.cardSurface,
@@ -129,7 +155,9 @@ fun StockInDialog(
                     ) {
                         OutlinedTextField(
                             value = costPriceInput,
-                            onValueChange = { costPriceInput = it },
+                            onValueChange = {
+                                costPriceInput = com.example.util.PurchaseBillHelper.sanitizeCostInput(it)
+                            },
                             label = { Text("New Cost (₹)", fontSize = 11.sp) },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             colors = OutlinedTextFieldDefaults.colors(
@@ -145,7 +173,9 @@ fun StockInDialog(
 
                         OutlinedTextField(
                             value = sellingPriceInput,
-                            onValueChange = { sellingPriceInput = it },
+                            onValueChange = {
+                                sellingPriceInput = com.example.util.PurchaseBillHelper.sanitizeDecimalInput(it)
+                            },
                             label = { Text("New Selling (₹)", fontSize = 11.sp) },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                             colors = OutlinedTextFieldDefaults.colors(
@@ -237,14 +267,14 @@ fun StockInDialog(
 
                         Button(
                             onClick = {
-                                val addedQty = addQtyInput.toDoubleOrNull() ?: 0.0
+                                val addedQty = com.example.util.PurchaseBillHelper.parseDecimalOrNull(addQtyInput) ?: 0.0
                                 if (addedQty <= 0) {
                                     errorMessage = "Please enter a valid stock quantity > 0"
                                     return@Button
                                 }
 
-                                val parsedCost = costPriceInput.toDoubleOrNull() ?: product.costPrice
-                                val parsedSelling = sellingPriceInput.toDoubleOrNull() ?: product.sellingPrice
+                                val parsedCost = com.example.util.PurchaseBillHelper.parseDecimalOrNull(costPriceInput) ?: product.costPrice
+                                val parsedSelling = com.example.util.PurchaseBillHelper.parseDecimalOrNull(sellingPriceInput) ?: product.sellingPrice
 
                                 val normalizedExpiry = ExpiryDetailHelper.normalizeToIso(expiryDateInput)
                                     ?: expiryDateInput.trim()
@@ -256,13 +286,19 @@ fun StockInDialog(
                                     expiryDate = normalizedExpiry.ifBlank { product.expiryDate }
                                 )
 
+                                val roundedSubtotal = com.example.util.PurchaseBillHelper.computeLineSubtotal(
+                                    quantityInput = addQtyInput,
+                                    unitCostInput = costPriceInput,
+                                    fallbackCost = product.costPrice
+                                )
+
                                 val pId = UUID.randomUUID().toString()
                                 val purchase = Purchase(
                                     id = pId,
                                     datetime = System.currentTimeMillis(),
                                     supplierName = selectedSupplier ?: "Direct Restock",
-                                    totalAmount = addedQty * parsedCost,
-                                    amountPaid = addedQty * parsedCost,
+                                    totalAmount = roundedSubtotal,
+                                    amountPaid = roundedSubtotal,
                                     paymentMode = "CASH",
                                     notes = "Restock: ${product.nameEn}"
                                 )
@@ -273,7 +309,7 @@ fun StockInDialog(
                                     productName = product.nameEn,
                                     quantity = addedQty,
                                     unitCost = parsedCost,
-                                    subtotal = addedQty * parsedCost,
+                                    subtotal = roundedSubtotal,
                                     batchNumber = batchNumberInput.trim(),
                                     expiryDate = normalizedExpiry
                                 )

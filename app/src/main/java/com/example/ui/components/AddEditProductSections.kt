@@ -23,12 +23,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.TrendingDown
 import androidx.compose.material.icons.filled.TrendingUp
 import androidx.compose.material.icons.filled.WarningAmber
@@ -63,10 +65,14 @@ import coil.compose.AsyncImage
 import com.example.ui.theme.appColors
 import com.example.util.ExpiryUrgency
 import com.example.util.ExpiryUtils
+import com.example.util.PackSizePreset
 import com.example.util.PhotoCompressor
 import com.example.util.PricingMetrics
 import com.example.util.ProductFormValidator
+import com.example.util.ProductVariantRecord
+import com.example.util.VariantPackSizeHelper
 import java.util.Locale
+import kotlin.math.abs
 
 data class EditableBarcodeVariant(
     val barcode: String = "",
@@ -75,16 +81,262 @@ data class EditableBarcodeVariant(
     val costPriceText: String = "",
     val mrpText: String = "",
     val packQtyText: String = "1",
-    val unitLabel: String = ""
-)
+    val unitLabel: String = "",
+    val displayQtyText: String = packQtyText,
+    val isSellAutoScaled: Boolean = true,
+    val isCostAutoScaled: Boolean = true,
+    val isMrpAutoScaled: Boolean = true
+) {
+    fun effectiveBasePackQty(): Double {
+        return packQtyText.trim().toDoubleOrNull()?.takeIf { it > 0.0 } ?: 1.0
+    }
+
+    fun applyPreset(
+        preset: PackSizePreset,
+        baseUnit: String,
+        baseSell: Double,
+        baseCost: Double,
+        baseMrp: Double
+    ): EditableBarcodeVariant {
+        val nextName = if (VariantPackSizeHelper.isPresetDerivedName(name, baseUnit)) {
+            preset.suggestedName
+        } else {
+            name
+        }
+        val nextBaseQty = preset.basePackQty
+        return copy(
+            name = nextName,
+            unitLabel = preset.unitLabel,
+            displayQtyText = ProductFormValidator.formatCleanNumber(preset.displayQty),
+            packQtyText = ProductFormValidator.formatCleanNumber(nextBaseQty),
+            sellingPriceText = if (isSellAutoScaled && baseSell > 0.0) {
+                VariantPackSizeHelper.formatScaledPrice(baseSell, nextBaseQty)
+            } else sellingPriceText,
+            costPriceText = if (isCostAutoScaled && baseCost > 0.0) {
+                VariantPackSizeHelper.formatScaledPrice(baseCost, nextBaseQty)
+            } else costPriceText,
+            mrpText = if (isMrpAutoScaled && baseMrp > 0.0) {
+                VariantPackSizeHelper.formatScaledPrice(baseMrp, nextBaseQty)
+            } else mrpText
+        )
+    }
+
+    fun onUnitChanged(
+        newUnit: String,
+        baseUnit: String
+    ): EditableBarcodeVariant {
+        val currentBaseQty = packQtyText.trim().toDoubleOrNull()?.takeIf { it > 0.0 }
+        val nextDisplayText = if (currentBaseQty != null) {
+            VariantPackSizeHelper.formatDisplayQtyForUnit(currentBaseQty, newUnit, baseUnit)
+                .ifBlank { displayQtyText }
+        } else {
+            displayQtyText
+        }
+        return copy(
+            unitLabel = newUnit,
+            displayQtyText = nextDisplayText
+        )
+    }
+
+    fun onDisplayQtyChanged(
+        newDisplayText: String,
+        baseUnit: String,
+        baseSell: Double,
+        baseCost: Double,
+        baseMrp: Double
+    ): EditableBarcodeVariant {
+        val typed = newDisplayText.trim().toDoubleOrNull()
+        if (typed == null || typed <= 0.0) {
+            val fallbackPackQty = when {
+                newDisplayText.isBlank() -> ""
+                !VariantPackSizeHelper.isSubUnitConverted(unitLabel, baseUnit) -> newDisplayText
+                else -> ""
+            }
+            return copy(
+                displayQtyText = newDisplayText,
+                packQtyText = fallbackPackQty
+            )
+        }
+        val nextBaseQty = VariantPackSizeHelper.displayQtyToBasePackQty(typed, unitLabel, baseUnit)
+        val nextPackText = ProductFormValidator.formatCleanNumber(nextBaseQty)
+        return copy(
+            displayQtyText = newDisplayText,
+            packQtyText = nextPackText,
+            sellingPriceText = if (isSellAutoScaled && baseSell > 0.0) {
+                VariantPackSizeHelper.formatScaledPrice(baseSell, nextBaseQty)
+            } else sellingPriceText,
+            costPriceText = if (isCostAutoScaled && baseCost > 0.0) {
+                VariantPackSizeHelper.formatScaledPrice(baseCost, nextBaseQty)
+            } else costPriceText,
+            mrpText = if (isMrpAutoScaled && baseMrp > 0.0) {
+                VariantPackSizeHelper.formatScaledPrice(baseMrp, nextBaseQty)
+            } else mrpText
+        )
+    }
+
+    fun onSellingPriceChanged(newText: String, baseSell: Double): EditableBarcodeVariant {
+        val qty = effectiveBasePackQty()
+        val parsed = newText.trim().toDoubleOrNull()
+        val matchesAuto = newText.isBlank() || (parsed != null && VariantPackSizeHelper.matchesScaledPrice(parsed, baseSell, qty))
+        return copy(sellingPriceText = newText, isSellAutoScaled = matchesAuto)
+    }
+
+    fun onCostPriceChanged(newText: String, baseCost: Double): EditableBarcodeVariant {
+        val qty = effectiveBasePackQty()
+        val parsed = newText.trim().toDoubleOrNull()
+        val matchesAuto = newText.isBlank() || (parsed != null && VariantPackSizeHelper.matchesScaledPrice(parsed, baseCost, qty))
+        return copy(costPriceText = newText, isCostAutoScaled = matchesAuto)
+    }
+
+    fun onMrpChanged(newText: String, baseMrp: Double): EditableBarcodeVariant {
+        val qty = effectiveBasePackQty()
+        val parsed = newText.trim().toDoubleOrNull()
+        val matchesAuto = newText.isBlank() || (parsed != null && VariantPackSizeHelper.matchesScaledPrice(parsed, baseMrp, qty))
+        return copy(mrpText = newText, isMrpAutoScaled = matchesAuto)
+    }
+
+    fun resetPricesToScaled(
+        baseSell: Double,
+        baseCost: Double,
+        baseMrp: Double
+    ): EditableBarcodeVariant {
+        val qty = effectiveBasePackQty()
+        return copy(
+            sellingPriceText = if (baseSell > 0.0) VariantPackSizeHelper.formatScaledPrice(baseSell, qty) else sellingPriceText,
+            costPriceText = if (baseCost > 0.0) VariantPackSizeHelper.formatScaledPrice(baseCost, qty) else costPriceText,
+            mrpText = if (baseMrp > 0.0) VariantPackSizeHelper.formatScaledPrice(baseMrp, qty) else mrpText,
+            isSellAutoScaled = true,
+            isCostAutoScaled = true,
+            isMrpAutoScaled = true
+        )
+    }
+
+    fun fixCostToScaled(baseCost: Double): EditableBarcodeVariant {
+        val qty = effectiveBasePackQty()
+        return copy(
+            costPriceText = if (baseCost > 0.0) VariantPackSizeHelper.formatScaledPrice(baseCost, qty) else costPriceText,
+            isCostAutoScaled = true
+        )
+    }
+
+    companion object {
+        fun fromRecord(
+            rec: ProductVariantRecord,
+            baseUnit: String,
+            baseSell: Double,
+            baseCost: Double,
+            baseMrp: Double
+        ): EditableBarcodeVariant {
+            val baseQty = rec.effectivePackQty()
+            val packQtyStr = ProductFormValidator.formatCleanNumber(baseQty).ifBlank { "1" }
+            val displayQtyStr = VariantPackSizeHelper.formatDisplayQtyForUnit(baseQty, rec.unitLabel, baseUnit)
+                .ifBlank { packQtyStr }
+            val isSellAuto = rec.unitPrice <= 0.0 || VariantPackSizeHelper.matchesScaledPrice(rec.unitPrice, baseSell, baseQty)
+            val isCostAuto = rec.costPrice <= 0.0 || VariantPackSizeHelper.matchesScaledPrice(rec.costPrice, baseCost, baseQty)
+            val isMrpAuto = rec.mrp <= 0.0 || VariantPackSizeHelper.matchesScaledPrice(rec.mrp, baseMrp, baseQty)
+            return EditableBarcodeVariant(
+                barcode = rec.barcode,
+                name = rec.name,
+                sellingPriceText = ProductFormValidator.formatCleanNumber(rec.unitPrice),
+                costPriceText = ProductFormValidator.formatCostCleanNumber(rec.costPrice),
+                mrpText = ProductFormValidator.formatCleanNumber(rec.mrp),
+                packQtyText = packQtyStr,
+                unitLabel = rec.unitLabel,
+                displayQtyText = displayQtyStr,
+                isSellAutoScaled = isSellAuto,
+                isCostAutoScaled = isCostAuto,
+                isMrpAutoScaled = isMrpAuto
+            )
+        }
+
+        fun createNew(
+            barcode: String,
+            baseUnit: String,
+            baseSell: Double,
+            baseCost: Double,
+            baseMrp: Double
+        ): EditableBarcodeVariant {
+            val cleanBase = baseUnit.trim().ifBlank { "piece" }
+            return EditableBarcodeVariant(
+                barcode = barcode,
+                name = "",
+                sellingPriceText = VariantPackSizeHelper.formatScaledPrice(baseSell, 1.0),
+                costPriceText = VariantPackSizeHelper.formatScaledPrice(baseCost, 1.0),
+                mrpText = VariantPackSizeHelper.formatScaledPrice(baseMrp, 1.0),
+                packQtyText = "1",
+                unitLabel = cleanBase,
+                displayQtyText = "1",
+                isSellAutoScaled = true,
+                isCostAutoScaled = true,
+                isMrpAutoScaled = true
+            )
+        }
+    }
+}
 
 data class EditableBulkTier(
     val unitType: String = "",
     val quantityText: String = "",
     val priceText: String = "",
     val mrpText: String = "",
-    val barcode: String = ""
-)
+    val barcode: String = "",
+    val isPriceAutoScaled: Boolean = true,
+    val isMrpAutoScaled: Boolean = true
+) {
+    fun applyPreset(
+        preset: PackSizePreset,
+        baseSell: Double,
+        baseMrp: Double
+    ): EditableBulkTier {
+        val nextQty = preset.basePackQty
+        return copy(
+            unitType = preset.unitLabel,
+            quantityText = ProductFormValidator.formatCleanNumber(nextQty),
+            priceText = if ((isPriceAutoScaled || priceText.isBlank()) && baseSell > 0.0) {
+                VariantPackSizeHelper.formatScaledPrice(baseSell, nextQty)
+            } else priceText,
+            mrpText = if ((isMrpAutoScaled || mrpText.isBlank()) && baseMrp > 0.0) {
+                VariantPackSizeHelper.formatScaledPrice(baseMrp, nextQty)
+            } else mrpText
+        )
+    }
+
+    fun onQuantityChanged(
+        newQtyText: String,
+        baseSell: Double,
+        baseMrp: Double
+    ): EditableBulkTier {
+        val parsed = newQtyText.trim().toDoubleOrNull()
+        if (parsed == null || parsed <= 0.0) {
+            return copy(quantityText = newQtyText)
+        }
+        return copy(
+            quantityText = newQtyText,
+            priceText = if (isPriceAutoScaled && baseSell > 0.0) {
+                VariantPackSizeHelper.formatScaledPrice(baseSell, parsed)
+            } else priceText,
+            mrpText = if (isMrpAutoScaled && baseMrp > 0.0) {
+                VariantPackSizeHelper.formatScaledPrice(baseMrp, parsed)
+            } else mrpText
+        )
+    }
+
+    fun onPriceChanged(newPriceText: String, baseSell: Double): EditableBulkTier {
+        val qty = quantityText.trim().toDoubleOrNull() ?: 0.0
+        val parsed = newPriceText.trim().toDoubleOrNull()
+        val matchesAuto = newPriceText.isBlank() ||
+            (qty > 0.0 && parsed != null && VariantPackSizeHelper.matchesScaledPrice(parsed, baseSell, qty))
+        return copy(priceText = newPriceText, isPriceAutoScaled = matchesAuto)
+    }
+
+    fun onMrpChanged(newMrpText: String, baseMrp: Double): EditableBulkTier {
+        val qty = quantityText.trim().toDoubleOrNull() ?: 0.0
+        val parsed = newMrpText.trim().toDoubleOrNull()
+        val matchesAuto = newMrpText.isBlank() ||
+            (qty > 0.0 && parsed != null && VariantPackSizeHelper.matchesScaledPrice(parsed, baseMrp, qty))
+        return copy(mrpText = newMrpText, isMrpAutoScaled = matchesAuto)
+    }
+}
 
 /**
  * Crisp white grouped card used across the Add/Edit Product form to visually separate
@@ -563,6 +815,200 @@ internal fun UnitQuickChipRow(
                         maxLines = 1
                     )
                 }
+            }
+        }
+    }
+}
+
+/**
+ * One-tap pack size preset chips (e.g. `250 ml`, `500 ml`, `1 L` or `250 gm`, `500 gm`, `1 kg`)
+ * tailored to the product's base unit. Tapping a preset atomically sets unit, pack qty,
+ * stock deduction, and proportionally scaled prices.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PackPresetChipRow(
+    presets: List<PackSizePreset>,
+    activeBasePackQty: Double?,
+    activeUnitLabel: String,
+    isBn: Boolean,
+    onSelectPreset: (PackSizePreset) -> Unit,
+    modifier: Modifier = Modifier,
+    tagPrefix: String = "pack_preset"
+) {
+    if (presets.isEmpty()) return
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Text(
+            text = if (isBn) "দ্রুত প্যাক সাইজ" else "Quick Pack Sizes",
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            presets.forEach { preset ->
+                val isSelected = activeBasePackQty != null &&
+                    abs(activeBasePackQty - preset.basePackQty) <= 1e-4 &&
+                    (activeUnitLabel.isBlank() || activeUnitLabel.trim().equals(preset.unitLabel, ignoreCase = true))
+                val containerColor = if (isSelected) {
+                    MaterialTheme.colorScheme.primaryContainer
+                } else {
+                    MaterialTheme.appColors.elevatedSurface
+                }
+                val contentColor = if (isSelected) {
+                    MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                }
+                val borderColor = if (isSelected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.outlineVariant
+                }
+                val safeTag = preset.label.lowercase(Locale.ROOT).replace(" ", "_")
+
+                Surface(
+                    shape = RoundedCornerShape(9.dp),
+                    color = containerColor,
+                    border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, borderColor),
+                    modifier = Modifier
+                        .heightIn(min = 36.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .clickable { onSelectPreset(preset) }
+                        .testTag("${tagPrefix}_$safeTag")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                        Text(
+                            text = preset.label,
+                            fontSize = 12.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
+                            color = contentColor,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Compact one-tap action chip shown beneath a variant's price row when:
+ *  - An existing/typed cost looks unscaled at 1x base cost (amber warning fix chip), OR
+ *  - The user manually overrode Sell/Cost/MRP and may want to snap back to proportional pricing.
+ */
+@Composable
+internal fun VariantPricingResetChip(
+    variant: EditableBarcodeVariant,
+    baseSell: Double,
+    baseCost: Double,
+    baseMrp: Double,
+    isBn: Boolean,
+    onFixUnscaledCost: () -> Unit,
+    onResetAllToScaled: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val parsedQty = variant.effectiveBasePackQty()
+    val enteredSell = variant.sellingPriceText.trim().toDoubleOrNull() ?: 0.0
+    val enteredCost = variant.costPriceText.trim().toDoubleOrNull() ?: 0.0
+    val unscaledCostDetected = VariantPackSizeHelper.isLikelyUnscaledCost(
+        enteredCost = enteredCost,
+        enteredSell = enteredSell,
+        basePackQty = parsedQty,
+        baseCostPrice = baseCost,
+        baseSellingPrice = baseSell
+    )
+    val expectedSell = VariantPackSizeHelper.formatScaledPrice(baseSell, parsedQty)
+    val expectedCost = VariantPackSizeHelper.formatScaledPrice(baseCost, parsedQty)
+    val isManuallyOverridden = (baseSell > 0.0 && !variant.isSellAutoScaled) ||
+        (baseCost > 0.0 && !variant.isCostAutoScaled) ||
+        (baseMrp > 0.0 && !variant.isMrpAutoScaled)
+
+    if (unscaledCostDetected && expectedCost.isNotBlank()) {
+        val appColors = MaterialTheme.appColors
+        Surface(
+            shape = RoundedCornerShape(9.dp),
+            color = appColors.warningAccent.copy(alpha = 0.14f),
+            border = BorderStroke(1.dp, appColors.warningAccent.copy(alpha = 0.55f)),
+            modifier = modifier
+                .fillMaxWidth()
+                .heightIn(min = 40.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .clickable(onClick = onFixUnscaledCost)
+                .testTag("fix_unscaled_variant_cost_chip")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.AutoAwesome,
+                    contentDescription = null,
+                    tint = appColors.warningAccent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = if (isBn) {
+                        "কেনা দাম পুরো এককের মতো লাগছে • ₹$expectedCost করুন"
+                    } else {
+                        "Cost looks unscaled • Tap to auto-fix to ₹$expectedCost"
+                    },
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+            }
+        }
+    } else if (isManuallyOverridden && (expectedSell.isNotBlank() || expectedCost.isNotBlank())) {
+        val summaryParts = buildList {
+            if (expectedSell.isNotBlank()) add(if (isBn) "বিক্রি ₹$expectedSell" else "Sell ₹$expectedSell")
+            if (expectedCost.isNotBlank()) add(if (isBn) "কেনা ₹$expectedCost" else "Cost ₹$expectedCost")
+        }.joinToString(" • ")
+        Surface(
+            shape = RoundedCornerShape(9.dp),
+            color = MaterialTheme.appColors.elevatedSurface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = modifier
+                .clip(RoundedCornerShape(9.dp))
+                .clickable(onClick = onResetAllToScaled)
+                .testTag("reset_variant_scaled_prices_chip")
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Refresh,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = if (isBn) "অনুপাতে রিসেট ($summaryParts)" else "Auto-scale ($summaryParts)",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary
+                )
             }
         }
     }

@@ -91,6 +91,7 @@ import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.adaptiveDialogSurface
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
+import com.example.util.KhataStatementPartyType
 import com.example.util.KhataUtils
 import com.example.utils.LedgerCalculator
 import java.text.SimpleDateFormat
@@ -108,10 +109,13 @@ fun CustomerLedgerDialog(
     onRecordPayment: (Double, String, String) -> Unit,
     onAddDebit: (Double, String) -> Unit,
     onApplyInterest: (Double, String) -> Unit,
+    onAddAdjustment: ((Double, String) -> Unit)? = null,
     onShareKhataLink: ((Customer) -> Unit)? = null,
     onRegenerateKhataLink: ((Customer) -> Unit)? = null,
     onSendSmsReminder: ((Customer) -> Unit)? = null,
-    onSendWhatsAppReminder: ((Customer) -> Unit)? = null
+    onSendWhatsAppReminder: ((Customer) -> Unit)? = null,
+    onSendBillNotification: ((Customer, Sale, List<SaleItem>, Boolean) -> Unit)? = null,
+    onEnsureShareToken: ((String, (String?) -> Unit) -> Unit)? = null
 ) {
     val isTablet = isTabletWidth()
     Dialog(
@@ -146,10 +150,13 @@ fun CustomerLedgerDialog(
                     onRecordPayment = onRecordPayment,
                     onAddDebit = onAddDebit,
                     onApplyInterest = onApplyInterest,
+                    onAddAdjustment = onAddAdjustment,
                     onShareKhataLink = onShareKhataLink,
                     onRegenerateKhataLink = onRegenerateKhataLink,
                     onSendSmsReminder = onSendSmsReminder,
-                    onSendWhatsAppReminder = onSendWhatsAppReminder
+                    onSendWhatsAppReminder = onSendWhatsAppReminder,
+                    onSendBillNotification = onSendBillNotification,
+                    onEnsureShareToken = onEnsureShareToken
                 )
             }
         }
@@ -167,10 +174,13 @@ fun CustomerLedgerPaneContent(
     onRecordPayment: (Double, String, String) -> Unit,
     onAddDebit: (Double, String) -> Unit = { _, _ -> },
     onApplyInterest: (Double, String) -> Unit = { _, _ -> },
+    onAddAdjustment: ((Double, String) -> Unit)? = null,
     onShareKhataLink: ((Customer) -> Unit)? = null,
     onRegenerateKhataLink: ((Customer) -> Unit)? = null,
     onSendSmsReminder: ((Customer) -> Unit)? = null,
-    onSendWhatsAppReminder: ((Customer) -> Unit)? = null
+    onSendWhatsAppReminder: ((Customer) -> Unit)? = null,
+    onSendBillNotification: ((Customer, Sale, List<SaleItem>, Boolean) -> Unit)? = null,
+    onEnsureShareToken: ((String, (String?) -> Unit) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val isBn = LanguageManager.isBengali
@@ -182,17 +192,20 @@ fun CustomerLedgerPaneContent(
     // Date filter for History
     var selectedDateFilter by remember { mutableStateOf("All Time") }
     var showPaymentDialog by remember { mutableStateOf(false) }
+    var showPrintStatementDialog by remember(customer.id) { mutableStateOf(false) }
+    var selectedSaleForReceipt by remember { mutableStateOf<Triple<Sale, List<SaleItem>, Double?>?>(null) }
+    var selectedSaleForThermalPrint by remember { mutableStateOf<Triple<Sale, List<SaleItem>, Double?>?>(null) }
 
     val dateFormat = remember { SimpleDateFormat("dd/MM/yyyy hh:mm a", Locale.getDefault()) }
 
     // Customer specific ledger entries (deterministic descending order matching LedgerCalculator replay)
     val customerEntries = remember(allLedgerEntries, customer.id) {
-        allLedgerEntries
-            .filter {
+        LedgerCalculator.sortForDisplayDescending(
+            allLedgerEntries.filter {
                 it.partyId == customer.id &&
                     (it.partyType.equals("CUSTOMER", ignoreCase = true) || it.partyType.isBlank())
             }
-            .sortedWith(compareByDescending<LedgerEntry>({ it.datetime }).thenByDescending { it.id })
+        )
     }
 
     // Always compute running balances over the full unfiltered ledger so filtered views stay accurate
@@ -258,6 +271,18 @@ fun CustomerLedgerPaneContent(
     val expandedItemsMap = remember { mutableStateMapOf<String, Boolean>() }
     val appColors = MaterialTheme.appColors
 
+    fun resolveSaleSnapshot(sale: Sale): Pair<Sale, Double?> {
+        val matchingEntry = customerEntries.firstOrNull {
+            it.referenceId == sale.id && KhataUtils.isCreditOrInvoiceEntry(it)
+        } ?: customerEntries.firstOrNull { it.referenceId == sale.id }
+        val snap = matchingEntry?.let { runningBalancesByEntryId[it.id] }
+        return com.example.util.BengaliReceiptTranslator.resolveSaleWithLedgerSnapshot(
+            sale = sale,
+            ledgerPreviousBalance = snap?.balanceBefore,
+            ledgerRunningBalance = snap?.balanceAfter
+        )
+    }
+
     Column(modifier = Modifier.fillMaxSize()) {
 
                 // Top Profile Header Banner
@@ -301,13 +326,16 @@ fun CustomerLedgerPaneContent(
                                     )
                                 }
 
+                                val displayPhone = remember(customer.phone) {
+                                    com.example.util.CustomerNotificationService.formatDisplayPhone(customer.phone)
+                                }
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        text = if (customer.phone.isNotBlank()) "Ph: ${customer.phone}" else "No Phone",
+                                        text = if (displayPhone.isNotBlank()) "Ph: $displayPhone" else "No Phone",
                                         fontSize = 12.sp,
                                         color = appColors.textSecondary
                                     )
-                                    if (customer.phone.isNotBlank()) {
+                                    if (displayPhone.isNotBlank()) {
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Icon(
                                             imageVector = Icons.Default.Call,
@@ -317,7 +345,7 @@ fun CustomerLedgerPaneContent(
                                                 .size(16.dp)
                                                 .clickable {
                                                     try {
-                                                        context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:${customer.phone}")))
+                                                        context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$displayPhone")))
                                                     } catch (e: Exception) {}
                                                 }
                                         )
@@ -329,8 +357,26 @@ fun CustomerLedgerPaneContent(
                                             modifier = Modifier
                                                 .size(16.dp)
                                                 .clickable {
-                                                    onSendWhatsAppReminder?.invoke(customer)
-                                                        ?: KhataUtils.sendWhatsAppReminder(context, customer, isBn)
+                                                    if (onSendWhatsAppReminder != null) {
+                                                        onSendWhatsAppReminder(customer)
+                                                    } else {
+                                                        val event = com.example.util.CustomerNotificationService.buildEventForKhataEntry(
+                                                            context = context,
+                                                            type = com.example.util.CustomerNotificationEventType.BALANCE_REMINDER,
+                                                            customer = customer,
+                                                            amount = 0.0,
+                                                            previousDue = customer.balance,
+                                                            newTotalDue = customer.balance
+                                                        )
+                                                        com.example.util.CustomerNotificationService.send(
+                                                            context = context,
+                                                            message = com.example.util.CustomerNotificationService.buildMessage(event),
+                                                            rawPhone = customer.phone,
+                                                            channel = com.example.util.NotificationChannel.WHATSAPP,
+                                                            isBn = isBn,
+                                                            label = "CustomerLedgerHeaderWhatsApp"
+                                                        )
+                                                    }
                                                 }
                                         )
                                     }
@@ -528,27 +574,170 @@ fun CustomerLedgerPaneContent(
                                                     )
                                                 }
 
-                                                if (relatedItems.isNotEmpty()) {
-                                                    Spacer(modifier = Modifier.height(4.dp))
+                                                if (entry.smsStatus.isNotBlank()) {
+                                                    val statusUpper = entry.smsStatus.uppercase(Locale.US)
+                                                    Spacer(modifier = Modifier.height(6.dp))
+                                                    when (statusUpper) {
+                                                        "FAILED" -> {
+                                                            val smsReason = entry.smsError.trim()
+                                                                .ifBlank { com.example.util.CustomerNotificationService.ERROR_GENERIC_FAILURE }
+                                                            Surface(
+                                                                shape = RoundedCornerShape(8.dp),
+                                                                color = appColors.lightRedTint,
+                                                                border = BorderStroke(1.dp, appColors.dangerAccent.copy(alpha = 0.45f)),
+                                                                modifier = Modifier
+                                                                    .fillMaxWidth()
+                                                                    .clip(RoundedCornerShape(8.dp))
+                                                                    .clickable {
+                                                                        com.example.util.CustomerNotificationService.retryFailedSms(
+                                                                            context = context,
+                                                                            entry = entry,
+                                                                            customer = customer,
+                                                                            currentTotalDueOverride = customer.balance,
+                                                                            isBn = isBn
+                                                                        )
+                                                                    }
+                                                                    .testTag("ledger_retry_sms_${entry.id}")
+                                                            ) {
+                                                                Row(
+                                                                    modifier = Modifier
+                                                                        .fillMaxWidth()
+                                                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                                    verticalAlignment = Alignment.CenterVertically
+                                                                ) {
+                                                                    Row(
+                                                                        verticalAlignment = Alignment.CenterVertically,
+                                                                        modifier = Modifier.weight(1f)
+                                                                    ) {
+                                                                        Icon(
+                                                                            imageVector = Icons.Default.Sms,
+                                                                            contentDescription = null,
+                                                                            tint = appColors.dangerAccent,
+                                                                            modifier = Modifier.size(13.dp)
+                                                                        )
+                                                                        Spacer(modifier = Modifier.width(5.dp))
+                                                                        Text(
+                                                                            text = if (isBn) "ব্যর্থ: $smsReason" else "Failed: $smsReason",
+                                                                            fontSize = 11.sp,
+                                                                            fontWeight = FontWeight.SemiBold,
+                                                                            color = appColors.dangerAccent
+                                                                        )
+                                                                    }
+                                                                    Spacer(modifier = Modifier.width(8.dp))
+                                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                                        Icon(
+                                                                            imageVector = Icons.Default.Refresh,
+                                                                            contentDescription = null,
+                                                                            tint = appColors.dangerAccent,
+                                                                            modifier = Modifier.size(13.dp)
+                                                                        )
+                                                                        Spacer(modifier = Modifier.width(3.dp))
+                                                                        Text(
+                                                                            text = if (isBn) "আবার পাঠান" else "Retry SMS",
+                                                                            fontSize = 11.sp,
+                                                                            fontWeight = FontWeight.Bold,
+                                                                            color = appColors.dangerAccent
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        "SENDING" -> {
+                                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                                Icon(
+                                                                    imageVector = Icons.Default.Sms,
+                                                                    contentDescription = null,
+                                                                    tint = appColors.infoAccent,
+                                                                    modifier = Modifier.size(12.dp)
+                                                                )
+                                                                Spacer(modifier = Modifier.width(4.dp))
+                                                                Text(
+                                                                    text = if (isBn) "SMS পাঠানো হচ্ছে..." else "Sending SMS...",
+                                                                    fontSize = 10.5.sp,
+                                                                    color = appColors.infoAccent
+                                                                )
+                                                            }
+                                                        }
+                                                        "SENT" -> {
+                                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                                Icon(
+                                                                    imageVector = Icons.Default.Sms,
+                                                                    contentDescription = null,
+                                                                    tint = appColors.successGreen,
+                                                                    modifier = Modifier.size(12.dp)
+                                                                )
+                                                                Spacer(modifier = Modifier.width(4.dp))
+                                                                Text(
+                                                                    text = if (isBn) "SMS পাঠানো হয়েছে" else "SMS Sent",
+                                                                    fontSize = 10.5.sp,
+                                                                    color = appColors.successGreen
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+
+                                                if (relatedItems.isNotEmpty() && relatedSale != null) {
+                                                    Spacer(modifier = Modifier.height(6.dp))
                                                     Row(
-                                                        modifier = Modifier
-                                                            .clickable { expandedItemsMap[entry.id] = !isExpanded }
-                                                            .padding(vertical = 2.dp),
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
                                                         verticalAlignment = Alignment.CenterVertically
                                                     ) {
-                                                        Text(
-                                                            text = "View Items (${relatedItems.size})",
-                                                            fontSize = 11.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            color = appColors.infoAccent
-                                                        )
-                                                        Spacer(modifier = Modifier.width(4.dp))
-                                                        Icon(
-                                                            imageVector = if (isExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                                                            contentDescription = null,
-                                                            tint = appColors.infoAccent,
-                                                            modifier = Modifier.size(16.dp)
-                                                        )
+                                                        Row(
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(8.dp))
+                                                                .clickable { expandedItemsMap[entry.id] = !isExpanded }
+                                                                .padding(vertical = 4.dp, horizontal = 2.dp),
+                                                            verticalAlignment = Alignment.CenterVertically
+                                                        ) {
+                                                            Text(
+                                                                text = if (isBn) "পণ্য দেখুন (${relatedItems.size})" else "View Items (${relatedItems.size})",
+                                                                fontSize = 11.5.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                color = appColors.infoAccent
+                                                            )
+                                                            Spacer(modifier = Modifier.width(4.dp))
+                                                            Icon(
+                                                                imageVector = if (isExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                                                contentDescription = null,
+                                                                tint = appColors.infoAccent,
+                                                                modifier = Modifier.size(16.dp)
+                                                            )
+                                                        }
+
+                                                        Surface(
+                                                            shape = RoundedCornerShape(8.dp),
+                                                            color = appColors.cardSurface,
+                                                            border = BorderStroke(1.dp, appColors.infoAccent.copy(alpha = 0.45f)),
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(8.dp))
+                                                                .clickable {
+                                                                    val (snapSale, snapBal) = resolveSaleSnapshot(relatedSale)
+                                                                    selectedSaleForReceipt = Triple(snapSale, relatedItems, snapBal)
+                                                                }
+                                                                .testTag("khata_history_view_receipt_${entry.id}")
+                                                        ) {
+                                                            Row(
+                                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                                                verticalAlignment = Alignment.CenterVertically,
+                                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                            ) {
+                                                                Icon(
+                                                                    imageVector = Icons.Default.ReceiptLong,
+                                                                    contentDescription = if (isBn) "রসিদ দেখুন" else "View Receipt",
+                                                                    tint = appColors.infoAccent,
+                                                                    modifier = Modifier.size(14.dp)
+                                                                )
+                                                                Text(
+                                                                    text = if (isBn) "রসিদ দেখুন" else "View Receipt",
+                                                                    fontSize = 11.sp,
+                                                                    fontWeight = FontWeight.Bold,
+                                                                    color = appColors.infoAccent
+                                                                )
+                                                            }
+                                                        }
                                                     }
 
                                                     AnimatedVisibility(visible = isExpanded) {
@@ -558,9 +747,8 @@ fun CustomerLedgerPaneContent(
                                                                 .padding(top = 6.dp)
                                                         ) {
                                                             relatedItems.forEach { item ->
-                                                                val name = if (isBn && item.productNameBn.isNotBlank()) item.productNameBn else item.productNameEn
                                                                 Text(
-                                                                    text = "• $name: ${item.quantity} @ ₹${item.unitPrice} = ₹${item.subtotal}",
+                                                                    text = com.example.util.KhataEntryDetailsHelper.formatAppItemLine(item, isBn),
                                                                     fontSize = 11.sp,
                                                                     color = appColors.textSecondary
                                                                 )
@@ -577,107 +765,309 @@ fun CustomerLedgerPaneContent(
 
                         1 -> {
                             // Bills & Orders Tab Content
-                            LazyColumn(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(14.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                items(customerSales, key = { it.id }) { sale ->
-                                    val saleItems = allSaleItems.filter { it.saleId == sale.id }
-
-                                    Card(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        shape = RoundedCornerShape(12.dp),
-                                        colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
-                                        border = BorderStroke(1.dp, appColors.cardBorder)
+                            if (customerSales.isEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(24.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
                                     ) {
-                                        Column(modifier = Modifier.padding(14.dp)) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Column {
-                                                    Text(
-                                                        text = "Bill ${com.example.util.BengaliReceiptTranslator.formatBillNumber(sale.id)}",
-                                                        fontSize = 14.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = appColors.textPrimary
-                                                    )
-                                                    Text(
-                                                        text = dateFormat.format(Date(sale.datetime)),
-                                                        fontSize = 11.sp,
-                                                        color = appColors.textSecondary
-                                                    )
-                                                }
+                                        Icon(
+                                            imageVector = Icons.Default.ReceiptLong,
+                                            contentDescription = null,
+                                            tint = appColors.textMuted,
+                                            modifier = Modifier.size(40.dp)
+                                        )
+                                        Text(
+                                            text = if (isBn) "এই গ্রাহকের এখনো কোনো বিল নেই" else "No bills found for this customer yet",
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = appColors.textSecondary
+                                        )
+                                    }
+                                }
+                            } else {
+                                LazyColumn(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(14.dp)
+                                        .testTag("khata_bills_list"),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    items(customerSales, key = { it.id }) { sale ->
+                                        val saleItems = remember(allSaleItems, sale.id) {
+                                            allSaleItems.filter { it.saleId == sale.id }
+                                        }
+                                        val (snapshotSale, snapshotBalance) = remember(sale, customerEntries, runningBalancesByEntryId) {
+                                            resolveSaleSnapshot(sale)
+                                        }
+                                        val billTotals = remember(snapshotSale, saleItems, snapshotBalance) {
+                                            com.example.util.BengaliReceiptTranslator.calculateTotals(
+                                                sale = snapshotSale,
+                                                items = saleItems,
+                                                customerRunningBalance = snapshotBalance
+                                            )
+                                        }
+                                        val isCreditBill = billTotals.isCreditOrDue
 
-                                                Column(horizontalAlignment = Alignment.End) {
-                                                    Text(
-                                                        text = "₹${String.format(Locale.US, "%.2f", sale.finalAmount)}",
-                                                        fontSize = 16.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = appColors.dangerAccent
-                                                    )
-                                                    Text(
-                                                        text = "Mode: ${sale.paymentMode}",
-                                                        fontSize = 10.sp,
-                                                        color = appColors.textSecondary
-                                                    )
-                                                }
-                                            }
-
-                                            Spacer(modifier = Modifier.height(8.dp))
-
-                                            // Itemized List
-                                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                                saleItems.forEach { item ->
-                                                    val name = if (isBn && item.productNameBn.isNotBlank()) item.productNameBn else item.productNameEn
-                                                    Text(
-                                                        text = "• $name: ${item.quantity} @ ₹${item.unitPrice} = ₹${item.subtotal}",
-                                                        fontSize = 11.sp,
-                                                        color = appColors.textSecondary
-                                                    )
-                                                }
-                                            }
-
-                                            Spacer(modifier = Modifier.height(10.dp))
-
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.End,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                OutlinedButton(
-                                                    onClick = {
-                                                        onSendSmsReminder?.invoke(customer)
-                                                            ?: KhataUtils.sendSmsReminder(context, customer, isBn)
-                                                    },
-                                                    shape = RoundedCornerShape(8.dp),
-                                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = appColors.textPrimary),
-                                                    border = BorderStroke(1.dp, appColors.cardBorder)
+                                        Card(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("khata_bill_card_${sale.id}"),
+                                            shape = RoundedCornerShape(12.dp),
+                                            colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+                                            border = BorderStroke(1.dp, appColors.cardBorder)
+                                        ) {
+                                            Column(modifier = Modifier.padding(14.dp)) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
                                                 ) {
-                                                    Icon(imageVector = Icons.Default.Sms, contentDescription = null, modifier = Modifier.size(14.dp))
-                                                    Spacer(modifier = Modifier.width(4.dp))
-                                                    Text("SMS Bill", fontSize = 11.sp)
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = "Bill ${com.example.util.BengaliReceiptTranslator.formatBillNumber(sale.id)}",
+                                                            fontSize = 14.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = appColors.textPrimary
+                                                        )
+                                                        Text(
+                                                            text = dateFormat.format(Date(sale.datetime)),
+                                                            fontSize = 11.sp,
+                                                            color = appColors.textSecondary
+                                                        )
+                                                    }
+
+                                                    Column(horizontalAlignment = Alignment.End) {
+                                                        Text(
+                                                            text = "₹${String.format(Locale.US, "%.2f", sale.finalAmount)}",
+                                                            fontSize = 16.sp,
+                                                            fontWeight = FontWeight.Bold,
+                                                            color = if (isCreditBill) appColors.dangerAccent else appColors.successGreen
+                                                        )
+                                                        Text(
+                                                            text = "Mode: ${sale.paymentMode}",
+                                                            fontSize = 10.sp,
+                                                            color = appColors.textSecondary
+                                                        )
+                                                    }
                                                 }
 
-                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Spacer(modifier = Modifier.height(8.dp))
 
-                                                Button(
-                                                    onClick = {
-                                                        onSendWhatsAppReminder?.invoke(customer)
-                                                            ?: KhataUtils.sendWhatsAppReminder(context, customer, isBn)
-                                                    },
-                                                    shape = RoundedCornerShape(8.dp),
-                                                    colors = ButtonDefaults.buttonColors(
-                                                        containerColor = Color(0xFF15803D),
-                                                        contentColor = Color.White
-                                                    )
+                                                // Itemized List
+                                                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                    saleItems.forEach { item ->
+                                                        Text(
+                                                            text = com.example.util.KhataEntryDetailsHelper.formatAppItemLine(item, isBn),
+                                                            fontSize = 11.sp,
+                                                            color = appColors.textSecondary
+                                                        )
+                                                    }
+                                                }
+
+                                                // Exact bill-time Khata balance snapshot strip
+                                                if (billTotals.showKhataBlock) {
+                                                    Spacer(modifier = Modifier.height(8.dp))
+                                                    Surface(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        shape = RoundedCornerShape(8.dp),
+                                                        color = appColors.elevatedSurface,
+                                                        border = BorderStroke(1.dp, appColors.cardBorder)
+                                                    ) {
+                                                        Row(
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                                            verticalAlignment = Alignment.CenterVertically
+                                                        ) {
+                                                            Text(
+                                                                text = if (isBn) {
+                                                                    "আগের বাকি: ₹${String.format(Locale.US, "%.2f", billTotals.previousDue)}"
+                                                                } else {
+                                                                    "Prev Due: ₹${String.format(Locale.US, "%.2f", billTotals.previousDue)}"
+                                                                },
+                                                                fontSize = 10.5.sp,
+                                                                color = appColors.textSecondary
+                                                            )
+                                                            Text(
+                                                                text = if (isBn) {
+                                                                    "বিলের পর বাকি: ₹${String.format(Locale.US, "%.2f", billTotals.totalDue)}"
+                                                                } else {
+                                                                    "Due After Bill: ₹${String.format(Locale.US, "%.2f", billTotals.totalDue)}"
+                                                                },
+                                                                fontSize = 10.5.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                color = if (billTotals.totalDue > 0.005) appColors.dangerAccent else appColors.successGreen
+                                                            )
+                                                        }
+                                                    }
+                                                }
+
+                                                Spacer(modifier = Modifier.height(10.dp))
+
+                                                // Row 1: Primary Receipt & Print actions
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
                                                 ) {
-                                                    Icon(imageVector = Icons.Default.Chat, contentDescription = null, modifier = Modifier.size(14.dp))
-                                                    Spacer(modifier = Modifier.width(4.dp))
-                                                    Text("WhatsApp Bill", fontSize = 11.sp)
+                                                    Button(
+                                                        onClick = {
+                                                            if (saleItems.isEmpty()) {
+                                                                Toast.makeText(
+                                                                    context,
+                                                                    if (isBn) "এই বিলে কোনো পণ্য নেই" else "No items found on this bill",
+                                                                    Toast.LENGTH_SHORT
+                                                                ).show()
+                                                            } else {
+                                                                selectedSaleForReceipt = Triple(snapshotSale, saleItems, snapshotBalance)
+                                                            }
+                                                        },
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .heightIn(min = 48.dp)
+                                                            .testTag("khata_bill_view_receipt_${sale.id}"),
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        colors = ButtonDefaults.buttonColors(
+                                                            containerColor = appColors.primaryButtonBg,
+                                                            contentColor = Color.White
+                                                        )
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.ReceiptLong,
+                                                            contentDescription = null,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                        Spacer(modifier = Modifier.width(6.dp))
+                                                        Text(
+                                                            text = if (isBn) "রসিদ দেখুন" else "View Receipt",
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                    }
+
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            if (saleItems.isEmpty()) {
+                                                                Toast.makeText(
+                                                                    context,
+                                                                    if (isBn) "খালি বিল প্রিন্ট করা যাবে না" else "Cannot print an empty bill",
+                                                                    Toast.LENGTH_SHORT
+                                                                ).show()
+                                                            } else {
+                                                                selectedSaleForThermalPrint = Triple(snapshotSale, saleItems, snapshotBalance)
+                                                            }
+                                                        },
+                                                        modifier = Modifier
+                                                            .heightIn(min = 48.dp)
+                                                            .testTag("khata_bill_print_${sale.id}"),
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = appColors.infoAccent),
+                                                        border = BorderStroke(1.dp, appColors.infoAccent.copy(alpha = 0.55f))
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Print,
+                                                            contentDescription = null,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                        Spacer(modifier = Modifier.width(5.dp))
+                                                        Text(
+                                                            text = if (isBn) "প্রিন্ট" else "Print",
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.Bold
+                                                        )
+                                                    }
+                                                }
+
+                                                Spacer(modifier = Modifier.height(6.dp))
+
+                                                // Row 2: Share actions (SMS & WhatsApp with exact bill snapshot)
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    OutlinedButton(
+                                                        onClick = {
+                                                            if (onSendBillNotification != null) {
+                                                                onSendBillNotification(customer, snapshotSale, saleItems, false)
+                                                            } else {
+                                                                val event = com.example.util.CustomerNotificationService.buildEventForSale(
+                                                                    context = context,
+                                                                    sale = snapshotSale,
+                                                                    items = saleItems,
+                                                                    customer = customer,
+                                                                    customerBalanceOverride = snapshotBalance
+                                                                )
+                                                                val msg = event?.let { com.example.util.CustomerNotificationService.buildMessage(it) }
+                                                                    ?: com.example.util.BengaliReceiptTranslator.buildFormattedReceiptText(context, snapshotSale, saleItems, isBn)
+                                                                com.example.util.CustomerNotificationService.send(
+                                                                    context = context,
+                                                                    message = msg,
+                                                                    rawPhone = customer.phone,
+                                                                    channel = com.example.util.NotificationChannel.SMS,
+                                                                    isBn = isBn,
+                                                                    label = "CustomerLedgerBillSms"
+                                                                )
+                                                            }
+                                                        },
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .heightIn(min = 48.dp)
+                                                            .testTag("khata_bill_sms_${sale.id}"),
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = appColors.textPrimary),
+                                                        border = BorderStroke(1.dp, appColors.cardBorder)
+                                                    ) {
+                                                        Icon(imageVector = Icons.Default.Sms, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                        Spacer(modifier = Modifier.width(5.dp))
+                                                        Text(if (isBn) "SMS বিল" else "SMS Bill", fontSize = 11.5.sp)
+                                                    }
+
+                                                    Button(
+                                                        onClick = {
+                                                            if (onSendBillNotification != null) {
+                                                                onSendBillNotification(customer, snapshotSale, saleItems, true)
+                                                            } else {
+                                                                val event = com.example.util.CustomerNotificationService.buildEventForSale(
+                                                                    context = context,
+                                                                    sale = snapshotSale,
+                                                                    items = saleItems,
+                                                                    customer = customer,
+                                                                    customerBalanceOverride = snapshotBalance
+                                                                )
+                                                                val msg = event?.let { com.example.util.CustomerNotificationService.buildMessage(it) }
+                                                                    ?: com.example.util.BengaliReceiptTranslator.buildFormattedReceiptText(context, snapshotSale, saleItems, isBn)
+                                                                com.example.util.CustomerNotificationService.send(
+                                                                    context = context,
+                                                                    message = msg,
+                                                                    rawPhone = customer.phone,
+                                                                    channel = com.example.util.NotificationChannel.WHATSAPP,
+                                                                    isBn = isBn,
+                                                                    label = "CustomerLedgerBillWhatsApp"
+                                                                )
+                                                            }
+                                                        },
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .heightIn(min = 48.dp)
+                                                            .testTag("khata_bill_whatsapp_${sale.id}"),
+                                                        shape = RoundedCornerShape(10.dp),
+                                                        colors = ButtonDefaults.buttonColors(
+                                                            containerColor = Color(0xFF15803D),
+                                                            contentColor = Color.White
+                                                        )
+                                                    ) {
+                                                        Icon(imageVector = Icons.Default.Chat, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                        Spacer(modifier = Modifier.width(5.dp))
+                                                        Text(if (isBn) "WhatsApp বিল" else "WhatsApp Bill", fontSize = 11.5.sp)
+                                                    }
                                                 }
                                             }
                                         }
@@ -703,7 +1093,8 @@ fun CustomerLedgerPaneContent(
                                         Text("Customer Info", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = appColors.textPrimary)
                                         Spacer(modifier = Modifier.height(4.dp))
                                         Text("Name: ${customer.name}", fontSize = 12.sp, color = appColors.textSecondary)
-                                        Text("Phone: ${customer.phone.ifBlank { "N/A" }}", fontSize = 12.sp, color = appColors.textSecondary)
+                                        val summaryPhone = com.example.util.CustomerNotificationService.formatDisplayPhone(customer.phone)
+                                        Text("Phone: ${summaryPhone.ifBlank { "N/A" }}", fontSize = 12.sp, color = appColors.textSecondary)
 
                                         Spacer(modifier = Modifier.height(14.dp))
 
@@ -809,8 +1200,26 @@ fun CustomerLedgerPaneContent(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
                                     .clickable {
-                                        onSendSmsReminder?.invoke(customer)
-                                            ?: KhataUtils.sendSmsReminder(context, customer, isBn)
+                                        if (onSendSmsReminder != null) {
+                                            onSendSmsReminder(customer)
+                                        } else {
+                                            val event = com.example.util.CustomerNotificationService.buildEventForKhataEntry(
+                                                context = context,
+                                                type = com.example.util.CustomerNotificationEventType.BALANCE_REMINDER,
+                                                customer = customer,
+                                                amount = 0.0,
+                                                previousDue = customer.balance,
+                                                newTotalDue = customer.balance
+                                            )
+                                            com.example.util.CustomerNotificationService.send(
+                                                context = context,
+                                                message = com.example.util.CustomerNotificationService.buildMessage(event),
+                                                rawPhone = customer.phone,
+                                                channel = com.example.util.NotificationChannel.SMS,
+                                                isBn = isBn,
+                                                label = "CustomerLedgerSms"
+                                            )
+                                        }
                                     }
                                     .padding(horizontal = 8.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
@@ -824,8 +1233,26 @@ fun CustomerLedgerPaneContent(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
                                     .clickable {
-                                        onSendWhatsAppReminder?.invoke(customer)
-                                            ?: KhataUtils.sendWhatsAppReminder(context, customer, isBn)
+                                        if (onSendWhatsAppReminder != null) {
+                                            onSendWhatsAppReminder(customer)
+                                        } else {
+                                            val event = com.example.util.CustomerNotificationService.buildEventForKhataEntry(
+                                                context = context,
+                                                type = com.example.util.CustomerNotificationEventType.BALANCE_REMINDER,
+                                                customer = customer,
+                                                amount = 0.0,
+                                                previousDue = customer.balance,
+                                                newTotalDue = customer.balance
+                                            )
+                                            com.example.util.CustomerNotificationService.send(
+                                                context = context,
+                                                message = com.example.util.CustomerNotificationService.buildMessage(event),
+                                                rawPhone = customer.phone,
+                                                channel = com.example.util.NotificationChannel.WHATSAPP,
+                                                isBn = isBn,
+                                                label = "CustomerLedgerWhatsApp"
+                                            )
+                                        }
                                     }
                                     .padding(horizontal = 8.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
@@ -839,14 +1266,15 @@ fun CustomerLedgerPaneContent(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
                                     .clickable {
-                                        Toast.makeText(context, "Printing Ledger Report...", Toast.LENGTH_SHORT).show()
+                                        showPrintStatementDialog = true
                                     }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    .testTag("customer_ledger_print_statement_btn"),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(Icons.Default.Print, contentDescription = null, tint = appColors.textPrimary, modifier = Modifier.size(16.dp))
+                                Icon(Icons.Default.Print, contentDescription = if (isBn) "স্টেটমেন্ট প্রিন্ট" else "Print Statement", tint = appColors.textPrimary, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.width(4.dp))
-                                Text("Print", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = appColors.textPrimary)
+                                Text(if (isBn) "প্রিন্ট" else "Print", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = appColors.textPrimary)
                             }
                         }
 
@@ -891,22 +1319,76 @@ fun CustomerLedgerPaneContent(
                 }
             }
 
-    if (showPaymentDialog) {
-        CustomPaymentAndKhataDialog(
-            partyName = customer.name,
-            currentDueBalance = customer.balance,
-            isSupplier = false,
-            onDismissRequest = { showPaymentDialog = false },
-            onSavePayment = { amount, isCreditGiven, mode, note ->
-                if (amount > 0.0) {
-                    if (isCreditGiven) {
-                        onAddDebit(amount, note)
-                    } else {
-                        onRecordPayment(amount, mode, note)
+            if (showPaymentDialog) {
+                CustomPaymentAndKhataDialog(
+                    partyName = customer.name,
+                    currentDueBalance = customer.balance,
+                    isSupplier = false,
+                    onDismissRequest = { showPaymentDialog = false },
+                    onSavePayment = { amount, isCreditGiven, mode, note ->
+                        if (amount > 0.0) {
+                            if (isCreditGiven) {
+                                onAddDebit(amount, note)
+                            } else {
+                                onRecordPayment(amount, mode, note)
+                            }
+                            showPaymentDialog = false
+                        }
+                    },
+                    onSaveAdjustment = onAddAdjustment?.let { handler ->
+                        { amount, note ->
+                            if (amount > 0.0) {
+                                handler(amount, note)
+                                showPaymentDialog = false
+                            }
+                        }
                     }
-                    showPaymentDialog = false
-                }
+                )
             }
-        )
-    }
-}
+
+            val activeReceiptTarget = selectedSaleForReceipt
+            if (activeReceiptTarget != null) {
+                val (targetSale, targetItems, targetBalance) = activeReceiptTarget
+                ReceiptModal(
+                    sale = targetSale,
+                    items = targetItems,
+                    customerPhone = customer.phone,
+                    customerBalance = targetBalance,
+                    customer = customer,
+                    onEnsureShareToken = onEnsureShareToken,
+                    onDismissRequest = { selectedSaleForReceipt = null }
+                )
+            }
+
+            val activePrintTarget = selectedSaleForThermalPrint
+            if (activePrintTarget != null) {
+                val (targetSale, targetItems, targetBalance) = activePrintTarget
+                BluetoothPrinterDialog(
+                    sale = targetSale,
+                    items = targetItems,
+                    customerRunningBalance = targetBalance,
+                    onDismissRequest = { selectedSaleForThermalPrint = null }
+                )
+            }
+
+            if (showPrintStatementDialog) {
+                val liveCustomerBalance = remember(customer.id, customer.balance, customerEntries, allLedgerEntries) {
+                    if (customerEntries.isNotEmpty()) {
+                        LedgerCalculator.calculateCustomerBalance(customer.id, allLedgerEntries)
+                    } else {
+                        customer.balance
+                    }
+                }
+                KhataStatementPrintDialog(
+                    partyType = KhataStatementPartyType.CUSTOMER,
+                    partyId = customer.id,
+                    partyName = customer.name,
+                    partyPhone = customer.phone,
+                    dateFilterKey = selectedDateFilter,
+                    filteredEntries = filteredCustomerEntries,
+                    runningBalancesByEntryId = runningBalancesByEntryId,
+                    liveBalance = liveCustomerBalance,
+                    onDismiss = { showPrintStatementDialog = false }
+                )
+            }
+        }

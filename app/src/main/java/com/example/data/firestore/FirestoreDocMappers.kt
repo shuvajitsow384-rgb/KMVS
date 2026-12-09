@@ -285,9 +285,25 @@ internal object FirestoreDocMappers {
             receivedAmount = asDouble(data["receivedAmount"]) ?: 0.0,
             dueAmount = asDouble(data["dueAmount"]) ?: 0.0,
             previousBalance = asDouble(data["previousBalance"]) ?: 0.0,
+            khataDeposit = asDouble(data["khataDeposit"]) ?: 0.0,
             staffId = data["staffId"]?.toString() ?: "",
             staffName = data["staffName"]?.toString() ?: "",
             dueDate = data["dueDate"]?.toString() ?: "",
+            roundOffPaise = (data["roundOffPaise"] as? Number)?.toLong() ?: 0L,
+            discountReason = data["discountReason"]?.toString() ?: "",
+            discountApprovedBy = data["discountApprovedBy"]?.toString()
+                ?: data["approvedBy"]?.toString()
+                ?: "",
+            utrLast4 = data["utrLast4"]?.toString() ?: "",
+            deliveryChargePaise = (data["deliveryChargePaise"] as? Number)?.toLong() ?: 0L,
+            deliveryChargeWaiveReason = data["deliveryChargeWaiveReason"]?.toString() ?: "",
+            discountPaise = (data["discountPaise"] as? Number)?.toLong()
+                ?: com.example.util.CompleteOrderCheckoutLogic.rupeesToPaise(asDouble(data["discount"]) ?: 0.0),
+            discountPercent = asDouble(data["discountPercent"]) ?: 0.0,
+            approvedBy = data["approvedBy"]?.toString()?.takeIf { it.isNotBlank() }
+                ?: data["discountApprovedBy"]?.toString()?.takeIf { it.isNotBlank() },
+            publicBillToken = data["publicBillToken"]?.toString() ?: "",
+            billLinkSharedAtMs = (data["billLinkSharedAtMs"] as? Number)?.toLong() ?: 0L,
             needsSync = true
         )
     }

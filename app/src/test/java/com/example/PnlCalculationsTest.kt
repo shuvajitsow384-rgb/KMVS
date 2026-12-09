@@ -366,4 +366,94 @@ class PnlCalculationsTest {
         assertEquals(80.0, coffeeStat.cogs, 0.01)
         assertEquals(20.0, coffeeStat.grossProfit, 0.01)
     }
+
+    @Test
+    fun buildSnapshot_andMonthlyTrend_countShopExpenseUseOnceInShopExpensesAndNotInStockLoss() {
+        val now = System.currentTimeMillis()
+        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(now))
+        val prod = Product(id = "p_tea", nameEn = "Tea Pack", unitType = "packet", costPrice = 50.0, sellingPrice = 70.0, currentStock = 30.0)
+        val sale = Sale(id = "s1", datetime = now, totalAmount = 700.0, finalAmount = 700.0, paymentMode = "CASH", receivedAmount = 700.0)
+        val saleItem = SaleItem(id = "si1", saleId = "s1", productId = prod.id, quantity = 10.0, unitPrice = 70.0, costPrice = 50.0, subtotal = 700.0, totalCost = 500.0)
+
+        // 1) Shop Expense Use: 1 packet = ₹50 cost -> Shop Expense once, NOT Stock Loss
+        val shopUsePlan = com.example.util.StockOutAccountingHelper.buildStockOutPlan(
+            product = prod,
+            quantity = 1.0,
+            reasonType = com.example.util.StockOutReasonType.SHOP_EXPENSE,
+            notes = "Staff tea",
+            nowMillis = now,
+            stockMovementId = "mov_shop_use"
+        )
+        // 2) Damaged: 1 packet = ₹50 cost -> Stock Loss once
+        val damagedPlan = com.example.util.StockOutAccountingHelper.buildStockOutPlan(
+            product = prod,
+            quantity = 1.0,
+            reasonType = com.example.util.StockOutReasonType.DAMAGED,
+            notes = "Torn pack",
+            nowMillis = now,
+            stockMovementId = "mov_damaged"
+        )
+        // 3) Personal Use: 1 packet = ₹50 cost -> Owner's Drawing (excluded from P&L)
+        val personalPlan = com.example.util.StockOutAccountingHelper.buildStockOutPlan(
+            product = prod,
+            quantity = 1.0,
+            reasonType = com.example.util.StockOutReasonType.PERSONAL,
+            notes = "Home use",
+            nowMillis = now,
+            stockMovementId = "mov_personal"
+        )
+        // Manual operating expense: ₹20
+        val manualExpense = Expense(id = "e_clean", date = "$todayStr 10:00:00", category = "DAILY_MISC", amount = 20.0, note = "Broom")
+
+        val allExpenses = listOfNotNull(manualExpense, shopUsePlan.linkedExpense, damagedPlan.linkedExpense, personalPlan.linkedExpense)
+        val allStockOuts = listOf(shopUsePlan.stockOutEntry, damagedPlan.stockOutEntry, personalPlan.stockOutEntry)
+
+        val snapshot = PnlCalculations.buildSnapshot(
+            period = PnlTimeRange.TODAY,
+            sales = listOf(sale),
+            allSaleItems = listOf(saleItem),
+            products = listOf(prod),
+            expenses = allExpenses,
+            stockOutEntries = allStockOuts,
+            customers = emptyList(),
+            suppliers = emptyList(),
+            ledgerEntries = emptyList(),
+            employees = emptyList(),
+            salaryDues = emptyList(),
+            salaryPayments = emptyList(),
+            employeeAdvances = emptyList(),
+            nowMillis = now
+        )
+
+        // Gross Profit = 700 - 500 = 200
+        assertEquals(200.0, snapshot.grossProfit, 0.01)
+        // Shop Expenses = ₹20 (manual) + ₹50 (Shop Use linked expense, counted ONCE, not double-counted) = ₹70
+        assertEquals(70.0, snapshot.shopExpensesTotal, 0.01)
+        // Stock Loss = ₹50 (Damaged ONLY — Shop Use is NOT in Stock Loss)
+        assertEquals(50.0, snapshot.stockLossTotal, 0.01)
+        // Dedicated Stock-Out report line for Shop Expense Use = ₹50
+        assertEquals(50.0, snapshot.shopExpenseStockOutTotal, 0.01)
+        // Owner's Drawing = ₹50 (excluded from Net Profit)
+        assertEquals(50.0, snapshot.personalUseStockOutTotal, 0.01)
+        assertEquals(50.0, snapshot.ownersDrawingTotal, 0.01)
+        // Combined Stock Removed = 50 (Loss) + 50 (Shop Use) + 50 (Personal) = 150
+        assertEquals(150.0, snapshot.combinedStockRemovedTotal, 0.01)
+        // Net Profit = 200 - 70 (Shop Exp incl. Shop Use once) - 50 (Stock Loss) = 80
+        assertEquals(80.0, snapshot.netProfit, 0.01)
+
+        // Monthly trend also counts Shop Expense Use ONCE in expenses (70), NOT in stockLoss (50)
+        val monthly = PnlCalculations.calculateMonthlyTrend(
+            span = MonthlyTrendSpan.SIX_MONTHS,
+            sales = listOf(sale),
+            allSaleItems = listOf(saleItem),
+            products = listOf(prod),
+            expenses = allExpenses,
+            stockOutEntries = allStockOuts,
+            nowMillis = now
+        )
+        val currentMonth = monthly.points.last()
+        assertEquals(70.0, currentMonth.expenses, 0.01)
+        assertEquals(50.0, currentMonth.stockLoss, 0.01)
+        assertEquals(80.0, currentMonth.netProfit, 0.01)
+    }
 }

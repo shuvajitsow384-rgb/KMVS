@@ -1,0 +1,32 @@
+{
+  "name": "Kali Mata Variety Store",
+  "short_name": "KMVS Store",
+  "description": "Order fresh groceries & daily essentials from Kali Mata Variety Store",
+  "start_url": "/shop/",
+  "scope": "/shop/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#F4F6F4",
+  "theme_color": "#0C831F",
+  "categories": ["shopping", "food"],
+  "icons": [
+    {
+      "src": "/shop/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/shop/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/shop/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

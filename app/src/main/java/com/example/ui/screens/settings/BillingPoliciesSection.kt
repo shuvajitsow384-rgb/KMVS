@@ -1,6 +1,12 @@
 package com.example.ui.screens.settings
 
+import android.Manifest
+import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -26,18 +32,25 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Percent
 import androidx.compose.material.icons.filled.QrCode2
+import androidx.compose.material.icons.filled.SimCard
 import androidx.compose.material.icons.filled.Translate
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.CameraAlt
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.LocalOffer
+import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Sms
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
@@ -469,7 +482,9 @@ fun KhataInterestPolicyCard(
     graceDays: Int,
     calcMode: String,
     onToggleCalcMode: () -> Unit,
-    onConfigureClick: () -> Unit
+    onConfigureClick: () -> Unit,
+    khataItemsBackfillProgress: com.example.util.KhataItemsBackfillProgress = com.example.util.KhataItemsBackfillProgress(),
+    onRunKhataItemsBackfill: () -> Unit = {}
 ) {
     SettingsCardContainer(modifier = Modifier.testTag("khata_settings_card")) {
         Row(
@@ -592,28 +607,236 @@ fun KhataInterestPolicyCard(
                 }
             }
         }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // Resumable Web Khata Item Details Backfill (~200 writes/run)
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = SettingsPalette.SubtleSurface,
+            border = BorderStroke(1.dp, SettingsPalette.CardBorder),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("khata_items_backfill_section")
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isBn) "ওয়েব খাতা পণ্যের বিবরণ সিঙ্ক" else "Web Khata Item Details Sync",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = SettingsPalette.TextPrimary
+                        )
+                        Text(
+                            text = if (isBn) {
+                                "পুরনো বাকি বিলে পণ্যের তালিকা যোগ করুন (প্রতিবারে ~২০০ রাইট)"
+                            } else {
+                                "Add item lists to past credit bills (~200 writes/run, resumable)"
+                            },
+                            fontSize = 11.sp,
+                            color = SettingsPalette.TextSecondary
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    val doneLabel = when {
+                        khataItemsBackfillProgress.isRunning -> if (isBn) "চলছে..." else "Syncing..."
+                        khataItemsBackfillProgress.isComplete && khataItemsBackfillProgress.eligibleTotal > 0 ->
+                            if (isBn) "সম্পন্ন" else "Done"
+                        khataItemsBackfillProgress.eligibleTotal == 0 ->
+                            if (isBn) "কোনো বিল নেই" else "0 bills"
+                        else -> "${khataItemsBackfillProgress.completedCount}/${khataItemsBackfillProgress.eligibleTotal}"
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = if (khataItemsBackfillProgress.isComplete) {
+                            SettingsPalette.GreenSoftBg
+                        } else {
+                            SettingsPalette.AmberBg
+                        }
+                    ) {
+                        Text(
+                            text = doneLabel,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (khataItemsBackfillProgress.isComplete) {
+                                SettingsPalette.Green
+                            } else {
+                                SettingsPalette.AmberText
+                            },
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+
+                if (khataItemsBackfillProgress.eligibleTotal > 0) {
+                    val fraction = (khataItemsBackfillProgress.completedCount.toFloat() /
+                        khataItemsBackfillProgress.eligibleTotal.coerceAtLeast(1).toFloat())
+                        .coerceIn(0f, 1f)
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(999.dp)),
+                        color = SettingsPalette.Green,
+                        trackColor = SettingsPalette.CardBorder
+                    )
+                }
+
+                val statusText = when {
+                    khataItemsBackfillProgress.lastError != null ->
+                        if (isBn) "ত্রুটি: ${khataItemsBackfillProgress.lastError}"
+                        else "Error: ${khataItemsBackfillProgress.lastError}"
+                    khataItemsBackfillProgress.eligibleTotal == 0 ->
+                        if (isBn) "আইটেমসহ কোনো পুরনো বাকি এন্ট্রি পাওয়া যায়নি।"
+                        else "No past itemized credit entries need backfill."
+                    khataItemsBackfillProgress.isComplete ->
+                        if (isBn) "সব ${khataItemsBackfillProgress.eligibleTotal}টি বাকি বিলে পণ্যের বিবরণ সিঙ্ক হয়েছে।"
+                        else "All ${khataItemsBackfillProgress.eligibleTotal} itemized credit bills are synced to Web Khata."
+                    khataItemsBackfillProgress.lastBatchEntries > 0 ->
+                        if (isBn) {
+                            "শেষ ব্যাচ: ${khataItemsBackfillProgress.lastBatchEntries} বিল (${khataItemsBackfillProgress.lastBatchWrites} রাইট) • বাকি: ${khataItemsBackfillProgress.remainingCount}"
+                        } else {
+                            "Last batch: ${khataItemsBackfillProgress.lastBatchEntries} bills (${khataItemsBackfillProgress.lastBatchWrites} writes) • Remaining: ${khataItemsBackfillProgress.remainingCount}"
+                        }
+                    else ->
+                        if (isBn) {
+                            "${khataItemsBackfillProgress.remainingCount}টি বাকি বিল ব্যাকফিলের জন্য প্রস্তুত।"
+                        } else {
+                            "${khataItemsBackfillProgress.remainingCount} credit bills ready to sync."
+                        }
+                }
+                Text(
+                    text = statusText,
+                    fontSize = 11.5.sp,
+                    color = if (khataItemsBackfillProgress.lastError != null) {
+                        SettingsPalette.RedText
+                    } else {
+                        SettingsPalette.TextSecondary
+                    }
+                )
+
+                val actionText = when {
+                    khataItemsBackfillProgress.isRunning -> if (isBn) "সিঙ্ক হচ্ছে..." else "Syncing batch..."
+                    khataItemsBackfillProgress.isComplete -> if (isBn) "সব সিঙ্ক সম্পন্ন" else "All Caught Up"
+                    khataItemsBackfillProgress.completedCount > 0 ->
+                        if (isBn) "পরবর্তী ব্যাচ চালু করুন (~২০০ রাইট)" else "Resume Next Batch (~200 writes)"
+                    else ->
+                        if (isBn) "পণ্যের বিবরণ ব্যাকফিল করুন (~২০০ রাইট)" else "Backfill Item Details (~200 writes)"
+                }
+
+                OutlinedButton(
+                    onClick = onRunKhataItemsBackfill,
+                    enabled = !khataItemsBackfillProgress.isRunning && !khataItemsBackfillProgress.isComplete,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(
+                        1.dp,
+                        if (khataItemsBackfillProgress.isComplete) SettingsPalette.CardBorder
+                        else SettingsPalette.GoldButton.copy(alpha = 0.7f)
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("khata_items_backfill_button")
+                ) {
+                    if (khataItemsBackfillProgress.isRunning) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = SettingsPalette.GoldButton
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                    } else {
+                        Icon(
+                            imageVector = Icons.Outlined.ReceiptLong,
+                            contentDescription = null,
+                            tint = if (khataItemsBackfillProgress.isComplete) SettingsPalette.TextSecondary else SettingsPalette.GoldButton,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                    }
+                    Text(
+                        text = actionText,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = if (khataItemsBackfillProgress.isComplete) SettingsPalette.TextSecondary else SettingsPalette.GoldButton
+                    )
+                }
+            }
+        }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AutoKhataSmsAndProtectionsSection(
     isBn: Boolean,
     storeName: String,
     smsLang: String,
+    upiVpa: String = "",
+    creditDays: Int = com.example.util.KhataUtils.DEFAULT_GLOBAL_GRACE_DAYS,
+    monthlyInterestRate: Double = com.example.util.KhataUtils.DEFAULT_GLOBAL_INTEREST_RATE,
     autoSendSms: Boolean,
+    shortSmsEnabled: Boolean = true,
+    preferredSmsSubId: Int = -1,
     costProtectionEnabled: Boolean,
+    maxDiscountWithoutApprovalPct: Int = 10,
     onToggleAutoSms: (Boolean) -> Unit,
+    onToggleShortSms: (Boolean) -> Unit = {},
+    onPreferredSmsSubIdChange: (Int) -> Unit = {},
     onToggleCostProtection: (Boolean) -> Unit,
+    onMaxDiscountWithoutApprovalPctChange: (Int) -> Unit = {},
     onOpenOffersHub: () -> Unit
 ) {
+    val context = LocalContext.current
     val isTablet = isTabletWidth()
     var showTestSmsDialog by remember { mutableStateOf(false) }
+    var hasSmsPermission by remember {
+        mutableStateOf(com.example.util.CustomerNotificationService.hasSendSmsPermission(context))
+    }
+    var availableSims by remember {
+        mutableStateOf(com.example.util.CustomerNotificationService.getAvailableSimSlots(context))
+    }
+    var miuiTipDismissed by remember {
+        mutableStateOf(StorePreferences.isMiuiSmsTipDismissed(context))
+    }
+
+    val smsPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        StorePreferences.setSmsPermissionPromptShown(context, true)
+        hasSmsPermission = granted || com.example.util.CustomerNotificationService.hasSendSmsPermission(context)
+        availableSims = com.example.util.CustomerNotificationService.getAvailableSimSlots(context)
+    }
+
+    fun openAppSystemSettings() {
+        runCatching {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.fromParts("package", context.packageName, null)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }
+    }
 
     if (showTestSmsDialog) {
         com.example.ui.components.SendTestSmsDialog(
             isBn = isBn,
             storeName = storeName,
             smsLang = smsLang,
+            upiVpa = upiVpa,
+            creditDays = creditDays,
+            monthlyInterestRate = monthlyInterestRate,
             onDismiss = { showTestSmsDialog = false }
         )
     }
@@ -621,7 +844,7 @@ fun AutoKhataSmsAndProtectionsSection(
     AdaptiveTwoCardRow(
         spacing = 14.dp,
         first = {
-        // 6. Auto-Send Khata Credit SMS Card
+        // 6. Khata SMS (Auto-send SMS, Short SMS, Dual SIM, Permission & Xiaomi/MIUI Tips)
         SettingsCardContainer(modifier = Modifier.testTag("auto_send_khata_sms_card")) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -635,20 +858,29 @@ fun AutoKhataSmsAndProtectionsSection(
                 Spacer(modifier = Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (isBn) "অটো-সেন্ড খাতা ক্রেডিট SMS" else "Auto-Send Khata Credit SMS",
+                        text = if (isBn) "খাতা SMS (Auto-send SMS)" else "Khata SMS • Auto-send SMS",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         color = SettingsPalette.TextPrimary
                     )
                     Text(
-                        text = if (isBn) "বাকি (উধার) বিলের পর তাৎক্ষণিক SMS রসিদ" else "Instant SMS confirmation after every Credit (Udhar) sale",
+                        text = if (isBn) {
+                            "বাকি যোগ বা পেমেন্ট সেভ করার সাথে সাথে ব্যাকগ্রাউন্ডে স্বয়ংক্রিয়ভাবে SMS পাঠান (কোনো পপআপ ছাড়াই)"
+                        } else {
+                            "Send Khata credit & payment SMS automatically in the background with SmsManager (no popup)"
+                        },
                         fontSize = 12.sp,
                         color = SettingsPalette.TextSecondary
                     )
                 }
                 Switch(
                     checked = autoSendSms,
-                    onCheckedChange = onToggleAutoSms,
+                    onCheckedChange = { enabled ->
+                        onToggleAutoSms(enabled)
+                        if (enabled && !hasSmsPermission) {
+                            smsPermLauncher.launch(Manifest.permission.SEND_SMS)
+                        }
+                    },
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = Color.White,
                         checkedTrackColor = SettingsPalette.Navy,
@@ -660,17 +892,272 @@ fun AutoKhataSmsAndProtectionsSection(
                 )
             }
 
+            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(color = SettingsPalette.CardBorder)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Short SMS Toggle (default ON)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isBn) "সংক্ষিপ্ত SMS (Short SMS)" else "Short SMS",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SettingsPalette.TextPrimary
+                    )
+                    Text(
+                        text = if (isBn) {
+                            "দোকানের নাম, বাকি যোগ / পেমেন্ট পেয়েছি, মোট বকেয়া ও খাতা লিঙ্ক (UPI ও সুদের লাইন বাদ দিয়ে ১–২ পার্টে SMS খরচ কমান)"
+                        } else {
+                            "Store name, Bengali amount, total due & Khata link only (no UPI or interest line — cuts SMS parts to 1–2)"
+                        },
+                        fontSize = 11.5.sp,
+                        color = SettingsPalette.TextSecondary
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = shortSmsEnabled,
+                    onCheckedChange = onToggleShortSms,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = SettingsPalette.Navy,
+                        uncheckedThumbColor = Color.White,
+                        uncheckedTrackColor = SettingsPalette.CardBorder,
+                        uncheckedBorderColor = Color.Transparent
+                    ),
+                    modifier = Modifier.testTag("short_khata_sms_switch")
+                )
+            }
+
+            // Missing SEND_SMS permission banner
+            if (!hasSmsPermission) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFFFEF2F2),
+                    border = BorderStroke(1.dp, Color(0xFFFCA5A5)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("sms_permission_missing_banner")
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = Color(0xFFDC2626),
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (isBn) {
+                                    "SEND_SMS অনুমতি দেওয়া নেই — অনুমতি না দেওয়া পর্যন্ত পুরোনো পপআপ ব্যবহৃত হবে"
+                                } else {
+                                    "SEND_SMS permission is missing — falling back to confirmation dialog until granted"
+                                },
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF991B1B)
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Button(
+                                onClick = { smsPermLauncher.launch(Manifest.permission.SEND_SMS) },
+                                shape = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = Color(0xFFDC2626),
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("grant_send_sms_permission_button")
+                            ) {
+                                Text(
+                                    text = if (isBn) "SMS অনুমতি দিন" else "Allow Send SMS",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { openAppSystemSettings() },
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, Color(0xFFDC2626)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFF991B1B)),
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("open_app_sms_settings_button")
+                            ) {
+                                Text(
+                                    text = if (isBn) "অ্যাপ সেটিংস খুলুন" else "Open App Settings",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Dual-SIM Selector (SubscriptionManager)
+            Spacer(modifier = Modifier.height(10.dp))
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.SimCard,
+                        contentDescription = null,
+                        tint = SettingsPalette.NavyIcon,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (isBn) "SMS পাঠানোর SIM নির্বাচন (Dual SIM)" else "SIM for Khata SMS (Dual SIM)",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SettingsPalette.TextPrimary
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    val isDefaultSelected = preferredSmsSubId <= 0
+                    FilterChip(
+                        selected = isDefaultSelected,
+                        onClick = { onPreferredSmsSubIdChange(-1) },
+                        label = {
+                            Text(
+                                text = if (isBn) "ডিফল্ট SMS SIM" else "System Default SIM",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        },
+                        colors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = SettingsPalette.Navy,
+                            selectedLabelColor = Color.White
+                        ),
+                        modifier = Modifier.testTag("sim_selector_default")
+                    )
+                    availableSims.forEach { sim ->
+                        val isSelected = preferredSmsSubId == sim.subscriptionId
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { onPreferredSmsSubIdChange(sim.subscriptionId) },
+                            label = {
+                                Text(
+                                    text = sim.displayName,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = SettingsPalette.Navy,
+                                selectedLabelColor = Color.White
+                            ),
+                            modifier = Modifier.testTag("sim_selector_slot_${sim.slotIndex + 1}")
+                        )
+                    }
+                }
+            }
+
+            // One-time Xiaomi / MIUI background SMS tip card
+            if (!miuiTipDismissed) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFFFFFBEB),
+                    border = BorderStroke(1.dp, Color(0xFFFDE68A)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("xiaomi_miui_sms_tip_card")
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = if (isBn) {
+                                "Xiaomi / MIUI ফোনে ব্যাকগ্রাউন্ড SMS টিপস:"
+                            } else {
+                                "Xiaomi / MIUI Background SMS Tip:"
+                            },
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF92400E)
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = if (isBn) {
+                                "১. App permissions-এ 'Send SMS' এবং 'Service SMS' অনুমতি দিন।\n" +
+                                    "২. Battery saver-এ 'No restrictions' সেট করুন।\n" +
+                                    "৩. MIUI যদি 'may cost money' পপআপ দেখায়, তবে 'Always allow' বেছে নিন।"
+                            } else {
+                                "1. Allow 'Send SMS' in App permissions.\n" +
+                                    "2. Set Battery saver to 'No restrictions'.\n" +
+                                    "3. If MIUI shows a 'may cost money' prompt, choose 'Always allow'."
+                            },
+                            fontSize = 11.5.sp,
+                            lineHeight = 16.sp,
+                            color = Color(0xFF78350F)
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End
+                        ) {
+                            TextButton(
+                                onClick = { openAppSystemSettings() },
+                                modifier = Modifier.heightIn(min = 48.dp)
+                            ) {
+                                Text(
+                                    text = if (isBn) "অ্যাপ সেটিংস" else "App Settings",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color(0xFF92400E)
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    miuiTipDismissed = true
+                                    StorePreferences.setMiuiSmsTipDismissed(context, true)
+                                },
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("dismiss_miui_sms_tip_button")
+                            ) {
+                                Text(
+                                    text = if (isBn) "বুঝেছি" else "Got it",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color(0xFF92400E)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(12.dp))
 
-            val previewMessage = remember(storeName, smsLang) {
-                com.example.util.CreditSmsManager.buildCreditSaleMessage(
+            val previewMessage = remember(storeName, upiVpa, creditDays, monthlyInterestRate, shortSmsEnabled) {
+                com.example.util.CustomerNotificationService.buildTestMessage(
                     shopName = storeName,
-                    customerName = if (smsLang == "BN") "রমেশ দাস" else "Ramesh Das",
-                    billAmount = 500.0,
-                    totalDue = 1200.0,
+                    upiVpa = upiVpa,
+                    creditDays = creditDays,
+                    monthlyInterestRate = monthlyInterestRate,
                     timestampMillis = System.currentTimeMillis(),
-                    isBn = smsLang == "BN"
+                    shortSms = shortSmsEnabled
                 )
+            }
+            val previewParts = remember(previewMessage) {
+                com.example.util.CustomerNotificationService.estimateSmsParts(previewMessage)
             }
 
             Surface(
@@ -692,18 +1179,18 @@ fun AutoKhataSmsAndProtectionsSection(
                             color = SettingsPalette.Navy
                         )
                         Text(
-                            text = "SMS Preview",
+                            text = "${if (shortSmsEnabled) "Short SMS" else "Full SMS"} (${previewMessage.length} chars • $previewParts part${if (previewParts == 1) "" else "s"})",
                             fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
                             color = SettingsPalette.TextSecondary
                         )
                     }
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "\"$previewMessage\"",
-                        fontSize = 11.sp,
-                        fontStyle = FontStyle.Italic,
+                        text = previewMessage,
+                        fontSize = 11.5.sp,
                         color = SettingsPalette.TextSecondary,
-                        lineHeight = 15.sp
+                        lineHeight = 16.sp
                     )
                 }
             }
@@ -773,6 +1260,78 @@ fun AutoKhataSmsAndProtectionsSection(
                     ),
                     modifier = Modifier.testTag("cost_price_protection_switch")
                 )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(color = SettingsPalette.CardBorder)
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Max discount without Owner/Admin approval (default 10%)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("max_discount_without_approval_section"),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isBn) "অনুমোদন ছাড়া সর্বোচ্চ ছাড়" else "Max discount without approval",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = SettingsPalette.TextPrimary
+                        )
+                        Text(
+                            text = if (isBn) {
+                                "এর বেশি ছাড় দিতে মালিক/অ্যাডমিনের অনুমোদন লাগবে"
+                            } else {
+                                "Discounts above this limit require Owner/Admin approval"
+                            },
+                            fontSize = 11.5.sp,
+                            color = SettingsPalette.TextSecondary
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = SettingsPalette.AmberBg
+                    ) {
+                        Text(
+                            text = "${maxDiscountWithoutApprovalPct.coerceIn(0, 100)}%",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            color = SettingsPalette.AmberText,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(0, 5, 10, 15, 20).forEach { pct ->
+                        val selected = maxDiscountWithoutApprovalPct == pct
+                        FilterChip(
+                            selected = selected,
+                            onClick = { onMaxDiscountWithoutApprovalPctChange(pct) },
+                            label = {
+                                Text(
+                                    text = "$pct%",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = SettingsPalette.Navy,
+                                selectedLabelColor = Color.White
+                            ),
+                            modifier = Modifier.testTag("max_discount_chip_$pct")
+                        )
+                    }
+                }
             }
         }
 

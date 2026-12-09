@@ -3,9 +3,11 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="theme-color" content="#1B5E20">
+  <meta name="theme-color" content="#0C831F">
   <meta name="robots" content="noindex, nofollow">
   <title>Customer Khata Statement</title>
+  <link rel="icon" href="/shop/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/shop/icon-192.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Bengali:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -18,15 +20,24 @@
     <header class="top-header">
       <div class="header-top-row">
         <div class="store-brand">
-          <div class="brand-badge" aria-hidden="true">K</div>
+          <div class="brand-badge" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"></path>
+              <line x1="3" y1="6" x2="21" y2="6"></line>
+              <path d="M16 10a4 4 0 0 1-8 0"></path>
+            </svg>
+          </div>
           <div class="brand-text">
             <h1 id="storeName" class="store-name">Customer Khata</h1>
             <p id="headerSubtitle" class="header-subtitle" data-i18n="statementSubtitle">Digital Khata Statement</p>
           </div>
         </div>
-        <div class="lang-toggle" role="group" aria-label="Language toggle">
-          <button id="langEnBtn" type="button" class="lang-btn active" data-lang="en">EN</button>
-          <button id="langBnBtn" type="button" class="lang-btn" data-lang="bn">বাংলা</button>
+        <div class="header-right-actions">
+          <a href="/shop/" class="shop-pill-link" data-i18n="visitShopBtn">Shop</a>
+          <div class="lang-toggle" role="group" aria-label="Language toggle">
+            <button id="langEnBtn" type="button" class="lang-btn active" data-lang="en">EN</button>
+            <button id="langBnBtn" type="button" class="lang-btn" data-lang="bn">বাংলা</button>
+          </div>
         </div>
       </div>
 
@@ -58,6 +69,7 @@
         <p id="invalidDesc" class="state-desc" data-i18n="invalidLinkDesc">
           This Khata link is invalid, expired, or has been revoked. Please ask the store for a fresh link.
         </p>
+        <a href="/shop/" class="m3-btn m3-btn-tonal" data-i18n="browseStoreCta">Browse Online Store</a>
         <details id="invalidTechDetails" class="tech-details hidden">
           <summary data-i18n="technicalDetails">Technical details</summary>
           <pre id="invalidTechText"></pre>
@@ -151,15 +163,60 @@
         <!-- Transactions List -->
         <section class="m3-card ledger-card">
           <div class="section-head ledger-head">
-            <h2 class="section-title" data-i18n="transactionsTitle">Transactions</h2>
-            <span id="txCountChip" class="count-chip">0</span>
+            <div class="ledger-title-row">
+              <h2 class="section-title" data-i18n="transactionsTitle">Transactions</h2>
+              <span id="txCountChip" class="count-chip">0</span>
+            </div>
+            <button id="printStatementBtn" type="button" class="print-btn" data-i18n="printBtn">Print / PDF</button>
+          </div>
+
+          <div id="txFilterBar" class="tx-filter-bar" role="tablist" aria-label="Filter transactions">
+            <button id="txFilterAll" type="button" role="tab" aria-selected="true" data-tx-filter="ALL" class="tx-filter-chip active">
+              <span data-i18n="filterAll">All</span>
+              <span id="txCountAll" class="tx-filter-count">0</span>
+            </button>
+            <button id="txFilterDebit" type="button" role="tab" aria-selected="false" data-tx-filter="DEBIT" class="tx-filter-chip">
+              <span data-i18n="filterCredits">Due Added</span>
+              <span id="txCountDebit" class="tx-filter-count">0</span>
+            </button>
+            <button id="txFilterPayment" type="button" role="tab" aria-selected="false" data-tx-filter="PAYMENT" class="tx-filter-chip">
+              <span data-i18n="filterPayments">Payments</span>
+              <span id="txCountPayment" class="tx-filter-count">0</span>
+            </button>
+          </div>
+
+          <div class="tx-search-wrap">
+            <input
+              id="txSearchInput"
+              type="search"
+              class="tx-search-input"
+              autocomplete="off"
+              data-i18n-placeholder="searchPlaceholder"
+              placeholder="Search items or bill number…"
+              aria-label="Search transactions by item or bill number"
+            >
           </div>
 
           <div id="txEmptyState" class="empty-ledger hidden">
-            <p data-i18n="noTransactions">No transactions recorded yet.</p>
+            <p id="txEmptyText" data-i18n="noTransactions">No transactions recorded yet.</p>
           </div>
 
           <ul id="txList" class="tx-list" aria-label="Ledger transactions"></ul>
+        </section>
+
+        <!-- Quick Store Actions Strip -->
+        <section class="m3-card store-cta-card">
+          <div class="store-cta-text">
+            <strong data-i18n="khataShopTitle">Order Groceries Online</strong>
+            <p data-i18n="khataShopSub">Browse daily essentials, offers &amp; quick pickup from our online store.</p>
+          </div>
+          <div class="store-cta-actions">
+            <a href="/shop/" class="m3-btn m3-btn-filled store-cta-btn" data-i18n="browseStoreCta">Browse Online Store</a>
+            <div id="khataSupportBtns" class="khata-support-row hidden">
+              <a id="khataWaBtn" href="#" target="_blank" rel="noopener noreferrer" class="m3-btn khata-wa-btn hidden" data-i18n="whatsappBtn">WhatsApp</a>
+              <a id="khataCallBtn" href="#" class="m3-btn m3-btn-outlined hidden" data-i18n="callStoreBtn">Call Store</a>
+            </div>
+          </div>
         </section>
       </div>
     </main>
@@ -219,7 +276,7 @@
               </div>
               <button id="clearFileBtn" type="button" class="text-btn" data-i18n="removeFile">Remove</button>
             </div>
-            <p class="field-hint" data-i18n="screenshotHint">Auto-compressed to under 700 KB before upload.</p>
+            <p class="field-hint" data-i18n="screenshotHint">Auto-compressed to under 450 KB before upload.</p>
           </div>
         </div>
 

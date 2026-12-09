@@ -31,7 +31,9 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.ReceiptLong
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DatePicker
@@ -116,6 +118,7 @@ class KhataTransactionHistoryState(
     var showEndDatePicker by mutableStateOf(false)
     val expandedItemsMap = mutableStateMapOf<String, Boolean>()
 
+    var customerMap by mutableStateOf<Map<String, Customer>>(emptyMap())
     var customerNameMap by mutableStateOf<Map<String, String>>(emptyMap())
     var supplierNameMap by mutableStateOf<Map<String, String>>(emptyMap())
     var saleItemsBySaleId by mutableStateOf<Map<String, List<SaleItem>>>(emptyMap())
@@ -139,6 +142,7 @@ fun rememberKhataTransactionHistoryState(
         KhataTransactionHistoryState(dateTimeFormat, shortDateFormat)
     }
 
+    val customerMap = remember(customers) { customers.associateBy { it.id } }
     val customerNameMap = remember(customers) { customers.associate { it.id to it.name } }
     val supplierNameMap = remember(suppliers) { suppliers.associate { it.id to it.name } }
     val saleItemsBySaleId = remember(allSaleItems) { allSaleItems.groupBy { it.saleId } }
@@ -221,22 +225,29 @@ fun rememberKhataTransactionHistoryState(
                 entry.note.contains(query, ignoreCase = true) ||
                 entry.type.contains(query, ignoreCase = true) ||
                 entry.referenceId.contains(query, ignoreCase = true)
-        }.sortedWith(compareByDescending<LedgerEntry>({ it.datetime }).thenByDescending { it.id })
+        }.let { LedgerCalculator.sortForDisplayDescending(it) }
     }
 
     val paymentsInTotal = remember(filteredEntries) {
-        filteredEntries.filter { !KhataUtils.isSupplierParty(it) && KhataUtils.isPaymentEntry(it) }
-            .sumOf { it.amount }
+        LedgerCalculator.roundMoney(
+            filteredEntries.filter { !KhataUtils.isSupplierParty(it) && KhataUtils.isPaymentEntry(it) }
+                .sumOf { it.amount }
+        )
     }
     val creditGivenTotal = remember(filteredEntries) {
-        filteredEntries.filter { !KhataUtils.isSupplierParty(it) && KhataUtils.isCreditOrInvoiceEntry(it) }
-            .sumOf { it.amount }
+        LedgerCalculator.roundMoney(
+            filteredEntries.filter { !KhataUtils.isSupplierParty(it) && KhataUtils.isCreditOrInvoiceEntry(it) }
+                .sumOf { it.amount }
+        )
     }
     val supplierPaidTotal = remember(filteredEntries) {
-        filteredEntries.filter { KhataUtils.isSupplierParty(it) && KhataUtils.isPaymentEntry(it) }
-            .sumOf { it.amount }
+        LedgerCalculator.roundMoney(
+            filteredEntries.filter { KhataUtils.isSupplierParty(it) && KhataUtils.isPaymentEntry(it) }
+                .sumOf { it.amount }
+        )
     }
 
+    state.customerMap = customerMap
     state.customerNameMap = customerNameMap
     state.supplierNameMap = supplierNameMap
     state.saleItemsBySaleId = saleItemsBySaleId
@@ -256,7 +267,8 @@ fun KhataTransactionHistoryTab(
     customers: List<Customer>,
     suppliers: List<Supplier>,
     allSaleItems: List<SaleItem>,
-    isTablet: Boolean
+    isTablet: Boolean,
+    onRetryFailedSms: ((LedgerEntry, Customer?) -> Unit)? = null
 ) {
     val isBn = LanguageManager.isBengali
     val state = rememberKhataTransactionHistoryState(
@@ -282,7 +294,8 @@ fun KhataTransactionHistoryTab(
             khataTransactionHistoryItems(
                 state = state,
                 isBn = isBn,
-                isTablet = isTablet
+                isTablet = isTablet,
+                onRetryFailedSms = onRetryFailedSms
             )
         }
     }
@@ -293,7 +306,8 @@ fun KhataTransactionHistoryTab(
 fun LazyListScope.khataTransactionHistoryItems(
     state: KhataTransactionHistoryState,
     isBn: Boolean,
-    isTablet: Boolean
+    isTablet: Boolean,
+    onRetryFailedSms: ((LedgerEntry, Customer?) -> Unit)? = null
 ) {
     val tabletContentModifier = if (isTablet) Modifier.widthIn(max = 980.dp).fillMaxWidth() else Modifier.fillMaxWidth()
 
@@ -722,6 +736,7 @@ fun LazyListScope.khataTransactionHistoryItems(
                 contentAlignment = Alignment.TopCenter
             ) {
                 Box(modifier = tabletContentModifier) {
+                    val linkedCustomer = if (!isSupp) state.customerMap[entry.partyId] else null
                     LedgerTransactionRowCard(
                         entry = entry,
                         partyName = partyName,
@@ -732,7 +747,10 @@ fun LazyListScope.khataTransactionHistoryItems(
                         balanceSnapshot = state.runningBalancesByEntryId[entry.id],
                         saleItems = saleItemsForEntry,
                         isExpanded = isExpanded,
-                        onToggleExpand = { state.expandedItemsMap[entry.id] = !isExpanded }
+                        onToggleExpand = { state.expandedItemsMap[entry.id] = !isExpanded },
+                        onRetrySms = if (!isSupp && entry.smsStatus.equals("FAILED", ignoreCase = true) && onRetryFailedSms != null) {
+                            { onRetryFailedSms(entry, linkedCustomer) }
+                        } else null
                     )
                 }
             }
@@ -832,7 +850,8 @@ private fun LedgerTransactionRowCard(
     balanceSnapshot: LedgerBalanceSnapshot? = null,
     saleItems: List<SaleItem>,
     isExpanded: Boolean,
-    onToggleExpand: () -> Unit
+    onToggleExpand: () -> Unit,
+    onRetrySms: (() -> Unit)? = null
 ) {
     val initials = remember(partyName) {
         val parts = partyName.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
@@ -972,6 +991,106 @@ private fun LedgerTransactionRowCard(
                     isSupplier = isSupplier,
                     isBn = isBn
                 )
+            }
+
+            if (!isSupplier && entry.smsStatus.isNotBlank()) {
+                val statusUpper = entry.smsStatus.uppercase(Locale.US)
+                if (statusUpper == "FAILED" && onRetrySms != null) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.appColors.lightRedTint,
+                        border = BorderStroke(1.dp, MaterialTheme.appColors.dangerAccent.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onRetrySms() }
+                            .testTag("retry_sms_entry_${entry.id}")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Sms,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.appColors.dangerAccent,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                val reason = entry.smsError.trim()
+                                    .ifBlank { com.example.util.CustomerNotificationService.ERROR_GENERIC_FAILURE }
+                                Text(
+                                    text = if (isBn) "ব্যর্থ: $reason" else "Failed: $reason",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.appColors.dangerAccent,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.appColors.dangerAccent,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = if (isBn) "আবার পাঠান" else "Retry SMS",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.appColors.dangerAccent
+                                )
+                            }
+                        }
+                    }
+                } else if (statusUpper == "SENDING") {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.testTag("sms_sending_entry_${entry.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Sms,
+                            contentDescription = null,
+                            tint = MaterialTheme.appColors.infoAccent,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (isBn) "SMS পাঠানো হচ্ছে..." else "Sending SMS...",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.appColors.infoAccent
+                        )
+                    }
+                } else if (statusUpper == "SENT") {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.testTag("sms_sent_entry_${entry.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Sms,
+                            contentDescription = null,
+                            tint = MaterialTheme.appColors.successGreen,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = if (isBn) "SMS পাঠানো হয়েছে" else "SMS Sent",
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.appColors.successGreen
+                        )
+                    }
+                }
             }
 
             if (saleItems.isNotEmpty()) {

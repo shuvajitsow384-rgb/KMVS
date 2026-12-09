@@ -39,6 +39,7 @@ import com.example.ui.theme.appColors
 import com.example.ui.theme.isExpandedTabletWidth
 import com.example.ui.theme.isTabletWidth
 import com.example.ui.viewmodel.StoreViewModel
+import com.example.util.PurchaseBillHelper
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -569,14 +570,14 @@ fun NewPurchaseDialog(
     // Calculate total amount from items
     val calculatedTotal = remember(itemsDraft) {
         itemsDraft.sumOf { item ->
-            val qty = item.quantityText.toDoubleOrNull() ?: 0.0
-            val cost = item.unitCostText.toDoubleOrNull() ?: 0.0
-            qty * cost
-        }
+            val qty = PurchaseBillHelper.parseDecimalOrZero(item.quantityText)
+            val cost = PurchaseBillHelper.parseDecimalOrZero(item.unitCostText)
+            PurchaseBillHelper.computeLineSubtotal(qty, cost)
+        }.let { PurchaseBillHelper.roundCurrency(it) }
     }
 
-    val amountPaid = amountPaidText.toDoubleOrNull() ?: calculatedTotal
-    val dueAmount = (calculatedTotal - amountPaid).coerceAtLeast(0.0)
+    val amountPaid = PurchaseBillHelper.parseDecimalOrNull(amountPaidText) ?: calculatedTotal
+    val dueAmount = PurchaseBillHelper.roundCurrency((calculatedTotal - amountPaid).coerceAtLeast(0.0))
     val paymentMode = if (dueAmount > 0.0) "CREDIT" else selectedPaidVia
 
     Dialog(
@@ -740,12 +741,14 @@ fun NewPurchaseDialog(
                                 OutlinedTextField(
                                     value = amountPaidText,
                                     onValueChange = {
-                                        if (it.isEmpty() || it.matches(Regex("^\\d*\\.?\\d{0,2}$"))) {
-                                            amountPaidText = it
-                                        }
+                                        amountPaidText = PurchaseBillHelper.sanitizeDecimalInput(
+                                            raw = it,
+                                            maxDecimals = PurchaseBillHelper.MAX_PRICE_DECIMALS,
+                                            maxIntegerDigits = PurchaseBillHelper.MAX_PAID_INTEGER_DIGITS
+                                        )
                                     },
                                     label = { Text(if (isBn) "পরিশোধিত টাকা (₹) (ডিফল্ট: সম্পূর্ণ শোধ)" else "Amount Paid (₹) (Default: Full)") },
-                                    placeholder = { Text(String.format(Locale.US, "%.2f", calculatedTotal)) },
+                                    placeholder = { Text(PurchaseBillHelper.formatCurrency(calculatedTotal)) },
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     modifier = Modifier.fillMaxWidth().testTag("purchase_amount_paid_input"),
                                     singleLine = true
@@ -843,12 +846,12 @@ fun NewPurchaseDialog(
 
                             val purchaseId = UUID.randomUUID().toString()
                             val now = System.currentTimeMillis()
-                            val finalAmountPaid = amountPaidText.toDoubleOrNull() ?: calculatedTotal
-                            val finalDue = (calculatedTotal - finalAmountPaid).coerceAtLeast(0.0)
+                            val finalAmountPaid = PurchaseBillHelper.parseDecimalOrNull(amountPaidText) ?: calculatedTotal
+                            val finalDue = PurchaseBillHelper.roundCurrency((calculatedTotal - finalAmountPaid).coerceAtLeast(0.0))
 
                             val purchaseItems = itemsDraft.mapNotNull { draft ->
-                                val qty = draft.quantityText.toDoubleOrNull() ?: 0.0
-                                val cost = draft.unitCostText.toDoubleOrNull() ?: 0.0
+                                val qty = PurchaseBillHelper.parseDecimalOrZero(draft.quantityText)
+                                val cost = PurchaseBillHelper.parseDecimalOrZero(draft.unitCostText)
                                 if (qty > 0 && cost >= 0) {
                                     PurchaseItem(
                                         id = UUID.randomUUID().toString(),
@@ -857,7 +860,7 @@ fun NewPurchaseDialog(
                                         productName = draft.productName.ifBlank { "Item" },
                                         quantity = qty, // Stock is decimal!
                                         unitCost = cost,
-                                        subtotal = qty * cost,
+                                        subtotal = PurchaseBillHelper.computeLineSubtotal(qty, cost),
                                         batchNumber = draft.batchNumber.trim(),
                                         expiryDate = draft.expiryDate.trim()
                                     )
@@ -979,13 +982,23 @@ fun PurchaseItemRowEditor(
             }
 
             // Quantity & Unit Cost
+            val pickedProduct = remember(products, draft.productId) {
+                draft.productId.takeIf { it.isNotBlank() }?.let { id -> products.find { it.id == id } }
+            }
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = draft.quantityText,
                     onValueChange = {
-                        if (it.isEmpty() || it.matches(Regex("^\\d*\\.?\\d{0,3}$"))) {
-                            onUpdate(draft.copy(quantityText = it))
+                        val sanitized = if (pickedProduct != null) {
+                            PurchaseBillHelper.sanitizeQuantityInput(it, pickedProduct.unitType)
+                        } else {
+                            PurchaseBillHelper.sanitizeDecimalInput(
+                                raw = it,
+                                maxDecimals = PurchaseBillHelper.MAX_QTY_DECIMALS_DECIMAL_UNIT,
+                                maxIntegerDigits = PurchaseBillHelper.MAX_INTEGER_DIGITS
+                            )
                         }
+                        onUpdate(draft.copy(quantityText = sanitized))
                     },
                     label = { Text(if (isBn) "পরিমাণ (Qty)" else "Quantity") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -996,9 +1009,7 @@ fun PurchaseItemRowEditor(
                 OutlinedTextField(
                     value = draft.unitCostText,
                     onValueChange = {
-                        if (it.isEmpty() || it.matches(Regex("^\\d*\\.?\\d{0,2}$"))) {
-                            onUpdate(draft.copy(unitCostText = it))
-                        }
+                        onUpdate(draft.copy(unitCostText = PurchaseBillHelper.sanitizeDecimalInput(it)))
                     },
                     label = { Text(if (isBn) "কেনা দর (₹)" else "Unit Cost (₹)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),

@@ -91,6 +91,11 @@ fun CustomerKhataCard(
     isBn: Boolean,
     isTablet: Boolean = false,
     modifier: Modifier = Modifier,
+    failedSmsEntries: List<com.example.data.model.LedgerEntry> = emptyList(),
+    linkedOnlineAccounts: List<com.example.data.model.CustomerAccountLink> = emptyList(),
+    onRevokeOnlineKhata: ((com.example.data.model.CustomerAccountLink) -> Unit)? = null,
+    onRetrySmsClick: (() -> Unit)? = null,
+    onToggleDontSendSms: ((Boolean) -> Unit)? = null,
     onCardClick: () -> Unit,
     onEditClick: () -> Unit,
     onDeleteRequest: () -> Unit,
@@ -103,8 +108,9 @@ fun CustomerKhataCard(
     onSendWhatsAppClick: () -> Unit
 ) {
     val context = LocalContext.current
-    val isDue = customer.balance > 0.01
-    val isAdvance = customer.balance < -0.01
+    val roundedBalance = com.example.utils.LedgerCalculator.roundMoney(customer.balance)
+    val isDue = roundedBalance > 0.0
+    val isAdvance = roundedBalance < 0.0
     val isOverdue = isDue && agingInfo.oldestUnpaidDays > 0L
     val hasActiveLink = KhataLinkHelper.isValidShareToken(customer.shareToken)
     val shortDateFormat = remember { SimpleDateFormat("dd MMM", Locale.getDefault()) }
@@ -259,19 +265,58 @@ fun CustomerKhataCard(
                                     }
                                 }
                             }
+                            if (linkedOnlineAccounts.isNotEmpty()) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = appColors.infoTint,
+                                    border = BorderStroke(1.dp, appColors.infoAccent.copy(alpha = 0.45f)),
+                                    modifier = Modifier.testTag("online_khata_linked_badge_${customer.id}")
+                                ) {
+                                    Text(
+                                        text = if (isBn) "অনলাইন খাতা" else "Online Khata",
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = appColors.infoAccent,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            if (customer.dontSendSms) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = appColors.subtleSurface,
+                                    border = BorderStroke(1.dp, appColors.cardBorder),
+                                    modifier = Modifier.testTag("sms_disabled_badge_${customer.id}")
+                                ) {
+                                    Text(
+                                        text = if (isBn) "SMS বন্ধ" else "SMS Off",
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = appColors.textSecondary,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
                         }
 
                         Spacer(modifier = Modifier.height(2.dp))
 
+                        val displayPhone = remember(customer.phone) {
+                            com.example.util.CustomerNotificationService.formatDisplayPhone(customer.phone)
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = if (customer.phone.isNotBlank()) customer.phone else if (isBn) "ফোন নম্বর নেই" else "No phone",
+                                text = if (displayPhone.isNotBlank()) displayPhone else if (isBn) "ফোন নম্বর নেই" else "No phone",
                                 fontSize = 12.sp,
                                 color = appColors.textSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            if (customer.phone.isNotBlank()) {
+                            if (displayPhone.isNotBlank()) {
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Surface(
                                     shape = RoundedCornerShape(6.dp),
@@ -281,7 +326,7 @@ fun CustomerKhataCard(
                                         .clickable {
                                             try {
                                                 context.startActivity(
-                                                    Intent(Intent.ACTION_DIAL, Uri.parse("tel:${customer.phone}"))
+                                                    Intent(Intent.ACTION_DIAL, Uri.parse("tel:$displayPhone"))
                                                 )
                                             } catch (_: Exception) {
                                             }
@@ -350,6 +395,47 @@ fun CustomerKhataCard(
                                 onRegenerateKhataLink()
                             }
                         )
+                        if (onToggleDontSendSms != null) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        if (customer.dontSendSms) {
+                                            if (isBn) "স্বয়ংক্রিয় SMS চালু করুন" else "Enable auto-SMS for this customer"
+                                        } else {
+                                            if (isBn) "এই গ্রাহককে SMS পাঠাবেন না" else "Don't send SMS to this customer"
+                                        }
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Sms, contentDescription = null, tint = appColors.navyPrimary)
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onToggleDontSendSms(!customer.dontSendSms)
+                                }
+                            )
+                        }
+                        if (linkedOnlineAccounts.isNotEmpty() && onRevokeOnlineKhata != null) {
+                            linkedOnlineAccounts.forEach { linkedAccount ->
+                                val acctLabel = linkedAccount.email.ifBlank { linkedAccount.phone.ifBlank { linkedAccount.name } }
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (isBn) "অনলাইন খাতা বাতিল করুন ($acctLabel)" else "Revoke Online Khata ($acctLabel)",
+                                            color = appColors.dangerAccent,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.Close, contentDescription = null, tint = appColors.dangerAccent)
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        onRevokeOnlineKhata(linkedAccount)
+                                    }
+                                )
+                            }
+                        }
                         HorizontalDivider()
                         DropdownMenuItem(
                             text = {
@@ -541,6 +627,112 @@ fun CustomerKhataCard(
             }
 
             Spacer(modifier = Modifier.height(8.dp))
+
+            if (failedSmsEntries.isNotEmpty() && onRetrySmsClick != null) {
+                val failedTimeFormat = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()) }
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = appColors.lightRedTint,
+                    border = BorderStroke(1.dp, appColors.dangerAccent.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("failed_sms_panel_customer_${customer.id}")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = appColors.dangerAccent,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isBn) {
+                                        if (failedSmsEntries.size == 1) "১টি SMS পাঠানো যায়নি"
+                                        else "${failedSmsEntries.size}টি SMS পাঠানো যায়নি"
+                                    } else {
+                                        if (failedSmsEntries.size == 1) "1 SMS failed"
+                                        else "${failedSmsEntries.size} SMS failed"
+                                    },
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = appColors.dangerAccent,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = appColors.dangerAccent,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onRetrySmsClick() }
+                                    .testTag("retry_sms_customer_${customer.id}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (failedSmsEntries.size > 1) {
+                                            if (isBn) "সব আবার পাঠান" else "Retry all failed"
+                                        } else {
+                                            if (isBn) "আবার পাঠান" else "Retry SMS"
+                                        },
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                }
+                            }
+                        }
+
+                        failedSmsEntries.forEach { failedEntry ->
+                            val reasonText = failedEntry.smsError.trim()
+                                .ifBlank { com.example.util.CustomerNotificationService.ERROR_GENERIC_FAILURE }
+                            val timeText = failedTimeFormat.format(Date(failedEntry.datetime))
+                            val retryNote = when {
+                                failedEntry.smsRetryCount >= com.example.notifications.KhataSmsRetryWorker.MAX_AUTO_RETRIES ->
+                                    if (isBn) " • চেষ্টা শেষ (3/3)" else " • 3/3 retries"
+                                failedEntry.smsRetryCount > 0 ->
+                                    if (isBn) " • অটো-চেষ্টা ${failedEntry.smsRetryCount}/3" else " • retry ${failedEntry.smsRetryCount}/3"
+                                else -> ""
+                            }
+                            Text(
+                                text = "• ₹${com.example.utils.LedgerCalculator.formatMoney(failedEntry.amount)} ($timeText) — " +
+                                    (if (isBn) "ব্যর্থ: $reasonText" else "Failed: $reasonText") + retryNote,
+                                fontSize = 11.sp,
+                                lineHeight = 14.5.sp,
+                                color = appColors.dangerAccent,
+                                modifier = Modifier.testTag("failed_sms_item_${failedEntry.id}")
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+            }
 
             // 5. Unified Bottom Action Row: SMS, WhatsApp, Payment
             val actionHeight = if (isTablet) 48.dp else 44.dp
@@ -800,6 +992,15 @@ fun CustomerKhataQrDialog(
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
+
+                    Text(
+                        text = khataUrl,
+                        fontSize = 11.sp,
+                        color = qrAccent,
+                        textAlign = TextAlign.Center
+                    )
+
+                    Spacer(modifier = Modifier.height(6.dp))
 
                     Text(
                         text = if (isBn) {

@@ -305,6 +305,11 @@ fun AppSystemTab(
             )
         }
 
+        // 4. Notifications & Channel Controls Card
+        item {
+            NotificationSettingsCard(isBn = isBn)
+        }
+
         // 4 & 5. App Language + App Diagnostics (2 columns on Expanded tablet)
         item {
             AdaptiveTwoCardRow(

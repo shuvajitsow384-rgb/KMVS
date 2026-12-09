@@ -94,7 +94,11 @@ fun BillingHardwareTab(
     onOpenStoreEdit: () -> Unit,
     onOpenKhataInterestSettings: () -> Unit,
     interestSettingsVersion: Int,
-    onUpiOrFooterUpdated: (newUpi: String, newFooter: String) -> Unit = { _, _ -> }
+    onUpiOrFooterUpdated: (newUpi: String, newFooter: String) -> Unit = { _, _ -> },
+    onSavePaymentModes: (List<com.example.data.model.PaymentModeOption>) -> Unit = {},
+    khataItemsBackfillProgress: com.example.util.KhataItemsBackfillProgress = com.example.util.KhataItemsBackfillProgress(),
+    onRunKhataItemsBackfill: () -> Unit = {},
+    onDeliveryChargeSettingsChanged: (enabled: Boolean, chargePaise: Long, freeAbovePaise: Long) -> Unit = { _, _, _ -> }
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -146,8 +150,12 @@ fun BillingHardwareTab(
     var smsLang by remember { mutableStateOf(StorePreferences.getSmsNotificationLang(context)) }
     var calcMode by remember { mutableStateOf(StorePreferences.getKhataCalcMode(context)) }
     var autoSendSms by remember { mutableStateOf(StorePreferences.isAutoSendKhataSmsEnabled(context)) }
+    var shortSmsEnabled by remember { mutableStateOf(StorePreferences.isShortKhataSmsEnabled(context)) }
+    var preferredSmsSubId by remember { mutableIntStateOf(StorePreferences.getPreferredSmsSubscriptionId(context)) }
     var costProtection by remember { mutableStateOf(StorePreferences.isCostPriceProfitProtectionEnabled(context)) }
+    var maxDiscountPct by remember { mutableIntStateOf(StorePreferences.getMaxDiscountPct(context)) }
     var showOffersHubDialog by remember { mutableStateOf(false) }
+    var showPaymentModesDialog by remember { mutableStateOf(false) }
 
     val globalInterestRate = remember(interestSettingsVersion) { KhataUtils.getGlobalInterestRate(context) }
     val globalGraceDays = remember(interestSettingsVersion) { KhataUtils.getGlobalGraceDays(context) }
@@ -720,7 +728,9 @@ fun BillingHardwareTab(
                                 val res = ThermalPrintingService.sendPaperFeedOverBluetooth(
                                     device = dev,
                                     feedMm = feedMm,
-                                    feedCommandMode = feedCommandMode
+                                    feedCommandMode = feedCommandMode,
+                                    paperWidth = tuning.paperWidth,
+                                    speedMode = speedMode
                                 )
                                 val dots = ThermalPrintingService.mmToDots(feedMm)
                                 Toast.makeText(
@@ -792,6 +802,23 @@ fun BillingHardwareTab(
             )
         }
 
+        // 3b. Custom Payment Modes (Cash, UPI, Credit + custom modes synced in store_settings)
+        item {
+            PaymentModesSettingsCard(
+                isBn = isBn,
+                paymentModes = storeInfoState.paymentModes,
+                onOpenManager = { showPaymentModesDialog = true }
+            )
+        }
+
+        // 3c. Delivery Charge Policy & Post-Completion WhatsApp Bill Toggle
+        item {
+            DeliveryChargeSettingsCard(
+                isBn = isBn,
+                onDeliveryChargeSettingsChanged = onDeliveryChargeSettingsChanged
+            )
+        }
+
         // 4 & 5. Bill & SMS Language + Khata Interest & Credit Policy (2 columns on Expanded tablet)
         item {
             AdaptiveTwoCardRow(
@@ -823,7 +850,9 @@ fun BillingHardwareTab(
                             StorePreferences.setKhataCalcMode(context, next)
                             Toast.makeText(context, "Interest Calc Mode: $next", Toast.LENGTH_SHORT).show()
                         },
-                        onConfigureClick = onOpenKhataInterestSettings
+                        onConfigureClick = onOpenKhataInterestSettings,
+                        khataItemsBackfillProgress = khataItemsBackfillProgress,
+                        onRunKhataItemsBackfill = onRunKhataItemsBackfill
                     )
                 }
             )
@@ -835,15 +864,33 @@ fun BillingHardwareTab(
                 isBn = isBn,
                 storeName = storeName,
                 smsLang = smsLang,
+                upiVpa = currentUpiId,
+                creditDays = globalGraceDays,
+                monthlyInterestRate = globalInterestRate,
                 autoSendSms = autoSendSms,
+                shortSmsEnabled = shortSmsEnabled,
+                preferredSmsSubId = preferredSmsSubId,
                 costProtectionEnabled = costProtection,
+                maxDiscountWithoutApprovalPct = maxDiscountPct,
                 onToggleAutoSms = { enabled ->
                     autoSendSms = enabled
                     StorePreferences.setAutoSendKhataSmsEnabled(context, enabled)
                 },
+                onToggleShortSms = { enabled ->
+                    shortSmsEnabled = enabled
+                    StorePreferences.setShortKhataSmsEnabled(context, enabled)
+                },
+                onPreferredSmsSubIdChange = { subId ->
+                    preferredSmsSubId = subId
+                    StorePreferences.setPreferredSmsSubscriptionId(context, subId)
+                },
                 onToggleCostProtection = { enabled ->
                     costProtection = enabled
                     StorePreferences.setCostPriceProfitProtectionEnabled(context, enabled)
+                },
+                onMaxDiscountWithoutApprovalPctChange = { pct ->
+                    maxDiscountPct = pct.coerceIn(0, 100)
+                    StorePreferences.setMaxDiscountPct(context, maxDiscountPct)
                 },
                 onOpenOffersHub = { showOffersHubDialog = true }
             )
@@ -895,6 +942,17 @@ fun BillingHardwareTab(
         com.example.ui.components.TestBarcodeScanDialog(
             isBn = isBn,
             onDismissRequest = { showTestScanDialog = false }
+        )
+    }
+
+    if (showPaymentModesDialog) {
+        PaymentModesManagerDialog(
+            isBn = isBn,
+            initialModes = storeInfoState.paymentModes,
+            onSaveModes = { updatedModes ->
+                onSavePaymentModes(updatedModes)
+            },
+            onDismiss = { showPaymentModesDialog = false }
         )
     }
 }

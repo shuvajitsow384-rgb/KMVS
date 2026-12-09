@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Restore
+import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -67,28 +68,37 @@ fun StockOutExpenseDetailDialog(
 ) {
     val appColors = MaterialTheme.appColors
     val isOwnersDrawing = ExpenseDateUtils.isPersonalUseExpense(expense)
-    val badgeBg = if (isOwnersDrawing) {
-        if (appColors.isDark) Color(0xFF2B2340) else Color(0xFFEDE9FE)
-    } else {
-        appColors.lightRedTint
+    val isShopUse = ExpenseDateUtils.isShopUseExpense(expense)
+    val badgeBg = when {
+        isOwnersDrawing -> if (appColors.isDark) Color(0xFF2B2340) else Color(0xFFEDE9FE)
+        isShopUse -> if (appColors.isDark) Color(0xFF132F2C) else Color(0xFFCCFBF1)
+        else -> appColors.lightRedTint
     }
-    val badgeFg = if (isOwnersDrawing) {
-        if (appColors.isDark) Color(0xFFC4B5FD) else Color(0xFF6D28D9)
-    } else {
-        appColors.dangerAccent
+    val badgeFg = when {
+        isOwnersDrawing -> if (appColors.isDark) Color(0xFFC4B5FD) else Color(0xFF6D28D9)
+        isShopUse -> if (appColors.isDark) Color(0xFF2DD4BF) else Color(0xFF0D9488)
+        else -> appColors.dangerAccent
     }
-    val badgeLabel = if (isOwnersDrawing) {
-        if (isBn) "মালিকের উত্তোলন (Owner's Drawing)" else "Owner's Drawing"
-    } else {
-        if (isBn) "স্টক ক্ষতি (Stock Loss)" else "Stock Loss"
+    val badgeLabel = when {
+        isOwnersDrawing -> if (isBn) "মালিকের উত্তোলন (Owner's Drawing)" else "Owner's Drawing"
+        isShopUse -> if (isBn) "দোকান খরচ (Shop Use)" else "Shop Use"
+        else -> if (isBn) "স্টক ক্ষতি (Stock Loss)" else "Stock Loss"
     }
 
     val productName = expense.productName.ifBlank { linkedStockOut?.productName ?: "" }
         .ifBlank { expense.note.ifBlank { "Product" } }
     val quantity = expense.quantity.takeIf { it > 0.0 } ?: (linkedStockOut?.quantity ?: 0.0)
     val unitType = expense.unitType.ifBlank { linkedStockOut?.unitType ?: "" }
-    val reasonLabel = expense.subReason.ifBlank { linkedStockOut?.reason ?: "" }
-        .ifBlank { if (isOwnersDrawing) "Personal Use" else "Stock Loss" }
+    val reasonLabel = expense.subReason.ifBlank {
+        val rawReason = linkedStockOut?.reason ?: ""
+        if (rawReason.equals("SHOP_EXPENSE", ignoreCase = true)) "Shop Expense Use" else rawReason
+    }.ifBlank {
+        when {
+            isOwnersDrawing -> "Personal Use"
+            isShopUse -> "Shop Expense Use"
+            else -> "Stock Loss"
+        }
+    }
     val notesText = expense.stockOutNotes.ifBlank { linkedStockOut?.note ?: "" }
         .ifBlank { expense.note }
 
@@ -137,7 +147,11 @@ fun StockOutExpenseDetailDialog(
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
-                                        imageVector = if (isOwnersDrawing) Icons.Default.Person else Icons.Default.Warning,
+                                        imageVector = when {
+                                            isOwnersDrawing -> Icons.Default.Person
+                                            isShopUse -> Icons.Default.Storefront
+                                            else -> Icons.Default.Warning
+                                        },
                                         contentDescription = badgeLabel,
                                         tint = badgeFg,
                                         modifier = Modifier.size(20.dp)
@@ -192,10 +206,10 @@ fun StockOutExpenseDetailDialog(
                         value = reasonLabel
                     )
                     DetailRow(
-                        label = if (isOwnersDrawing) {
-                            if (isBn) "ক্রয়মূল্য (উত্তোলন)" else "Cost Value (Drawing)"
-                        } else {
-                            if (isBn) "ক্ষতির পরিমাণ (ক্রয়মূল্যে)" else "Loss Value (at cost)"
+                        label = when {
+                            isOwnersDrawing -> if (isBn) "ক্রয়মূল্য (উত্তোলন)" else "Cost Value (Drawing)"
+                            isShopUse -> if (isBn) "দোকান খরচ (ক্রয়মূল্যে)" else "Shop Expense (at cost)"
+                            else -> if (isBn) "ক্ষতির পরিমাণ (ক্রয়মূল্যে)" else "Loss Value (at cost)"
                         },
                         value = "₹${ExpenseDateUtils.formatMoney(expense.amount)}",
                         valueColor = badgeFg

@@ -3,8 +3,14 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="theme-color" content="#1B5E20">
+  <meta name="theme-color" content="#0C831F">
+  <meta name="description" content="Order fresh groceries and daily essentials online from Kali Mata Variety Store.">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <title>KMVS Online Store</title>
+  <link rel="manifest" href="/shop/manifest.webmanifest">
+  <link rel="icon" href="/shop/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/shop/icon-192.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Bengali:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
@@ -19,7 +25,13 @@
     <header class="top-header">
       <div class="header-inner">
         <div class="brand-row">
-          <div class="brand-badge" aria-hidden="true">K</div>
+          <div class="brand-badge" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"></path>
+              <line x1="3" y1="6" x2="21" y2="6"></line>
+              <path d="M16 10a4 4 0 0 1-8 0"></path>
+            </svg>
+          </div>
           <div class="brand-text">
             <h1 id="storeName" class="store-name">KMVS Store</h1>
             <div class="store-meta-row">
@@ -30,6 +42,14 @@
         </div>
 
         <div class="header-actions">
+          <button id="installAppBtn" type="button" class="install-header-btn hidden" aria-label="Install app">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="7 10 12 15 17 10"></polyline>
+              <line x1="12" y1="15" x2="12" y2="3"></line>
+            </svg>
+            <span data-i18n="installAppBtn">Install</span>
+          </button>
           <div class="lang-toggle" role="group" aria-label="Language toggle">
             <button id="langEnBtn" type="button" class="lang-btn active" data-lang="en">EN</button>
             <button id="langBnBtn" type="button" class="lang-btn" data-lang="bn">বাংলা</button>
@@ -42,11 +62,13 @@
             </button>
             <div id="accountMenu" class="account-dropdown hidden" role="menu">
               <button id="menuMyOrdersBtn" type="button" class="dropdown-item" role="menuitem">My orders</button>
+              <button id="menuMyKhataBtn" type="button" class="dropdown-item" role="menuitem">My Khata</button>
+              <button id="menuProfileBtn" type="button" class="dropdown-item" role="menuitem">Profile</button>
               <button id="menuSignOutBtn" type="button" class="dropdown-item dropdown-danger" role="menuitem">Sign out</button>
             </div>
           </div>
           <button id="openCartBtn" type="button" class="cart-header-btn" aria-label="Open cart">
-            <svg class="cart-icon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <svg class="cart-icon" viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="9" cy="21" r="1"></circle>
               <circle cx="20" cy="21" r="1"></circle>
               <path d="M1 1h4l2.68 13.39a2 2 0 0 0 2 1.61h9.72a2 2 0 0 0 2-1.61L23 6H6"></path>
@@ -57,6 +79,37 @@
         </div>
       </div>
     </header>
+
+    <!-- Top-level Shop / Orders / Khata Switcher -->
+    <nav class="shop-view-tabs" role="tablist" aria-label="Store sections">
+      <div class="shop-view-tabs-inner">
+        <button id="navTabShopBtn" type="button" role="tab" aria-selected="true" class="view-tab-btn active">
+          <svg class="view-tab-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 9l2-5h14l2 5"></path>
+            <path d="M3 9v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V9"></path>
+            <path d="M9 21V13h6v8"></path>
+          </svg>
+          <span id="navTabShopLabel">Shop</span>
+        </button>
+        <button id="navTabOrdersBtn" type="button" role="tab" aria-selected="false" class="view-tab-btn">
+          <svg class="view-tab-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"></path>
+            <polyline points="3.27 6.96 12 12.01 20.73 6.96"></polyline>
+            <line x1="12" y1="22.08" x2="12" y2="12"></line>
+          </svg>
+          <span id="navTabOrdersLabel">Orders</span>
+          <span id="navTabOrdersBadge" class="view-tab-count hidden">0</span>
+        </button>
+        <button id="navTabKhataBtn" type="button" role="tab" aria-selected="false" class="view-tab-btn">
+          <svg class="view-tab-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+            <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+          </svg>
+          <span id="navTabKhataLabel">Khata</span>
+          <span id="navTabKhataDot" class="view-tab-dot hidden" aria-hidden="true"></span>
+        </button>
+      </div>
+    </nav>
 
     <div id="orderingPausedBanner" class="paused-banner hidden" role="status">
       <strong data-i18n="orderingPausedBanner">Online ordering is paused</strong>
@@ -75,18 +128,118 @@
       </div>
     </div>
 
-    <!-- Sticky Search & Categories -->
+    <!-- Live Active-Order Status Banner (Shop Home) -->
+    <section id="liveOrderBannerWrap" class="live-order-banner-wrap hidden" aria-live="polite" aria-label="Active order status"></section>
+
+    <!-- Compact Quick-Commerce Promise Strip -->
+    <section id="storeHeroBanner" class="hero-section" aria-label="Store highlights">
+      <div class="hero-card">
+        <div class="hero-main">
+          <div class="hero-pills">
+            <span id="heroStatusPill" class="hero-pill hero-pill-live">
+              <span class="hero-live-dot" aria-hidden="true"></span>
+              <span id="heroStatusLabel" data-i18n="heroOpenStatus">Open for online orders</span>
+            </span>
+            <span id="heroFulfillmentPill" class="hero-pill hero-pill-gold" data-i18n="heroPickupOnlyBadge">Store Pickup Ready</span>
+            <span id="heroFreeDeliveryPill" class="hero-pill hero-pill-free hidden"></span>
+          </div>
+          <div class="hero-headline-row">
+            <div class="hero-copy-col">
+              <h2 id="heroHeadline" class="hero-title" data-i18n="heroHeadline">Fresh daily groceries at direct store prices</h2>
+              <p id="heroSubtext" class="hero-sub" data-i18n="heroSubtext">Order online in seconds — pay by Cash or UPI when you collect or receive.</p>
+            </div>
+            <div class="hero-actions">
+              <button id="heroOffersBtn" type="button" class="hero-btn hero-btn-gold">
+                <span aria-hidden="true">🏷</span>
+                <span data-i18n="heroOffersCta">Today's Offers</span>
+              </button>
+              <a href="/shop/track.html" class="hero-btn hero-btn-ghost">
+                <span aria-hidden="true">📦</span>
+                <span data-i18n="heroTrackCta">Track Order</span>
+              </a>
+              <a id="heroWhatsAppBtn" href="#" target="_blank" rel="noopener noreferrer" class="hero-btn hero-btn-wa hidden">
+                <span aria-hidden="true">💬</span>
+                <span data-i18n="whatsappBtn">WhatsApp</span>
+              </a>
+              <a id="heroCallBtn" href="#" class="hero-btn hero-btn-ghost hidden">
+                <span aria-hidden="true">📞</span>
+                <span data-i18n="callStoreBtn">Call</span>
+              </a>
+            </div>
+          </div>
+        </div>
+        <div class="hero-highlights" aria-hidden="true">
+          <div class="hero-highlight-item">
+            <span class="hh-icon">🥬</span>
+            <span class="hh-text" data-i18n="heroPerkFresh">Fresh Daily Stock</span>
+          </div>
+          <div class="hero-highlight-item">
+            <span class="hh-icon">⚡</span>
+            <span class="hh-text" data-i18n="heroPerkFast">Quick Packing</span>
+          </div>
+          <div class="hero-highlight-item">
+            <span class="hh-icon">💳</span>
+            <span class="hh-text" data-i18n="heroPerkPay">Cash / UPI on Handover</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Sticky Search, Voice, Recent Searches, Categories & Filter Bar -->
     <section class="controls-bar" aria-label="Search and filter products">
       <div class="controls-inner">
-        <div class="search-box">
-          <svg class="search-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="11" cy="11" r="8"></circle>
-            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
-          </svg>
-          <input id="searchInput" type="search" class="search-input" autocomplete="off" placeholder="Search products (EN / বাংলা)..." data-i18n-placeholder="searchPlaceholder" aria-label="Search products">
-          <button id="clearSearchBtn" type="button" class="clear-search-btn hidden" aria-label="Clear search">×</button>
+        <div class="search-row">
+          <div class="search-box">
+            <svg class="search-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input id="searchInput" type="search" class="search-input" autocomplete="off" placeholder="Search groceries, dal, oil, biscuits (EN / বাংলা)..." data-i18n-placeholder="searchPlaceholder" aria-label="Search products">
+            <button id="clearSearchBtn" type="button" class="clear-search-btn hidden" aria-label="Clear search">×</button>
+            <button id="voiceSearchBtn" type="button" class="voice-search-btn hidden" aria-label="Voice search" title="Voice search">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
+                <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+                <line x1="12" y1="19" x2="12" y2="23"></line>
+                <line x1="8" y1="23" x2="16" y2="23"></line>
+              </svg>
+            </button>
+          </div>
+          <div id="voiceSearchStatus" class="voice-status-bar hidden" role="status" aria-live="polite">
+            <span class="voice-wave-dot" aria-hidden="true"></span>
+            <span id="voiceSearchStatusText">Listening…</span>
+          </div>
+          <div id="recentSearchesBar" class="recent-searches-bar hidden" aria-label="Recent searches"></div>
         </div>
         <div id="categoryChips" class="category-chips" role="tablist" aria-label="Product categories"></div>
+        <div class="toolbar-row">
+          <div class="filter-pills">
+            <button id="favoritesOnlyBtn" type="button" class="filter-toggle-pill" aria-pressed="false">
+              <span aria-hidden="true">♥</span>
+              <span data-i18n="favoritesOnlyLabel">Saved</span>
+              <span id="favoritesCountBadge" class="pill-mini-count hidden">0</span>
+            </button>
+            <button id="offersOnlyBtn" type="button" class="filter-toggle-pill" aria-pressed="false">
+              <span aria-hidden="true">🏷</span>
+              <span data-i18n="offersOnlyLabel">Offers</span>
+              <span id="offersCountBadge" class="pill-mini-count hidden">0</span>
+            </button>
+            <button id="inStockOnlyBtn" type="button" class="filter-toggle-pill" aria-pressed="false">
+              <span aria-hidden="true">✓</span>
+              <span data-i18n="inStockOnlyLabel">In stock</span>
+            </button>
+          </div>
+          <label class="sort-select-wrap" for="sortSelect">
+            <span class="sort-label" data-i18n="sortLabel">Sort:</span>
+            <select id="sortSelect" class="sort-select" aria-label="Sort products">
+              <option value="RECOMMENDED" data-i18n="sortRecommended">Recommended</option>
+              <option value="DISCOUNT_DESC" data-i18n="sortDiscount">Biggest Savings</option>
+              <option value="PRICE_ASC" data-i18n="sortPriceLow">Price: Low to High</option>
+              <option value="PRICE_DESC" data-i18n="sortPriceHigh">Price: High to Low</option>
+              <option value="NAME_ASC" data-i18n="sortNameAsc">Name: A–Z</option>
+            </select>
+          </label>
+        </div>
       </div>
     </section>
 
@@ -121,28 +274,72 @@
 
       <div id="catalogResultsMeta" class="results-meta hidden">
         <span id="resultsCountText" class="results-count"></span>
+        <div class="results-meta-right">
+          <span id="catalogSyncBar" class="catalog-sync-pill hidden" role="status" aria-live="polite">
+            <span class="mini-spinner sync-pill-spinner" aria-hidden="true"></span>
+            <span id="catalogSyncText"></span>
+          </span>
+          <button id="clearActiveFiltersBtn" type="button" class="results-clear-btn hidden" data-i18n="clearFiltersBtn">Clear filters</button>
+        </div>
       </div>
       <section id="productGrid" class="product-grid hidden" aria-live="polite"></section>
+      <div id="gridRenderSentinel" class="grid-render-sentinel hidden" aria-hidden="true"></div>
 
-      <div id="loadMoreWrap" class="load-more-wrap hidden">
-        <div id="loadMoreErrorBox" class="inline-error hidden" role="alert">
-          <p id="loadMoreErrorMsg"></p>
-          <details id="loadMoreTechDetails" class="tech-details hidden">
-            <summary data-i18n="technicalDetails">Technical details</summary>
-            <pre id="loadMoreTechText"></pre>
-          </details>
+      <!-- Quick Store Support Card -->
+      <section id="supportBar" class="support-card hidden" aria-label="Contact store">
+        <div class="support-copy">
+          <strong class="support-title" data-i18n="supportTitle">Need help or looking for a bulk item?</strong>
+          <p class="support-desc" data-i18n="supportDesc">Message us on WhatsApp or call the store directly.</p>
         </div>
-        <button id="loadMoreBtn" type="button" class="m3-btn m3-btn-outlined load-more-btn">
-          <span id="loadMoreLabel" data-i18n="loadMoreBtn">Load more</span>
-        </button>
-      </div>
+        <div class="support-actions">
+          <a id="supportWhatsappBtn" href="#" target="_blank" rel="noopener noreferrer" class="m3-btn support-wa-btn">
+            <span aria-hidden="true">💬</span>
+            <span data-i18n="whatsappOrderBtn">WhatsApp Store</span>
+          </a>
+          <a id="supportCallBtn" href="#" class="m3-btn m3-btn-outlined">
+            <span aria-hidden="true">📞</span>
+            <span data-i18n="callStoreBtn">Call Store</span>
+          </a>
+        </div>
+      </section>
     </main>
 
+    <!-- Dedicated Orders Tab -->
+    <section id="ordersTabView" class="orders-tab-view hidden" aria-label="Order History">
+      <div id="ordersTabContent" class="orders-tab-inner"></div>
+    </section>
+
+    <!-- Private Online Khata Tab -->
+    <section id="khataTabView" class="khata-tab-view hidden" aria-label="Private Customer Khata">
+      <div id="khataTabContent" class="khata-tab-inner"></div>
+    </section>
+
     <footer class="page-footer">
-      <span id="footerStoreName">KMVS Store</span>
-      <span aria-hidden="true">•</span>
-      <span data-i18n="footerTagline">Online Store Catalog</span>
+      <div class="footer-links">
+        <span id="footerStoreName">KMVS Store</span>
+        <span aria-hidden="true">•</span>
+        <span data-i18n="footerTagline">Online Store Catalog</span>
+        <span aria-hidden="true">•</span>
+        <a href="/shop/track.html" class="footer-link" data-i18n="heroTrackCta">Track Order</a>
+      </div>
     </footer>
+  </div>
+
+  <!-- Floating Sticky Mobile Cart Bar -->
+  <div id="stickyCartBar" class="sticky-cart-bar hidden" role="region" aria-label="Cart summary">
+    <button id="stickyCartBtn" type="button" class="sticky-cart-inner">
+      <div class="sticky-cart-left">
+        <div class="sticky-cart-top-line">
+          <span id="stickyCartCount" class="sticky-cart-count">0 items</span>
+          <span id="stickyCartSavings" class="sticky-cart-savings hidden"></span>
+        </div>
+        <strong id="stickyCartSubtotal" class="sticky-cart-total">₹0.00</strong>
+      </div>
+      <span class="sticky-cart-cta">
+        <span data-i18n="viewCartCta">View Cart</span>
+        <span aria-hidden="true">→</span>
+      </span>
+    </button>
   </div>
 
   <!-- Cart Drawer -->
@@ -170,9 +367,25 @@
             <pre id="cartTechText"></pre>
           </details>
         </div>
+        <div id="cartSavingsBanner" class="cart-savings-banner hidden">
+          <span id="cartSavingsText"></span>
+        </div>
+        <button id="cartFreeDeliveryHintBtn" type="button" class="free-delivery-hint-btn hidden"></button>
         <div class="subtotal-row">
-          <span class="subtotal-label" data-i18n="subtotalLabel">Subtotal</span>
+          <span id="cartItemsTotalLabel" class="subtotal-label">Items total</span>
           <strong id="cartSubtotalValue" class="subtotal-value">₹0.00</strong>
+        </div>
+        <div id="cartDeliveryRow" class="summary-sub-row hidden">
+          <span id="cartDeliveryLabel" class="summary-sub-label">Delivery charge</span>
+          <span id="cartDeliveryValue" class="summary-sub-val">₹0.00</span>
+        </div>
+        <div id="cartRoundOffRow" class="summary-sub-row hidden">
+          <span id="cartRoundOffLabel" class="summary-sub-label">Round off</span>
+          <span id="cartRoundOffValue" class="summary-sub-val">₹0.00</span>
+        </div>
+        <div id="cartPayableRow" class="subtotal-row subtotal-payable-row hidden">
+          <span id="cartPayableLabel" class="subtotal-label">Payable</span>
+          <strong id="cartPayableValue" class="subtotal-value">₹0.00</strong>
         </div>
         <button id="checkoutBtn" type="button" class="m3-btn m3-btn-filled full-width" data-i18n="checkoutBtn">
           Proceed to checkout
@@ -214,6 +427,10 @@
             <p id="pickupOnlyNotice" class="field-hint hidden"></p>
           </div>
           <div id="deliveryFieldsWrap" class="delivery-fields hidden">
+            <div id="coSavedAddressesWrap" class="co-saved-addr-wrap hidden">
+              <span id="coSavedAddrLabel" class="field-label">Saved Addresses</span>
+              <div id="coSavedAddressesChips" class="co-saved-addr-chips"></div>
+            </div>
             <div class="field-group">
               <label id="coAddrLabel" for="coAddrInput" class="field-label">Delivery Address</label>
               <textarea id="coAddrInput" rows="2" maxlength="300" class="m3-input m3-textarea" placeholder="House/flat, street, landmark"></textarea>
@@ -250,13 +467,37 @@
             <textarea id="coNoteInput" rows="2" maxlength="240" class="m3-input m3-textarea"></textarea>
           </div>
 
+          <div id="coKhataCreditBox" class="co-khata-box hidden">
+            <div id="coKhataAvailText" class="co-khata-avail">Available Khata credit: ₹0.00</div>
+            <label class="co-khata-check-row" for="coPayFromKhataCheckbox">
+              <input id="coPayFromKhataCheckbox" type="checkbox" class="co-khata-checkbox">
+              <span id="coPayFromKhataLabel" class="co-khata-label">Pay later from Khata (store will confirm)</span>
+            </label>
+            <p id="coKhataCreditHint" class="co-khata-hint">Store staff will verify your credit limit before adding to Khata.</p>
+          </div>
+
           <div class="cod-banner" id="coPaymentInfo">Pay when you receive or collect (cash or UPI)</div>
 
           <div class="summary-box">
             <h3 id="coSummaryTitle" class="summary-heading">Order Summary</h3>
             <ul id="checkoutSummaryList" class="summary-list"></ul>
+            <div class="summary-breakdown">
+              <div class="summary-sub-row">
+                <span id="coItemsTotalLabel" class="summary-sub-label">Items total</span>
+                <span id="checkoutItemsTotalValue" class="summary-sub-val">₹0.00</span>
+              </div>
+              <div id="coDeliveryRow" class="summary-sub-row">
+                <span id="coDeliveryLabel" class="summary-sub-label">Delivery charge</span>
+                <span id="checkoutDeliveryValue" class="summary-sub-val">₹0.00</span>
+              </div>
+              <button id="coFreeDeliveryHintBtn" type="button" class="free-delivery-hint-btn hidden"></button>
+              <div id="coRoundOffRow" class="summary-sub-row hidden">
+                <span id="coRoundOffLabel" class="summary-sub-label">Round off</span>
+                <span id="checkoutRoundOffValue" class="summary-sub-val">₹0.00</span>
+              </div>
+            </div>
             <div class="summary-total-row">
-              <span id="coTotalLabel">Total Amount</span>
+              <span id="coTotalLabel">Payable</span>
               <strong id="checkoutTotalValue">₹0.00</strong>
             </div>
           </div>
@@ -363,26 +604,276 @@
     </div>
   </div>
 
-  <!-- Product Photo Preview Modal -->
+  <!-- Product Detail & Full-Res Zoom Modal -->
   <div id="photoPreviewBackdrop" class="photo-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="photoPreviewName">
     <div class="photo-modal-sheet">
       <div class="photo-modal-header">
         <div class="photo-modal-title-wrap">
-          <span id="photoPreviewCategory" class="card-category hidden"></span>
+          <div class="photo-modal-meta-top">
+            <span id="photoPreviewCategory" class="card-category hidden"></span>
+            <span id="photoPreviewStockBadge" class="stock-pill hidden"></span>
+          </div>
           <h2 id="photoPreviewName" class="photo-modal-title"></h2>
+          <p id="photoPreviewAltName" class="photo-modal-alt hidden"></p>
         </div>
-        <button id="closePhotoPreviewBtn" type="button" class="icon-close-btn" aria-label="Close photo preview">×</button>
+        <div class="photo-modal-head-actions">
+          <button id="photoPreviewFavBtn" type="button" class="fav-heart-btn modal-fav-btn" aria-label="Save to favorites" aria-pressed="false">♡</button>
+          <button id="closePhotoPreviewBtn" type="button" class="icon-close-btn" aria-label="Close photo preview">×</button>
+        </div>
       </div>
-      <div class="photo-modal-stage">
-        <img id="photoPreviewImg" class="photo-modal-img" alt="">
+
+      <div id="photoPreviewStage" class="photo-modal-stage">
+        <img id="photoPreviewImg" class="photo-modal-img hidden" alt="">
+        <div id="photoPreviewPlaceholder" class="photo-modal-placeholder hidden" aria-hidden="true"></div>
         <span id="photoPreviewSaveBadge" class="save-badge hidden"></span>
+        <span id="photoHdPill" class="hd-badge hidden">HD</span>
+        <button id="togglePhotoZoomBtn" type="button" class="zoom-toggle-btn hidden" aria-label="Toggle photo zoom">
+          <span id="togglePhotoZoomLabel">2× Zoom</span>
+        </button>
       </div>
-      <div class="photo-modal-footer">
-        <div class="price-row">
-          <strong id="photoPreviewPrice" class="photo-modal-price"></strong>
-          <span id="photoPreviewUnit" class="price-unit"></span>
-          <span id="photoPreviewMrp" class="price-mrp hidden"></span>
+
+      <div class="photo-modal-details">
+        <div class="photo-modal-price-block">
+          <div class="price-row">
+            <strong id="photoPreviewPrice" class="photo-modal-price"></strong>
+            <span id="photoPreviewUnit" class="price-unit"></span>
+            <span id="photoPreviewMrp" class="price-mrp hidden"></span>
+          </div>
+          <span id="photoPreviewDiscountPct" class="discount-pct-pill hidden"></span>
         </div>
+
+        <div id="photoPreviewPacks" class="pack-chips hidden"></div>
+        <div id="photoPreviewPresets" class="preset-row hidden"></div>
+        <p id="photoPreviewNotice" class="qty-limit-msg hidden"></p>
+      </div>
+
+      <div class="photo-modal-footer">
+        <div id="photoPreviewActionWrap" class="photo-modal-action-wrap"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- POS-Style Add-Item Quantity & Weight Modal -->
+  <div id="qtyModalBackdrop" class="modal-backdrop qty-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="qtyModalTitle">
+    <div class="modal-sheet qty-modal-sheet">
+      <div class="modal-header qty-modal-header">
+        <div class="qty-modal-head-copy">
+          <h2 id="qtyModalTitle" class="modal-title"></h2>
+          <div class="qty-modal-rate-row">
+            <span id="qtyModalRate" class="qty-rate-badge"></span>
+            <span id="qtyModalStock" class="qty-stock-badge"></span>
+          </div>
+        </div>
+        <button id="closeQtyModalBtn" type="button" class="icon-close-btn" aria-label="Close">×</button>
+      </div>
+
+      <div class="modal-body qty-modal-body">
+        <!-- Multi-unit toggle (shown for items with 2+ units like piece / packet) -->
+        <div id="qtyModalUnitSection" class="qty-unit-section hidden">
+          <span id="qtyModalUnitLabel" class="field-label">Choose Unit</span>
+          <div id="qtyModalUnitChips" class="qty-unit-chips" role="radiogroup"></div>
+        </div>
+
+        <!-- Loose item 3-tab selector (kg / g / litre / ml) -->
+        <div id="qtyModalLooseWrap" class="qty-loose-wrap hidden">
+          <div class="qty-tabs" role="tablist" aria-label="Quantity entry mode">
+            <button id="qtyTabPresetsBtn" type="button" role="tab" aria-selected="true" class="qty-tab-btn active">Quick Presets</button>
+            <button id="qtyTabExactBtn" type="button" role="tab" aria-selected="false" class="qty-tab-btn">Exact Qty / Weight</button>
+            <button id="qtyTabAmountBtn" type="button" role="tab" aria-selected="false" class="qty-tab-btn">Buy by Amount (₹)</button>
+          </div>
+
+          <!-- Tab 1: Quick Presets -->
+          <div id="qtyTabPanelPresets" class="qty-tab-panel" role="tabpanel">
+            <div id="qtyPresetGrid" class="qty-preset-grid"></div>
+          </div>
+
+          <!-- Tab 2: Exact Qty / Weight -->
+          <div id="qtyTabPanelExact" class="qty-tab-panel hidden" role="tabpanel">
+            <label id="qtyExactLabel" for="qtyExactInput" class="field-label">Enter exact weight</label>
+            <div class="qty-exact-row">
+              <input id="qtyExactInput" type="number" inputmode="decimal" step="any" min="0" class="m3-input qty-big-input" placeholder="e.g. 500">
+              <div class="qty-unit-switch" role="group" aria-label="Weight or volume unit">
+                <button id="qtyExactUnitSmallBtn" type="button" class="qty-switch-btn active">g</button>
+                <button id="qtyExactUnitLargeBtn" type="button" class="qty-switch-btn">kg</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Tab 3: Buy by Amount (₹) -->
+          <div id="qtyTabPanelAmount" class="qty-tab-panel hidden" role="tabpanel">
+            <label id="qtyAmountLabel" for="qtyAmountInput" class="field-label">Enter amount in Rupees (₹)</label>
+            <div class="qty-amount-input-wrap">
+              <span class="qty-rupee-prefix" aria-hidden="true">₹</span>
+              <input id="qtyAmountInput" type="number" inputmode="decimal" step="any" min="0" class="m3-input qty-big-input qty-amount-field" placeholder="50">
+            </div>
+            <div id="qtyAmountQuickRow" class="qty-quick-pills"></div>
+            <p id="qtyAmountComputedHint" class="qty-computed-hint hidden"></p>
+          </div>
+        </div>
+
+        <!-- Discrete multi-unit quantity stepper (piece / packet / box) -->
+        <div id="qtyModalDiscreteWrap" class="qty-discrete-wrap hidden">
+          <span id="qtyDiscreteLabel" class="field-label">Select Quantity</span>
+          <div class="qty-discrete-stepper">
+            <button id="qtyDiscreteMinusBtn" type="button" class="qty-step-circle" aria-label="Decrease quantity">−</button>
+            <input id="qtyDiscreteInput" type="number" inputmode="numeric" min="1" step="1" class="m3-input qty-discrete-input" aria-label="Quantity">
+            <button id="qtyDiscretePlusBtn" type="button" class="qty-step-circle" aria-label="Increase quantity">+</button>
+          </div>
+          <div id="qtyDiscreteQuickRow" class="qty-quick-pills"></div>
+        </div>
+
+        <!-- Stock / limit validation warning -->
+        <p id="qtyModalError" class="qty-modal-error hidden" role="alert"></p>
+
+        <!-- Summary Box -->
+        <div class="qty-summary-box">
+          <div class="qty-summary-col">
+            <span id="qtySummaryQtyLabel" class="qty-summary-eyebrow">SELECTED QUANTITY</span>
+            <strong id="qtySummaryQtyValue" class="qty-summary-qty">—</strong>
+            <span id="qtySummarySubValue" class="qty-summary-sub hidden"></span>
+          </div>
+          <div class="qty-summary-col qty-summary-col-right">
+            <span id="qtySummaryPriceLabel" class="qty-summary-eyebrow">CALCULATED PRICE</span>
+            <strong id="qtySummaryPriceValue" class="qty-summary-price">₹0.00</strong>
+          </div>
+        </div>
+      </div>
+
+      <div class="qty-modal-footer">
+        <button id="qtyModalCancelBtn" type="button" class="m3-btn m3-btn-outlined">Cancel</button>
+        <button id="qtyModalConfirmBtn" type="button" class="m3-btn m3-btn-filled">Add to Cart</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Required First-Time Mobile Number Modal -->
+  <div id="phoneReqBackdrop" class="modal-backdrop khata-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="phoneReqTitle">
+    <div class="modal-sheet khata-compact-sheet">
+      <div class="modal-header">
+        <div>
+          <h2 id="phoneReqTitle" class="modal-title">Enter your mobile number</h2>
+        </div>
+      </div>
+      <div class="modal-body">
+        <p id="phoneReqDesc" class="field-hint"></p>
+        <form id="phoneReqForm" class="checkout-form" novalidate>
+          <div class="field-group">
+            <label id="phoneReqLabel" for="phoneReqInput" class="field-label">10-Digit Mobile Number</label>
+            <input id="phoneReqInput" type="tel" inputmode="numeric" maxlength="16" required class="m3-input" placeholder="9876543210">
+          </div>
+          <p id="phoneReqError" class="qty-modal-error hidden" role="alert"></p>
+          <button id="phoneReqSaveBtn" type="submit" class="m3-btn m3-btn-filled full-width">Save &amp; Continue</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Customer Profile Editor Modal -->
+  <div id="profileModalBackdrop" class="modal-backdrop khata-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="profileTitle">
+    <div class="modal-sheet khata-compact-sheet">
+      <div class="modal-header">
+        <div>
+          <h2 id="profileTitle" class="modal-title">My Profile</h2>
+          <p id="profileSub" class="drawer-sub"></p>
+        </div>
+        <button id="closeProfileBtn" type="button" class="icon-close-btn" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <form id="profileForm" class="checkout-form" novalidate>
+          <div class="field-group">
+            <span id="profileEmailLabel" class="field-label">Google Account</span>
+            <div id="profileEmailValue" class="profile-readonly-pill"></div>
+          </div>
+          <div class="field-group">
+            <label id="profileNameLabel" for="profileNameInput" class="field-label">Full Name</label>
+            <input id="profileNameInput" type="text" maxlength="80" class="m3-input">
+          </div>
+          <div class="field-group">
+            <label id="profilePhoneLabel" for="profilePhoneInput" class="field-label">10-Digit Mobile Number</label>
+            <input id="profilePhoneInput" type="tel" inputmode="numeric" maxlength="16" required class="m3-input">
+          </div>
+          <div class="field-group">
+            <div class="addr-section-head">
+              <label id="profileAddrLabel" for="profileAddrInput" class="field-label">Saved Addresses</label>
+              <button id="profileAddAddrBtn" type="button" class="text-link-btn">+ Add New</button>
+            </div>
+            <div id="profileAddressesList" class="profile-addr-list"></div>
+            <div id="profileAddrEditor" class="profile-addr-editor hidden">
+              <div id="profileAddrLabelChips" class="addr-label-chips" role="group" aria-label="Address type">
+                <button type="button" class="addr-label-chip active" data-addr-label="Home">Home</button>
+                <button type="button" class="addr-label-chip" data-addr-label="Work">Work</button>
+                <button type="button" class="addr-label-chip" data-addr-label="Other">Other</button>
+              </div>
+              <textarea id="profileAddrDraftInput" rows="2" maxlength="300" class="m3-input m3-textarea" placeholder="House/flat, street, landmark"></textarea>
+              <label class="addr-default-check">
+                <input id="profileAddrDefaultChk" type="checkbox" checked>
+                <span id="profileAddrDefaultLabel">Set as default delivery address</span>
+              </label>
+              <div class="addr-editor-actions">
+                <button id="profileAddrCancelBtn" type="button" class="m3-btn m3-btn-outlined btn-compact">Cancel</button>
+                <button id="profileAddrApplyBtn" type="button" class="m3-btn m3-btn-filled btn-compact">Save Address</button>
+              </div>
+            </div>
+            <textarea id="profileAddrInput" rows="2" maxlength="300" class="m3-input m3-textarea hidden"></textarea>
+          </div>
+          <p id="profileError" class="qty-modal-error hidden" role="alert"></p>
+          <div class="modal-actions">
+            <button id="cancelProfileBtn" type="button" class="m3-btn m3-btn-outlined">Cancel</button>
+            <button id="profileSaveBtn" type="submit" class="m3-btn m3-btn-filled">Save Profile</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Order Bill Summary Modal -->
+  <div id="orderBillModalBackdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="orderBillModalTitle">
+    <div class="modal-sheet bill-modal-sheet">
+      <div class="modal-header">
+        <div>
+          <h2 id="orderBillModalTitle" class="modal-title">Order Bill Summary</h2>
+        </div>
+        <button id="closeOrderBillBtn" type="button" class="icon-close-btn" aria-label="Close">×</button>
+      </div>
+      <div id="orderBillModalBody" class="modal-body bill-modal-body"></div>
+      <div class="modal-actions bill-modal-footer">
+        <button id="orderBillCloseFooterBtn" type="button" class="m3-btn m3-btn-outlined">Close</button>
+        <button id="orderBillPrintBtn" type="button" class="m3-btn m3-btn-filled">Print / Save PDF</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Report UPI Payment ("I've Paid") Modal -->
+  <div id="khataClaimModalBackdrop" class="modal-backdrop khata-modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="khataClaimTitle">
+    <div class="modal-sheet khata-compact-sheet">
+      <div class="modal-header">
+        <div>
+          <h2 id="khataClaimTitle" class="modal-title">Report UPI Payment</h2>
+          <p id="khataClaimSub" class="drawer-sub"></p>
+        </div>
+        <button id="closeKhataClaimBtn" type="button" class="icon-close-btn" aria-label="Close">×</button>
+      </div>
+      <div class="modal-body">
+        <form id="khataClaimForm" class="checkout-form" novalidate>
+          <div class="field-group">
+            <label id="khataClaimAmtLabel" for="khataClaimAmtInput" class="field-label">Amount Paid (₹)</label>
+            <input id="khataClaimAmtInput" type="number" inputmode="decimal" step="0.01" min="0.01" required class="m3-input">
+          </div>
+          <div class="field-group">
+            <label id="khataClaimNoteLabel" for="khataClaimNoteInput" class="field-label">UPI Ref / Note (optional)</label>
+            <input id="khataClaimNoteInput" type="text" maxlength="500" class="m3-input">
+          </div>
+          <div class="field-group">
+            <label id="khataClaimShotLabel" for="khataClaimShotInput" class="field-label">Payment Screenshot (optional)</label>
+            <input id="khataClaimShotInput" type="file" accept="image/*" class="m3-input">
+            <img id="khataClaimShotPreview" class="khata-claim-shot-preview hidden" alt="Payment screenshot preview">
+          </div>
+          <p id="khataClaimError" class="qty-modal-error hidden" role="alert"></p>
+          <div class="modal-actions">
+            <button id="cancelKhataClaimBtn" type="button" class="m3-btn m3-btn-outlined">Cancel</button>
+            <button id="khataClaimSubmitBtn" type="submit" class="m3-btn m3-btn-filled">Submit Payment Proof</button>
+          </div>
+        </form>
       </div>
     </div>
   </div>

@@ -86,6 +86,7 @@ import com.example.util.ProductFormValidator
 import com.example.util.ProductVariantParser
 import com.example.util.ProductVariantRecord
 import com.example.util.VariantInputSnapshot
+import com.example.util.VariantPackSizeHelper
 import java.util.Locale
 import kotlin.math.abs
 
@@ -111,6 +112,13 @@ fun QuickManageVariantsDialog(
 
     var activeTab by remember(product.id, initialTab) { mutableIntStateOf(initialTab) }
 
+    val variantPresets = remember(cleanBaseUnit) {
+        VariantPackSizeHelper.variantPresetsForBaseUnit(cleanBaseUnit)
+    }
+    val bulkPresets = remember(cleanBaseUnit) {
+        VariantPackSizeHelper.bulkPresetsForBaseUnit(cleanBaseUnit)
+    }
+
     // Initial variants (non-bulk)
     val variants = remember(product.id, product.barcodeVariantsJson) {
         mutableStateListOf<EditableBarcodeVariant>().apply {
@@ -118,14 +126,12 @@ fun QuickManageVariantsDialog(
                 .filter { !it.isBulkTier }
                 .forEach { rec ->
                     add(
-                        EditableBarcodeVariant(
-                            barcode = rec.barcode,
-                            name = rec.name,
-                            sellingPriceText = ProductFormValidator.formatCleanNumber(rec.unitPrice),
-                            costPriceText = ProductFormValidator.formatCleanNumber(rec.costPrice),
-                            mrpText = ProductFormValidator.formatCleanNumber(rec.mrp),
-                            packQtyText = ProductFormValidator.formatCleanNumber(rec.effectivePackQty()).ifBlank { "1" },
-                            unitLabel = rec.unitLabel
+                        EditableBarcodeVariant.fromRecord(
+                            rec = rec,
+                            baseUnit = cleanBaseUnit,
+                            baseSell = product.sellingPrice,
+                            baseCost = product.costPrice,
+                            baseMrp = product.mrp
                         )
                     )
                 }
@@ -143,17 +149,35 @@ fun QuickManageVariantsDialog(
     var bulkPrice by remember(product.id) { mutableStateOf(ProductFormValidator.formatCleanNumber(product.bulkPrice)) }
     var bulkMrp by remember(product.id) { mutableStateOf(ProductFormValidator.formatCleanNumber(initialPrimaryBulk?.mrp ?: 0.0)) }
     var bulkBarcode by remember(product.id) { mutableStateOf(initialPrimaryBulk?.barcode.orEmpty()) }
+    var isPrimaryBulkPriceAuto by remember(product.id) {
+        mutableStateOf(
+            product.bulkPrice <= 0.0 ||
+                (product.bulkQuantity > 0.0 && VariantPackSizeHelper.matchesScaledPrice(product.bulkPrice, product.sellingPrice, product.bulkQuantity))
+        )
+    }
+    var isPrimaryBulkMrpAuto by remember(product.id) {
+        val m = initialPrimaryBulk?.mrp ?: 0.0
+        mutableStateOf(
+            m <= 0.0 ||
+                (product.bulkQuantity > 0.0 && VariantPackSizeHelper.matchesScaledPrice(m, product.mrp, product.bulkQuantity))
+        )
+    }
 
     val extraBulkTiers = remember(product.id, initialParsedBulk) {
         mutableStateListOf<EditableBulkTier>().apply {
             initialParsedBulk.filter { !it.isPrimaryBulk }.forEach { tier ->
+                val tQty = tier.effectivePackQty()
                 add(
                     EditableBulkTier(
                         unitType = tier.unitLabel.ifBlank { tier.name },
-                        quantityText = ProductFormValidator.formatCleanNumber(tier.effectivePackQty()),
+                        quantityText = ProductFormValidator.formatCleanNumber(tQty),
                         priceText = ProductFormValidator.formatCleanNumber(tier.unitPrice),
                         mrpText = ProductFormValidator.formatCleanNumber(tier.mrp),
-                        barcode = tier.barcode
+                        barcode = tier.barcode,
+                        isPriceAutoScaled = tier.unitPrice <= 0.0 ||
+                            VariantPackSizeHelper.matchesScaledPrice(tier.unitPrice, product.sellingPrice, tQty),
+                        isMrpAutoScaled = tier.mrp <= 0.0 ||
+                            VariantPackSizeHelper.matchesScaledPrice(tier.mrp, product.mrp, tQty)
                     )
                 )
             }
@@ -637,10 +661,46 @@ fun QuickManageVariantsDialog(
                                                 }
                                             )
 
+                                            PackPresetChipRow(
+                                                presets = variantPresets,
+                                                activeBasePackQty = variant.packQtyText.trim().toDoubleOrNull(),
+                                                activeUnitLabel = variant.unitLabel,
+                                                isBn = isBn,
+                                                onSelectPreset = { preset ->
+                                                    variants[idx] = variant.applyPreset(
+                                                        preset = preset,
+                                                        baseUnit = cleanBaseUnit,
+                                                        baseSell = product.sellingPrice,
+                                                        baseCost = product.costPrice,
+                                                        baseMrp = product.mrp
+                                                    )
+                                                    errorBanner = null
+                                                },
+                                                tagPrefix = "quick_variant_${idx}_preset"
+                                            )
+
                                             UnitQuickChipRow(
                                                 options = ProductFormValidator.VARIANT_UNIT_OPTIONS,
                                                 selectedUnit = variant.unitLabel,
-                                                onSelectUnit = { u -> variants[idx] = variant.copy(unitLabel = u) }
+                                                onSelectUnit = { u ->
+                                                    variants[idx] = variant.onUnitChanged(u, cleanBaseUnit)
+                                                    errorBanner = null
+                                                }
+                                            )
+
+                                            val isSubUnit = VariantPackSizeHelper.isSubUnitConverted(variant.unitLabel, cleanBaseUnit)
+                                            val qtyFieldUnit = if (isSubUnit) variant.unitLabel.trim() else cleanBaseUnit
+                                            val packDescriptor = VariantPackSizeHelper.formatPackUnitDescriptor(
+                                                basePackQty = parsedQty,
+                                                unitLabel = variant.unitLabel,
+                                                baseUnit = cleanBaseUnit,
+                                                isBn = isBn
+                                            )
+                                            val packPriceHelper = VariantPackSizeHelper.formatPackPriceHelper(
+                                                basePackQty = parsedQty,
+                                                unitLabel = variant.unitLabel,
+                                                baseUnit = cleanBaseUnit,
+                                                isBn = isBn
                                             )
 
                                             Row(
@@ -649,23 +709,36 @@ fun QuickManageVariantsDialog(
                                             ) {
                                                 CompactOutlinedTextField(
                                                     value = variant.unitLabel,
-                                                    onValueChange = { variants[idx] = variant.copy(unitLabel = it) },
+                                                    onValueChange = { u ->
+                                                        variants[idx] = variant.onUnitChanged(u, cleanBaseUnit)
+                                                        errorBanner = null
+                                                    },
                                                     label = if (isBn) "একক" else "Unit",
                                                     placeholder = cleanBaseUnit,
+                                                    helperText = if (isSubUnit) {
+                                                        if (isBn) "স্বয়ংক্রিয় $cleanBaseUnit রূপান্তর" else "Auto-converts to $cleanBaseUnit"
+                                                    } else null,
                                                     modifier = Modifier.weight(1f)
                                                 )
                                                 CompactOutlinedTextField(
-                                                    value = variant.packQtyText,
-                                                    onValueChange = {
-                                                        variants[idx] = variant.copy(packQtyText = it)
+                                                    value = variant.displayQtyText,
+                                                    onValueChange = { qtyText ->
+                                                        variants[idx] = variant.onDisplayQtyChanged(
+                                                            newDisplayText = qtyText,
+                                                            baseUnit = cleanBaseUnit,
+                                                            baseSell = product.sellingPrice,
+                                                            baseCost = product.costPrice,
+                                                            baseMrp = product.mrp
+                                                        )
                                                         errorBanner = null
                                                     },
-                                                    label = if (isBn) "স্টক গুণিতক ($cleanBaseUnit)" else "Pack Qty ($cleanBaseUnit)",
-                                                    placeholder = "1 or 0.5",
+                                                    label = if (isBn) "প্যাক পরিমাণ ($qtyFieldUnit)" else "Pack Qty ($qtyFieldUnit)",
+                                                    placeholder = if (isSubUnit) "250 or 500" else "1 or 0.5",
                                                     helperText = ProductVariantParser.formatStockMultiplierLabel(parsedQty, cleanBaseUnit, isBn),
                                                     errorText = packQtyErr,
                                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                                    modifier = Modifier.weight(1f)
+                                                    modifier = Modifier.weight(1f),
+                                                    fieldModifier = Modifier.testTag("quick_variant_qty_input_$idx")
                                                 )
                                             }
 
@@ -676,31 +749,61 @@ fun QuickManageVariantsDialog(
                                                 CompactOutlinedTextField(
                                                     value = variant.sellingPriceText,
                                                     onValueChange = {
-                                                        variants[idx] = variant.copy(sellingPriceText = it)
+                                                        variants[idx] = variant.onSellingPriceChanged(it, product.sellingPrice)
                                                         errorBanner = null
                                                     },
                                                     label = if (isBn) "বিক্রি ₹ *" else "Sell ₹ *",
-                                                    helperText = "₹ / $vUnitDisp",
+                                                    helperText = packPriceHelper,
                                                     errorText = priceErr,
                                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                                    modifier = Modifier.weight(1f)
+                                                    modifier = Modifier.weight(1f),
+                                                    fieldModifier = Modifier.testTag("quick_variant_sell_input_$idx")
                                                 )
                                                 CompactOutlinedTextField(
                                                     value = variant.costPriceText,
-                                                    onValueChange = { variants[idx] = variant.copy(costPriceText = it) },
+                                                    onValueChange = {
+                                                        variants[idx] = variant.onCostPriceChanged(it, product.costPrice)
+                                                        errorBanner = null
+                                                    },
                                                     label = if (isBn) "কেনা ₹" else "Cost ₹",
+                                                    helperText = packPriceHelper,
                                                     errorText = costMrpErr,
                                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                                    modifier = Modifier.weight(1f)
+                                                    modifier = Modifier.weight(1f),
+                                                    fieldModifier = Modifier.testTag("quick_variant_cost_input_$idx")
                                                 )
                                                 CompactOutlinedTextField(
                                                     value = variant.mrpText,
-                                                    onValueChange = { variants[idx] = variant.copy(mrpText = it) },
+                                                    onValueChange = {
+                                                        variants[idx] = variant.onMrpChanged(it, product.mrp)
+                                                        errorBanner = null
+                                                    },
                                                     label = "MRP ₹",
+                                                    helperText = if (variant.mrpText.isNotBlank()) packPriceHelper else null,
                                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                                     modifier = Modifier.weight(1f)
                                                 )
                                             }
+
+                                            VariantPricingResetChip(
+                                                variant = variant,
+                                                baseSell = product.sellingPrice,
+                                                baseCost = product.costPrice,
+                                                baseMrp = product.mrp,
+                                                isBn = isBn,
+                                                onFixUnscaledCost = {
+                                                    variants[idx] = variant.fixCostToScaled(product.costPrice)
+                                                    errorBanner = null
+                                                },
+                                                onResetAllToScaled = {
+                                                    variants[idx] = variant.resetPricesToScaled(
+                                                        baseSell = product.sellingPrice,
+                                                        baseCost = product.costPrice,
+                                                        baseMrp = product.mrp
+                                                    )
+                                                    errorBanner = null
+                                                }
+                                            )
 
                                             val vSell = variant.sellingPriceText.toDoubleOrNull() ?: 0.0
                                             val vCost = variant.costPriceText.toDoubleOrNull() ?: 0.0
@@ -719,10 +822,11 @@ fun QuickManageVariantsDialog(
                                                 RateHintPill(
                                                     text = ProductFormValidator.formatPackProfitBadgeText(
                                                         metrics = variantMetrics,
-                                                        packUnitLabel = vUnitDisp,
+                                                        packUnitLabel = packDescriptor,
                                                         baseUnitLabel = cleanBaseUnit,
                                                         isBn = isBn,
-                                                        isSingleBaseUnit = abs(parsedQty - 1.0) <= 1e-4
+                                                        isSingleBaseUnit = abs(parsedQty - 1.0) <= 1e-4,
+                                                        packQuantity = parsedQty
                                                     ),
                                                     isWarning = variantMetrics.isSellingBelowCost
                                                 )
@@ -740,11 +844,17 @@ fun QuickManageVariantsDialog(
 
                             OutlinedButton(
                                 onClick = {
+                                    val excluded = (variants.map { it.barcode } +
+                                        extraBulkTiers.map { it.barcode } +
+                                        product.barcode + bulkBarcode).toSet()
+                                    val autoBarcode = ProductFormValidator.generateUniqueBarcode(existingProducts, excluded)
                                     variants.add(
-                                        EditableBarcodeVariant(
-                                            sellingPriceText = if (product.sellingPrice > 0.0) ProductFormValidator.formatCleanNumber(product.sellingPrice) else "",
-                                            costPriceText = if (product.costPrice > 0.0) ProductFormValidator.formatCleanNumber(product.costPrice) else "",
-                                            packQtyText = "1"
+                                        EditableBarcodeVariant.createNew(
+                                            barcode = autoBarcode,
+                                            baseUnit = cleanBaseUnit,
+                                            baseSell = product.sellingPrice,
+                                            baseCost = product.costPrice,
+                                            baseMrp = product.mrp
                                         )
                                     )
                                 },
@@ -794,12 +904,35 @@ fun QuickManageVariantsDialog(
                                                     bulkPrice = ""
                                                     bulkMrp = ""
                                                     bulkBarcode = ""
+                                                    isPrimaryBulkPriceAuto = true
+                                                    isPrimaryBulkMrpAuto = true
                                                 }
                                             ) {
                                                 Text(if (isBn) "মুছুন" else "Clear", color = MaterialTheme.colorScheme.error, fontSize = 12.sp)
                                             }
                                         }
                                     }
+
+                                    PackPresetChipRow(
+                                        presets = bulkPresets,
+                                        activeBasePackQty = bulkQuantity.trim().toDoubleOrNull(),
+                                        activeUnitLabel = bulkUnitType,
+                                        isBn = isBn,
+                                        onSelectPreset = { preset ->
+                                            bulkUnitType = preset.unitLabel
+                                            bulkQuantity = ProductFormValidator.formatCleanNumber(preset.basePackQty)
+                                            if ((isPrimaryBulkPriceAuto || bulkPrice.isBlank()) && product.sellingPrice > 0.0) {
+                                                bulkPrice = VariantPackSizeHelper.formatScaledPrice(product.sellingPrice, preset.basePackQty)
+                                                isPrimaryBulkPriceAuto = true
+                                            }
+                                            if ((isPrimaryBulkMrpAuto || bulkMrp.isBlank()) && product.mrp > 0.0) {
+                                                bulkMrp = VariantPackSizeHelper.formatScaledPrice(product.mrp, preset.basePackQty)
+                                                isPrimaryBulkMrpAuto = true
+                                            }
+                                            errorBanner = null
+                                        },
+                                        tagPrefix = "quick_primary_bulk_preset"
+                                    )
 
                                     UnitQuickChipRow(
                                         options = ProductFormValidator.BULK_UNIT_OPTIONS,
@@ -823,7 +956,19 @@ fun QuickManageVariantsDialog(
                                     ) {
                                         CompactOutlinedTextField(
                                             value = bulkQuantity,
-                                            onValueChange = { bulkQuantity = it; errorBanner = null },
+                                            onValueChange = { qtyText ->
+                                                bulkQuantity = qtyText
+                                                val parsed = qtyText.trim().toDoubleOrNull()
+                                                if (parsed != null && parsed > 0.0) {
+                                                    if (isPrimaryBulkPriceAuto && product.sellingPrice > 0.0) {
+                                                        bulkPrice = VariantPackSizeHelper.formatScaledPrice(product.sellingPrice, parsed)
+                                                    }
+                                                    if (isPrimaryBulkMrpAuto && product.mrp > 0.0) {
+                                                        bulkMrp = VariantPackSizeHelper.formatScaledPrice(product.mrp, parsed)
+                                                    }
+                                                }
+                                                errorBanner = null
+                                            },
                                             label = if (isBn) "পরিমাণ ($cleanBaseUnit)" else "Bulk Qty ($cleanBaseUnit)",
                                             placeholder = "0.5 or 24",
                                             errorText = fieldErrors.bulkQtyError,
@@ -832,7 +977,14 @@ fun QuickManageVariantsDialog(
                                         )
                                         CompactOutlinedTextField(
                                             value = bulkPrice,
-                                            onValueChange = { bulkPrice = it; errorBanner = null },
+                                            onValueChange = { priceText ->
+                                                bulkPrice = priceText
+                                                val q = bulkQuantity.trim().toDoubleOrNull() ?: 0.0
+                                                val p = priceText.trim().toDoubleOrNull()
+                                                isPrimaryBulkPriceAuto = priceText.isBlank() ||
+                                                    (q > 0.0 && p != null && VariantPackSizeHelper.matchesScaledPrice(p, product.sellingPrice, q))
+                                                errorBanner = null
+                                            },
                                             label = if (isBn) "দাম ₹" else "Bulk Price ₹",
                                             placeholder = "0.00",
                                             errorText = fieldErrors.bulkPriceError,
@@ -847,7 +999,14 @@ fun QuickManageVariantsDialog(
                                     ) {
                                         CompactOutlinedTextField(
                                             value = bulkMrp,
-                                            onValueChange = { bulkMrp = it; errorBanner = null },
+                                            onValueChange = { mrpText ->
+                                                bulkMrp = mrpText
+                                                val q = bulkQuantity.trim().toDoubleOrNull() ?: 0.0
+                                                val m = mrpText.trim().toDoubleOrNull()
+                                                isPrimaryBulkMrpAuto = mrpText.isBlank() ||
+                                                    (q > 0.0 && m != null && VariantPackSizeHelper.matchesScaledPrice(m, product.mrp, q))
+                                                errorBanner = null
+                                            },
                                             label = if (isBn) "প্যাক MRP ₹" else "Pack MRP ₹",
                                             placeholder = "Optional",
                                             errorText = fieldErrors.bulkMrpError,
@@ -904,7 +1063,9 @@ fun QuickManageVariantsDialog(
                                                 metrics = primaryBulkMetrics,
                                                 packUnitLabel = primaryBulkLabel,
                                                 baseUnitLabel = cleanBaseUnit,
-                                                isBn = isBn
+                                                isBn = isBn,
+                                                isSingleBaseUnit = abs(pQty - 1.0) <= 1e-4,
+                                                packQuantity = pQty
                                             ),
                                             isWarning = primaryBulkMetrics.isSellingBelowCost
                                         )
@@ -952,6 +1113,22 @@ fun QuickManageVariantsDialog(
                                             }
                                         }
 
+                                        PackPresetChipRow(
+                                            presets = bulkPresets,
+                                            activeBasePackQty = tier.quantityText.trim().toDoubleOrNull(),
+                                            activeUnitLabel = tier.unitType,
+                                            isBn = isBn,
+                                            onSelectPreset = { preset ->
+                                                extraBulkTiers[idx] = tier.applyPreset(
+                                                    preset = preset,
+                                                    baseSell = product.sellingPrice,
+                                                    baseMrp = product.mrp
+                                                )
+                                                errorBanner = null
+                                            },
+                                            tagPrefix = "quick_extra_bulk_${idx}_preset"
+                                        )
+
                                         UnitQuickChipRow(
                                             options = ProductFormValidator.BULK_UNIT_OPTIONS,
                                             selectedUnit = tier.unitType,
@@ -973,7 +1150,14 @@ fun QuickManageVariantsDialog(
                                         ) {
                                             CompactOutlinedTextField(
                                                 value = tier.quantityText,
-                                                onValueChange = { extraBulkTiers[idx] = tier.copy(quantityText = it); errorBanner = null },
+                                                onValueChange = { qtyText ->
+                                                    extraBulkTiers[idx] = tier.onQuantityChanged(
+                                                        newQtyText = qtyText,
+                                                        baseSell = product.sellingPrice,
+                                                        baseMrp = product.mrp
+                                                    )
+                                                    errorBanner = null
+                                                },
                                                 label = if (isBn) "পরিমাণ ($cleanBaseUnit) *" else "Qty ($cleanBaseUnit) *",
                                                 placeholder = "0.5 or 5",
                                                 errorText = tQtyErr,
@@ -982,7 +1166,10 @@ fun QuickManageVariantsDialog(
                                             )
                                             CompactOutlinedTextField(
                                                 value = tier.priceText,
-                                                onValueChange = { extraBulkTiers[idx] = tier.copy(priceText = it); errorBanner = null },
+                                                onValueChange = { priceText ->
+                                                    extraBulkTiers[idx] = tier.onPriceChanged(priceText, product.sellingPrice)
+                                                    errorBanner = null
+                                                },
                                                 label = if (isBn) "দাম ₹ *" else "Price ₹ *",
                                                 errorText = tPriceErr,
                                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -996,7 +1183,10 @@ fun QuickManageVariantsDialog(
                                         ) {
                                             CompactOutlinedTextField(
                                                 value = tier.mrpText,
-                                                onValueChange = { extraBulkTiers[idx] = tier.copy(mrpText = it); errorBanner = null },
+                                                onValueChange = { mrpText ->
+                                                    extraBulkTiers[idx] = tier.onMrpChanged(mrpText, product.mrp)
+                                                    errorBanner = null
+                                                },
                                                 label = if (isBn) "প্যাক MRP ₹" else "Pack MRP ₹",
                                                 errorText = tMrpErr,
                                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -1055,7 +1245,9 @@ fun QuickManageVariantsDialog(
                                                     metrics = extraBulkMetrics,
                                                     packUnitLabel = extraBulkLabel,
                                                     baseUnitLabel = cleanBaseUnit,
-                                                    isBn = isBn
+                                                    isBn = isBn,
+                                                    isSingleBaseUnit = abs(tQty - 1.0) <= 1e-4,
+                                                    packQuantity = tQty
                                                 ),
                                                 isWarning = extraBulkMetrics.isSellingBelowCost
                                             )

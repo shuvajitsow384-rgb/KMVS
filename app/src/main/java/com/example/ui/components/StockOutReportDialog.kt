@@ -55,6 +55,9 @@ import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.adaptiveDialogSurface
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
+import com.example.util.PnlCalculations
+import com.example.util.StockOutAccountingHelper
+import com.example.util.StockOutReasonType
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -100,12 +103,24 @@ fun StockOutReportDialog(
             "This Month" -> entry.datetime >= monthStart
             else -> true
         }
-        val reasonMatches = selectedReasonFilter == null || entry.reason.equals(selectedReasonFilter, ignoreCase = true)
+        val reasonMatches = selectedReasonFilter == null ||
+            entry.reason.equals(selectedReasonFilter, ignoreCase = true) ||
+            (StockOutReasonType.fromIdOrLabel(selectedReasonFilter) != null &&
+                StockOutReasonType.fromIdOrLabel(entry.reason) == StockOutReasonType.fromIdOrLabel(selectedReasonFilter))
         timeMatches && reasonMatches
     }
 
     val totalLostUnits = filteredEntries.sumOf { it.quantity }
-    val totalCostLoss = filteredEntries.sumOf { it.quantity * it.costPrice }
+    val totalCostLoss = filteredEntries
+        .filter { !PnlCalculations.isPersonalUseStockOut(it) && !PnlCalculations.isShopExpenseStockOut(it) && it.countAsExpense }
+        .sumOf { if (it.costValue > 0.0) it.costValue else it.quantity * it.costPrice }
+    val totalShopExpenseUse = filteredEntries
+        .filter { PnlCalculations.isShopExpenseStockOut(it) }
+        .sumOf { if (it.costValue > 0.0) it.costValue else it.quantity * it.costPrice }
+    val shopExpenseAccent = if (appColors.isDark) Color(0xFF2DD4BF) else Color(0xFF0D9488)
+    val shopExpenseTint = if (appColors.isDark) Color(0xFF132F2C) else Color(0xFFCCFBF1)
+    val personalAccent = if (appColors.isDark) Color(0xFFC4B5FD) else Color(0xFF6D28D9)
+    val personalTint = if (appColors.isDark) Color(0xFF2B2340) else Color(0xFFEDE9FE)
 
     val dateFormat = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault())
 
@@ -211,7 +226,7 @@ fun StockOutReportDialog(
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
                             Text(
-                                text = if (LanguageManager.isBengali) "মোট আর্থিক ক্ষতি" else "Total Financial Loss",
+                                text = if (LanguageManager.isBengali) "স্টক ক্ষতি (Stock Loss)" else "Stock Loss",
                                 fontSize = 11.sp,
                                 color = appColors.dangerAccent
                             )
@@ -227,26 +242,33 @@ fun StockOutReportDialog(
 
                     Card(
                         modifier = Modifier.weight(1f),
-                        colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, appColors.cardBorder),
+                        colors = CardDefaults.cardColors(containerColor = shopExpenseTint),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, shopExpenseAccent.copy(alpha = 0.35f)),
                         shape = RoundedCornerShape(12.dp)
                     ) {
                         Column(modifier = Modifier.padding(12.dp)) {
                             Text(
-                                text = if (LanguageManager.isBengali) "মোট নষ্ট পরিমাণ" else "Total Units Lost",
+                                text = if (LanguageManager.isBengali) "দোকান খরচ (Shop Use)" else "Shop Expense Use",
                                 fontSize = 11.sp,
-                                color = appColors.textSecondary
+                                color = shopExpenseAccent
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "${totalLostUnits} units",
+                                text = "₹${"%.2f".format(totalShopExpenseUse)}",
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = appColors.textPrimary
+                                color = shopExpenseAccent
                             )
                         }
                     }
                 }
+
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "${if (LanguageManager.isBengali) "মোট বাদ পরিমাণ:" else "Total Removed:"} ${StockOutAccountingHelper.formatCleanQty(totalLostUnits)} units",
+                    fontSize = 11.5.sp,
+                    color = appColors.textSecondary
+                )
 
                 Spacer(modifier = Modifier.height(12.dp))
                 Divider()
@@ -264,12 +286,19 @@ fun StockOutReportDialog(
                             label = { Text(if (LanguageManager.isBengali) "সব কারণ" else "All Reasons") }
                         )
                     }
-                    val reasonKeys = listOf("Damaged", "Expired", "Internal Use", "Sample", "Theft / Loss", "Adjustment")
-                    items(reasonKeys) { rKey ->
+                    val reasonKeys = listOf(
+                        "Damaged" to if (LanguageManager.isBengali) "ক্ষতিগ্রস্ত" else "Damaged",
+                        "Expired" to if (LanguageManager.isBengali) "মেয়াদ উত্তীর্ণ" else "Expired",
+                        "Wastage" to if (LanguageManager.isBengali) "অপচয়" else "Wastage",
+                        "Personal Use" to if (LanguageManager.isBengali) "নিজস্ব ব্যবহার" else "Personal Use",
+                        "SHOP_EXPENSE" to if (LanguageManager.isBengali) "দোকান খরচ" else "Shop Expense Use",
+                        "Other" to if (LanguageManager.isBengali) "অন্যান্য" else "Other"
+                    )
+                    items(reasonKeys) { (rKey, rLabel) ->
                         FilterChip(
                             selected = selectedReasonFilter == rKey,
                             onClick = { selectedReasonFilter = if (selectedReasonFilter == rKey) null else rKey },
-                            label = { Text(rKey) }
+                            label = { Text(rLabel) }
                         )
                     }
                 }
@@ -304,6 +333,23 @@ fun StockOutReportDialog(
                                 shape = RoundedCornerShape(10.dp)
                             ) {
                                 Column(modifier = Modifier.padding(12.dp)) {
+                                    val isShopExp = PnlCalculations.isShopExpenseStockOut(entry)
+                                    val isPersonal = PnlCalculations.isPersonalUseStockOut(entry)
+                                    val entryBadgeBg = when {
+                                        isShopExp -> shopExpenseTint
+                                        isPersonal -> personalTint
+                                        else -> appColors.lightRedTint
+                                    }
+                                    val entryBadgeFg = when {
+                                        isShopExp -> shopExpenseAccent
+                                        isPersonal -> personalAccent
+                                        else -> appColors.dangerAccent
+                                    }
+                                    val entryReasonDisplay = when {
+                                        isShopExp -> if (LanguageManager.isBengali) "দোকান খরচ" else "Shop Expense Use"
+                                        isPersonal -> if (LanguageManager.isBengali) "নিজস্ব ব্যবহার" else "Personal Use"
+                                        else -> entry.reason
+                                    }
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -316,12 +362,12 @@ fun StockOutReportDialog(
                                             color = appColors.textPrimary
                                         )
                                         Surface(
-                                            color = appColors.lightRedTint,
+                                            color = entryBadgeBg,
                                             shape = RoundedCornerShape(6.dp)
                                         ) {
                                             Text(
-                                                text = entry.reason,
-                                                color = appColors.dangerAccent,
+                                                text = entryReasonDisplay,
+                                                color = entryBadgeFg,
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -336,16 +382,22 @@ fun StockOutReportDialog(
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Text(
-                                            text = "${if (LanguageManager.isBengali) "পরিমাণ:" else "Qty:"} ${entry.quantity}",
+                                            text = "${if (LanguageManager.isBengali) "পরিমাণ:" else "Qty:"} ${StockOutAccountingHelper.formatCleanQty(entry.quantity)}",
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             color = appColors.textPrimary
                                         )
-                                        if (entry.costPrice > 0) {
+                                        val entryVal = if (entry.costValue > 0.0) entry.costValue else entry.quantity * entry.costPrice
+                                        if (entryVal > 0.0) {
+                                            val valueLabel = when {
+                                                isShopExp -> if (LanguageManager.isBengali) "খরচ:" else "Shop Exp:"
+                                                isPersonal -> if (LanguageManager.isBengali) "উত্তোলন:" else "Drawing:"
+                                                else -> if (LanguageManager.isBengali) "ক্ষতি:" else "Loss:"
+                                            }
                                             Text(
-                                                text = "Loss: ₹${"%.2f".format(entry.quantity * entry.costPrice)}",
+                                                text = "$valueLabel ₹${"%.2f".format(entryVal)}",
                                                 fontSize = 12.sp,
-                                                color = appColors.dangerAccent,
+                                                color = entryBadgeFg,
                                                 fontWeight = FontWeight.Bold
                                             )
                                         }

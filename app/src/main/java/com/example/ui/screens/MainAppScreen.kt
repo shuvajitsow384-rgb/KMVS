@@ -98,6 +98,11 @@ import com.example.ui.components.OwnerPinPromptDialog
 import com.example.ui.components.SmsRuntimeCoordinator
 import com.example.ui.components.SyncStatusBadge
 import com.example.ui.screens.settings.SwitchStaffProfileDialog
+import com.example.data.store.NotificationPreferencesStore
+import com.example.data.store.NotificationSettingsState
+import com.example.notifications.AppNotificationHelper
+import com.example.notifications.NotificationDestination
+import com.example.ui.screens.settings.NotificationPermissionRationaleDialog
 import com.example.ui.theme.appColors
 import com.example.ui.viewmodel.StoreViewModel
 import com.example.util.KhataLinkHelper
@@ -126,6 +131,8 @@ fun MainAppScreen(
     initialTab: NavTab = NavTab.POS_BILL,
     requestedTab: NavTab? = null,
     onRequestedTabHandled: () -> Unit = {},
+    requestedNotificationDestination: NotificationDestination? = null,
+    onNotificationDestinationHandled: () -> Unit = {},
     storeViewModel: StoreViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
 ) {
     var selectedTab by rememberSaveable { mutableStateOf(initialTab) }
@@ -133,6 +140,30 @@ fun MainAppScreen(
         if (requestedTab != null) {
             selectedTab = requestedTab
             onRequestedTabHandled()
+        }
+    }
+    LaunchedEffect(requestedNotificationDestination) {
+        when (requestedNotificationDestination) {
+            NotificationDestination.ORDERS -> {
+                selectedTab = NavTab.POS_BILL
+                storeViewModel.requestOpenOrdersDialog()
+                onNotificationDestinationHandled()
+            }
+            NotificationDestination.PAYMENT_CLAIMS -> {
+                selectedTab = NavTab.KHATA
+                storeViewModel.requestOpenPaymentClaims()
+                onNotificationDestinationHandled()
+            }
+            NotificationDestination.LOW_STOCK -> {
+                selectedTab = NavTab.STOCK
+                storeViewModel.requestOpenLowStockFilter()
+                onNotificationDestinationHandled()
+            }
+            NotificationDestination.KHATA_ALERTS -> {
+                selectedTab = NavTab.KHATA
+                onNotificationDestinationHandled()
+            }
+            null -> Unit
         }
     }
     val currentLang = LanguageState.currentLanguage
@@ -145,9 +176,11 @@ fun MainAppScreen(
     val syncLogs by storeViewModel.syncLogs.collectAsState()
 
     val paymentClaims by storeViewModel.paymentClaims.collectAsState()
+    val pendingKhataRequests by storeViewModel.pendingKhataRequests.collectAsState()
     val pendingClaimsCount = remember(paymentClaims) {
         paymentClaims.count { KhataLinkHelper.isClaimPending(it.status) }
     }
+    val khataBadgeCount = pendingClaimsCount + pendingKhataRequests.size
 
     val employees by storeViewModel.employees.collectAsState()
     val activeStaffId by storeViewModel.activeStaffId.collectAsState()
@@ -168,12 +201,93 @@ fun MainAppScreen(
     }
 
     val context = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    val notifPrefsStore = remember(context) { NotificationPreferencesStore.getInstance(context) }
+    val notificationSettings by notifPrefsStore.settingsFlow.collectAsState(initial = NotificationSettingsState())
+    var showNotificationRationaleDialog by remember { mutableStateOf(false) }
+    var showSmsPermissionRationaleDialog by remember { mutableStateOf(false) }
+
+    val notificationPermissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        scope.launch {
+            notifPrefsStore.markPermissionPromptHandled(true)
+        }
+        if (granted) {
+            AppNotificationHelper.createNotificationChannels(context)
+        }
+    }
+
+    val smsPermissionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        contract = androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        StorePreferences.setSmsPermissionPromptShown(context, true)
+    }
+
+    LaunchedEffect(notificationSettings.loaded, notificationSettings.permissionPromptHandled) {
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+            notificationSettings.loaded &&
+            !notificationSettings.permissionPromptHandled &&
+            !AppNotificationHelper.hasNotificationPermission(context)
+        ) {
+            showNotificationRationaleDialog = true
+        }
+    }
+
+    val widgetSales by storeViewModel.sales.collectAsState()
+    val widgetSaleItems by storeViewModel.allSaleItems.collectAsState()
+    val widgetProducts by storeViewModel.products.collectAsState()
+    val widgetLowStock by storeViewModel.lowStockProducts.collectAsState()
+    val widgetStoreInfo by com.example.data.store.StoreInfoManager.state.collectAsState()
+    LaunchedEffect(
+        widgetSales,
+        widgetSaleItems,
+        widgetProducts,
+        widgetLowStock,
+        widgetStoreInfo.paymentModes,
+        widgetStoreInfo.paymentModeBehaviorHistory
+    ) {
+        val dailyGoal = StorePreferences.getWidgetDailyGoal(context)
+        val snap = com.example.ui.screens.settings.computeTodayWidgetSnapshot(
+            sales = widgetSales,
+            saleItems = widgetSaleItems,
+            products = widgetProducts,
+            lowStockProducts = widgetLowStock,
+            dailyGoal = dailyGoal,
+            configuredModes = widgetStoreInfo.paymentModes,
+            behaviorHistory = widgetStoreInfo.paymentModeBehaviorHistory
+        )
+        com.example.widget.AmarDukanWidgetProvider.persistSnapshot(
+            context = context,
+            todaySales = snap.todaySalesTotal,
+            deltaAmount = snap.deltaAmount,
+            deltaPct = snap.deltaPct,
+            billCount = snap.billCount,
+            cashTotal = snap.cashTotal,
+            upiTotal = snap.upiTotal,
+            profitAmount = snap.profitAmount,
+            profitMarginPct = snap.profitMarginPct,
+            lowStockCount = snap.lowStockCount,
+            creditTotal = snap.creditTotal,
+            customModeSummary = snap.customModeSummary
+        )
+        com.example.widget.AmarDukanWidgetProvider.updateAllWidgets(context)
+    }
+
+    LaunchedEffect(Unit) {
+        if (StorePreferences.isAutoSendKhataSmsEnabled(context) &&
+            !StorePreferences.isSmsPermissionPromptShown(context) &&
+            !com.example.util.CustomerNotificationService.hasSendSmsPermission(context)
+        ) {
+            showSmsPermissionRationaleDialog = true
+        }
+    }
+
     var showApprovalDialog by remember { mutableStateOf(false) }
     var pendingEmailToApprove by remember { mutableStateOf("") }
     var selectedRoleToAssign by remember { mutableStateOf(UserRole.EMPLOYEE) }
     var pendingOwnerPinUnlock by remember { mutableStateOf<Pair<String, () -> Unit>?>(null) }
     var showGlobalSwitchProfileDialog by remember { mutableStateOf(false) }
-    val scope = androidx.compose.runtime.rememberCoroutineScope()
     val orderAlertSnackbarHostState = remember { SnackbarHostState() }
 
     fun permissionForTab(tab: NavTab): StaffPermission = when (tab) {
@@ -237,7 +351,12 @@ fun MainAppScreen(
     // Alert on every newly arrived unseen PENDING online order (sound + vibration + snackbar with View)
     LaunchedEffect(storeViewModel) {
         storeViewModel.newPendingOrderAlerts.collect { newOrder ->
-            com.example.util.OnlineOrderAlertNotifier.playNotificationSoundAndVibrate(context)
+            val systemNotifPosted = AppNotificationHelper.hasNotificationPermission(context) &&
+                notificationSettings.onlineOrdersEnabled &&
+                authManager?.isOwnerOrAdminDevice() == true
+            if (!systemNotifPosted) {
+                com.example.util.OnlineOrderAlertNotifier.playNotificationSoundAndVibrate(context)
+            }
             val snackbarResult = orderAlertSnackbarHostState.showSnackbar(
                 message = com.example.util.OnlineOrderAlertNotifier.formatSnackbarMessage(newOrder),
                 actionLabel = "View",
@@ -535,7 +654,7 @@ fun MainAppScreen(
                         selected = isSelected,
                         onClick = { navigateToTabWithPermission(tab) },
                         icon = {
-                            if (tab == NavTab.KHATA && pendingClaimsCount > 0) {
+                            if (tab == NavTab.KHATA && khataBadgeCount > 0) {
                                 BadgedBox(
                                     badge = {
                                         Badge(
@@ -543,7 +662,7 @@ fun MainAppScreen(
                                             contentColor = Color.White,
                                             modifier = Modifier.testTag("khata_pending_claims_badge")
                                         ) {
-                                            Text(if (pendingClaimsCount > 99) "99+" else pendingClaimsCount.toString())
+                                            Text(if (khataBadgeCount > 99) "99+" else khataBadgeCount.toString())
                                         }
                                     }
                                 ) {
@@ -703,6 +822,86 @@ fun MainAppScreen(
                 androidx.compose.runtime.key(overlayToken) {
                     overlayContent()
                 }
+            }
+
+            if (showNotificationRationaleDialog) {
+                NotificationPermissionRationaleDialog(
+                    isBn = isBn,
+                    onAllowClick = {
+                        showNotificationRationaleDialog = false
+                        scope.launch {
+                            notifPrefsStore.markPermissionPromptHandled(true)
+                        }
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                            notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    },
+                    onDismissClick = {
+                        showNotificationRationaleDialog = false
+                        scope.launch {
+                            notifPrefsStore.markPermissionPromptHandled(true)
+                        }
+                    }
+                )
+            }
+
+            if (showSmsPermissionRationaleDialog && !showNotificationRationaleDialog) {
+                AlertDialog(
+                    onDismissRequest = {
+                        showSmsPermissionRationaleDialog = false
+                        StorePreferences.setSmsPermissionPromptShown(context, true)
+                    },
+                    title = {
+                        Text(
+                            text = if (isBn) "স্বয়ংক্রিয় খাতা SMS চালু করুন" else "Enable Automatic Khata SMS",
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(
+                                text = if (isBn) {
+                                    "খাতায় বাকি যোগ বা পেমেন্ট সেভ করার সাথে সাথে কোনো পপআপ ছাড়াই ব্যাকগ্রাউন্ডে গ্রাহককে স্বয়ংক্রিয়ভাবে SMS পাঠাতে 'Send SMS' অনুমতি দিন।"
+                                } else {
+                                    "Allow 'Send SMS' permission so Khata credit and payment entries automatically send an SMS in the background with no extra popup."
+                                },
+                                fontSize = 13.sp
+                            )
+                            Text(
+                                text = if (isBn) {
+                                    "Xiaomi / MIUI টিপস: App permissions-এ 'Send SMS' অনুমতি দিন, Battery saver-এ 'No restrictions' রাখুন এবং MIUI যদি 'may cost money' প্রম্পট দেখায় তবে 'Always allow' বেছে নিন।"
+                                } else {
+                                    "Xiaomi / MIUI tip: Allow 'Send SMS' in App permissions, set battery to 'No restrictions', and if MIUI shows a 'may cost money' prompt, choose 'Always allow'."
+                                },
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    },
+                    confirmButton = {
+                        androidx.compose.material3.Button(
+                            onClick = {
+                                showSmsPermissionRationaleDialog = false
+                                StorePreferences.setSmsPermissionPromptShown(context, true)
+                                smsPermissionLauncher.launch(android.Manifest.permission.SEND_SMS)
+                            },
+                            modifier = Modifier.testTag("allow_auto_sms_permission_button")
+                        ) {
+                            Text(if (isBn) "অনুমতি দিন" else "Allow Send SMS")
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = {
+                                showSmsPermissionRationaleDialog = false
+                                StorePreferences.setSmsPermissionPromptShown(context, true)
+                            },
+                            modifier = Modifier.testTag("later_auto_sms_permission_button")
+                        ) {
+                            Text(if (isBn) "পরে" else "Later")
+                        }
+                    }
+                )
             }
 
             SmsRuntimeCoordinator(

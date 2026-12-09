@@ -302,6 +302,10 @@ object ProductFormValidator {
         }
     }
 
+    fun formatCostCleanNumber(value: Double): String {
+        return PurchaseBillHelper.formatCostNumber(value)
+    }
+
     /**
      * Returns true when a numeric input string is non-blank and not just a zero placeholder
      * (e.g., "0", "0.0", "0.00") so an accidental "0" in an unused optional packaging field
@@ -528,7 +532,8 @@ object ProductFormValidator {
         packUnitLabel: String,
         baseUnitLabel: String,
         isBn: Boolean,
-        isSingleBaseUnit: Boolean = false
+        isSingleBaseUnit: Boolean = false,
+        packQuantity: Double? = null
     ): String {
         val packProfit = metrics.packProfitAmount
         val unitProfit = metrics.perUnitProfitAmount
@@ -536,8 +541,18 @@ object ProductFormValidator {
         if (packProfit == null || unitProfit == null || margin == null) {
             return if (isBn) "লাভ দেখতে উপরে কেনা দাম ₹ দিন" else "Enter Cost ₹ above to see profit"
         }
-        val cleanPack = packUnitLabel.trim().ifBlank { if (isBn) "প্যাক" else "pack" }
+        val rawPack = packUnitLabel.trim().ifBlank { if (isBn) "প্যাক" else "pack" }
         val cleanBase = baseUnitLabel.trim().ifBlank { if (isBn) "পিস" else "piece" }
+        val cleanPack = if (!isSingleBaseUnit && rawPack.equals(cleanBase, ignoreCase = true)) {
+            if (packQuantity != null && packQuantity > 0.0) {
+                val qtyStr = formatCleanNumber(packQuantity)
+                if (isBn) "$qtyStr $cleanBase প্যাক" else "$qtyStr $cleanBase pack"
+            } else {
+                if (isBn) "প্যাক" else "pack"
+            }
+        } else {
+            rawPack
+        }
         val packProfStr = String.format(Locale.US, "%.2f", kotlin.math.abs(packProfit))
         val unitProfStr = String.format(Locale.US, "%.2f", kotlin.math.abs(unitProfit))
         val marginStr = String.format(Locale.US, "%.1f", margin)

@@ -2,10 +2,15 @@ import { collection, doc, getDoc, writeBatch } from "https://www.gstatic.com/fir
 import { db } from "/shop/firebase-config.js";
 import { fetchCustomerAccountProfile } from "/shop/auth.js";
 import {
-  MAX_CART_ITEMS, MAX_ORDER_TOTAL, findMatchingPurchaseOption, formatErrorDetail, isDecimalUnit,
-  makeLineKey, normalizeProductDoc, roundClean, roundMoney, saveCartToStorage, toBnDigits, withTimeout
+  MAX_CART_ITEMS, MAX_ORDER_TOTAL, computeLineSubtotal, findMatchingPurchaseOption,
+  formatErrorDetail, formatLooseQtyLabel, fromSmallIntUnits, isDecimalUnit, isLooseUnit,
+  makeLineKey, normalizeProductDoc, roundClean, roundMoney, saveCartToStorage,
+  toBnDigits, toSmallIntUnits, withTimeout
 } from "/shop/cart.js";
 import { createLocationMapController } from "/shop/location-map.js";
+import { normalizeIndianMobile } from "/shop/khata-tab.js";
+import { calculateWebDeliveryPricing, formatPaiseCleanNumber } from "/shop/delivery-pricing.js";
+import { getDefaultAddressText, loadSavedAddresses, saveSavedAddresses, upsertSavedAddress } from "/shop/shop-features.js";
 
 const OPEN_HOUR = 8;
 const CLOSE_HOUR = 21;
@@ -27,6 +32,10 @@ const S = {
   delivery: ["Home Delivery", "হোম ডেলিভারি"],
   pickupOnly: ["Only Store Pickup is currently available.", "বর্তমানে শুধুমাত্র স্টোর পিকআপ চালু আছে।"],
   addrLabel: ["Delivery Address", "ডেলিভারি ঠিকানা"],
+  savedAddrLabel: ["Saved Addresses", "সংরক্ষিত ঠিকানা"],
+  addrHome: ["Home", "বাড়ি"],
+  addrWork: ["Work", "অফিস"],
+  addrOther: ["Other", "অন্যান্য"],
   addrPh: ["House/flat, street, landmark (10-300 chars)", "বাড়ি, রাস্তা ও ল্যান্ডমার্ক লিখুন (১০-৩০০ অক্ষর)"],
   useLoc: ["Use my location", "আমার লোকেশন দিন"],
   gettingLoc: ["Getting location…", "লোকেশন নেওয়া হচ্ছে…"],
@@ -42,8 +51,16 @@ const S = {
   noteLabel: ["Note / Instructions (optional)", "নোট / নির্দেশনা (ঐচ্ছিক)"],
   notePh: ["Any packing or delivery instructions...", "প্যাকিং বা ডেলিভারির নির্দেশনা লিখুন..."],
   payInfo: ["Pay when you receive or collect (cash or UPI)", "পণ্য নেওয়ার সময় নগদ বা UPI-তে পেমেন্ট করুন"],
+  khataAvailCredit: ["Available Khata credit: {amt}", "উপলব্ধ খাতা ক্রেডিট: {amt}"],
+  khataPayLater: ["Pay later from Khata (store will confirm)", "পরে খাতা থেকে পরিশোধ করুন (দোকান নিশ্চিত করবে)"],
+  khataCreditHint: ["Store staff will verify your credit limit before adding to Khata.", "খাতায় যোগ করার আগে দোকানদার আপনার ক্রেডিট সীমা যাচাই করবেন।"],
   summaryTitle: ["Order Summary", "অর্ডারের বিবরণ"],
-  totalLabel: ["Total Amount", "মোট টাকা"],
+  itemsTotalLabel: ["Items total", "পণ্যের মোট"],
+  deliveryChargeLabel: ["Delivery charge", "ডেলিভারি চার্জ"],
+  deliveryFreeBadge: ["Free", "ফ্রি"],
+  freeDeliveryHint: ["Add Rs {amt} more for free delivery", "আরও ₹{amt} কিনলে ডেলিভারি ফ্রি"],
+  roundOffLabel: ["Round off", "রাউন্ড অফ"],
+  totalLabel: ["Payable", "মোট প্রদেয়"],
   placeOrder: ["Place Order", "অর্ডার কনফার্ম করুন"],
   cancel: ["Cancel", "বাতিল"],
   stageVal: ["Checking latest stock and prices…", "সর্বশেষ স্টক ও দাম যাচাই হচ্ছে…"],
@@ -76,10 +93,13 @@ const I18N_BINDINGS = [
   ["checkoutTitle", "title"], ["checkoutSub", "subtitle"], ["coNameLabel", "nameLabel"],
   ["coPhoneLabel", "phoneLabel"], ["coFulfillLabel", "fulfillLabel"], ["fulfillPickupBtn", "pickup"],
   ["fulfillDeliveryBtn", "delivery"], ["pickupOnlyNotice", "pickupOnly"], ["coAddrLabel", "addrLabel"],
+  ["coSavedAddrLabel", "savedAddrLabel"],
   ["useLocationBtn", "useLoc"], ["clearLocationBtn", "clearLoc"], ["locationTechSummary", "techDetails"],
   ["locationMapHint", "mapHint"], ["recenterLocationBtn", "recenter"],
   ["coSlotLabel", "slotLabel"], ["coNoteLabel", "noteLabel"], ["coPaymentInfo", "payInfo"],
-  ["coSummaryTitle", "summaryTitle"], ["coTotalLabel", "totalLabel"], ["placeOrderBtn", "placeOrder"],
+  ["coSummaryTitle", "summaryTitle"], ["coItemsTotalLabel", "itemsTotalLabel"],
+  ["coDeliveryLabel", "deliveryChargeLabel"], ["coRoundOffLabel", "roundOffLabel"],
+  ["coTotalLabel", "totalLabel"], ["placeOrderBtn", "placeOrder"],
   ["cancelCheckoutBtn", "cancel"], ["coTechSummary", "techDetails"], ["coSuccessTitle", "okTitle"],
   ["coSuccessSub", "okSub"], ["coOrderNumLabel", "orderNum"], ["copyOrderNumBtn", "copy"],
   ["coSuccessTechSummary", "techDetails"], ["trackOrderLink", "track"], ["coDoneBtn", "done"]
@@ -138,14 +158,50 @@ function renderQrToCanvas(canvas, text, borderPx = 12) {
   return true;
 }
 
-export function createCheckoutController({ getLang, getCart, getStoreSettings, getUser, onCartUpdated, onToast }) {
+export function createCheckoutController({
+  getLang, getCart, getStoreSettings, getUser, getKhataState, onCartUpdated, onToast, onReturnToCatalog
+}) {
   const $ = (id) => document.getElementById(id);
   const tr = (k) => (S[k] ? S[k][getLang() === "bn" ? 1 : 0] : k);
   const fmtDigits = (v) => (getLang() === "bn" ? toBnDigits(v) : String(v));
   const fmtMoney = (n) => `₹${fmtDigits((Number.isFinite(n) ? Math.max(0, n) : 0).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }))}`;
 
   let activeOrderId = "", activeOrderNumber = "", attemptSentOnce = false, submitting = false;
-  let orderType = "PICKUP", savedProfileAddress = "", coords = null, originCoords = null, lastPlacedOrderNumber = "";
+  let orderType = "PICKUP", savedProfileAddress = "", savedAddressesList = [], coords = null, originCoords = null, lastPlacedOrderNumber = "";
+
+  function translateAddrLabel(label) {
+    if (label === "Work") return tr("addrWork");
+    if (label === "Other") return tr("addrOther");
+    return tr("addrHome");
+  }
+
+  function renderSavedAddressChips() {
+    const wrap = $("coSavedAddressesWrap");
+    const chips = $("coSavedAddressesChips");
+    if (!wrap || !chips) return;
+    chips.replaceChildren();
+    if (!savedAddressesList.length) {
+      wrap.classList.add("hidden");
+      return;
+    }
+    const currentText = String($("coAddrInput")?.value || "").trim();
+    for (const addr of savedAddressesList) {
+      const isSelected = currentText && currentText.toLowerCase() === addr.text.toLowerCase();
+      const btn = makeEl("button", `co-addr-chip${isSelected ? " active" : ""}`);
+      btn.type = "button";
+      const icon = addr.label === "Work" ? "💼" : addr.label === "Other" ? "📍" : "🏠";
+      btn.append(
+        makeEl("span", "co-addr-chip-tag", `${icon} ${translateAddrLabel(addr.label)}`),
+        makeEl("span", "co-addr-chip-preview", addr.text.length > 34 ? `${addr.text.slice(0, 34)}…` : addr.text)
+      );
+      btn.addEventListener("click", () => {
+        $("coAddrInput").value = addr.text;
+        renderSavedAddressChips();
+      });
+      chips.appendChild(btn);
+    }
+    wrap.classList.remove("hidden");
+  }
 
   const resetAttemptIds = () => { activeOrderId = ""; activeOrderNumber = ""; attemptSentOnce = false; };
 
@@ -169,17 +225,74 @@ export function createCheckoutController({ getLang, getCart, getStoreSettings, g
 
   function renderOrderSummary() {
     const list = $("checkoutSummaryList");
+    if (!list) return;
     list.replaceChildren();
-    let total = 0;
+    let itemsSubtotalPaise = 0;
+    const lang = getLang();
     for (const line of getCart()) {
-      const sub = roundMoney(line.qty * line.unitPrice);
-      total = roundMoney(total + sub);
-      const name = getLang() === "bn" ? (line.nameBn || line.nameEn) : (line.nameEn || line.nameBn);
+      const sub = computeLineSubtotal(line);
+      itemsSubtotalPaise += Math.round(sub * 100);
+      const name = lang === "bn" ? (line.nameBn || line.nameEn) : (line.nameEn || line.nameBn);
+      const isLoose = line.unitQtyInBase === 1 && isLooseUnit(line.unit);
+      const qtyDisplay = isLoose
+        ? formatLooseQtyLabel(line.qty, line.unit, lang)
+        : `${fmtDigits(roundClean(line.qty))} ${line.unit}`;
       const row = makeEl("li", "summary-line");
-      row.append(makeEl("span", "summary-item-name", `${name} × ${fmtDigits(roundClean(line.qty))} ${line.unit}`), makeEl("span", "summary-item-price", fmtMoney(sub)));
+      row.append(makeEl("span", "summary-item-name", `${name} × ${qtyDisplay}`), makeEl("span", "summary-item-price", fmtMoney(sub)));
       list.appendChild(row);
     }
-    $("checkoutTotalValue").textContent = fmtMoney(total);
+
+    const storeSettings = getStoreSettings() || {};
+    const effectiveType = storeSettings.homeDeliveryEnabled ? orderType : "PICKUP";
+    const pricing = calculateWebDeliveryPricing({
+      itemsSubtotalPaise,
+      orderType: effectiveType,
+      deliverySettings: storeSettings
+    });
+
+    if ($("checkoutItemsTotalValue")) {
+      $("checkoutItemsTotalValue").textContent = fmtMoney(pricing.itemsSubtotalPaise / 100);
+    }
+
+    const delRow = $("coDeliveryRow");
+    const delVal = $("checkoutDeliveryValue");
+    if (delRow && delVal) {
+      delRow.classList.remove("hidden");
+      delVal.replaceChildren();
+      if (effectiveType === "DELIVERY" && pricing.freeDeliveryApplied) {
+        delVal.appendChild(makeEl("span", "delivery-free-badge", tr("deliveryFreeBadge")));
+      } else {
+        delVal.textContent = fmtMoney(pricing.deliveryChargePaise / 100);
+      }
+    }
+
+    const hintBtn = $("coFreeDeliveryHintBtn");
+    if (hintBtn) {
+      if (effectiveType === "DELIVERY" && pricing.amountNeededForFreeDeliveryPaise > 0) {
+        const gapText = fmtDigits(formatPaiseCleanNumber(pricing.amountNeededForFreeDeliveryPaise));
+        hintBtn.replaceChildren(
+          makeEl("span", "", tr("freeDeliveryHint").replace("{amt}", gapText)),
+          makeEl("span", "free-delivery-hint-arrow", "→")
+        );
+        hintBtn.classList.remove("hidden");
+      } else {
+        hintBtn.classList.add("hidden");
+      }
+    }
+
+    const roRow = $("coRoundOffRow");
+    const roVal = $("checkoutRoundOffValue");
+    if (roRow && roVal) {
+      if (pricing.roundOffPaise !== 0) {
+        roRow.classList.remove("hidden");
+        const sign = pricing.roundOffPaise > 0 ? "+" : "-";
+        roVal.textContent = `${sign}${fmtMoney(Math.abs(pricing.roundOffPaise) / 100)}`;
+      } else {
+        roRow.classList.add("hidden");
+      }
+    }
+
+    $("checkoutTotalValue").textContent = fmtMoney(pricing.totalPaise / 100);
   }
 
   function populateSlots() {
@@ -207,6 +320,7 @@ export function createCheckoutController({ getLang, getCart, getStoreSettings, g
     $("fulfillDeliveryBtn").classList.toggle("active", orderType === "DELIVERY");
     $("deliveryFieldsWrap").classList.toggle("hidden", orderType !== "DELIVERY");
     renderLocationBadge(true);
+    renderOrderSummary();
   }
 
   function renderLocationBadge(shouldCenter = true) {
@@ -228,11 +342,30 @@ export function createCheckoutController({ getLang, getCart, getStoreSettings, g
     }
   }
 
+  function syncKhataCreditUi() {
+    const box = $("coKhataCreditBox");
+    if (!box) return;
+    const ks = typeof getKhataState === "function" ? getKhataState() : null;
+    const isApproved = Boolean(ks?.isApproved);
+    box.classList.toggle("hidden", !isApproved);
+    if (!isApproved) {
+      const cb = $("coPayFromKhataCheckbox");
+      if (cb) cb.checked = false;
+      return;
+    }
+    const availEl = $("coKhataAvailText");
+    if (availEl) availEl.textContent = tr("khataAvailCredit").replace("{amt}", fmtMoney(ks.availableCredit || 0));
+    const lblEl = $("coPayFromKhataLabel");
+    if (lblEl) lblEl.textContent = tr("khataPayLater");
+    const hintEl = $("coKhataCreditHint");
+    if (hintEl) hintEl.textContent = tr("khataCreditHint");
+  }
+
   function refreshI18n() {
     if (!$("checkoutModalBackdrop")) return;
     for (const [id, key] of I18N_BINDINGS) $(id).textContent = tr(key);
     for (const [id, key] of PLACEHOLDER_BINDINGS) $(id).placeholder = tr(key);
-    populateSlots(); renderOrderSummary(); syncFulfillmentUi();
+    populateSlots(); renderOrderSummary(); syncFulfillmentUi(); syncKhataCreditUi(); renderSavedAddressChips();
   }
 
   async function open() {
@@ -242,6 +375,7 @@ export function createCheckoutController({ getLang, getCart, getStoreSettings, g
     if (getCart().length === 0) { onToast(tr("errEmpty")); return; }
 
     resetAttemptIds();
+    $("placeOrderBtn").disabled = false;
     $("checkoutErrorBox").classList.add("hidden");
     $("coSuccessErrorBox").classList.add("hidden");
     setStatusBanner("");
@@ -249,7 +383,13 @@ export function createCheckoutController({ getLang, getCart, getStoreSettings, g
     $("checkoutSuccessView").classList.add("hidden");
     $("coNameInput").value = String(user.displayName || "").trim().slice(0, 80);
     $("coPhoneInput").value = ""; $("coAddrInput").value = ""; $("coNoteInput").value = "";
-    savedProfileAddress = ""; coords = null; originCoords = null;
+    if ($("coPayFromKhataCheckbox")) $("coPayFromKhataCheckbox").checked = false;
+    savedProfileAddress = ""; savedAddressesList = loadSavedAddresses(user.uid, ""); coords = null; originCoords = null;
+    const initialDefaultAddr = getDefaultAddressText(savedAddressesList);
+    if (initialDefaultAddr) {
+      savedProfileAddress = initialDefaultAddr.slice(0, 300);
+      $("coAddrInput").value = savedProfileAddress;
+    }
 
     refreshI18n();
     $("checkoutModalBackdrop").classList.remove("hidden");
@@ -259,7 +399,13 @@ export function createCheckoutController({ getLang, getCart, getStoreSettings, g
       if (profile) {
         if (profile.name) $("coNameInput").value = profile.name.slice(0, 80);
         if (profile.phone) $("coPhoneInput").value = profile.phone.slice(0, 10);
-        if (profile.address) { savedProfileAddress = profile.address.slice(0, 300); $("coAddrInput").value = savedProfileAddress; }
+        savedAddressesList = loadSavedAddresses(user.uid, profile.address || "");
+        const bestAddr = getDefaultAddressText(savedAddressesList) || String(profile.address || "").trim();
+        if (bestAddr) {
+          savedProfileAddress = bestAddr.slice(0, 300);
+          if (!$("coAddrInput").value.trim()) $("coAddrInput").value = savedProfileAddress;
+        }
+        renderSavedAddressChips();
       }
     } catch { /* optional profile prefill */ }
   }
@@ -322,31 +468,40 @@ export function createCheckoutController({ getLang, getCart, getStoreSettings, g
 
       const used = usedBase.get(fresh.id) || 0;
       const dec = option.qty === 1 && isDecimalUnit(option.unit);
-      const maxStock = dec ? roundClean((fresh.availableQty - used) / option.qty) : Math.floor((Math.max(0, fresh.availableQty - used) + 1e-9) / option.qty);
-      const maxOrder = dec ? roundClean((fresh.maxOrderQty - used) / option.qty) : Math.floor((Math.max(0, fresh.maxOrderQty - used) + 1e-9) / option.qty);
+      const loose = option.qty === 1 && isLooseUnit(option.unit);
+      const maxStock = dec
+        ? fromSmallIntUnits(toSmallIntUnits(Math.max(0, fresh.availableQty - used) / option.qty, option.unit), option.unit)
+        : Math.floor((Math.max(0, fresh.availableQty - used) + 1e-9) / option.qty);
+      const maxOrder = dec
+        ? fromSmallIntUnits(toSmallIntUnits(Math.max(0, fresh.maxOrderQty - used) / option.qty, option.unit), option.unit)
+        : Math.floor((Math.max(0, fresh.maxOrderQty - used) + 1e-9) / option.qty);
       const minU = dec ? roundClean(fresh.minOrderQty / option.qty) : Math.max(1, Math.ceil((fresh.minOrderQty - 1e-9) / option.qty));
-      const maxU = roundClean(Math.min(Math.max(0, maxStock), Math.max(0, maxOrder)));
+      const maxU = dec
+        ? fromSmallIntUnits(Math.min(toSmallIntUnits(maxStock, option.unit), toSmallIntUnits(maxOrder, option.unit)), option.unit)
+        : Math.min(Math.max(0, maxStock), Math.max(0, maxOrder));
       if (maxU <= 0 || maxU < minU) { changes.push(isBn ? `${label}: পর্যাপ্ত স্টক বা সীমা নেই (সরানো হয়েছে)` : `${label}: unavailable for min/stock limit (removed)`); continue; }
 
-      let qty = dec ? roundClean(line.qty) : Math.round(line.qty);
+      let qty = dec ? fromSmallIntUnits(toSmallIntUnits(line.qty, option.unit), option.unit) : Math.round(line.qty);
+      const fmtChangedQty = (qVal) => (loose ? formatLooseQtyLabel(qVal, option.unit, getLang()) : `${fmtDigits(qVal)} ${option.unit}`);
       if (qty < minU) {
-        changes.push(isBn ? `${label}: সর্বনিম্ন অর্ডার ${fmtDigits(minU)} ${option.unit}-এ সমন্বয় হয়েছে` : `${label}: adjusted to minimum ${minU} ${option.unit}`);
+        changes.push(isBn ? `${label}: সর্বনিম্ন অর্ডার ${fmtChangedQty(minU)}-এ সমন্বয় হয়েছে` : `${label}: adjusted to minimum ${fmtChangedQty(minU)}`);
         qty = minU;
       } else if (qty > maxU) {
         const why = maxStock <= maxOrder ? (isBn ? "উপলব্ধ স্টক" : "available stock") : (isBn ? "সর্বোচ্চ সীমা" : "max limit");
-        changes.push(isBn ? `${label}: ${why} অনুযায়ী ${fmtDigits(maxU)} ${option.unit}-এ কমানো হয়েছে` : `${label}: reduced to ${maxU} ${option.unit} (${why})`);
+        changes.push(isBn ? `${label}: ${why} অনুযায়ী ${fmtChangedQty(maxU)}-এ কমানো হয়েছে` : `${label}: reduced to ${fmtChangedQty(maxU)} (${why})`);
         qty = maxU;
       } else if (Math.abs(qty - line.qty) > 0.0005) {
-        changes.push(isBn ? `${label}: পরিমাণ ${fmtDigits(qty)} ${option.unit}-এ সমন্বয় হয়েছে` : `${label}: quantity adjusted to ${qty} ${option.unit}`);
+        changes.push(isBn ? `${label}: পরিমাণ ${fmtChangedQty(qty)}-এ সমন্বয় হয়েছে` : `${label}: quantity adjusted to ${fmtChangedQty(qty)}`);
       }
 
       usedBase.set(fresh.id, roundClean(used + qty * option.qty));
-      const subtotal = roundMoney(qty * freshPrice);
-      nextCart.push({
+      const nextLine = {
         lineKey: makeLineKey(fresh.id, option.unit), productId: fresh.id, unit: option.unit, unitQtyInBase: option.qty,
         unitPrice: freshPrice, nameEn: fresh.nameEn, nameBn: fresh.nameBn, baseUnit: fresh.unit, qty,
         minOrderQty: fresh.minOrderQty, maxOrderQty: fresh.maxOrderQty, availableQty: fresh.availableQty, imageUrl: fresh.imageUrl || ""
-      });
+      };
+      const subtotal = computeLineSubtotal(nextLine);
+      nextCart.push(nextLine);
       orderItems.push({ productId: fresh.id, nameEn: fresh.nameEn, nameBn: fresh.nameBn, quantity: qty, unitType: option.unit, unitPrice: freshPrice, subtotal });
     }
     const totalAmount = roundMoney(orderItems.reduce((sum, i) => roundMoney(sum + i.subtotal), 0));
@@ -373,12 +528,17 @@ export function createCheckoutController({ getLang, getCart, getStoreSettings, g
   async function handleSubmit(event) {
     event.preventDefault();
     if (submitting) return;
+    submitting = true;
+    $("placeOrderBtn").disabled = true;
     $("checkoutErrorBox").classList.add("hidden");
+    let orderSucceeded = false;
+    let stillSendingTimer = null;
 
     try {
       const user = getUser();
       if (!user) return;
-      const { onlineOrderingEnabled, homeDeliveryEnabled } = getStoreSettings();
+      const storeSettings = getStoreSettings() || {};
+      const { onlineOrderingEnabled, homeDeliveryEnabled } = storeSettings;
       if (!onlineOrderingEnabled) { showFormError(tr("errPaused")); return; }
       const cart = getCart();
       if (cart.length < 1) { showFormError(tr("errEmpty")); return; }
@@ -386,8 +546,8 @@ export function createCheckoutController({ getLang, getCart, getStoreSettings, g
 
       const customerName = String($("coNameInput").value || "").trim();
       if (customerName.length < 1 || customerName.length > 80) { showFormError(tr("errName")); $("coNameInput").focus(); return; }
-      const customerPhone = String($("coPhoneInput").value || "").trim();
-      if (!/^[6-9]\d{9}$/.test(customerPhone)) { showFormError(tr("errPhone")); $("coPhoneInput").focus(); return; }
+      const customerPhone = normalizeIndianMobile($("coPhoneInput").value);
+      if (!customerPhone) { showFormError(tr("errPhone")); $("coPhoneInput").focus(); return; }
 
       const effectiveType = homeDeliveryEnabled ? orderType : "PICKUP";
       const rawAddr = String($("coAddrInput").value || "").trim();
@@ -397,76 +557,124 @@ export function createCheckoutController({ getLang, getCart, getStoreSettings, g
       const note = String($("coNoteInput").value || "").trim();
       if (note.length > 240) { showFormError(tr("errNote")); return; }
 
-      submitting = true;
-      for (const id of ["placeOrderBtn", "cancelCheckoutBtn", "closeCheckoutBtn"]) $(id).disabled = true;
-      let stillSendingTimer = null;
-      try {
-        setStatusBanner(tr("stageVal"));
-        const validation = await validateCartAgainstFreshCatalog(cart);
-        if (validation.changed) {
-          saveCartToStorage(validation.nextCart);
-          onCartUpdated(validation.nextCart, validation.freshById, validation.uniqueIds);
-          renderOrderSummary(); resetAttemptIds();
-          showFormError(tr("errChanged"), "", validation.changes);
-          return;
-        }
-        if (validation.orderItems.length < 1) { showFormError(tr("errEmpty")); return; }
-        if (validation.orderItems.length > MAX_CART_ITEMS) { showFormError(tr("errMaxItems")); return; }
-        if (validation.totalAmount <= 0 || validation.totalAmount > MAX_ORDER_TOTAL) { showFormError(tr("errTotalRange")); return; }
+      for (const id of ["cancelCheckoutBtn", "closeCheckoutBtn"]) $(id).disabled = true;
 
-        setStatusBanner(tr("stagePrep"));
-        if (!activeOrderId) activeOrderId = doc(collection(db, "orders")).id;
-        if (!activeOrderNumber) activeOrderNumber = generateOrderNumber();
-
-        const now = Date.now();
-        const orderPayload = {
-          orderNumber: activeOrderNumber, customerId: user.uid, customerName, customerPhone,
-          orderType: effectiveType, deliveryAddress: effectiveType === "DELIVERY" ? rawAddr : "", deliveryTimeSlot,
-          status: "PENDING", paymentStatus: "PENDING", paymentMode: "COD",
-          items: validation.orderItems, totalAmount: validation.totalAmount, createdAt: now, updatedAt: now, note
-        };
-        if (effectiveType === "DELIVERY" && coords && Number.isFinite(coords.lat) && Number.isFinite(coords.lng)) {
-          orderPayload.latitude = coords.lat; orderPayload.longitude = coords.lng;
-        }
-
-        const batch = writeBatch(db);
-        batch.set(doc(db, "orders", activeOrderId), orderPayload);
-        batch.set(doc(db, "order_refs", activeOrderNumber), {
-          orderNumber: activeOrderNumber, status: "PENDING", orderType: effectiveType, deliveryTimeSlot,
-          itemCount: validation.orderItems.length, totalAmount: validation.totalAmount, createdAt: now, updatedAt: now
-        });
-        batch.set(doc(db, "customer_accounts", user.uid), {
-          name: customerName, phone: customerPhone,
-          address: effectiveType === "DELIVERY" ? rawAddr : (rawAddr || savedProfileAddress || ""),
-          email: String(user.email || "").trim(), updatedAt: now
-        }, { merge: true });
-
-        setStatusBanner(tr("stageSend"));
-        stillSendingTimer = setTimeout(() => { if (submitting) setStatusBanner(tr("stillSending")); }, STILL_SENDING_MS);
-
-        const isRetry = attemptSentOnce;
-        attemptSentOnce = true;
-        try {
-          await batch.commit();
-        } catch (commitErr) {
-          if (isRetry && String(commitErr?.code || "").toLowerCase().includes("permission-denied")) {
-            let existingSnap = null;
-            try { existingSnap = await getDoc(doc(db, "orders", activeOrderId)); } catch { /* rethrow original */ }
-            if (existingSnap && existingSnap.exists()) {
-              showOrderSuccess(String(existingSnap.data()?.orderNumber || activeOrderNumber));
-              return;
-            }
-          }
-          throw commitErr;
-        }
-        showOrderSuccess(activeOrderNumber);
-      } finally {
-        if (stillSendingTimer !== null) clearTimeout(stillSendingTimer);
-        submitting = false; setStatusBanner("");
-        for (const id of ["placeOrderBtn", "cancelCheckoutBtn", "closeCheckoutBtn"]) $(id).disabled = false;
+      setStatusBanner(tr("stageVal"));
+      const validation = await validateCartAgainstFreshCatalog(cart);
+      if (validation.changed) {
+        saveCartToStorage(validation.nextCart);
+        onCartUpdated(validation.nextCart, validation.freshById, validation.uniqueIds);
+        renderOrderSummary(); resetAttemptIds();
+        showFormError(tr("errChanged"), "", validation.changes);
+        return;
       }
+      if (validation.orderItems.length < 1) { showFormError(tr("errEmpty")); return; }
+      if (validation.orderItems.length > MAX_CART_ITEMS) { showFormError(tr("errMaxItems")); return; }
+
+      let itemsSubtotalPaise = 0;
+      for (const item of validation.orderItems) {
+        itemsSubtotalPaise += Math.round((Number(item.subtotal) || 0) * 100);
+      }
+      const webPricing = calculateWebDeliveryPricing({
+        itemsSubtotalPaise,
+        orderType: effectiveType,
+        deliverySettings: getStoreSettings() || storeSettings
+      });
+      if (webPricing.totalPaise <= 0 || (webPricing.totalPaise / 100) > MAX_ORDER_TOTAL) {
+        showFormError(tr("errTotalRange"));
+        return;
+      }
+
+      setStatusBanner(tr("stagePrep"));
+      if (!activeOrderId) activeOrderId = doc(collection(db, "orders")).id;
+      if (!activeOrderNumber) activeOrderNumber = generateOrderNumber();
+
+      const now = Date.now();
+      const itemsSubtotalRupees = itemsSubtotalPaise / 100;
+      const finalPayableRupees = webPricing.totalPaise / 100;
+      const orderPayload = {
+        orderNumber: activeOrderNumber, customerId: user.uid, customerName, customerPhone,
+        orderType: effectiveType, deliveryAddress: effectiveType === "DELIVERY" ? rawAddr : "", deliveryTimeSlot,
+        status: "PENDING", paymentStatus: "PENDING", paymentMode: "COD",
+        items: validation.orderItems,
+        totalAmount: itemsSubtotalRupees,
+        finalTotal: finalPayableRupees,
+        itemsSubtotalPaise: webPricing.itemsSubtotalPaise,
+        deliveryChargePaise: webPricing.deliveryChargePaise,
+        freeDeliveryApplied: webPricing.freeDeliveryApplied,
+        freeDeliveryThresholdPaise: webPricing.freeDeliveryThresholdPaise,
+        chargeSource: "web",
+        roundOffPaise: webPricing.roundOffPaise,
+        totalPaise: webPricing.totalPaise,
+        chargeLockedAt: now,
+        createdAt: now, updatedAt: now, note
+      };
+      const ks = typeof getKhataState === "function" ? getKhataState() : null;
+      if (ks?.isApproved && $("coPayFromKhataCheckbox")?.checked) {
+        orderPayload.paymentPreference = "KHATA";
+      }
+      if (effectiveType === "DELIVERY" && coords && Number.isFinite(coords.lat) && Number.isFinite(coords.lng)) {
+        orderPayload.latitude = coords.lat; orderPayload.longitude = coords.lng;
+      }
+
+      const batch = writeBatch(db);
+      batch.set(doc(db, "orders", activeOrderId), orderPayload);
+      batch.set(doc(db, "order_refs", activeOrderNumber), {
+        orderNumber: activeOrderNumber, status: "PENDING", orderType: effectiveType, deliveryTimeSlot,
+        itemCount: validation.orderItems.length,
+        totalAmount: itemsSubtotalRupees,
+        finalTotal: finalPayableRupees,
+        itemsSubtotalPaise: webPricing.itemsSubtotalPaise,
+        deliveryChargePaise: webPricing.deliveryChargePaise,
+        freeDeliveryApplied: webPricing.freeDeliveryApplied,
+        freeDeliveryThresholdPaise: webPricing.freeDeliveryThresholdPaise,
+        chargeSource: "web",
+        roundOffPaise: webPricing.roundOffPaise,
+        totalPaise: webPricing.totalPaise,
+        createdAt: now, updatedAt: now
+      });
+      batch.set(doc(db, "customer_accounts", user.uid), {
+        name: customerName, phone: customerPhone,
+        address: effectiveType === "DELIVERY" ? rawAddr : (rawAddr || savedProfileAddress || ""),
+        email: String(user.email || "").trim(), updatedAt: now
+      }, { merge: true });
+
+      setStatusBanner(tr("stageSend"));
+      stillSendingTimer = setTimeout(() => { if (submitting) setStatusBanner(tr("stillSending")); }, STILL_SENDING_MS);
+
+      const isRetry = attemptSentOnce;
+      attemptSentOnce = true;
+      try {
+        await batch.commit();
+      } catch (commitErr) {
+        if (isRetry && String(commitErr?.code || "").toLowerCase().includes("permission-denied")) {
+          let existingSnap = null;
+          try { existingSnap = await getDoc(doc(db, "orders", activeOrderId)); } catch { /* rethrow original */ }
+          if (existingSnap && existingSnap.exists()) {
+            orderSucceeded = true;
+            showOrderSuccess(String(existingSnap.data()?.orderNumber || activeOrderNumber));
+            return;
+          }
+        }
+        throw commitErr;
+      }
+      orderSucceeded = true;
+      if (effectiveType === "DELIVERY" && rawAddr) {
+        const currentList = loadSavedAddresses(user.uid, savedProfileAddress);
+        const alreadySaved = currentList.some((a) => a.text.toLowerCase() === rawAddr.toLowerCase());
+        if (!alreadySaved) {
+          const updatedList = upsertSavedAddress(currentList, { label: currentList.length === 0 ? "Home" : "Other", text: rawAddr, isDefault: currentList.length === 0 });
+          saveSavedAddresses(user.uid, updatedList);
+        }
+      }
+      showOrderSuccess(activeOrderNumber);
     } catch (err) {
       showFormError(tr("errFailed"), formatErrorDetail(err));
+    } finally {
+      if (stillSendingTimer !== null) clearTimeout(stillSendingTimer);
+      submitting = false; setStatusBanner("");
+      for (const id of ["cancelCheckoutBtn", "closeCheckoutBtn"]) $(id).disabled = false;
+      if (!orderSucceeded) $("placeOrderBtn").disabled = false;
     }
   }
 
@@ -496,6 +704,10 @@ export function createCheckoutController({ getLang, getCart, getStoreSettings, g
     locationMap.recenter(coords.lat, coords.lng);
   }));
   $("checkoutForm")?.addEventListener("submit", async (e) => { await handleSubmit(e); });
+  $("coFreeDeliveryHintBtn")?.addEventListener("click", wrap(() => {
+    close();
+    if (typeof onReturnToCatalog === "function") onReturnToCatalog();
+  }));
   $("cancelCheckoutBtn")?.addEventListener("click", wrap(close));
   $("closeCheckoutBtn")?.addEventListener("click", wrap(close));
   $("coDoneBtn")?.addEventListener("click", wrap(close));
@@ -503,5 +715,5 @@ export function createCheckoutController({ getLang, getCart, getStoreSettings, g
   $("checkoutModalBackdrop")?.addEventListener("click", (e) => { if (e.target === $("checkoutModalBackdrop")) close(); });
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("checkoutModalBackdrop")?.classList.contains("hidden")) close(); });
 
-  return { open, close, refreshI18n, resetAttemptIds, syncFulfillmentUi };
+  return { open, close, refreshI18n, renderOrderSummary, resetAttemptIds, syncFulfillmentUi, syncKhataCreditUi };
 }
