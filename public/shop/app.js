@@ -12,7 +12,7 @@ import {
   shouldUseAddDialog, toBnDigits, toSmallIntUnits, withTimeout
 } from "/shop/cart.js";
 import {
-  clearLocalCatalogCache, loadLocalCatalogCache, patchLocalCatalogCache, saveLocalCatalogCache
+  clearCatalogCacheAsync, loadCatalogCacheAsync, patchCatalogCacheAsync, saveCatalogCacheAsync
 } from "/shop/catalog-cache.js";
 import { createQuantityDialogController } from "/shop/qty-dialog.js";
 import { createAuthUiController, initAuthSession } from "/shop/auth.js";
@@ -28,10 +28,11 @@ import {
 } from "/shop/shop-features.js";
 import { bindThemeToggleButton, initSharedTheme } from "/shared/theme.js";
 import {
-  buildProductWhatsAppText, buildShopCartWhatsAppText, buildWhatsAppShareUrl, matchesProductSearch
+  buildProductWhatsAppText, buildShopCartWhatsAppText, buildWhatsAppShareUrl,
+  getCategoryIcon, getInstantSearchSuggestions, matchesProductSearch
 } from "/shared/web-helpers.js";
 
-const RENDER_CHUNK_SIZE = 24;
+const RENDER_CHUNK_SIZE = 16;
 const LOAD_TIMEOUT_MS = 10000;
 const SEARCH_DEBOUNCE_MS = 220;
 const PENDING_CHECKOUT_KEY = "kmvs_pending_checkout";
@@ -162,12 +163,23 @@ function getCartQtyForOption(productId, unit) {
   return found ? found.qty : 0;
 }
 
-function showToast(msg) {
+function showToast(msg, options = null) {
   const toast = $("toast");
-  toast.textContent = msg;
+  if (!toast) return;
+  toast.replaceChildren(el("span", "toast-msg", msg));
+  if (options && options.actionLabel && typeof options.onAction === "function") {
+    const actionBtn = el("button", "toast-action-btn", options.actionLabel);
+    actionBtn.type = "button";
+    actionBtn.addEventListener("click", safeAction(() => {
+      toast.classList.add("hidden");
+      options.onAction();
+    }));
+    toast.appendChild(actionBtn);
+  }
   toast.classList.remove("hidden");
   clearTimeout(showToast.timer);
-  showToast.timer = setTimeout(() => toast.classList.add("hidden"), 2800);
+  const duration = options?.actionLabel ? 3200 : 2800;
+  showToast.timer = setTimeout(() => toast.classList.add("hidden"), duration);
 }
 
 function formatLimitNotice(warningType, warningLimit, unit, isLoose = false) {
@@ -296,6 +308,7 @@ function refreshAllViews() {
 
 function applyQuantityUpdate(product, option, nextQty, noticeTargetKey) {
   clearCartError();
+  const prevQty = getCartQtyForOption(product.id, option.unit);
   const isLoose = option.isBase && isLooseUnit(option.unit);
   const result = setCartLineQuantity(state.cart, product, option, nextQty);
   state.cart = result.lines;
@@ -305,6 +318,26 @@ function applyQuantityUpdate(product, option, nextQty, noticeTargetKey) {
     showToast(msg);
   } else {
     state.lineNoticeByKey.delete(noticeTargetKey);
+    const cartOpen = !$("cartBackdrop")?.classList.contains("hidden");
+    const finalQty = getCartQtyForOption(product.id, option.unit);
+    if (!cartOpen && finalQty > prevQty + 1e-6) {
+      const name = getLocalizedProductName(product);
+      const shortName = name.length > 26 ? `${name.slice(0, 25)}…` : name;
+      const qtyStr = isLoose
+        ? formatLooseQtyLabel(finalQty, option.unit, state.lang)
+        : `${fmtQty(finalQty)} ${option.unit}`;
+      const isBn = state.lang === "bn";
+      const addedText = isBn
+        ? `${shortName} (${qtyStr}) কার্টে যোগ হয়েছে`
+        : `Added ${shortName} (${qtyStr})`;
+      showToast(addedText, {
+        actionLabel: isBn ? "কার্ট দেখুন" : "View Cart",
+        onAction: () => {
+          renderCartDrawer();
+          setCartOpen(true);
+        }
+      });
+    }
   }
   refreshCartUiOnly([product.id]);
 }
@@ -328,8 +361,18 @@ function renderHeader() {
   $("storeAddress").classList.toggle("hidden", !state.store.address);
 
   const { lineCount } = computeCartSummary(state.cart);
-  $("cartCountBadge").textContent = fmtDigits(lineCount);
+  const badgeText = fmtDigits(lineCount);
+  $("cartCountBadge").textContent = badgeText;
   $("cartCountBadge").classList.toggle("hidden", lineCount <= 0);
+  const mobCartBadge = $("mobNavCartBadge");
+  if (mobCartBadge) {
+    mobCartBadge.textContent = badgeText;
+    mobCartBadge.classList.toggle("hidden", lineCount <= 0);
+  }
+  const mobCartLabel = $("mobNavCartLabel");
+  if (mobCartLabel) {
+    mobCartLabel.textContent = t("cartBtnLabel");
+  }
   $("orderingPausedBanner").classList.toggle("hidden", state.store.onlineOrderingEnabled);
 
   const isOpen = state.store.onlineOrderingEnabled;
@@ -434,10 +477,17 @@ function renderStaticI18n() {
 
 function updateCatalogSyncBar() {
   const bar = $("catalogSyncBar");
+  const syncText = $("catalogSyncText");
   const refreshBtn = $("refreshCatalogBtn");
-  if (bar) bar.classList.add("hidden");
+  const busy = state.catalogSyncStatus === "refreshing";
+  if (bar) {
+    const showBgPill = busy && state.products.length > 0;
+    bar.classList.toggle("hidden", !showBgPill);
+    if (syncText && showBgPill) {
+      syncText.textContent = state.lang === "bn" ? "দাম আপডেট হচ্ছে…" : "Updating prices…";
+    }
+  }
   if (refreshBtn) {
-    const busy = state.catalogSyncStatus === "refreshing";
     refreshBtn.disabled = busy;
     refreshBtn.textContent = busy ? t("refreshingCatalogBtn") : t("refreshCatalogBtn");
   }
@@ -546,6 +596,68 @@ function commitSearchHistory(term) {
   renderRecentSearches();
 }
 
+function hideSearchSuggestions() {
+  const box = $("searchSuggestionsList");
+  if (!box) return;
+  box.classList.add("hidden");
+  box.replaceChildren();
+}
+
+function renderSearchSuggestions(rawQuery) {
+  const box = $("searchSuggestionsList");
+  if (!box) return;
+  const q = String(rawQuery || "").trim();
+  if (!q || state.products.length === 0) {
+    hideSearchSuggestions();
+    return;
+  }
+  const suggestions = getInstantSearchSuggestions(state.products, q, state.lang, 5);
+  if (suggestions.length === 0) {
+    hideSearchSuggestions();
+    return;
+  }
+  box.replaceChildren();
+  for (const item of suggestions) {
+    const btn = el("button", "search-sug-item");
+    btn.type = "button";
+    btn.setAttribute("role", "option");
+
+    const left = el("div", "search-sug-left");
+    left.appendChild(el("span", "search-sug-icon", getCategoryIcon(item.category)));
+    const copy = el("div", "search-sug-copy");
+    copy.appendChild(el("span", "search-sug-name", item.name));
+    const metaParts = [item.altName, item.category].filter(Boolean);
+    if (metaParts.length > 0) {
+      copy.appendChild(el("span", "search-sug-meta", metaParts.join(" • ")));
+    }
+    left.appendChild(copy);
+
+    const right = el("div", "search-sug-right");
+    const unitPart = item.unit ? ` / ${item.unit}` : "";
+    right.appendChild(el("span", "search-sug-price", `${fmtMoney(item.price, Number.isInteger(item.price) ? 0 : 2)}${unitPart}`));
+    if (!item.inStock) {
+      right.appendChild(el("span", "search-sug-oos", t("outOfStock")));
+    }
+
+    btn.append(left, right);
+    btn.addEventListener("click", safeAction(() => {
+      hideSearchSuggestions();
+      commitSearchHistory(item.name);
+      const product = state.productsById.get(item.id);
+      if (product) {
+        openPhotoPreview(product);
+      } else {
+        $("searchInput").value = item.name;
+        $("clearSearchBtn").classList.remove("hidden");
+        state.searchText = item.name;
+        renderProducts();
+      }
+    }));
+    box.appendChild(btn);
+  }
+  box.classList.remove("hidden");
+}
+
 function initVoiceSearch() {
   const btn = $("voiceSearchBtn");
   const statusEl = $("voiceSearchStatus");
@@ -630,7 +742,9 @@ function renderCategories() {
   const addChip = (value, label, count, active) => {
     const btn = el("button", `cat-chip${active ? " active" : ""}`);
     btn.type = "button";
-    btn.append(el("span", "", label), el("span", "cat-chip-count", fmtDigits(count)));
+    const iconSpan = el("span", "cat-chip-icon", getCategoryIcon(value === "ALL" ? "all" : label));
+    iconSpan.setAttribute("aria-hidden", "true");
+    btn.append(iconSpan, el("span", "", label), el("span", "cat-chip-count", fmtDigits(count)));
     btn.addEventListener("click", safeAction(() => {
       state.selectedCategory = value;
       renderCategories();
@@ -1222,57 +1336,29 @@ async function fetchFullVisibleCatalogOnce() {
   return sortProductsBySortKey(docs.map(normalizeProductDoc).filter((p) => p.visible === true));
 }
 
-async function loadInitialStore(forceRefresh = false) {
-  const runId = ++state.catalogSyncRunId;
-  state.catalogSyncStatus = forceRefresh ? "refreshing" : "idle";
+async function refreshCatalogInBackground(runId, showRefreshedToast = false) {
+  state.catalogSyncStatus = "refreshing";
   updateCatalogSyncBar();
-
-  $("errorState").classList.add("hidden");
-  $("emptyState").classList.add("hidden");
-  if (!state.storeProfilePromise || forceRefresh) {
-    state.storeProfilePromise = fetchStoreProfile();
-  }
-
-  if (forceRefresh) {
-    clearLocalCatalogCache(CACHE_NAMESPACE);
-  } else {
-    // Reuse 10-minute localStorage catalog cache across page navigations and reloads
-    const cached = loadLocalCatalogCache(CACHE_NAMESPACE);
-    if (cached && cached.products.length > 0) {
-      state.products = sortProductsBySortKey(cached.products.slice());
-      state.productsById = new Map(state.products.map((p) => [p.id, p]));
-      $("skeletonGrid").classList.add("hidden");
-      renderCategories();
-      refreshAllViews();
-      await state.storeProfilePromise;
-      if (runId !== state.catalogSyncRunId) return;
-      const affected = await reconcileCartFromCatalog();
-      refreshCartUiOnly(affected);
-      return;
-    }
-  }
-
-  if (state.products.length === 0) {
-    $("skeletonGrid").classList.remove("hidden");
-    $("productGrid").classList.add("hidden");
-    $("catalogResultsMeta").classList.add("hidden");
-  }
-
   try {
-    const [, items] = await Promise.all([state.storeProfilePromise, fetchFullVisibleCatalogOnce()]);
+    const items = await fetchFullVisibleCatalogOnce();
     if (runId !== state.catalogSyncRunId) return;
 
     state.products = items;
     state.productsById = new Map(state.products.map((p) => [p.id, p]));
-    saveLocalCatalogCache(CACHE_NAMESPACE, state.products);
+    void saveCatalogCacheAsync(CACHE_NAMESPACE, state.products);
 
-    await reconcileCartFromCatalog();
     $("skeletonGrid").classList.add("hidden");
     state.catalogSyncStatus = "idle";
+    updateCatalogSyncBar();
 
     renderCategories();
     refreshAllViews();
-    if (forceRefresh) {
+
+    const affected = await reconcileCartFromCatalog();
+    if (runId !== state.catalogSyncRunId) return;
+    if (affected.length > 0) refreshCartUiOnly(affected);
+
+    if (showRefreshedToast) {
       showToast(t("catalogRefreshedToast"));
     }
   } catch (err) {
@@ -1285,10 +1371,62 @@ async function loadInitialStore(forceRefresh = false) {
       const detail = formatErrorDetail(err);
       $("techText").textContent = detail;
       $("techDetails").classList.toggle("hidden", !detail);
-    } else {
+    } else if (showRefreshedToast) {
       showActionError(t("errorTitle"), err);
     }
   }
+}
+
+async function loadInitialStore(forceRefresh = false) {
+  const runId = ++state.catalogSyncRunId;
+  state.catalogSyncStatus = forceRefresh ? "refreshing" : "idle";
+  updateCatalogSyncBar();
+
+  $("errorState").classList.add("hidden");
+  $("emptyState").classList.add("hidden");
+  if (!state.storeProfilePromise || forceRefresh) {
+    state.storeProfilePromise = fetchStoreProfile();
+  }
+
+  if (forceRefresh) {
+    await clearCatalogCacheAsync(CACHE_NAMESPACE);
+  } else {
+    // Stale-While-Revalidate: paint IndexedDB / localStorage catalog immediately (0ms perceived load)
+    const cached = await loadCatalogCacheAsync(CACHE_NAMESPACE);
+    if (runId !== state.catalogSyncRunId) return;
+    if (cached && cached.products.length > 0) {
+      state.products = sortProductsBySortKey(cached.products.slice());
+      state.productsById = new Map(state.products.map((p) => [p.id, p]));
+      $("skeletonGrid").classList.add("hidden");
+      renderCategories();
+      refreshAllViews();
+
+      // Reconcile cart without blocking initial paint
+      void state.storeProfilePromise.then(async () => {
+        if (runId !== state.catalogSyncRunId) return;
+        const affected = await reconcileCartFromCatalog();
+        if (runId === state.catalogSyncRunId && affected.length > 0) {
+          refreshCartUiOnly(affected);
+        }
+      });
+
+      if (cached.isFresh) {
+        return; // Fresh (<10m): 0 Firestore catalog reads!
+      }
+      // Stale (>=10m): keep cached catalog interactive and refresh silently in background
+      void refreshCatalogInBackground(runId, false);
+      return;
+    }
+  }
+
+  if (state.products.length === 0) {
+    $("skeletonGrid").classList.remove("hidden");
+    $("productGrid").classList.add("hidden");
+    $("catalogResultsMeta").classList.add("hidden");
+  }
+
+  // Cold load or forced refresh: fetch catalog without blocking on storeProfilePromise
+  await refreshCatalogInBackground(runId, forceRefresh);
 }
 
 function syncBodyScrollLock() {
@@ -1636,7 +1774,7 @@ const checkoutController = createCheckoutController({
         }
       }
       if (upserts.length > 0 || removeIds.length > 0) {
-        patchLocalCatalogCache(CACHE_NAMESPACE, upserts, removeIds);
+        void patchCatalogCacheAsync(CACHE_NAMESPACE, upserts, removeIds);
       }
       renderCategories();
     }
@@ -1817,6 +1955,7 @@ function initEvents() {
   $("searchInput").addEventListener("input", safeAction((e) => {
     const val = e.target.value;
     $("clearSearchBtn").classList.toggle("hidden", !val);
+    renderSearchSuggestions(val);
     clearTimeout(state.searchTimer);
     clearTimeout(state.recentRecordTimer);
     state.searchTimer = setTimeout(() => { state.searchText = val; renderProducts(); }, SEARCH_DEBOUNCE_MS);
@@ -1824,14 +1963,28 @@ function initEvents() {
       state.recentRecordTimer = setTimeout(() => commitSearchHistory(val), 1400);
     }
   }));
+  $("searchInput").addEventListener("focus", safeAction(() => {
+    const val = $("searchInput").value;
+    if (val && val.trim()) renderSearchSuggestions(val);
+  }));
   $("searchInput").addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
+      hideSearchSuggestions();
       commitSearchHistory($("searchInput").value);
+    } else if (e.key === "Escape") {
+      hideSearchSuggestions();
+    }
+  });
+  document.addEventListener("click", (e) => {
+    const searchRow = document.querySelector(".search-row");
+    if (searchRow && !searchRow.contains(e.target)) {
+      hideSearchSuggestions();
     }
   });
   $("clearSearchBtn").addEventListener("click", safeAction(() => {
     $("searchInput").value = "";
     $("clearSearchBtn").classList.add("hidden");
+    hideSearchSuggestions();
     state.searchText = "";
     renderProducts();
   }));
@@ -1881,6 +2034,19 @@ function initEvents() {
   const openCart = safeAction(() => { renderCartDrawer(); setCartOpen(true); });
   $("openCartBtn").addEventListener("click", openCart);
   $("stickyCartBtn").addEventListener("click", openCart);
+  $("mobNavCartBtn")?.addEventListener("click", openCart);
+  $("mobNavShopBtn")?.addEventListener("click", safeAction(() => {
+    setCartOpen(false);
+    khataTabController.setActiveView("SHOP");
+  }));
+  $("mobNavOrdersBtn")?.addEventListener("click", safeAction(() => {
+    setCartOpen(false);
+    khataTabController.setActiveView("ORDERS");
+  }));
+  $("mobNavKhataBtn")?.addEventListener("click", safeAction(() => {
+    setCartOpen(false);
+    khataTabController.setActiveView("KHATA");
+  }));
   $("closeCartBtn").addEventListener("click", safeAction(() => setCartOpen(false)));
   $("cartBackdrop").addEventListener("click", (e) => { if (e.target === $("cartBackdrop")) setCartOpen(false); });
   $("cartFreeDeliveryHintBtn")?.addEventListener("click", safeAction(() => {

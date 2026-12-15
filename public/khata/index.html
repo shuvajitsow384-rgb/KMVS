@@ -20,8 +20,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Bengali:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/khata/style.css">
-  <link rel="stylesheet" href="/shared/theme.css">
+  <link rel="stylesheet" href="/khata/style.css?v=10">
+  <link rel="stylesheet" href="/shared/theme.css?v=10">
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js" defer onerror="this.onerror=null;this.src='https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js'"></script>
 </head>
 <body>
@@ -110,6 +110,7 @@
 
           <div id="dueAmount" class="due-amount">₹0.00</div>
           <p id="dueStatusText" class="due-status-text" data-i18n="noDues">No dues</p>
+          <div id="dueReminderPill" class="due-reminder-pill hidden" role="status"></div>
 
           <!-- Visual Paid Ratio Progress Bar -->
           <div id="khataHealthMeterWrap" class="khata-health-wrap">
@@ -151,6 +152,28 @@
           </div>
         </section>
 
+        <!-- Monthly Spending Summary Card -->
+        <section id="khataMonthlySummaryCard" class="m3-card monthly-summary-card hidden" aria-label="Monthly spending summary">
+          <div class="monthly-summary-head">
+            <h2 class="monthly-summary-title" data-i18n="monthlySummaryTitle">This Month Summary</h2>
+            <span id="monthlySummaryPeriod" class="monthly-period-chip"></span>
+          </div>
+          <div class="monthly-summary-grid">
+            <div class="monthly-stat-box">
+              <span class="monthly-stat-label" data-i18n="monthAddedLabel">Billed</span>
+              <strong id="monthAddedVal" class="monthly-stat-val is-debit">₹0.00</strong>
+            </div>
+            <div class="monthly-stat-box">
+              <span class="monthly-stat-label" data-i18n="monthPaidLabel">Paid</span>
+              <strong id="monthPaidVal" class="monthly-stat-val is-credit">₹0.00</strong>
+            </div>
+            <div class="monthly-stat-box">
+              <span class="monthly-stat-label" data-i18n="monthNetLabel">Net</span>
+              <strong id="monthNetVal" class="monthly-stat-val">₹0.00</strong>
+            </div>
+          </div>
+        </section>
+
         <!-- Claim Submitted Banner -->
         <section id="claimSuccessBanner" class="m3-card success-banner hidden" role="status">
           <div class="success-banner-icon" aria-hidden="true">✓</div>
@@ -174,7 +197,7 @@
           <div class="section-head">
             <div>
               <h2 class="section-title" data-i18n="payNowTitle">Pay Now</h2>
-              <p class="section-sub" data-i18n="payNowSub">Choose an amount, pay via UPI app or QR, then tap "I've Paid".</p>
+              <p class="section-sub" data-i18n="payNowSub">Save QR to scan from Gallery in GPay, PhonePe, or Paytm — or copy UPI ID, then tap "I've Paid".</p>
             </div>
           </div>
 
@@ -202,17 +225,16 @@
               </div>
             </div>
 
-            <a id="openUpiAppBtn" href="#" class="m3-btn m3-btn-saffron full-width hidden">
-              <span aria-hidden="true">⚡</span>
-              <span data-i18n="openUpiAppBtn">Open in UPI App</span>
-            </a>
+            <p class="upi-rbi-hint" data-i18n="upiGalleryHint">
+              Save the QR and pick it from Gallery inside GPay / PhonePe / Paytm, or copy the UPI ID below.
+            </p>
 
             <div class="pay-actions-grid">
+              <button id="downloadQrBtn" type="button" class="m3-btn m3-btn-saffron">
+                <span data-i18n="downloadQr">Save QR</span>
+              </button>
               <button id="copyUpiBtn" type="button" class="m3-btn m3-btn-tonal">
                 <span data-i18n="copyUpiId">Copy UPI ID</span>
-              </button>
-              <button id="downloadQrBtn" type="button" class="m3-btn m3-btn-outlined">
-                <span data-i18n="downloadQr">Download QR</span>
               </button>
             </div>
           </div>
@@ -422,6 +444,6 @@
   <!-- Toast -->
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
-  <script type="module" src="/khata/app.js"></script>
+  <script type="module" src="/khata/app.js?v=10"></script>
 </body>
 </html>

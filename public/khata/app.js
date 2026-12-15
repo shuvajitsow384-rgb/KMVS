@@ -4,8 +4,9 @@ import { initReadCounterDebugFooter, trackedGetDoc, trackedGetDocs } from "/shop
 import { bindThemeToggleButton, initSharedTheme, loadSharedLang, saveSharedLang } from "/shared/theme.js";
 import {
   buildSafeUpiUrl, buildSingleBillWhatsAppText, buildStandaloneKhataWhatsAppText,
-  buildWhatsAppShareUrl, computeKhataHealthMetrics, extractAvailableMonths,
-  filterStandaloneKhataEntries, reconcileLocalClaims
+  buildWhatsAppShareUrl, computeDueReminderInfo, computeKhataHealthMetrics,
+  computeKhataMonthlySummary, extractAvailableMonths, filterStandaloneKhataEntries,
+  formatMonthChipLabel, getMonthKeyFromMs, reconcileLocalClaims
 } from "/shared/web-helpers.js";
 
 const VPA_REGEX = /^[A-Za-z0-9._-]{2,}@[A-Za-z0-9.-]{2,}$/;
@@ -42,10 +43,11 @@ const STRINGS = {
   claimSubmittedBody: ["Payment reported: ₹{amount}. The shop will confirm it soon.", "পেমেন্ট জানানো হয়েছে: ₹{amount}। দোকানদার শীঘ্রই নিশ্চিত করবেন।"],
   lastClaimNote: ["You reported ₹{amount} at {time} - waiting for confirmation", "আপনি {time}-এ ₹{amount} জানিয়েছেন - নিশ্চিতকরণের অপেক্ষায়"],
   payNowTitle: ["Pay Now", "এখনই পেমেন্ট করুন"],
-  payNowSub: ["Scan the QR code in any UPI app or copy the UPI ID below.", "যেকোনো UPI অ্যাপ দিয়ে QR স্ক্যান করুন অথবা নিচের UPI আইডি কপি করুন।"],
+  payNowSub: ["Save QR to scan from Gallery in GPay, PhonePe, or Paytm — or copy UPI ID, then tap \"I've Paid\".", "QR সেভ করে GPay, PhonePe বা Paytm-এ গ্যালারি থেকে স্ক্যান করুন অথবা UPI আইডি কপি করে পেমেন্ট করুন, তারপর \"আমি পেমেন্ট করেছি\" ট্যাপ করুন।"],
+  upiGalleryHint: ["Save the QR and upload it from Gallery in GPay, PhonePe, or Paytm — or copy the UPI ID below.", "QR সেভ করে GPay, PhonePe বা Paytm অ্যাপে গ্যালারি থেকে স্ক্যান করুন অথবা নিচের UPI আইডি কপি করুন।"],
   upiIdLabel: ["UPI ID", "UPI আইডি"],
   copyUpiId: ["Copy UPI ID", "UPI আইডি কপি করুন"],
-  downloadQr: ["Download QR", "QR ডাউনলোড করুন"],
+  downloadQr: ["Save QR", "QR সেভ করুন"],
   upiNotConfigured: ["Store UPI ID is not configured yet. Please pay at the store or ask the shopkeeper for UPI details.", "দোকানের UPI আইডি এখনও সেট করা হয়নি। অনুগ্রহ করে দোকানে পেমেন্ট করুন বা দোকানদারের থেকে UPI জেনে নিন।"],
   ivePaidBtn: ["I've Paid", "আমি পেমেন্ট করেছি"],
   alreadyPaidHint: ["Already made a payment? Report it to the store for confirmation.", "আগেই পেমেন্ট করে থাকলে যাচাইয়ের জন্য দোকানকে জানান।"],
@@ -114,7 +116,11 @@ const STRINGS = {
   payChipFull: ["Full Due", "সম্পূর্ণ বাকি"],
   payChipCustom: ["Custom", "নিজের মতো"],
   customAmtLabel: ["Enter amount (₹)", "টাকা লিখুন (₹)"],
-  openUpiAppBtn: ["Open in UPI App", "UPI অ্যাপে খুলুন"],
+  monthlySummaryTitle: ["This Month Summary", "এই মাসের হিসাব"],
+  monthAddedLabel: ["Billed", "এই মাসে বাকি"],
+  monthPaidLabel: ["Paid", "এই মাসে জমা"],
+  monthNetLabel: ["Net", "নিট পরিবর্তন"],
+  dueReminderText: ["Due pending for {days} days", "{days} দিন ধরে বকেয়া আছে"],
   monthAll: ["All Time", "সব সময়"],
   monthThis: ["This Month", "এই মাস"],
   monthLast: ["Last Month", "গত মাস"],
@@ -484,15 +490,6 @@ function updateDynamicUpiQrUi() {
   $("qrAmountPill").textContent = formatMoney(amt);
   $("upiIdValue").textContent = state.upiVpa;
 
-  const openUpiBtn = $("openUpiAppBtn");
-  if (openUpiBtn) {
-    if (safeUrl) {
-      openUpiBtn.href = safeUrl;
-      openUpiBtn.classList.remove("hidden");
-    } else {
-      openUpiBtn.classList.add("hidden");
-    }
-  }
   if (state.lastQrUrl) renderQrToCanvas($("upiQrCanvas"), state.lastQrUrl, 12);
 }
 
@@ -562,6 +559,53 @@ function renderStatement() {
   $("dueStatusText").textContent = hasDue ? t("dueRemaining") : (due < -0.005 ? `${t("advanceCredit")}: ${formatMoney(Math.abs(due))}` : t("noDues"));
   $("totalDebitText").textContent = formatMoney(state.totalDebit);
   $("totalCreditText").textContent = formatMoney(state.totalCredit);
+
+  // Smart Due Reminder Badge (shown when unpaid for 7+ days)
+  const normalizedForInsights = state.entries.map((r) => ({
+    type: r.isPayment ? "CREDIT" : "DEBIT",
+    amount: r.amount,
+    timestampMs: r.datetime,
+    balanceAfter: r.runningBalance
+  }));
+  const reminder = computeDueReminderInfo({
+    currentDue: state.currentDue,
+    entries: normalizedForInsights,
+    nowMs: Date.now(),
+    minDays: 7
+  });
+  const reminderEl = $("dueReminderPill");
+  if (reminderEl) {
+    if (reminder.shouldRemind) {
+      const daysStr = state.lang === "bn" ? toBnDigits(reminder.daysPending) : String(reminder.daysPending);
+      reminderEl.textContent = `⏰ ${t("dueReminderText").replace("{days}", daysStr)}`;
+      reminderEl.classList.remove("hidden");
+    } else {
+      reminderEl.classList.add("hidden");
+    }
+  }
+
+  // Monthly Spending Summary Card
+  const monthCard = $("khataMonthlySummaryCard");
+  if (monthCard) {
+    const monthly = computeKhataMonthlySummary(normalizedForInsights, Date.now());
+    const hasHistory = state.entries.length > 0;
+    monthCard.classList.toggle("hidden", !hasHistory);
+    if (hasHistory) {
+      const curMonthKey = getMonthKeyFromMs(Date.now());
+      const periodEl = $("monthlySummaryPeriod");
+      if (periodEl) periodEl.textContent = formatMonthChipLabel(curMonthKey, state.lang);
+      if ($("monthAddedVal")) $("monthAddedVal").textContent = formatMoney(monthly.thisMonthAdded);
+      if ($("monthPaidVal")) $("monthPaidVal").textContent = formatMoney(monthly.thisMonthPaid);
+      const netEl = $("monthNetVal");
+      if (netEl) {
+        const net = monthly.netChange;
+        const prefix = net > 0.005 ? "+" : (net < -0.005 ? "−" : "");
+        netEl.textContent = `${prefix}${formatMoney(Math.abs(net))}`;
+        netEl.classList.toggle("is-debit", net > 0.005);
+        netEl.classList.toggle("is-credit", net < -0.005);
+      }
+    }
+  }
 
   // Visual Paid Ratio Meter
   const health = computeKhataHealthMetrics({

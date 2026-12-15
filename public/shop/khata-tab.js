@@ -432,6 +432,13 @@ export function createKhataTabController({
     $("navTabKhataBtn")?.classList.toggle("active", isKhata);
     $("navTabKhataBtn")?.setAttribute("aria-selected", String(isKhata));
 
+    $("mobNavShopBtn")?.classList.toggle("active", isShop);
+    $("mobNavShopBtn")?.setAttribute("aria-current", isShop ? "page" : "false");
+    $("mobNavOrdersBtn")?.classList.toggle("active", isOrders);
+    $("mobNavOrdersBtn")?.setAttribute("aria-current", isOrders ? "page" : "false");
+    $("mobNavKhataBtn")?.classList.toggle("active", isKhata);
+    $("mobNavKhataBtn")?.setAttribute("aria-current", isKhata ? "page" : "false");
+
     $("liveOrderBannerWrap")?.classList.toggle("view-hidden", !isShop);
     $("storeHeroBanner")?.classList.toggle("hidden", !isShop);
     document.querySelector(".controls-bar")?.classList.toggle("hidden", !isShop);
@@ -1266,18 +1273,22 @@ export function createKhataTabController({
     if (!root) return;
     root.replaceChildren();
 
-    // Update nav tab & menu labels
+    // Update nav tab, mobile bottom nav & menu labels
     const shopLbl = $("navTabShopLabel");
     const khataLbl = $("navTabKhataLabel");
     if (shopLbl) shopLbl.textContent = tr("tabShop");
     if (khataLbl) khataLbl.textContent = tr("tabKhata");
+    if ($("mobNavShopLabel")) $("mobNavShopLabel").textContent = tr("tabShop");
+    if ($("mobNavKhataLabel")) $("mobNavKhataLabel").textContent = tr("tabKhata");
     if ($("menuMyKhataBtn")) $("menuMyKhataBtn").textContent = tr("menuMyKhata");
     if ($("menuProfileBtn")) $("menuProfileBtn").textContent = tr("menuProfile");
 
     const status = computeEffectiveStatus();
-    const badgeDot = $("navTabKhataDot");
-    if (badgeDot) {
-      badgeDot.classList.toggle("hidden", !(currentUser && (status === "APPROVED" || status === "PENDING")));
+    const showDot = Boolean(currentUser && (status === "APPROVED" || status === "PENDING"));
+    for (const dotId of ["navTabKhataDot", "mobNavKhataDot"]) {
+      const badgeDot = $(dotId);
+      if (!badgeDot) continue;
+      badgeDot.classList.toggle("hidden", !showDot);
       badgeDot.classList.toggle("is-pending", status === "PENDING");
       badgeDot.classList.toggle("is-approved", status === "APPROVED");
     }

@@ -232,14 +232,20 @@ export function createOrdersTabController({
   function renderTabBadge() {
     const labelEl = $("navTabOrdersLabel");
     if (labelEl) labelEl.textContent = tr("tabOrders");
-    const badgeEl = $("navTabOrdersBadge");
-    if (!badgeEl) return;
+    const mobLabelEl = $("mobNavOrdersLabel");
+    if (mobLabelEl) mobLabelEl.textContent = tr("tabOrders");
     const { activeCount } = pickPrimaryActiveOrder(orders);
-    if (currentUser && activeCount > 0) {
-      badgeEl.textContent = fmtDigits(activeCount);
-      badgeEl.classList.remove("hidden");
-    } else {
-      badgeEl.classList.add("hidden");
+    const showBadge = Boolean(currentUser && activeCount > 0);
+    const badgeText = fmtDigits(activeCount);
+    for (const id of ["navTabOrdersBadge", "mobNavOrdersBadge"]) {
+      const badgeEl = $(id);
+      if (!badgeEl) continue;
+      if (showBadge) {
+        badgeEl.textContent = badgeText;
+        badgeEl.classList.remove("hidden");
+      } else {
+        badgeEl.classList.add("hidden");
+      }
     }
   }
 

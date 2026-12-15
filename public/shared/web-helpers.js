@@ -425,3 +425,188 @@ export function reconcileLocalClaims(claims = [], ledgerEntries = []) {
     };
   });
 }
+
+const CATEGORY_ICON_RULES = [
+  { icon: "🪔", keys: ["agarbatti", "dhoop", "puja", "pooja", "incense", "camphor", "karpoor", "ধূপ", "পূজা"] },
+  { icon: "🛍️", keys: ["polythene", "carry", "bag", "back and polythene", "disposable", "paper plate", "cup", "পলিথিন"] },
+  { icon: "🌾", keys: ["rice", "chal", "chaal", "atta", "ata", "flour", "maida", "moida", "suji", "sooji", "besan", "muri", "chire", "poha", "grain", "staple", "চাল", "আটা", "ময়দা", "সুজি"] },
+  { icon: "🫘", keys: ["dal", "daal", "lentil", "pulse", "masoor", "moong", "chana", "rajma", "ডাল"] },
+  { icon: "🫗", keys: ["oil", "tel", "ghee", "mustard", "refined", "cooking oil", "তেল", "ঘি"] },
+  { icon: "🌶️", keys: ["spice", "masala", "mosla", "haldi", "holud", "chilli", "chili", "jeera", "jira", "salt", "lobon", "nun", "মসলা", "মশলা", "হলুদ", "লবণ"] },
+  { icon: "🍯", keys: ["sugar", "chini", "gur", "jaggery", "honey", "sweet", "candy", "chocolate", "toffee", "চিনি", "গুড়", "মিষ্টি"] },
+  { icon: "🍪", keys: ["biscuit", "biskut", "cookie", "snack", "chips", "namkeen", "chanachur", "bhujia", "cake", "bakery", "bread", "rusk", "বিস্কুট", "চানাচুর"] },
+  { icon: "🍜", keys: ["noodle", "maggi", "pasta", "chowmein", "vermicelli", "sewai", "instant", "ready", "sauce", "ketchup", "pickle", "achar", "jam", "নুডলস"] },
+  { icon: "☕", keys: ["tea", "cha", "chai", "coffee", "kofi", "drink", "beverage", "juice", "soda", "cold", "water", "health drink", "horlicks", "compl", "চা", "কফি"] },
+  { icon: "🥛", keys: ["milk", "dudh", "dairy", "paneer", "butter", "curd", "cheese", "egg", "dim", "ice cream", "দুধ", "ডিম"] },
+  { icon: "🥬", keys: ["veg", "vegetable", "potato", "alu", "onion", "peaj", "garlic", "ginger", "fruit", "fresh", "সবজি", "আলু", "ফল"] },
+  { icon: "🧴", keys: ["soap", "saban", "shampoo", "bath", "body", "face", "skin", "personal", "care", "cream", "lotion", "powder", "cosmetic", "beauty", "hair", "deo", "perfume", "সাবান", "শ্যাম্পু"] },
+  { icon: "🧼", keys: ["detergent", "surf", "wash", "clean", "dish", "floor", "harpic", "phenyl", "household", "home", "broom", "mop", "ডিটারজেন্ট", "পরিষ্কার"] },
+  { icon: "🪥", keys: ["tooth", "paste", "brush", "oral", "dental", "mouth", "টুথপেস্ট"] },
+  { icon: "🍼", keys: ["baby", "diaper", "infant", "kids", "child", "শিশু"] },
+  { icon: "✏️", keys: ["stationery", "pen", "pencil", "copy", "book", "notebook", "school", "office", "খাতা", "কলম"] },
+  { icon: "🥜", keys: ["dry fruit", "nut", "badam", "kismis", "kaju", "almond", "khejur", "dates", "বাদাম", "কিশমিশ"] },
+  { icon: "💡", keys: ["battery", "bulb", "electric", "hardware", "match", "lighter", "mosquito", "coil", "repellent"] }
+];
+
+export function getCategoryIcon(categoryName) {
+  const clean = String(categoryName || "").trim().toLowerCase();
+  if (!clean || clean === "all" || clean === "সব") return "🛒";
+  for (const rule of CATEGORY_ICON_RULES) {
+    if (rule.keys.some((k) => clean.includes(k))) {
+      return rule.icon;
+    }
+  }
+  return "🧺";
+}
+
+export function getInstantSearchSuggestions(products = [], rawQuery = "", lang = "en", limit = 5) {
+  const q = String(rawQuery || "").trim().toLowerCase();
+  if (!q || !Array.isArray(products) || products.length === 0) return [];
+  const maxItems = Math.max(1, Math.min(10, Number(limit) || 5));
+  const scored = [];
+
+  for (const p of products) {
+    if (!p || !matchesProductSearch(p, q)) continue;
+    const nameEn = String(p.nameEn || "").trim();
+    const nameBn = String(p.nameBn || "").trim();
+    const primaryName = lang === "bn" ? (nameBn || nameEn) : (nameEn || nameBn);
+    const altName = lang === "bn" ? (nameEn && nameEn !== primaryName ? nameEn : "") : (nameBn && nameBn !== primaryName ? nameBn : "");
+    const primaryLower = primaryName.toLowerCase();
+    const enLower = nameEn.toLowerCase();
+    const bnLower = nameBn.toLowerCase();
+    const catLower = String(p.category || "").toLowerCase();
+
+    let score = 0;
+    if (primaryLower === q || enLower === q || bnLower === q) score += 100;
+    else if (primaryLower.startsWith(q) || enLower.startsWith(q) || bnLower.startsWith(q)) score += 60;
+    else if (primaryLower.includes(` ${q}`) || enLower.includes(` ${q}`)) score += 35;
+    else if (primaryLower.includes(q) || enLower.includes(q) || bnLower.includes(q)) score += 20;
+    else if (catLower.includes(q)) score += 10;
+    else score += 5; // alias match
+
+    const inStock = p.inStock !== false && (p.stockQty == null || Number(p.stockQty) > 0);
+    if (inStock) score += 12;
+    const price = Number(p.price ?? p.sellingPrice ?? 0) || 0;
+    const mrp = Number(p.mrp ?? 0) || 0;
+    if (mrp > price + 0.01) score += 4;
+
+    scored.push({
+      score,
+      item: {
+        id: String(p.id || ""),
+        name: primaryName || "Item",
+        altName,
+        category: String(p.category || "").trim(),
+        price,
+        mrp,
+        unit: String(p.unit || "").trim(),
+        inStock
+      }
+    });
+  }
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    return a.item.name.localeCompare(b.item.name);
+  });
+
+  return scored.slice(0, maxItems).map((s) => s.item);
+}
+
+export function computeKhataMonthlySummary(entries = [], nowMs = Date.now()) {
+  const now = new Date(Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now());
+  const startOfThisMonth = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
+  let thisMonthAdded = 0;
+  let thisMonthPaid = 0;
+  let debitCount = 0;
+  let creditCount = 0;
+
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const ts = Number(entry?.timestampMs) || 0;
+    if (ts < startOfThisMonth) continue;
+    const amt = Math.max(0, Number(entry?.amount) || 0);
+    if (String(entry?.type || "").toUpperCase() === "DEBIT") {
+      thisMonthAdded += amt;
+      debitCount += 1;
+    } else {
+      thisMonthPaid += amt;
+      creditCount += 1;
+    }
+  }
+
+  const r2 = (v) => Math.round(v * 100) / 100;
+  return {
+    thisMonthAdded: r2(thisMonthAdded),
+    thisMonthPaid: r2(thisMonthPaid),
+    netChange: r2(thisMonthAdded - thisMonthPaid),
+    debitCount,
+    creditCount,
+    entryCount: debitCount + creditCount
+  };
+}
+
+export function computeDueReminderInfo({
+  currentDue = 0,
+  entries = [],
+  nowMs = Date.now(),
+  minDays = 7
+} = {}) {
+  const due = Number(currentDue) || 0;
+  const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const threshold = Math.max(1, Number(minDays) || 7);
+  if (due <= 0.005) {
+    return { shouldRemind: false, daysPending: 0 };
+  }
+
+  const validEntries = (Array.isArray(entries) ? entries : [])
+    .filter((e) => Number(e?.timestampMs) > 0)
+    .slice()
+    .sort((a, b) => Number(a.timestampMs) - Number(b.timestampMs));
+
+  if (validEntries.length === 0) {
+    return { shouldRemind: false, daysPending: 0 };
+  }
+
+  let streakStartMs = 0;
+  let lastPaymentMs = 0;
+  let earliestDebitMs = 0;
+
+  for (const e of validEntries) {
+    const ts = Number(e.timestampMs);
+    const isDebit = String(e?.type || "").toUpperCase() === "DEBIT";
+    if (isDebit && earliestDebitMs === 0) earliestDebitMs = ts;
+    if (!isDebit && ts > lastPaymentMs) lastPaymentMs = ts;
+
+    if (e.balanceAfter != null && Number.isFinite(Number(e.balanceAfter))) {
+      if (Number(e.balanceAfter) <= 0.005) {
+        streakStartMs = 0;
+      } else if (isDebit && streakStartMs === 0) {
+        streakStartMs = ts;
+      }
+    } else if (isDebit && streakStartMs === 0) {
+      streakStartMs = ts;
+    }
+  }
+
+  let anchorMs = 0;
+  if (streakStartMs > 0 && lastPaymentMs > streakStartMs) {
+    anchorMs = lastPaymentMs;
+  } else if (streakStartMs > 0) {
+    anchorMs = streakStartMs;
+  } else if (lastPaymentMs > 0) {
+    anchorMs = lastPaymentMs;
+  } else {
+    anchorMs = earliestDebitMs;
+  }
+
+  if (!anchorMs || anchorMs > now) {
+    return { shouldRemind: false, daysPending: 0 };
+  }
+
+  const daysPending = Math.floor((now - anchorMs) / (24 * 60 * 60 * 1000));
+  return {
+    shouldRemind: daysPending >= threshold,
+    daysPending: Math.max(0, daysPending)
+  };
+}
+

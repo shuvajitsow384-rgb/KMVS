@@ -7,13 +7,22 @@ import {
   buildSingleBillWhatsAppText,
   buildStandaloneKhataWhatsAppText,
   buildWhatsAppShareUrl,
+  computeDueReminderInfo,
   computeKhataHealthMetrics,
+  computeKhataMonthlySummary,
   extractAvailableMonths,
   filterStandaloneKhataEntries,
+  getCategoryIcon,
+  getInstantSearchSuggestions,
   matchesProductSearch,
   reconcileLocalClaims,
   validateUpiVpa
 } from "./web-helpers.js";
+import {
+  CATALOG_CACHE_TTL_MS,
+  loadCatalogCacheAsync,
+  saveCatalogCacheAsync
+} from "../shop/catalog-cache.js";
 
 test("Banglish and Bengali grocery alias search matches localized products", () => {
   const potato = { nameEn: "Fresh Potato", nameBn: "আলু", category: "Vegetables" };
@@ -141,3 +150,91 @@ test("Khata monthly filters, health meter, and local claim reconciliation work a
   assert.equal(reconciled[0].status, "confirmed");
   assert.equal(reconciled[1].status, "pending");
 });
+
+test("Category icon mapping and instant search suggestions rank localized matches accurately", () => {
+  assert.equal(getCategoryIcon("all"), "🛒");
+  assert.equal(getCategoryIcon("Agarbatti"), "🪔");
+  assert.equal(getCategoryIcon("Back And Polythene"), "🛍️");
+  assert.equal(getCategoryIcon("Mustard Oil"), "🫗");
+  assert.equal(getCategoryIcon("Biscuits & Snacks"), "🍪");
+  assert.equal(getCategoryIcon("Misc Unknown"), "🧺");
+
+  const catalog = [
+    { id: "p1", nameEn: "Refined Sugar 1kg", nameBn: "চিনি ১ কেজি", category: "Staples", price: 48, unit: "kg", inStock: true },
+    { id: "p2", nameEn: "Sugar Free Gold", nameBn: "সুগার ফ্রি", category: "Health", price: 150, unit: "pack", inStock: true },
+    { id: "p3", nameEn: "Fresh Potato", nameBn: "আলু", category: "Vegetables", price: 30, unit: "kg", inStock: true }
+  ];
+
+  const sugs = getInstantSearchSuggestions(catalog, "sugar", "en", 5);
+  assert.equal(sugs.length, 2);
+  assert.equal(sugs[0].id, "p2"); // prefix match ranks first
+
+  const banglishSugs = getInstantSearchSuggestions(catalog, "chini", "bn", 5);
+  assert.equal(banglishSugs.length, 2);
+  assert.ok(banglishSugs.some((s) => s.id === "p1" && s.name === "চিনি ১ কেজি"));
+
+  const aluSugs = getInstantSearchSuggestions(catalog, "alu", "bn", 5);
+  assert.equal(aluSugs.length, 1);
+  assert.equal(aluSugs[0].id, "p3");
+  assert.equal(aluSugs[0].name, "আলু");
+});
+
+test("Khata monthly spending summary and smart due reminder badge calculate accurately", () => {
+  const dayMs = 24 * 60 * 60 * 1000;
+  const nowMs = new Date(2026, 11, 20, 12, 0).getTime();
+  const dec5 = new Date(2026, 11, 5, 12, 0).getTime();
+  const dec18 = new Date(2026, 11, 18, 12, 0).getTime();
+  const nov10 = new Date(2026, 10, 10, 12, 0).getTime();
+
+  const entries = [
+    { type: "DEBIT", amount: 600, timestampMs: nov10, balanceAfter: 600 },
+    { type: "DEBIT", amount: 450, timestampMs: dec5, balanceAfter: 1050 },
+    { type: "CREDIT", amount: 250, timestampMs: dec18, balanceAfter: 800 }
+  ];
+
+  const monthly = computeKhataMonthlySummary(entries, nowMs);
+  assert.equal(monthly.thisMonthAdded, 450);
+  assert.equal(monthly.thisMonthPaid, 250);
+  assert.equal(monthly.netChange, 200);
+  assert.equal(monthly.entryCount, 2);
+
+  // Recent payment 2 days ago -> no nag reminder
+  const recentPayReminder = computeDueReminderInfo({ currentDue: 800, entries, nowMs, minDays: 7 });
+  assert.equal(recentPayReminder.shouldRemind, false);
+  assert.equal(recentPayReminder.daysPending, 2);
+
+  // Unpaid debit 15 days ago with no payment -> triggers reminder
+  const oldEntries = [{ type: "DEBIT", amount: 450, timestampMs: nowMs - 15 * dayMs, balanceAfter: 450 }];
+  const oldReminder = computeDueReminderInfo({ currentDue: 450, entries: oldEntries, nowMs, minDays: 7 });
+  assert.equal(oldReminder.shouldRemind, true);
+  assert.equal(oldReminder.daysPending, 15);
+
+  // Zero due -> never reminds
+  const settledReminder = computeDueReminderInfo({ currentDue: 0, entries: oldEntries, nowMs, minDays: 7 });
+  assert.equal(settledReminder.shouldRemind, false);
+});
+
+test("Catalog SWR cache returns stale products immediately with isFresh flag for background refresh", async () => {
+  const mem = new Map();
+  const fakeStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k)
+  };
+  const t0 = 1700000000000;
+  const products = [{ id: "a1", nameEn: "Rice", visible: true }];
+  const saved = await saveCatalogCacheAsync("ns_test", products, t0, fakeStorage);
+  assert.equal(saved, true);
+
+  const freshHit = await loadCatalogCacheAsync("ns_test", t0 + 60_000, fakeStorage);
+  assert.ok(freshHit);
+  assert.equal(freshHit.isFresh, true);
+  assert.equal(freshHit.products.length, 1);
+
+  // After TTL expires, SWR still returns cached products immediately with isFresh: false
+  const staleHit = await loadCatalogCacheAsync("ns_test", t0 + CATALOG_CACHE_TTL_MS + 60_000, fakeStorage);
+  assert.ok(staleHit);
+  assert.equal(staleHit.isFresh, false);
+  assert.equal(staleHit.products[0].id, "a1");
+});
+

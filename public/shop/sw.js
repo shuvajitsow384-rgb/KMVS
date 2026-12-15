@@ -1,9 +1,9 @@
-const CACHE_NAME = "kmvs-shop-shell-v8";
+const CACHE_NAME = "kmvs-shop-shell-v10";
 const STATIC_ASSETS = [
   "/shop/",
   "/shop/index.html",
-  "/shop/style.css",
-  "/shared/theme.css",
+  "/shop/style.css?v=10",
+  "/shared/theme.css?v=10",
   "/shared/theme.js",
   "/shared/web-helpers.js",
   "/shop/manifest.webmanifest",

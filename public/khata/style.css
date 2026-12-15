@@ -988,6 +988,102 @@ html, body {
   background: rgba(0, 0, 0, 0.35);
 }
 
+/* Due Reminder Pill, Monthly Spending Summary & RBI QR Hint */
+.due-reminder-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 0 12px;
+  padding: 5px 11px;
+  border-radius: var(--radius-pill);
+  background: var(--kmvs-warn-soft, #fff2e1);
+  border: 1px solid rgba(224, 122, 34, 0.35);
+  color: var(--kmvs-warn, #9e4f08);
+  font-size: 12px;
+  font-weight: 800;
+}
+:root[data-theme="dark"] .due-reminder-pill {
+  background: rgba(244, 157, 74, 0.16);
+  border-color: rgba(244, 157, 74, 0.4);
+  color: #ffd7ad;
+}
+
+.monthly-summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.monthly-summary-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.monthly-summary-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 800;
+  color: var(--md-text);
+}
+.monthly-period-chip {
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--kmvs-saffron-soft, #fff2e4);
+  color: var(--kmvs-saffron-ink, #7a3806);
+  font-size: 11.5px;
+  font-weight: 800;
+}
+.monthly-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+.monthly-stat-box {
+  padding: 10px 8px;
+  border-radius: var(--radius-md);
+  background: var(--md-surface-variant);
+  border: 1px solid var(--md-outline);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-align: center;
+}
+.monthly-stat-label {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--md-text-muted);
+}
+.monthly-stat-val {
+  font-size: 14px;
+  font-weight: 800;
+  color: var(--md-text);
+  font-variant-numeric: tabular-nums;
+}
+.monthly-stat-val.is-debit {
+  color: var(--md-error);
+}
+.monthly-stat-val.is-credit {
+  color: var(--md-primary);
+}
+
+.upi-rbi-hint {
+  margin: 2px 0 4px;
+  padding: 8px 11px;
+  border-radius: var(--radius-md);
+  background: var(--kmvs-saffron-soft, #fff2e4);
+  border: 1px dashed rgba(224, 122, 34, 0.35);
+  color: var(--kmvs-saffron-ink, #7a3806);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.4;
+  text-align: center;
+}
+:root[data-theme="dark"] .upi-rbi-hint {
+  background: rgba(244, 157, 74, 0.12);
+  border-color: rgba(244, 157, 74, 0.35);
+  color: #ffd7ad;
+}
+
 /* Print / Save PDF Layout (Always Clean White Paper) */
 @media print {
   .header-right-actions,
