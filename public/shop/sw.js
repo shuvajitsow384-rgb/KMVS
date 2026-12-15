@@ -1,8 +1,11 @@
-const CACHE_NAME = "kmvs-shop-shell-v6";
+const CACHE_NAME = "kmvs-shop-shell-v8";
 const STATIC_ASSETS = [
   "/shop/",
   "/shop/index.html",
   "/shop/style.css",
+  "/shared/theme.css",
+  "/shared/theme.js",
+  "/shared/web-helpers.js",
   "/shop/manifest.webmanifest",
   "/shop/icon.svg",
   "/shop/icon-192.png",
@@ -33,7 +36,7 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   // Never intercept cross-origin APIs (Firestore, Google Auth, Leaflet tiles, etc.)
   if (url.origin !== self.location.origin) return;
-  if (!url.pathname.startsWith("/shop/")) return;
+  if (!url.pathname.startsWith("/shop/") && !url.pathname.startsWith("/shared/")) return;
 
   // Cache-first for static app icons
   if (/\.(png|svg|ico)$/i.test(url.pathname)) {

@@ -3,11 +3,20 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="theme-color" content="#0C831F">
+  <meta name="theme-color" content="#146C43">
   <meta name="description" content="Order fresh groceries and daily essentials online from Kali Mata Variety Store.">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <title>KMVS Online Store</title>
+  <script>
+    (function () {
+      try {
+        var m = localStorage.getItem("kmvs_web_theme") || "auto";
+        var dark = m === "dark" || (m === "auto" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+      } catch (e) {}
+    })();
+  </script>
   <link rel="manifest" href="/shop/manifest.webmanifest">
   <link rel="icon" href="/shop/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/shop/icon-192.png">
@@ -15,6 +24,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Bengali:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/shop/style.css">
+  <link rel="stylesheet" href="/shared/theme.css">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" onerror="this.onerror=null;this.href='https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.css'">
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js" defer onerror="this.onerror=null;this.src='https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js'"></script>
   <script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js" defer onerror="this.onerror=null;this.src='https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.js'"></script>
@@ -49,6 +59,10 @@
               <line x1="12" y1="15" x2="12" y2="3"></line>
             </svg>
             <span data-i18n="installAppBtn">Install</span>
+          </button>
+          <button id="themeToggleBtn" type="button" class="theme-toggle-btn" aria-label="Toggle dark mode" aria-pressed="false">
+            <span class="theme-toggle-icon" aria-hidden="true">🌙</span>
+            <span class="theme-toggle-label">Dark</span>
           </button>
           <div class="lang-toggle" role="group" aria-label="Language toggle">
             <button id="langEnBtn" type="button" class="lang-btn active" data-lang="en">EN</button>
@@ -228,6 +242,10 @@
               <span aria-hidden="true">✓</span>
               <span data-i18n="inStockOnlyLabel">In stock</span>
             </button>
+            <button id="under100OnlyBtn" type="button" class="filter-toggle-pill" aria-pressed="false">
+              <span aria-hidden="true">₹</span>
+              <span id="under100Label">Under ₹100</span>
+            </button>
           </div>
           <label class="sort-select-wrap" for="sortSelect">
             <span class="sort-label" data-i18n="sortLabel">Sort:</span>
@@ -280,6 +298,7 @@
             <span id="catalogSyncText"></span>
           </span>
           <button id="clearActiveFiltersBtn" type="button" class="results-clear-btn hidden" data-i18n="clearFiltersBtn">Clear filters</button>
+          <button id="refreshCatalogBtn" type="button" class="results-refresh-btn" data-i18n="refreshCatalogBtn">Refresh</button>
         </div>
       </div>
       <section id="productGrid" class="product-grid hidden" aria-live="polite"></section>
@@ -370,6 +389,11 @@
         <div id="cartSavingsBanner" class="cart-savings-banner hidden">
           <span id="cartSavingsText"></span>
         </div>
+        <div id="cartFreeDeliveryBarWrap" class="free-delivery-progress-wrap hidden" aria-hidden="true">
+          <div class="free-delivery-progress-track">
+            <div id="cartFreeDeliveryBarFill" class="free-delivery-progress-fill" style="width: 0%;"></div>
+          </div>
+        </div>
         <button id="cartFreeDeliveryHintBtn" type="button" class="free-delivery-hint-btn hidden"></button>
         <div class="subtotal-row">
           <span id="cartItemsTotalLabel" class="subtotal-label">Items total</span>
@@ -387,9 +411,15 @@
           <span id="cartPayableLabel" class="subtotal-label">Payable</span>
           <strong id="cartPayableValue" class="subtotal-value">₹0.00</strong>
         </div>
-        <button id="checkoutBtn" type="button" class="m3-btn m3-btn-filled full-width" data-i18n="checkoutBtn">
-          Proceed to checkout
-        </button>
+        <div class="cart-cta-stack">
+          <button id="checkoutBtn" type="button" class="m3-btn m3-btn-filled full-width" data-i18n="checkoutBtn">
+            Proceed to checkout
+          </button>
+          <button id="shareCartWaBtn" type="button" class="m3-btn m3-btn-wa-outline full-width" disabled>
+            <span aria-hidden="true">💬</span>
+            <span id="shareCartWaLabel">Share List on WhatsApp</span>
+          </button>
+        </div>
         <p id="checkoutNote" class="checkout-note" data-i18n="checkoutSignInHint">
           Pay when you receive or collect (cash or UPI).
         </p>
@@ -545,6 +575,10 @@
             <pre id="coSuccessTechText"></pre>
           </details>
         </div>
+        <button id="coShareWaBtn" type="button" class="m3-btn m3-btn-wa full-width co-share-wa-btn">
+          <span aria-hidden="true">💬</span>
+          <span id="coShareWaLabel">Send Order on WhatsApp</span>
+        </button>
         <div class="modal-actions">
           <a id="trackOrderLink" href="/shop/track.html" class="m3-btn m3-btn-filled">Track order</a>
           <button id="coDoneBtn" type="button" class="m3-btn m3-btn-outlined">Back to Store</button>
@@ -617,6 +651,7 @@
           <p id="photoPreviewAltName" class="photo-modal-alt hidden"></p>
         </div>
         <div class="photo-modal-head-actions">
+          <button id="photoPreviewShareBtn" type="button" class="icon-share-btn" aria-label="Share product on WhatsApp" title="Share on WhatsApp">💬</button>
           <button id="photoPreviewFavBtn" type="button" class="fav-heart-btn modal-fav-btn" aria-label="Save to favorites" aria-pressed="false">♡</button>
           <button id="closePhotoPreviewBtn" type="button" class="icon-close-btn" aria-label="Close photo preview">×</button>
         </div>
@@ -645,6 +680,11 @@
         <div id="photoPreviewPacks" class="pack-chips hidden"></div>
         <div id="photoPreviewPresets" class="preset-row hidden"></div>
         <p id="photoPreviewNotice" class="qty-limit-msg hidden"></p>
+
+        <div id="photoPreviewRelatedWrap" class="related-products-wrap hidden">
+          <h3 id="photoPreviewRelatedTitle" class="related-products-title">Similar Items</h3>
+          <div id="photoPreviewRelatedList" class="related-products-list"></div>
+        </div>
       </div>
 
       <div class="photo-modal-footer">

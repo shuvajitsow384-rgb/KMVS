@@ -3,9 +3,10 @@ import {
   onAuthStateChanged, setPersistence, signInWithPopup, signInWithRedirect, signOut
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import {
-  collection, doc, getDoc, getDocs, limit, orderBy, query, where
+  collection, doc, limit, orderBy, query, where
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { auth, db } from "/shop/firebase-config.js";
+import { trackedGetDoc, trackedGetDocs } from "/shop/firestore-reads.js";
 import {
   classifyOrderStatusBucket,
   countMyOrdersByFilter,
@@ -108,7 +109,7 @@ export function subscribeAuth(callback) {
 
 export async function fetchCustomerAccountProfile(uid) {
   if (!uid) return null;
-  const snap = await withTimeout(getDoc(doc(db, "customer_accounts", uid)), LOAD_TIMEOUT_MS, "Customer profile");
+  const snap = await withTimeout(trackedGetDoc(doc(db, "customer_accounts", uid), "customer_accounts"), LOAD_TIMEOUT_MS, "Customer profile");
   if (!snap.exists()) return null;
   const d = snap.data() || {};
   return {
@@ -394,7 +395,7 @@ export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirec
           orderBy("createdAt", "desc"),
           limit(20)
         );
-        snap = await withTimeout(getDocs(q), LOAD_TIMEOUT_MS, "My orders query");
+        snap = await withTimeout(trackedGetDocs(q, "orders"), LOAD_TIMEOUT_MS, "My orders query");
       } catch (qErr) {
         const code = String(qErr?.code || "").toLowerCase();
         const msg = String(qErr?.message || "").toLowerCase();
@@ -404,7 +405,7 @@ export function createAuthUiController({ getLang, onAuthChanged, onBeforeRedirec
             where("customerId", "==", currentUser.uid),
             limit(50)
           );
-          snap = await withTimeout(getDocs(fallbackQ), LOAD_TIMEOUT_MS, "My orders fallback query");
+          snap = await withTimeout(trackedGetDocs(fallbackQ, "orders"), LOAD_TIMEOUT_MS, "My orders fallback query");
         } else {
           throw qErr;
         }

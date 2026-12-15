@@ -55,6 +55,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
@@ -67,6 +68,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -82,14 +84,23 @@ import com.example.data.model.SaleItem
 import com.example.data.store.StoreInfoManager
 import com.example.ui.i18n.LanguageManager
 import com.example.ui.model.CartItem
+import com.example.ui.screens.StorePreferences
 import com.example.ui.theme.TABLET_DIALOG_MAX_WIDTH
 import com.example.ui.theme.TABLET_MIN_TOUCH_TARGET
 import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.appColors
 import com.example.util.HardwareScannerManager
-import com.example.util.SaleCostCalculator
-import com.example.ui.theme.isTabletWidth
+import com.example.util.PosCreditSaleLogic
+import com.example.util.PosKhataBreakdownCalculator
+import com.example.util.PosSavingsCalculator
 import com.example.util.ReceiptPrinter
+import com.example.util.RoundOffCalculator
+import com.example.util.RoundOffMode
+import com.example.util.SaleCostCalculator
+import com.example.util.SmartCashChipCalculator
+import com.example.util.SplitPaymentLogic
+import com.example.ui.theme.isTabletWidth
+import java.util.Locale
 import java.util.UUID
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -105,6 +116,7 @@ fun CartBottomSheet(
     onCompleteSale: (Sale, List<SaleItem>, Customer?) -> Unit
 ) {
     val isBn = LanguageManager.isBengali
+    val context = LocalContext.current
     val tabletWidth = isTabletWidth()
     val appColors = MaterialTheme.appColors
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -115,34 +127,71 @@ fun CartBottomSheet(
     var customerSearchQuery by remember { mutableStateOf("") }
     var showAddCustomerDialog by remember { mutableStateOf(false) }
 
-    // Discount
+    // Discount & Round Off
     var discountText by remember { mutableStateOf("0") }
     var isPercentDiscount by remember { mutableStateOf(false) }
+    var roundOffMode by remember { mutableStateOf(RoundOffMode.OFF) }
+    var roundOffMenuExpanded by remember { mutableStateOf(false) }
     var permissionWarningMessage by remember { mutableStateOf<String?>(null) }
 
-    // Payment Mode: "CASH", "UPI", "CREDIT", "SPLIT"
+    // Payment Mode: "CASH", "UPI", "SPLIT", "CREDIT"
     var selectedPaymentMode by remember { mutableStateOf("CASH") }
     var cashTenderedText by remember { mutableStateOf("") }
-    var splitReceivedText by remember { mutableStateOf("") }
+    var splitCashText by remember { mutableStateOf("0") }
+    var splitUpiText by remember { mutableStateOf("") }
     var notesText by remember { mutableStateOf("") }
+    var isSavingSale by remember { mutableStateOf(false) }
+    var sessionCheckoutId by remember { mutableStateOf(UUID.randomUUID().toString()) }
+    LaunchedEffect(cartItems.size) {
+        if (cartItems.isEmpty() && !isSavingSale) {
+            sessionCheckoutId = UUID.randomUUID().toString()
+        }
+    }
 
     // Calculations
-    val rawSubtotal = cartItems.sumOf { it.subtotal }
+    val rawSubtotal = com.example.util.BillDiscountCalculator.round2(cartItems.sumOf { it.subtotal })
     val discountVal = discountText.toDoubleOrNull() ?: 0.0
-    val calculatedDiscount = if (isPercentDiscount) {
-        (rawSubtotal * (discountVal / 100.0)).coerceIn(0.0, rawSubtotal)
-    } else {
-        discountVal.coerceIn(0.0, rawSubtotal)
+    val calculatedDiscount = com.example.util.BillDiscountCalculator.computeDiscountAmount(
+        subtotal = rawSubtotal,
+        discountType = if (isPercentDiscount) {
+            com.example.util.BillDiscountType.PERCENT
+        } else {
+            com.example.util.BillDiscountType.AMOUNT
+        },
+        discountValue = discountVal
+    )
+    val amountBeforeRound = com.example.util.BillDiscountCalculator.round2((rawSubtotal - calculatedDiscount).coerceAtLeast(0.0))
+    val roundOffResult = RoundOffCalculator.calculate(amountBeforeRound, roundOffMode)
+    val finalTotal = roundOffResult.finalTotal
+    val savingsBreakdown = remember(cartItems.toList(), calculatedDiscount, roundOffResult) {
+        PosSavingsCalculator.calculate(
+            cartItems = cartItems,
+            calculatedDiscount = calculatedDiscount,
+            roundOffResult = roundOffResult
+        )
     }
-    val finalTotal = (rawSubtotal - calculatedDiscount).coerceAtLeast(0.0)
+
+    val isSplitMode = selectedPaymentMode.equals(SplitPaymentLogic.PAYMENT_MODE_SPLIT, ignoreCase = true)
+    val splitSettlement = remember(splitCashText, splitUpiText, finalTotal) {
+        SplitPaymentLogic.resolveSplitSettlement(
+            cashInput = splitCashText,
+            upiInput = splitUpiText,
+            netPayable = finalTotal
+        )
+    }
 
     val cashTendered = cashTenderedText.toDoubleOrNull() ?: finalTotal
-    val changeAmount = (cashTendered - finalTotal).coerceAtLeast(0.0)
-    val cashBalanceDue = (finalTotal - cashTendered).coerceAtLeast(0.0)
+    val changeAmount = if (isSplitMode) {
+        splitSettlement.changeToReturn
+    } else {
+        (cashTendered - finalTotal).coerceAtLeast(0.0)
+    }
+    val cashBalanceDue = if (isSplitMode) {
+        splitSettlement.dueToKhata
+    } else {
+        (finalTotal - cashTendered).coerceAtLeast(0.0)
+    }
     val hasCashBalanceDue = cashBalanceDue > 0.005
-
-    val splitReceived = splitReceivedText.toDoubleOrNull() ?: 0.0
-    val splitDue = (finalTotal - splitReceived).coerceAtLeast(0.0)
 
     // Check staff discount permission
     val canDiscount = currentUser == null || currentUser.isPermanentAdmin ||
@@ -151,8 +200,14 @@ fun CartBottomSheet(
 
     val customerBalance = selectedCustomer?.balance ?: 0.0
     val customerLimit = selectedCustomer?.creditLimit ?: 5000.0
-    val projectedBalance = customerBalance + if (selectedPaymentMode == "CREDIT") finalTotal else 0.0
-    val isOverCreditLimit = selectedPaymentMode == "CREDIT" && projectedBalance > customerLimit
+    val addedDuePreview = when {
+        selectedPaymentMode == "CREDIT" -> (finalTotal - (cashTenderedText.toDoubleOrNull() ?: 0.0)).coerceAtLeast(0.0)
+        isSplitMode -> splitSettlement.dueToKhata
+        else -> cashBalanceDue
+    }
+    val projectedBalance = customerBalance + addedDuePreview
+    val isOverCreditLimit = (selectedPaymentMode == "CREDIT" || hasCashBalanceDue) &&
+        selectedCustomer != null && projectedBalance > customerLimit
 
     if (permissionWarningMessage != null) {
         AlertDialog(
@@ -246,12 +301,30 @@ fun CartBottomSheet(
                         }
                     }
 
-                    Text(
-                        text = if (isBn) "পরিবর্তন ▾" else "Change ▾",
-                        color = appColors.infoAccent,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (selectedCustomer != null) {
+                            IconButton(
+                                onClick = { selectedCustomer = null },
+                                modifier = Modifier
+                                    .size(32.dp)
+                                    .testTag("sheet_customer_clear_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = if (isBn) "গ্রাহক সরান" else "Clear customer",
+                                    tint = appColors.textSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(4.dp))
+                        }
+                        Text(
+                            text = if (isBn) "পরিবর্তন ▾" else "Change ▾",
+                            color = appColors.infoAccent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
 
                 DropdownMenu(
@@ -401,7 +474,7 @@ fun CartBottomSheet(
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Discount Input Row
+            // Discount Input Row + Round Off chip
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -424,6 +497,23 @@ fun CartBottomSheet(
                     },
                     label = { Text(if (isBn) "ছাড় (Discount)" else "Discount") },
                     prefix = { Text(if (isPercentDiscount) "% " else "₹ ") },
+                    trailingIcon = if ((discountText.toDoubleOrNull() ?: 0.0) > 0.005) {
+                        {
+                            IconButton(
+                                onClick = {
+                                    discountText = "0"
+                                    isPercentDiscount = false
+                                },
+                                modifier = Modifier.testTag("sheet_discount_clear_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = if (isBn) "ছাড় মুছুন" else "Clear discount",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    } else null,
                     modifier = Modifier
                         .weight(1f)
                         .onFocusChanged {
@@ -443,6 +533,43 @@ fun CartBottomSheet(
                     onClick = { isPercentDiscount = true },
                     label = { Text("%") }
                 )
+
+                Box {
+                    val deltaText = RoundOffCalculator.formatSignedDelta(roundOffResult.delta, isBn)
+                    FilterChip(
+                        selected = roundOffResult.isActive,
+                        onClick = { roundOffMenuExpanded = true },
+                        label = {
+                            Text(
+                                text = when (roundOffMode) {
+                                    RoundOffMode.OFF -> if (isBn) "রাউন্ড" else "Round"
+                                    RoundOffMode.NEAREST -> if (roundOffResult.hasNonZeroDelta) deltaText else "₹0"
+                                    RoundOffMode.FLOOR -> if (roundOffResult.hasNonZeroDelta) "F $deltaText" else "F ₹0"
+                                    RoundOffMode.CEIL -> if (roundOffResult.hasNonZeroDelta) "C $deltaText" else "C ₹0"
+                                },
+                                fontSize = 11.sp
+                            )
+                        }
+                    )
+                    DropdownMenu(
+                        expanded = roundOffMenuExpanded,
+                        onDismissRequest = { roundOffMenuExpanded = false }
+                    ) {
+                        RoundOffMode.entries.forEach { modeOpt ->
+                            val preview = RoundOffCalculator.calculate(amountBeforeRound, modeOpt)
+                            DropdownMenuItem(
+                                text = {
+                                    val deltaPart = if (modeOpt == RoundOffMode.OFF) "" else " (${RoundOffCalculator.formatSignedDelta(preview.delta, isBn)})"
+                                    Text("${modeOpt.label(isBn)}$deltaPart → ₹${PosKhataBreakdownCalculator.formatAmount(preview.finalTotal)}")
+                                },
+                                onClick = {
+                                    roundOffMode = modeOpt
+                                    roundOffMenuExpanded = false
+                                }
+                            )
+                        }
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(10.dp))
@@ -457,7 +584,29 @@ fun CartBottomSheet(
 
             val storeInfoState by StoreInfoManager.state.collectAsState()
             val visibleModes = remember(storeInfoState.paymentModes) {
-                PaymentModeRegistry.visibleModes(storeInfoState.paymentModes)
+                val base = PaymentModeRegistry.visibleModes(storeInfoState.paymentModes)
+                val splitOption = com.example.data.model.PaymentModeOption(
+                    id = PaymentModeRegistry.ID_SPLIT,
+                    nameEn = "Split",
+                    nameBn = "নগদ+UPI",
+                    behavior = PaymentModeBehavior.CASH_LIKE,
+                    isBuiltIn = true,
+                    isHidden = false,
+                    sortOrder = 2
+                )
+                val list = mutableListOf<com.example.data.model.PaymentModeOption>()
+                var inserted = false
+                for (opt in base) {
+                    if (!inserted && opt.id == PaymentModeRegistry.ID_CREDIT) {
+                        list.add(splitOption)
+                        inserted = true
+                    }
+                    if (!opt.id.equals(PaymentModeRegistry.ID_SPLIT, ignoreCase = true)) {
+                        list.add(opt)
+                    }
+                }
+                if (!inserted) list.add(splitOption)
+                list
             }
             val selectedBehavior = remember(selectedPaymentMode, storeInfoState.paymentModes, storeInfoState.paymentModeBehaviorHistory) {
                 PaymentModeRegistry.resolveBehavior(
@@ -471,10 +620,11 @@ fun CartBottomSheet(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                visibleModes.chunked(3).forEach { rowModes ->
+                val cols = if (visibleModes.size == 4) 4 else 3
+                visibleModes.chunked(cols).forEach { rowModes ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         rowModes.forEach { option ->
                             val mode = option.storageKey
@@ -482,6 +632,7 @@ fun CartBottomSheet(
                             val label = when (option.id) {
                                 PaymentModeRegistry.ID_CASH -> "💵 ${option.displayLabel(isBn)}"
                                 PaymentModeRegistry.ID_UPI -> "📱 ${option.displayLabel(isBn)}"
+                                PaymentModeRegistry.ID_SPLIT -> if (isBn) "নগদ+UPI" else "Split"
                                 PaymentModeRegistry.ID_CREDIT -> "📖 ${if (isBn) "বাকি (খাতা)" else "Khata"}"
                                 else -> option.displayLabel(isBn)
                             }
@@ -495,6 +646,10 @@ fun CartBottomSheet(
                                             permissionWarningMessage = if (isBn) "বাকি খাতার জন্য একজন ক্রেতা নির্বাচন করতে হবে।" else "Please select a customer for Khata credit billing."
                                         } else {
                                             selectedPaymentMode = mode
+                                            if (mode.equals(SplitPaymentLogic.PAYMENT_MODE_SPLIT, ignoreCase = true)) {
+                                                splitCashText = "0"
+                                                splitUpiText = SplitPaymentLogic.formatSplitInputValue(finalTotal)
+                                            }
                                         }
                                     }
                             ) {
@@ -513,7 +668,7 @@ fun CartBottomSheet(
                                 }
                             }
                         }
-                        repeat(3 - rowModes.size) {
+                        repeat(cols - rowModes.size) {
                             Spacer(modifier = Modifier.weight(1f))
                         }
                     }
@@ -523,39 +678,54 @@ fun CartBottomSheet(
             Spacer(modifier = Modifier.height(10.dp))
 
             // Payment Mode Specific Details
-            when (selectedBehavior) {
-                PaymentModeBehavior.CASH_LIKE -> {
+            when {
+                isSplitMode -> {
+                    PosSplitPaymentStrip(
+                        visible = true,
+                        netPayable = finalTotal,
+                        splitCashInput = splitCashText,
+                        splitUpiInput = splitUpiText,
+                        isBn = isBn,
+                        onSplitInputsChange = { c, u ->
+                            splitCashText = c
+                            splitUpiText = u
+                        }
+                    )
+                }
+
+                selectedBehavior == PaymentModeBehavior.CASH_LIKE -> {
                     Column {
-                        // Quick Cash Chips
+                        val smartChips = remember(finalTotal, isBn) {
+                            SmartCashChipCalculator.generateChips(
+                                netPayable = finalTotal,
+                                isCreditMode = false,
+                                isBn = isBn
+                            )
+                        }
                         LazyRow(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            item {
+                            items(smartChips, key = { "${it.label}_${it.amount}" }) { chip ->
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
-                                    color = appColors.infoTint,
+                                    color = if (chip.isExact) appColors.infoTint else appColors.elevatedSurface,
                                     modifier = Modifier
-                                        .clickable { cashTenderedText = "%.2f".format(finalTotal) }
+                                        .clickable {
+                                            cashTenderedText = if (chip.amount % 1.0 == 0.0) {
+                                                "${chip.amount.toInt()}"
+                                            } else {
+                                                String.format(Locale.US, "%.2f", chip.amount)
+                                            }
+                                        }
                                         .padding(horizontal = 10.dp, vertical = 6.dp)
                                 ) {
-                                    Text("Exact ₹${"%.0f".format(finalTotal)}", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = appColors.infoAccent)
-                                }
-                            }
-                            listOf(10, 50, 100, 500, 2000).forEach { addVal ->
-                                item {
-                                    Surface(
-                                        shape = RoundedCornerShape(8.dp),
-                                        color = appColors.elevatedSurface,
-                                        modifier = Modifier
-                                            .clickable {
-                                                val curr = cashTenderedText.toDoubleOrNull() ?: finalTotal
-                                                cashTenderedText = "%.0f".format(curr + addVal)
-                                            }
-                                            .padding(horizontal = 10.dp, vertical = 6.dp)
-                                    ) {
-                                        Text("+₹$addVal", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = appColors.textPrimary)
-                                    }
+                                    Text(
+                                        text = chip.label,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (chip.isExact) FontWeight.Bold else FontWeight.SemiBold,
+                                        color = if (chip.isExact) appColors.infoAccent else appColors.textPrimary
+                                    )
                                 }
                             }
                         }
@@ -608,7 +778,7 @@ fun CartBottomSheet(
                     }
                 }
 
-                PaymentModeBehavior.UPI_LIKE -> {
+                selectedBehavior == PaymentModeBehavior.UPI_LIKE -> {
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = appColors.infoTint,
@@ -653,7 +823,7 @@ fun CartBottomSheet(
                     }
                 }
 
-                PaymentModeBehavior.CREDIT -> {
+                selectedBehavior == PaymentModeBehavior.CREDIT -> {
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = appColors.lightGoldTint,
@@ -706,13 +876,13 @@ fun CartBottomSheet(
                         )
                     }
 
-                    if (calculatedDiscount > 0) {
+                    if (savingsBreakdown.totalSaved > 0.005) {
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = Color.White.copy(alpha = 0.2f)
                         ) {
                             Text(
-                                text = "Saved ₹${"%.0f".format(calculatedDiscount)}",
+                                text = "${if (isBn) "সাশ্রয়" else "Saved"} ₹${PosKhataBreakdownCalculator.formatAmount(savingsBreakdown.totalSaved)}",
                                 color = Color.White,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -744,12 +914,22 @@ fun CartBottomSheet(
                             customerId = selectedCustomer?.id ?: "",
                             customerName = selectedCustomer?.name ?: (if (isBn) "খুচরা ক্রেতা" else "Walk-in Customer"),
                             isHeld = true,
-                            notes = notesText,
+                            notes = PosCreditSaleLogic.encodeHeldBillNotes(
+                                paymentMode = selectedPaymentMode,
+                                splitCashAmount = if (isSplitMode) splitSettlement.cashEntered else 0.0,
+                                splitUpiAmount = if (isSplitMode) splitSettlement.upiEntered else 0.0
+                            ).let { tagNotes ->
+                                if (notesText.isBlank()) tagNotes else "$notesText $tagNotes"
+                            },
                             staffId = currentUser?.email ?: "",
-                            staffName = currentUser?.displayName ?: "Staff"
+                            staffName = currentUser?.displayName ?: "Staff",
+                            roundOffPaise = roundOffResult.deltaPaise,
+                            heldByDeviceId = com.example.ui.screens.StorePreferences.getOrCreateDeviceId(context),
+                            heldByDeviceName = com.example.ui.screens.StorePreferences.getDeviceDisplayName()
                         )
                         onHoldBill(heldSale, saleItems)
                     },
+                    enabled = !isSavingSale,
                     modifier = Modifier
                         .weight(1f)
                         .then(if (tabletWidth) Modifier.heightIn(min = TABLET_MIN_TOUCH_TARGET) else Modifier),
@@ -761,41 +941,70 @@ fun CartBottomSheet(
                 }
 
                 Button(
+                    enabled = !isSavingSale,
                     onClick = {
-                        val saleId = UUID.randomUUID().toString()
-                        val saleItems = cartItems.map { itToSaleItem(it, saleId) }
-
-                        val cleanPaymentMode = PaymentModeRegistry.canonicalStorageKey(
-                            rawMode = selectedPaymentMode,
-                            configuredModes = storeInfoState.paymentModes
-                        )
-                        val dueAmt = if (selectedBehavior == PaymentModeBehavior.CREDIT) finalTotal else 0.0
-                        val rcvdAmt = when (selectedBehavior) {
-                            PaymentModeBehavior.CASH_LIKE -> cashTendered
-                            PaymentModeBehavior.UPI_LIKE -> finalTotal
-                            PaymentModeBehavior.CREDIT -> 0.0
+                        if (isSavingSale) return@Button
+                        val splitCashArg = if (isSplitMode) splitCashText else null
+                        val splitUpiArg = if (isSplitMode) splitUpiText else null
+                        val rawRecvArg = when {
+                            isSplitMode -> null
+                            selectedBehavior == PaymentModeBehavior.CREDIT -> cashTenderedText.ifBlank { "0" }
+                            else -> cashTenderedText.ifBlank { null }
                         }
-
-                        val sale = Sale(
-                            id = saleId,
-                            datetime = System.currentTimeMillis(),
-                            totalAmount = rawSubtotal,
-                            discount = calculatedDiscount,
-                            finalAmount = finalTotal,
-                            paymentMode = cleanPaymentMode,
-                            customerId = selectedCustomer?.id ?: "",
-                            customerName = selectedCustomer?.name ?: (if (isBn) "খুচরা ক্রেতা" else "Walk-in Customer"),
-                            isHeld = false,
-                            notes = notesText,
-                            receivedAmount = rcvdAmt,
-                            dueAmount = dueAmt,
-                            previousBalance = customerBalance,
-                            staffId = currentUser?.email ?: "",
-                            staffName = currentUser?.displayName ?: "Staff",
-                            needsSync = true
+                        val validation = PosCreditSaleLogic.validateSaleSubmission(
+                            cartNotEmpty = cartItems.isNotEmpty(),
+                            paymentMode = selectedPaymentMode,
+                            selectedCustomer = selectedCustomer,
+                            rawReceivedInput = rawRecvArg,
+                            netPayable = finalTotal,
+                            allowCreditLimitOverride = true,
+                            splitCashInput = splitCashArg,
+                            splitUpiInput = splitUpiArg
                         )
-
-                        onCompleteSale(sale, saleItems, selectedCustomer)
+                        when (validation) {
+                            is PosCreditSaleLogic.PayValidationResult.MissingCustomerForCredit -> {
+                                permissionWarningMessage = validation.localizedMessage(isBn)
+                                return@Button
+                            }
+                            is PosCreditSaleLogic.PayValidationResult.Valid -> {
+                                isSavingSale = true
+                                val resolved = validation.resolvedPayment
+                                val saleId = sessionCheckoutId
+                                val saleItems = cartItems.map { itToSaleItem(it, saleId) }
+                                val finalNotes = if (resolved.effectivePaymentMode.equals(SplitPaymentLogic.PAYMENT_MODE_SPLIT, ignoreCase = true)) {
+                                    SplitPaymentLogic.encodeSplitNotes(
+                                        existingNotes = notesText,
+                                        cashApplied = splitSettlement.cashAppliedToSale,
+                                        upiApplied = splitSettlement.upiAppliedToSale
+                                    )
+                                } else {
+                                    notesText
+                                }
+                                val sale = Sale(
+                                    id = saleId,
+                                    datetime = System.currentTimeMillis(),
+                                    totalAmount = rawSubtotal,
+                                    discount = calculatedDiscount,
+                                    finalAmount = finalTotal,
+                                    paymentMode = resolved.effectivePaymentMode,
+                                    customerId = selectedCustomer?.id ?: "",
+                                    customerName = selectedCustomer?.name ?: (if (isBn) "খুচরা ক্রেতা" else "Walk-in Customer"),
+                                    isHeld = false,
+                                    notes = finalNotes,
+                                    receivedAmount = resolved.receivedAmount,
+                                    dueAmount = resolved.dueAmount,
+                                    previousBalance = customerBalance,
+                                    staffId = currentUser?.email ?: "",
+                                    staffName = currentUser?.displayName ?: "Staff",
+                                    needsSync = true,
+                                    roundOffPaise = roundOffResult.deltaPaise,
+                                    createdByDeviceId = StorePreferences.getOrCreateDeviceId(context),
+                                    createdByDeviceName = StorePreferences.getDeviceDisplayName()
+                                )
+                                onCompleteSale(sale, saleItems, selectedCustomer)
+                            }
+                            else -> Unit
+                        }
                     },
                     modifier = Modifier
                         .weight(1.6f)
@@ -808,7 +1017,10 @@ fun CartBottomSheet(
                     )
                 ) {
                     Text(
-                        text = if (isBn) "✓ বিল সম্পন্ন ও প্রিন্ট" else "✓ Complete & Print",
+                        text = when {
+                            isSavingSale -> if (isBn) "সংরক্ষণ হচ্ছে..." else "Saving..."
+                            else -> if (isBn) "✓ বিল সম্পন্ন ও প্রিন্ট" else "✓ Complete & Print"
+                        },
                         fontWeight = FontWeight.Bold,
                         fontSize = adaptiveBodySize(14.sp)
                     )

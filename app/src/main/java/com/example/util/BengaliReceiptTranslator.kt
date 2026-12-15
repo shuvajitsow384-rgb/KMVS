@@ -30,7 +30,12 @@ data class ReceiptTotals(
     val previousDue: Double = 0.0,
     val totalDue: Double = 0.0,
     val khataDeposit: Double = 0.0,
-    val showKhataBlock: Boolean = false
+    val showKhataBlock: Boolean = false,
+    val couponCode: String = "",
+    val couponDiscount: Double = 0.0,
+    val loyaltyPointsRedeemed: Double = 0.0,
+    val loyaltyDiscount: Double = 0.0,
+    val loyaltyPointsEarned: Double = 0.0
 )
 
 data class ReceiptKhataRow(
@@ -150,8 +155,10 @@ object BengaliReceiptTranslator {
             items.sumOf { if (it.subtotal > 0.0) it.subtotal else it.unitPrice * it.quantity }
         }
         val discount = sale.discount.coerceAtLeast(0.0)
+        val couponDiscount = sale.couponDiscountAmount.coerceAtLeast(0.0)
+        val loyaltyDiscount = sale.loyaltyDiscountAmount.coerceAtLeast(0.0)
         val deliveryCharge = CompleteOrderCheckoutLogic.paiseToRupees(sale.deliveryChargePaise.coerceAtLeast(0L))
-        val afterDiscountAndDelivery = (subtotal - discount + deliveryCharge).coerceAtLeast(0.0)
+        val afterDiscountAndDelivery = (subtotal - discount - couponDiscount - loyaltyDiscount + deliveryCharge).coerceAtLeast(0.0)
         val netTotal = sale.finalAmount
         val rawRoundOff = if (sale.roundOffPaise != 0L) {
             CompleteOrderCheckoutLogic.paiseToRupees(sale.roundOffPaise)
@@ -219,7 +226,12 @@ object BengaliReceiptTranslator {
             previousDue = previousDue,
             totalDue = totalDue,
             khataDeposit = khataDeposit,
-            showKhataBlock = showKhataBlock
+            showKhataBlock = showKhataBlock,
+            couponCode = sale.appliedCouponCode.trim(),
+            couponDiscount = couponDiscount,
+            loyaltyPointsRedeemed = sale.loyaltyPointsRedeemed.coerceAtLeast(0.0),
+            loyaltyDiscount = loyaltyDiscount,
+            loyaltyPointsEarned = sale.loyaltyPointsEarned.coerceAtLeast(0.0)
         )
     }
 
@@ -320,6 +332,20 @@ object BengaliReceiptTranslator {
         )
     }
 
+    /**
+     * Sale-aware payment mode label supporting Split (Cash + UPI) breakdowns stored in [Sale.notes].
+     */
+    fun translateSalePaymentMode(sale: Sale, isBengali: Boolean): String {
+        if (sale.paymentMode.trim().equals(SplitPaymentLogic.PAYMENT_MODE_SPLIT, ignoreCase = true)) {
+            return SplitPaymentLogic.formatSplitReceiptLabel(
+                sale = sale,
+                isBn = isBengali,
+                dualLanguage = true
+            )
+        }
+        return translatePaymentMode(sale.paymentMode, isBengali)
+    }
+
     fun phoneLabel(isBengali: Boolean): String =
         if (isBengali) "ফোন:" else "Ph:"
 
@@ -413,7 +439,12 @@ object BengaliReceiptTranslator {
                 0.0
             }
         }
-        return (mrpSavings + sale.discount.coerceAtLeast(0.0)).coerceAtLeast(0.0)
+        return (
+            mrpSavings +
+                sale.discount.coerceAtLeast(0.0) +
+                sale.couponDiscountAmount.coerceAtLeast(0.0) +
+                sale.loyaltyDiscountAmount.coerceAtLeast(0.0)
+            ).coerceAtLeast(0.0)
     }
 
     /**
@@ -502,6 +533,31 @@ object BengaliReceiptTranslator {
     fun thermalPaymentModeLabel(isBengali: Boolean): String =
         if (isBengali) "পেমেন্ট মাধ্যম" else "Payment Mode"
 
+    fun couponDiscountLabel(couponCode: String, isBengali: Boolean): String {
+        val codeSuffix = if (couponCode.isNotBlank()) " ($couponCode)" else ""
+        return if (isBengali) "কুপন ছাড়$codeSuffix:" else "Coupon$codeSuffix:"
+    }
+
+    fun thermalCouponDiscountLabel(couponCode: String, isBengali: Boolean): String {
+        val codeSuffix = if (couponCode.isNotBlank()) " ($couponCode)" else ""
+        return if (isBengali) "কুপন ছাড়$codeSuffix" else "Coupon$codeSuffix"
+    }
+
+    fun loyaltyDiscountLabel(pointsRedeemed: Double, isBengali: Boolean): String {
+        val pts = LoyaltyCouponCalculator.formatPoints(pointsRedeemed, isBengali)
+        return if (isBengali) "পয়েন্ট রিডিম ($pts):" else "Points Redeemed ($pts):"
+    }
+
+    fun thermalLoyaltyDiscountLabel(pointsRedeemed: Double, isBengali: Boolean): String {
+        val pts = LoyaltyCouponCalculator.formatPoints(pointsRedeemed, isBengali)
+        return if (isBengali) "পয়েন্ট রিডিম ($pts)" else "Points Redeemed ($pts)"
+    }
+
+    fun loyaltyEarnedLine(pointsEarned: Double, isBengali: Boolean): String {
+        val pts = LoyaltyCouponCalculator.formatPoints(pointsEarned, isBengali)
+        return if (isBengali) "অর্জিত লয়্যালটি পয়েন্ট: +$pts" else "Loyalty Points Earned: +$pts"
+    }
+
     /**
      * Single shared Khata receipt block used below the Payment Mode line across Screen,
      * Thermal (Bengali + English), PDF, PNG, and WhatsApp text receipts.
@@ -575,6 +631,17 @@ object BengaliReceiptTranslator {
             dualLanguage = false,
             configuredModes = com.example.data.store.StoreInfoManager.currentPaymentModes
         )
+    }
+
+    fun thermalSalePaymentModeValue(sale: Sale, isBengali: Boolean): String {
+        if (sale.paymentMode.trim().equals(SplitPaymentLogic.PAYMENT_MODE_SPLIT, ignoreCase = true)) {
+            return SplitPaymentLogic.formatSplitReceiptLabel(
+                sale = sale,
+                isBn = isBengali,
+                dualLanguage = false
+            )
+        }
+        return thermalPaymentModeValue(sale.paymentMode, isBengali)
     }
 
     fun thermalItemsCountLine(itemCount: Int, isBengali: Boolean): String {
@@ -679,6 +746,12 @@ object BengaliReceiptTranslator {
         if (abs(totals.discount) > 0.005) {
             sb.appendLine("${discountLabel(sale, isBengali)} ${formatDiscount(totals.discount, isBengali)}")
         }
+        if (totals.couponDiscount > 0.005) {
+            sb.appendLine("${couponDiscountLabel(totals.couponCode, isBengali)} ${formatDiscount(totals.couponDiscount, isBengali)}")
+        }
+        if (totals.loyaltyDiscount > 0.005) {
+            sb.appendLine("${loyaltyDiscountLabel(totals.loyaltyPointsRedeemed, isBengali)} ${formatDiscount(totals.loyaltyDiscount, isBengali)}")
+        }
         if (totals.deliveryCharge > 0.005) {
             sb.appendLine("${deliveryChargeLabel(isBengali)} ${formatCurrency(totals.deliveryCharge, isBengali)}")
         }
@@ -687,7 +760,7 @@ object BengaliReceiptTranslator {
         }
         sb.appendLine("*${netTotalLabel(isBengali)} ${formatCurrency(totals.netTotal, isBengali)}*")
         if (totals.showKhataBlock) {
-            sb.appendLine("${paymentModeLabel(isBengali)} ${translatePaymentMode(sale.paymentMode, isBengali)}")
+            sb.appendLine("${paymentModeLabel(isBengali)} ${translateSalePaymentMode(sale, isBengali)}")
             buildKhataReceiptRows(totals, isBengali, withColon = true).forEach { row ->
                 if (row.isBold) {
                     sb.appendLine("*${row.label} ${row.value}*")
@@ -700,7 +773,10 @@ object BengaliReceiptTranslator {
             if (totals.change > 0.005) {
                 sb.appendLine("${changeLabel(isBengali)} ${formatCurrency(totals.change, isBengali)}")
             }
-            sb.appendLine("${paymentModeLabel(isBengali)} ${translatePaymentMode(sale.paymentMode, isBengali)}")
+            sb.appendLine("${paymentModeLabel(isBengali)} ${translateSalePaymentMode(sale, isBengali)}")
+        }
+        if (totals.loyaltyPointsEarned > 0.0) {
+            sb.appendLine("★ ${loyaltyEarnedLine(totals.loyaltyPointsEarned, isBengali)}")
         }
         sb.appendLine("--------------------------------")
         sb.appendLine(footerMessage(isBengali))

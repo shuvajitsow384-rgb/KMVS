@@ -98,9 +98,10 @@ import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
 import com.example.util.BarcodeScannerEngine
 import com.example.util.HardwareScannerManager
-import com.example.util.ScanDebouncer
 import com.example.util.ScannerSettings
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -245,7 +246,6 @@ fun BarcodeScannerDialog(
             if (hasCameraPermission) {
                 PosBarcodeScannerModalContent(
                     initialMultiScan = initialMultiScan,
-                    allowQrCode = allowQrCode,
                     cartTotal = cartTotal,
                     cartItemCount = cartItemCount,
                     isScannerActive = isScannerActive,
@@ -418,7 +418,6 @@ internal fun CameraPermissionRationaleCard(
 @Composable
 private fun PosBarcodeScannerModalContent(
     initialMultiScan: Boolean,
-    allowQrCode: Boolean = false,
     cartTotal: Double?,
     cartItemCount: Int,
     isScannerActive: AtomicBoolean,
@@ -459,9 +458,16 @@ private fun PosBarcodeScannerModalContent(
     var lastItemPrice by rememberSaveable { mutableStateOf("") }
     var lastItemQtyText by rememberSaveable { mutableStateOf("") }
 
-    val debouncer = remember { ScanDebouncer(BarcodeScannerEngine.SAME_BARCODE_DEBOUNCE_MS) }
-    val toneGenerator = remember {
-        runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, 100) }.getOrNull()
+    var toneGenerator by remember { mutableStateOf<ToneGenerator?>(null) }
+    LaunchedEffect(Unit) {
+        val created = withContext(Dispatchers.IO) {
+            runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, 100) }.getOrNull()
+        }
+        if (isScannerActive.get()) {
+            toneGenerator = created
+        } else {
+            runCatching { created?.release() }
+        }
     }
 
     // Pause hardware scanner key capture while manual barcode entry dialog is open
@@ -477,6 +483,7 @@ private fun PosBarcodeScannerModalContent(
             isScannerActive.set(false)
             try {
                 toneGenerator?.release()
+                toneGenerator = null
             } catch (t: Throwable) {
                 Log.e("ScannerClose", "Error releasing ToneGenerator on dispose", t)
             }
@@ -745,35 +752,40 @@ private fun PosBarcodeScannerModalContent(
                         isBn = isBn,
                         isClosing = isClosing,
                         showDiagnostics = showDiagnostics,
-                        allowQrCode = allowQrCode,
                         onBarcodeDecoded = { decoded ->
                             if (!isScannerActive.get()) return@BarcodeCameraViewfinder
-                            val now = System.currentTimeMillis()
-                            if (debouncer.shouldAccept(decoded.rawValue, now)) {
-                                // Play beep & vibration immediately BEFORE UI / cart updates
-                                val preCheck = currentPreCheck
-                                val playedEarly = if (preCheck != null && isScannerActive.get()) {
-                                    val ok = preCheck(decoded.rawValue)
-                                    if (isScannerActive.get()) {
-                                        BarcodeScannerEngine.playFeedback(
-                                            context = context,
-                                            toneGenerator = toneGenerator,
-                                            isSuccess = ok,
-                                            beepEnabled = settings.beepEnabled,
-                                            vibrateEnabled = settings.vibrateEnabled
-                                        )
-                                    }
-                                    true
-                                } else {
-                                    false
+                            val isSingleMode = !currentMultiScan
+                            // Play beep & vibration immediately BEFORE UI / cart updates
+                            val preCheck = currentPreCheck
+                            val playedEarly = if (preCheck != null && isScannerActive.get()) {
+                                val ok = preCheck(decoded.rawValue)
+                                if (isScannerActive.get()) {
+                                    BarcodeScannerEngine.playFeedback(
+                                        context = context,
+                                        toneGenerator = toneGenerator,
+                                        isSuccess = ok,
+                                        beepEnabled = settings.beepEnabled,
+                                        vibrateEnabled = settings.vibrateEnabled
+                                    )
                                 }
-                                if (!isScannerActive.get()) return@BarcodeCameraViewfinder
-                                val feedback = currentScanHandler(decoded.rawValue, currentMultiScan)
-                                if (!currentMultiScan && (feedback is BarcodeScanFeedback.Matched || feedback is BarcodeScanFeedback.RawScanned)) {
+                                true
+                            } else {
+                                false
+                            }
+                            if (!isScannerActive.get()) return@BarcodeCameraViewfinder
+                            if (isSingleMode) {
+                                // Prevent any queued single-scan callback from invoking currentScanHandler twice
+                                val feedback = currentScanHandler(decoded.rawValue, false)
+                                if (feedback is BarcodeScanFeedback.Matched || feedback is BarcodeScanFeedback.RawScanned) {
                                     isScannerActive.set(false)
                                     onMarkClosing()
                                     return@BarcodeCameraViewfinder
                                 }
+                                if (isScannerActive.get()) {
+                                    applyFeedback(feedback, alreadyPlayedTone = playedEarly)
+                                }
+                            } else {
+                                val feedback = currentScanHandler(decoded.rawValue, true)
                                 if (isScannerActive.get()) {
                                     applyFeedback(feedback, alreadyPlayedTone = playedEarly)
                                 }

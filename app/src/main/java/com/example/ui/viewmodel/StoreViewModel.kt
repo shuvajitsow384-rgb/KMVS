@@ -3,8 +3,15 @@ package com.example.ui.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.ai.AiAdvisorErrorKind
 import com.example.data.ai.AiAdvisorUiState
 import com.example.data.ai.AiBusinessAdvisorService
+import com.example.data.ai.AiServiceConfig
+import com.example.data.ai.VoiceAiBoostFailureException
+import com.example.data.ai.VoiceAiBoostUiState
+import com.example.data.ai.VoiceOrderAiService
+import com.example.data.model.CashDrawerMovement
+import com.example.data.model.CashRegisterClosing
 import com.example.data.model.Customer
 import com.example.data.model.CustomerAccountLink
 import com.example.data.model.Employee
@@ -16,6 +23,7 @@ import com.example.util.RestoredBackupData
 import com.example.data.model.Expense
 import com.example.data.model.KhataRequest
 import com.example.data.model.LedgerEntry
+import com.example.data.model.LoyaltyTransaction
 import com.example.data.model.OnlineOrder
 import com.example.data.model.PaymentClaim
 import com.example.data.model.Product
@@ -23,16 +31,19 @@ import com.example.data.model.ProductBatch
 import com.example.data.model.Purchase
 import com.example.data.model.PurchaseItem
 import com.example.data.model.ReturnItem
+import com.example.data.model.RewardCoupon
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.model.SaleReturn
 import com.example.data.model.StockOutEntry
 import com.example.data.model.Supplier
+import com.example.data.repository.HeldBillResumeResult
 import com.example.data.repository.StoreRepository
 import com.example.data.sync.DataSyncManager
 import com.example.data.sync.SyncLog
 import com.example.data.sync.SyncStatus
 import com.example.data.sync.SyncWorker
+import com.example.util.PnlCalculations
 import com.example.util.PnlSnapshot
 import com.example.util.PnlTimeRange
 import com.example.util.StockOutPlan
@@ -44,10 +55,13 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -68,18 +82,29 @@ import com.example.util.BillDiscountCalculator
 import com.example.util.CategoryDeleteResult
 import com.example.util.CategoryPolicy
 import com.example.util.CategoryRenameResult
+import com.example.util.CouponValidationResult
 import com.example.util.CsvTransferImporter
 import com.example.util.FullStoreTransferBundle
+import com.example.util.GallaLedgerSummary
+import com.example.util.GallaRegisterCalculator
+import com.example.util.LoyaltyConfig
+import com.example.util.LoyaltyCouponCalculator
+import com.example.util.LoyaltyRedemptionPreview
 import com.example.util.MergeConflictPolicy
 import com.example.util.MergeSummaryReport
+import com.example.util.PosCartLogic
 import com.example.util.PosCreditSaleLogic
 import com.example.util.PurchaseBillHelper
 import com.example.util.QuotaResetCalculator
+import com.example.util.RoundOffCalculator
+import com.example.util.RoundOffMode
 import com.example.util.SaleCostCalculator
+import com.example.util.SplitPaymentLogic
 import com.example.util.StaffAccessEngine
 import com.example.util.SupplierPurchaseBillDraftState
 import com.example.util.TransferCloudCancelHandle
 import com.example.util.TransferScopeSelection
+import com.example.util.VoiceLocaleOption
 import kotlinx.coroutines.flow.combine
 import java.util.UUID
 
@@ -120,18 +145,41 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     val posSelectedCustomer = mutableStateOf<Customer?>(null)
     val posSelectedPaymentMode = mutableStateOf(PosCreditSaleLogic.PAYMENT_MODE_CASH)
     val posCashReceivedInput = mutableStateOf<String?>(null)
+    val posSplitCashInput = mutableStateOf("")
+    val posSplitUpiInput = mutableStateOf("")
     val posDiscountInput = mutableStateOf("0")
     val posIsPercentDiscount = mutableStateOf(false)
-    val posIsRoundOffEnabled = mutableStateOf(false)
+    val posRoundOffMode = mutableStateOf(StorePreferences.getDefaultPosRoundOffMode(application))
+    val posIsRoundOffEnabled = mutableStateOf(posRoundOffMode.value != RoundOffMode.OFF)
     val posIsCompletingSale = mutableStateOf(false)
+    val posCurrentCheckoutId = mutableStateOf<String?>(null)
     val posDepositExtraToKhata = mutableStateOf(true)
     val posDueDate = mutableStateOf("")
     val posHighlightCustomerError = mutableStateOf(false)
     val posPendingCreditLimitWarning =
         mutableStateOf<PosCreditSaleLogic.PayValidationResult.CreditLimitExceeded?>(null)
+    val posAppliedCouponCode = mutableStateOf("")
+    val posAppliedCouponDiscount = mutableStateOf(0.0)
+    val posRedeemedLoyaltyPoints = mutableStateOf(0.0)
+    val posLoyaltyDiscountAmount = mutableStateOf(0.0)
+
+    fun ensurePosCheckoutId(): String {
+        val current = posCurrentCheckoutId.value?.trim()
+        if (!current.isNullOrBlank()) return current
+        val created = UUID.randomUUID().toString()
+        posCurrentCheckoutId.value = created
+        return created
+    }
+
+    fun resetPosCheckoutId() {
+        posCurrentCheckoutId.value = null
+    }
 
     private val _purchaseBillDraft = MutableStateFlow(SupplierPurchaseBillDraftState())
     val purchaseBillDraft: StateFlow<SupplierPurchaseBillDraftState> = _purchaseBillDraft.asStateFlow()
+
+    private val purchaseSaveGuard = com.example.data.sync.PurchaseSaveGuard()
+    val isSavingPurchaseBill: StateFlow<Boolean> = purchaseSaveGuard.isSaving
 
     init {
         // Schedule periodic background sync only when signed in and authorized
@@ -156,8 +204,23 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     val lastError: StateFlow<String?> = DataSyncManager.lastError
     val syncLogs: StateFlow<List<SyncLog>> = DataSyncManager.logs
 
+    private val _hasProductsLoaded = MutableStateFlow(false)
+    private val _hasSalesLoaded = MutableStateFlow(false)
+    private val _hasSaleItemsLoaded = MutableStateFlow(false)
+    private val _hasExpensesLoaded = MutableStateFlow(false)
+
+    val isPnlStatsLoaded: StateFlow<Boolean> = combine(
+        _hasProductsLoaded,
+        _hasSalesLoaded,
+        _hasSaleItemsLoaded,
+        _hasExpensesLoaded
+    ) { productsLoaded, salesLoaded, saleItemsLoaded, expensesLoaded ->
+        productsLoaded && salesLoaded && saleItemsLoaded && expensesLoaded
+    }.stateIn(viewModelScope, SharingStarted.Eagerly, false)
+
     // Reactive Room data flows (share a single products StateFlow so Room never runs duplicate SELECT * FROM products queries)
     val products: StateFlow<List<Product>> = repository.products
+        .onEach { _hasProductsLoaded.value = true }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val managedCategories: StateFlow<List<String>> = combine(
@@ -187,6 +250,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val sales: StateFlow<List<Sale>> = repository.sales
+        .onEach { _hasSalesLoaded.value = true }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val heldSales: StateFlow<List<Sale>> = repository.heldSales
@@ -199,9 +263,11 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val allSaleItems: StateFlow<List<SaleItem>> = repository.allSaleItems
+        .onEach { _hasSaleItemsLoaded.value = true }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val expenses: StateFlow<List<Expense>> = repository.expenses
+        .onEach { _hasExpensesLoaded.value = true }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val ledgerEntries: StateFlow<List<LedgerEntry>> = repository.ledgerEntries
@@ -265,6 +331,218 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
 
     val employeeAdvances: StateFlow<List<EmployeeAdvance>> = repository.employeeAdvances
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val cashRegisterClosings: StateFlow<List<CashRegisterClosing>> = repository.cashRegisterClosings
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val cashDrawerMovements: StateFlow<List<CashDrawerMovement>> = repository.cashDrawerMovements
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val rewardCoupons: StateFlow<List<RewardCoupon>> = repository.rewardCoupons
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val loyaltyTransactions: StateFlow<List<LoyaltyTransaction>> = repository.loyaltyTransactions
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    private val _pinnedQuickProductIds = MutableStateFlow(
+        StorePreferences.getPinnedQuickProductIds(application).toSet()
+    )
+    val pinnedQuickProductIds: StateFlow<Set<String>> = _pinnedQuickProductIds.asStateFlow()
+
+    private val _loyaltyConfig = MutableStateFlow(StorePreferences.getLoyaltyConfig(application))
+    val loyaltyConfig: StateFlow<LoyaltyConfig> = _loyaltyConfig.asStateFlow()
+
+    private val _voiceAutoAddSingleMatch = MutableStateFlow(
+        StorePreferences.isVoiceAutoAddSingleMatch(application)
+    )
+    val voiceAutoAddSingleMatch: StateFlow<Boolean> = _voiceAutoAddSingleMatch.asStateFlow()
+
+    private val _voiceLocaleOption = MutableStateFlow(StorePreferences.getVoiceLocaleOption(application))
+    val voiceLocaleOption: StateFlow<VoiceLocaleOption> = _voiceLocaleOption.asStateFlow()
+
+    private val _voiceContinuousMode = MutableStateFlow(StorePreferences.isVoiceContinuousMode(application))
+    val voiceContinuousMode: StateFlow<Boolean> = _voiceContinuousMode.asStateFlow()
+
+    private val _voiceSoundFeedbackEnabled = MutableStateFlow(StorePreferences.isVoiceSoundFeedbackEnabled(application))
+    val voiceSoundFeedbackEnabled: StateFlow<Boolean> = _voiceSoundFeedbackEnabled.asStateFlow()
+
+    private val _voiceSpokenConfirmEnabled = MutableStateFlow(StorePreferences.isVoiceSpokenConfirmEnabled(application))
+    val voiceSpokenConfirmEnabled: StateFlow<Boolean> = _voiceSpokenConfirmEnabled.asStateFlow()
+
+    private val _voiceAiBoostEnabled = MutableStateFlow(StorePreferences.isVoiceAiBoostEnabled(application))
+    val voiceAiBoostEnabled: StateFlow<Boolean> = _voiceAiBoostEnabled.asStateFlow()
+
+    private val _receiptTearOffCouponId = MutableStateFlow(StorePreferences.getReceiptTearOffCouponId(application))
+    val receiptTearOffCouponId: StateFlow<String> = _receiptTearOffCouponId.asStateFlow()
+
+    private val _receiptTearOffEnabled = MutableStateFlow(StorePreferences.isReceiptTearOffEnabled(application))
+    val receiptTearOffEnabled: StateFlow<Boolean> = _receiptTearOffEnabled.asStateFlow()
+
+    fun setReceiptTearOffCoupon(couponId: String, enabled: Boolean) {
+        StorePreferences.setReceiptTearOffCoupon(getApplication(), couponId, enabled)
+        _receiptTearOffCouponId.value = couponId
+        _receiptTearOffEnabled.value = enabled
+    }
+
+    private val voiceOrderAiService: VoiceOrderAiService by lazy { VoiceOrderAiService() }
+    private val _voiceAiBoostState = MutableStateFlow<VoiceAiBoostUiState>(VoiceAiBoostUiState.Idle)
+    val voiceAiBoostState: StateFlow<VoiceAiBoostUiState> = _voiceAiBoostState.asStateFlow()
+    private var voiceAiBoostJob: Job? = null
+
+    private val _lastGallaRetainedFloat = MutableStateFlow(StorePreferences.getLastGallaRetainedFloat(application))
+    val lastGallaRetainedFloat: StateFlow<Double> = _lastGallaRetainedFloat.asStateFlow()
+
+    fun togglePinnedQuickProduct(productId: String) {
+        val updated = StorePreferences.togglePinnedQuickProductId(getApplication(), productId)
+        _pinnedQuickProductIds.value = updated.toSet()
+    }
+
+    fun updateLoyaltyConfig(config: LoyaltyConfig) {
+        StorePreferences.saveLoyaltyConfig(getApplication(), config)
+        _loyaltyConfig.value = config
+    }
+
+    fun setVoiceAutoAddSingleMatch(enabled: Boolean) {
+        StorePreferences.setVoiceAutoAddSingleMatch(getApplication(), enabled)
+        _voiceAutoAddSingleMatch.value = enabled
+    }
+
+    fun setVoiceLocaleOption(option: VoiceLocaleOption) {
+        StorePreferences.setVoiceLocaleOption(getApplication(), option)
+        _voiceLocaleOption.value = option
+    }
+
+    fun setVoiceContinuousMode(enabled: Boolean) {
+        StorePreferences.setVoiceContinuousMode(getApplication(), enabled)
+        _voiceContinuousMode.value = enabled
+    }
+
+    fun setVoiceSoundFeedbackEnabled(enabled: Boolean) {
+        StorePreferences.setVoiceSoundFeedbackEnabled(getApplication(), enabled)
+        _voiceSoundFeedbackEnabled.value = enabled
+    }
+
+    fun setVoiceSpokenConfirmEnabled(enabled: Boolean) {
+        StorePreferences.setVoiceSpokenConfirmEnabled(getApplication(), enabled)
+        _voiceSpokenConfirmEnabled.value = enabled
+    }
+
+    fun setVoiceAiBoostEnabled(enabled: Boolean) {
+        StorePreferences.setVoiceAiBoostEnabled(getApplication(), enabled)
+        _voiceAiBoostEnabled.value = enabled
+    }
+
+    fun resetVoiceAiBoostState() {
+        voiceAiBoostJob?.cancel()
+        voiceAiBoostJob = null
+        _voiceAiBoostState.value = VoiceAiBoostUiState.Idle
+    }
+
+    fun resolveVoiceOrderWithAi(
+        spokenTranscript: String,
+        hypotheses: List<String>,
+        isGlobalWholesaleMode: Boolean,
+        isBn: Boolean,
+        onResolved: (List<com.example.util.StagedVoiceLine>) -> Unit
+    ) {
+        resolveVoiceOrderAndCommandsWithAi(
+            spokenTranscript = spokenTranscript,
+            hypotheses = hypotheses,
+            isGlobalWholesaleMode = isGlobalWholesaleMode,
+            isBn = isBn,
+            onResolved = { resolution ->
+                if (resolution.items.isNotEmpty()) {
+                    onResolved(resolution.items)
+                }
+            }
+        )
+    }
+
+    fun resolveVoiceOrderAndCommandsWithAi(
+        spokenTranscript: String,
+        hypotheses: List<String>,
+        isGlobalWholesaleMode: Boolean,
+        isBn: Boolean,
+        onResolved: (com.example.data.ai.VoiceOrderAiResolution) -> Unit
+    ) {
+        val trimmed = spokenTranscript.trim()
+        if (trimmed.isBlank()) {
+            _voiceAiBoostState.value = VoiceAiBoostUiState.Idle
+            return
+        }
+        val guard = AiServiceConfig.sharedCooldownGuard
+        if (guard.isCoolingDown()) {
+            _voiceAiBoostState.value = VoiceAiBoostUiState.Error(
+                message = AiServiceConfig.voiceUnavailableMessage(isBn),
+                isAppCheckError = false,
+                cooldownUntilMillis = guard.cooldownUntilMillis()
+            )
+            return
+        }
+        val cartSnapshotNames = posCartItems
+            .map { it.product.nameEn.ifBlank { it.product.nameBn } }
+            .filter { it.isNotBlank() }
+            .distinct()
+        val aliasesSnapshot = com.example.data.ai.VoiceAliasStore.aliases.value
+
+        voiceAiBoostJob?.cancel()
+        _voiceAiBoostState.value = VoiceAiBoostUiState.Loading
+        voiceAiBoostJob = viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                voiceOrderAiService.resolveVoiceOrderAndCommands(
+                    spokenTranscript = trimmed,
+                    hypotheses = hypotheses,
+                    products = products.value,
+                    isGlobalWholesaleMode = isGlobalWholesaleMode,
+                    isBn = isBn,
+                    learnedAliases = aliasesSnapshot,
+                    activeCartItemNames = cartSnapshotNames
+                )
+            }
+            res.onSuccess { resolution ->
+                val matchedCount = resolution.items.count { it.selectedMatch != null }
+                _voiceAiBoostState.value = VoiceAiBoostUiState.Success(
+                    resolvedCount = matchedCount,
+                    commandCount = resolution.commands.size
+                )
+                if (resolution.items.isNotEmpty() || resolution.commands.isNotEmpty()) {
+                    onResolved(resolution)
+                }
+            }.onFailure { err ->
+                val failure = err as? VoiceAiBoostFailureException
+                _voiceAiBoostState.value = VoiceAiBoostUiState.Error(
+                    message = AiServiceConfig.voiceUnavailableMessage(isBn),
+                    isAppCheckError = failure?.isAppCheckError ?: AiServiceConfig.isAppCheckFailure(err),
+                    cooldownUntilMillis = failure?.cooldownUntilMillis ?: guard.cooldownUntilMillis()
+                )
+            }
+        }
+    }
+
+    fun buildLiveGallaSummary(
+        customOpeningFloat: Double? = null,
+        nowMillis: Long = System.currentTimeMillis()
+    ): GallaLedgerSummary {
+        val storeInfo = com.example.data.store.StoreInfoManager.state.value
+        return GallaRegisterCalculator.calculateLiveSummary(
+            sales = sales.value,
+            saleItems = allSaleItems.value,
+            saleReturns = saleReturns.value,
+            returnItems = allReturnItems.value,
+            products = products.value,
+            ledgerEntries = ledgerEntries.value,
+            expenses = expenses.value,
+            purchases = purchases.value,
+            salaryPayments = salaryPayments.value,
+            movements = cashDrawerMovements.value,
+            closings = cashRegisterClosings.value,
+            configuredPaymentModes = storeInfo.paymentModes,
+            behaviorHistory = storeInfo.paymentModeBehaviorHistory,
+            customOpeningFloat = customOpeningFloat,
+            fallbackRetainedFloat = _lastGallaRetainedFloat.value,
+            nowMillis = nowMillis
+        )
+    }
 
     // App-wide Active Staff Session & Owner PIN State
     private val _activeStaffId = MutableStateFlow(StorePreferences.getActiveStaffId(application))
@@ -377,12 +655,31 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     private val _aiAdvisorPeriod = MutableStateFlow<PnlTimeRange?>(null)
     val aiAdvisorPeriod: StateFlow<PnlTimeRange?> = _aiAdvisorPeriod.asStateFlow()
 
+    // In-memory only: never persisted across app restarts or sheet re-opens.
+    private val _advisorCooldownUntilMs = MutableStateFlow(0L)
+    val advisorCooldownUntilMs: StateFlow<Long> = _advisorCooldownUntilMs.asStateFlow()
+
+    private val _advisorChatMessages = MutableStateFlow<List<com.example.data.ai.AdvisorChatMessage>>(emptyList())
+    val advisorChatMessages: StateFlow<List<com.example.data.ai.AdvisorChatMessage>> = _advisorChatMessages.asStateFlow()
+
+    private val _isAdvisorChatBusy = MutableStateFlow(false)
+    val isAdvisorChatBusy: StateFlow<Boolean> = _isAdvisorChatBusy.asStateFlow()
+    private var advisorChatJob: Job? = null
+
     private val _savedAiAnalyses = MutableStateFlow<Map<PnlTimeRange, SavedAiAnalysis>>(
-        PnlTimeRange.entries.mapNotNull { range ->
-            StorePreferences.getSavedAiAnalysis(application, range.key)?.let { range to it }
-        }.toMap()
+        run {
+            StorePreferences.cleanupInvalidZeroRevenueAiAnalysesOnce(application)
+            PnlTimeRange.entries.mapNotNull { range ->
+                StorePreferences.getSavedAiAnalysis(application, range.key)?.let { range to it }
+            }.toMap()
+        }
     )
     val savedAiAnalyses: StateFlow<Map<PnlTimeRange, SavedAiAnalysis>> = _savedAiAnalyses.asStateFlow()
+
+    private val _lastSavedAiAnalysis = MutableStateFlow(
+        StorePreferences.getLastSavedAiAnalysis(application)
+    )
+    val lastSavedAiAnalysis: StateFlow<SavedAiAnalysis?> = _lastSavedAiAnalysis.asStateFlow()
 
     private val _isPublishingCatalog = MutableStateFlow(false)
     val isPublishingCatalog: StateFlow<Boolean> = _isPublishingCatalog.asStateFlow()
@@ -430,35 +727,259 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     private var migrationFetchJob: Job? = null
     private var migrationMergeJob: Job? = null
 
-    fun analyzeBusinessWithAi(snapshot: PnlSnapshot, period: PnlTimeRange, isBn: Boolean) {
+    fun isPnlStatsReady(): Boolean {
+        val localLoaded = isPnlStatsLoaded.value
+        val initialSyncEmpty = syncStatus.value == SyncStatus.SYNCING &&
+            sales.value.isEmpty() &&
+            products.value.isEmpty()
+        return localLoaded && !initialSyncEmpty
+    }
+
+    private fun hasSalesDataForPeriod(period: PnlTimeRange): Boolean {
+        val now = System.currentTimeMillis()
+        val minTime = when (period) {
+            PnlTimeRange.TODAY -> PnlCalculations.startOfTodayMillis(now)
+            PnlTimeRange.THIS_WEEK -> PnlCalculations.startOfWeekMillis(now)
+            PnlTimeRange.THIS_MONTH -> PnlCalculations.startOfMonthMillis(now)
+            PnlTimeRange.ALL_TIME -> Long.MIN_VALUE
+        }
+        return sales.value.any { sale ->
+            !sale.isHeld &&
+                !sale.paymentMode.equals("HOLD", ignoreCase = true) &&
+                sale.datetime >= minTime
+        }
+    }
+
+    fun onAdvisorSheetOpened() {
+        _advisorCooldownUntilMs.value = 0L
+        if (_aiAdvisorState.value is AiAdvisorUiState.Error || _aiAdvisorState.value is AiAdvisorUiState.Success) {
+            _aiAdvisorState.value = AiAdvisorUiState.Idle
+        }
+    }
+
+    fun analyzeBusinessWithAi(
+        snapshot: PnlSnapshot,
+        period: PnlTimeRange,
+        isBn: Boolean,
+        report: com.example.data.ai.AdvisorIntelligenceReport? = null,
+        forceRefresh: Boolean = false
+    ) {
+        val statsStillLoading = !isPnlStatsReady() ||
+            (snapshot.totalRevenue <= 0.0 && snapshot.completedSalesCount == 0 && hasSalesDataForPeriod(period))
+        if (statsStillLoading) {
+            aiAdvisorJob?.cancel()
+            _aiAdvisorPeriod.value = period
+            _aiAdvisorState.value = AiAdvisorUiState.Loading
+            aiAdvisorJob = viewModelScope.launch {
+                isPnlStatsLoaded.first { it }
+                if (_aiAdvisorState.value is AiAdvisorUiState.Loading && _aiAdvisorPeriod.value == period) {
+                    _aiAdvisorState.value = AiAdvisorUiState.Idle
+                }
+            }
+            return
+        }
+
+        val cached = _savedAiAnalyses.value[period]
+        if (!forceRefresh && cached != null) {
+            val throttle = AiBusinessAdvisorService.checkCacheThrottle(
+                generatedAtMillis = cached.generatedAtMillis,
+                adviceText = cached.adviceText
+            )
+            if (throttle.hasFreshCache) {
+                _aiAdvisorPeriod.value = period
+                _aiAdvisorState.value = AiAdvisorUiState.Idle
+                return
+            }
+        }
+
+        _advisorCooldownUntilMs.value = 0L
+        val hasSavedAdvice = cached != null
         aiAdvisorJob?.cancel()
         _aiAdvisorPeriod.value = period
+        _aiAdvisorState.value = AiAdvisorUiState.Loading
         aiAdvisorJob = viewModelScope.launch {
-            aiAdvisorService.streamAdvice(snapshot = snapshot, period = period, isBn = isBn)
-                .collect { state ->
-                    _aiAdvisorState.value = state
-                    if (state is AiAdvisorUiState.Success) {
+            aiAdvisorService.streamAdvice(
+                snapshot = snapshot,
+                period = period,
+                isBn = isBn,
+                hasSavedAdvice = hasSavedAdvice,
+                report = report
+            ).collect { state ->
+                when (state) {
+                    is AiAdvisorUiState.Success -> {
+                        val isInvalidEmptySnapshot = snapshot.totalRevenue <= 0.0 &&
+                            snapshot.completedSalesCount == 0 &&
+                            (hasSalesDataForPeriod(period) || !isPnlStatsReady())
+                        if (isInvalidEmptySnapshot) {
+                            _aiAdvisorState.value = AiAdvisorUiState.Idle
+                            return@collect
+                        }
+                        _aiAdvisorState.value = state
+                        _advisorCooldownUntilMs.value = 0L
+                        val saved = SavedAiAnalysis(
+                            adviceText = state.adviceText,
+                            generatedAtMillis = state.generatedAtMillis,
+                            snapshotRevenue = snapshot.totalRevenue,
+                            snapshotProfit = snapshot.netProfit,
+                            snapshotMargin = snapshot.netMarginPct,
+                            snapshotBillCount = snapshot.completedSalesCount,
+                            hasSnapshot = true
+                        )
                         StorePreferences.saveAiAnalysis(
                             context = getApplication(),
                             periodKey = period.key,
                             adviceText = state.adviceText,
-                            generatedAtMillis = state.generatedAtMillis
+                            generatedAtMillis = state.generatedAtMillis,
+                            snapshotRevenue = snapshot.totalRevenue,
+                            snapshotProfit = snapshot.netProfit,
+                            snapshotMargin = snapshot.netMarginPct,
+                            snapshotBillCount = snapshot.completedSalesCount
                         )
-                        _savedAiAnalyses.value = _savedAiAnalyses.value + (
-                            period to SavedAiAnalysis(
-                                adviceText = state.adviceText,
-                                generatedAtMillis = state.generatedAtMillis
-                            )
-                        )
+                        _savedAiAnalyses.value = _savedAiAnalyses.value + (period to saved)
+                        _lastSavedAiAnalysis.value = saved
+                    }
+                    is AiAdvisorUiState.Error -> {
+                        _advisorCooldownUntilMs.value = 0L
+                        _aiAdvisorState.value = state
+                    }
+                    else -> {
+                        _aiAdvisorState.value = state
                     }
                 }
+            }
         }
+    }
+
+    fun sendAdvisorChatMessage(
+        question: String,
+        snapshot: PnlSnapshot,
+        report: com.example.data.ai.AdvisorIntelligenceReport,
+        period: PnlTimeRange,
+        isBn: Boolean
+    ) {
+        val trimmed = question.trim()
+        if (trimmed.isEmpty()) return
+
+        advisorChatJob?.cancel()
+        val now = System.currentTimeMillis()
+        val priorHistory = _advisorChatMessages.value.filter { !it.isStreaming }
+        val userMsg = com.example.data.ai.AdvisorChatMessage(
+            id = "u_$now",
+            isUser = true,
+            text = trimmed,
+            timestampMillis = now
+        )
+        val replyId = "a_${now + 1}"
+        val pendingReply = com.example.data.ai.AdvisorChatMessage(
+            id = replyId,
+            isUser = false,
+            text = "",
+            isStreaming = true,
+            timestampMillis = now + 1
+        )
+        _advisorChatMessages.value = priorHistory + userMsg + pendingReply
+        _isAdvisorChatBusy.value = true
+
+        // Privacy: send ONLY aggregate Khata customer count to Gemini (never names, phones, or addresses).
+        val khataDueCount = customers.value.count { !it.isDeleted && it.balance > 0.0 }
+
+        fun updateReply(
+            text: String,
+            streaming: Boolean,
+            offlineFallback: Boolean,
+            fallbackNote: String? = null,
+            technicalDetails: String? = null
+        ) {
+            _advisorChatMessages.value = _advisorChatMessages.value.map { msg ->
+                if (msg.id == replyId) {
+                    msg.copy(
+                        text = text,
+                        isStreaming = streaming,
+                        isOfflineFallback = offlineFallback,
+                        fallbackNote = fallbackNote,
+                        technicalDetails = technicalDetails
+                    )
+                } else msg
+            }
+        }
+
+        advisorChatJob = viewModelScope.launch {
+            try {
+                aiAdvisorService.streamChatReply(
+                    question = trimmed,
+                    history = priorHistory,
+                    snapshot = snapshot,
+                    report = report,
+                    khataDueCustomerCount = khataDueCount,
+                    period = period,
+                    isBn = isBn
+                ).collect { state ->
+                    when (state) {
+                        is AiAdvisorUiState.Loading -> {
+                            // Keep streaming placeholder active
+                        }
+                        is AiAdvisorUiState.Streaming -> {
+                            updateReply(
+                                text = state.partialText,
+                                streaming = true,
+                                offlineFallback = false
+                            )
+                        }
+                        is AiAdvisorUiState.Success -> {
+                            updateReply(
+                                text = state.adviceText,
+                                streaming = false,
+                                offlineFallback = false
+                            )
+                            _isAdvisorChatBusy.value = false
+                        }
+                        is AiAdvisorUiState.Error -> {
+                            _advisorCooldownUntilMs.value = 0L
+                            val offlineAnswer = com.example.data.ai.AdvisorIntelligenceEngine.answerQuestionOffline(
+                                question = trimmed,
+                                snapshot = snapshot,
+                                report = report,
+                                products = products.value,
+                                customers = customers.value,
+                                isBn = isBn
+                            )
+                            val note = state.message.ifBlank {
+                                AiBusinessAdvisorService.restingSummaryMessage(isBn)
+                            }
+                            updateReply(
+                                text = offlineAnswer,
+                                streaming = false,
+                                offlineFallback = true,
+                                fallbackNote = note,
+                                technicalDetails = state.technicalDetails.takeIf { it.isNotBlank() }
+                            )
+                            _isAdvisorChatBusy.value = false
+                        }
+                        is AiAdvisorUiState.Idle -> {
+                            _isAdvisorChatBusy.value = false
+                        }
+                    }
+                }
+            } finally {
+                _isAdvisorChatBusy.value = false
+            }
+        }
+    }
+
+    fun clearAdvisorChat() {
+        advisorChatJob?.cancel()
+        _advisorChatMessages.value = emptyList()
+        _isAdvisorChatBusy.value = false
     }
 
     fun resetAiAdvisorState() {
         aiAdvisorJob?.cancel()
+        advisorChatJob?.cancel()
+        _advisorCooldownUntilMs.value = 0L
         _aiAdvisorState.value = AiAdvisorUiState.Idle
         _aiAdvisorPeriod.value = null
+        _advisorChatMessages.value = emptyList()
+        _isAdvisorChatBusy.value = false
     }
 
     fun saveProduct(product: Product, onResult: (Result<Unit>) -> Unit = {}) {
@@ -770,6 +1291,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         val resolvedSup = initialSupplier ?: defaultSuppliers.firstOrNull()
         _purchaseBillDraft.value = SupplierPurchaseBillDraftState(
             isActive = true,
+            billId = java.util.UUID.randomUUID().toString(),
             selectedSupplierId = resolvedSup?.id,
             selectedSupplierFallback = resolvedSup,
             billDateMillis = System.currentTimeMillis()
@@ -790,18 +1312,52 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearSupplierPurchaseBillDraft() {
-        _purchaseBillDraft.value = SupplierPurchaseBillDraftState()
+        _purchaseBillDraft.value = SupplierPurchaseBillDraftState(
+            billId = java.util.UUID.randomUUID().toString()
+        )
     }
 
     fun recordPurchase(
         purchase: Purchase,
         items: List<PurchaseItem>,
         priceUpdates: Map<String, com.example.util.ProductPriceUpdate> = emptyMap(),
+        onError: (String) -> Unit = {},
         onComplete: () -> Unit = {}
     ) {
-        viewModelScope.launch {
-            repository.recordPurchase(purchase, items, priceUpdates)
-            onComplete()
+        // Atomic check before launching coroutine so rapid double-taps can never enter twice
+        if (!purchaseSaveGuard.tryAcquire()) {
+            android.util.Log.w(
+                "PurchaseBillSave",
+                "Ignoring duplicate Save tap while purchase save is in progress (id=${purchase.id})"
+            )
+            return
+        }
+        val tapStartNs = System.nanoTime()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val outcome = repository.recordPurchase(purchase, items, priceUpdates)
+                val uiRoundTripMs = (System.nanoTime() - tapStartNs) / 1_000_000L
+                android.util.Log.i(
+                    "PurchaseBillSave",
+                    "ViewModel save complete id=${outcome.purchase.id} alreadySaved=${outcome.alreadySaved} " +
+                        "roomTxMs=${outcome.roomTxMs}ms totalRepoMs=${outcome.totalMs}ms uiRoundTripMs=${uiRoundTripMs}ms"
+                )
+                withContext(Dispatchers.Main) {
+                    purchaseSaveGuard.release()
+                    onComplete()
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) {
+                    purchaseSaveGuard.release()
+                    throw e
+                }
+                android.util.Log.e("PurchaseBillSave", "Purchase bill save failed id=${purchase.id}", e)
+                val errMsg = e.message?.takeIf { it.isNotBlank() } ?: "Failed to save purchase bill"
+                withContext(Dispatchers.Main) {
+                    purchaseSaveGuard.release()
+                    onError(errMsg)
+                }
+            }
         }
     }
 
@@ -969,10 +1525,16 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun onPosPaymentModeChanged(newMode: String) {
+    fun onPosPaymentModeChanged(newMode: String, currentNetPayable: Double? = null) {
         posSelectedPaymentMode.value = newMode
         if (newMode.equals(PosCreditSaleLogic.PAYMENT_MODE_CREDIT, ignoreCase = true)) {
             posCashReceivedInput.value = "0"
+        } else if (newMode.equals(PosCreditSaleLogic.PAYMENT_MODE_SPLIT, ignoreCase = true)) {
+            posCashReceivedInput.value = null
+            if (posSplitCashInput.value.isBlank() && posSplitUpiInput.value.isBlank() && currentNetPayable != null) {
+                posSplitCashInput.value = "0"
+                posSplitUpiInput.value = SplitPaymentLogic.formatSplitInputValue(currentNetPayable)
+            }
         } else {
             if (posCashReceivedInput.value == "0") {
                 posCashReceivedInput.value = null
@@ -983,17 +1545,99 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
             PosCreditSaleLogic.isCreditMissingCustomer(newMode, posSelectedCustomer.value)
     }
 
+    fun onPosRoundOffModeChanged(newMode: RoundOffMode) {
+        posRoundOffMode.value = newMode
+        posIsRoundOffEnabled.value = newMode != RoundOffMode.OFF
+    }
+
+    fun resetPosRoundOffToDefault() {
+        val defaultMode = StorePreferences.getDefaultPosRoundOffMode(getApplication())
+        onPosRoundOffModeChanged(defaultMode)
+    }
+
     fun onPosCustomerSelected(customer: Customer?) {
+        val previousId = posSelectedCustomer.value?.id
         posSelectedCustomer.value = customer
+        if (customer == null || customer.id != previousId) {
+            clearPosLoyaltyRedemption()
+        }
         posPendingCreditLimitWarning.value = null
         posHighlightCustomerError.value =
             PosCreditSaleLogic.isCreditMissingCustomer(posSelectedPaymentMode.value, customer)
     }
 
-    fun onPosHeldBillRestored(restoredMode: String, restoredCustomer: Customer?) {
+    fun applyPosCoupon(code: String, eligibleBillAmount: Double): CouponValidationResult {
+        val res = LoyaltyCouponCalculator.validateAndComputeCouponDiscount(
+            rawCode = code,
+            coupons = rewardCoupons.value,
+            eligibleBillAmount = eligibleBillAmount
+        )
+        if (res.isValid && res.coupon != null) {
+            posAppliedCouponCode.value = res.coupon.code.trim().uppercase()
+            posAppliedCouponDiscount.value = res.discountAmount
+        }
+        return res
+    }
+
+    fun clearPosCoupon() {
+        posAppliedCouponCode.value = ""
+        posAppliedCouponDiscount.value = 0.0
+    }
+
+    fun applyPosLoyaltyRedemption(
+        requestedPoints: Double?,
+        payableAfterOtherDiscounts: Double
+    ): LoyaltyRedemptionPreview {
+        val customer = posSelectedCustomer.value?.let { sel ->
+            customers.value.find { it.id == sel.id } ?: sel
+        }
+        val preview = LoyaltyCouponCalculator.calculateMaxRedeemablePoints(
+            customerAvailablePoints = customer?.loyaltyPoints ?: 0.0,
+            payableAfterOtherDiscounts = payableAfterOtherDiscounts,
+            config = _loyaltyConfig.value,
+            requestedPoints = requestedPoints
+        )
+        posRedeemedLoyaltyPoints.value = preview.pointsToRedeem
+        posLoyaltyDiscountAmount.value = preview.discountAmount
+        return preview
+    }
+
+    fun clearPosLoyaltyRedemption() {
+        posRedeemedLoyaltyPoints.value = 0.0
+        posLoyaltyDiscountAmount.value = 0.0
+    }
+
+    fun onPosHeldBillRestored(
+        restoredMode: String,
+        restoredCustomer: Customer?,
+        heldSale: Sale? = null
+    ) {
+        resetPosCheckoutId()
+        ensurePosCheckoutId()
         posSelectedPaymentMode.value = restoredMode
         posSelectedCustomer.value = restoredCustomer
-        posCashReceivedInput.value = if (restoredMode.equals(PosCreditSaleLogic.PAYMENT_MODE_CREDIT, ignoreCase = true)) "0" else null
+        val restoredSplit = heldSale?.let { SplitPaymentLogic.parseSplitAmounts(it.notes) }
+        if (restoredMode.equals(PosCreditSaleLogic.PAYMENT_MODE_SPLIT, ignoreCase = true)) {
+            posCashReceivedInput.value = null
+            if (restoredSplit != null) {
+                posSplitCashInput.value = SplitPaymentLogic.formatSplitInputValue(restoredSplit.cashAmount)
+                posSplitUpiInput.value = SplitPaymentLogic.formatSplitInputValue(restoredSplit.upiAmount)
+            } else {
+                val target = heldSale?.finalAmount ?: 0.0
+                posSplitCashInput.value = "0"
+                posSplitUpiInput.value = SplitPaymentLogic.formatSplitInputValue(target)
+            }
+        } else {
+            posSplitCashInput.value = ""
+            posSplitUpiInput.value = ""
+            posCashReceivedInput.value = if (restoredMode.equals(PosCreditSaleLogic.PAYMENT_MODE_CREDIT, ignoreCase = true)) "0" else null
+        }
+        if (heldSale != null && heldSale.roundOffPaise != 0L) {
+            val beforeRound = (heldSale.totalAmount - heldSale.discount).coerceAtLeast(0.0)
+            onPosRoundOffModeChanged(RoundOffCalculator.inferModeFromPaise(beforeRound, heldSale.roundOffPaise))
+        } else {
+            onPosRoundOffModeChanged(RoundOffMode.OFF)
+        }
         posPendingCreditLimitWarning.value = null
         posHighlightCustomerError.value =
             PosCreditSaleLogic.isCreditMissingCustomer(restoredMode, restoredCustomer)
@@ -1005,7 +1649,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
 
     /**
      * ViewModel-level Pay handler enforcing Credit (Udhar) validation, received/due calculation,
-     * customer credit-limit checks, double-tap protection, and atomic persistence.
+     * split payment encoding, customer credit-limit checks, double-tap protection, and atomic persistence.
      */
     fun submitPosSale(
         rawSubtotal: Double,
@@ -1016,7 +1660,12 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         isBn: Boolean,
         discountType: String = "",
         discountValue: Double = 0.0,
+        roundOffPaise: Long = 0L,
         allowCreditLimitOverride: Boolean = false,
+        loyaltyPointsRedeemed: Double = posRedeemedLoyaltyPoints.value,
+        loyaltyDiscountAmount: Double = posLoyaltyDiscountAmount.value,
+        appliedCouponCode: String = posAppliedCouponCode.value,
+        couponDiscountAmount: Double = posAppliedCouponDiscount.value,
         onEmptyCart: () -> Unit = {},
         onRequireCustomer: (String) -> Unit = {},
         onSuccess: (Sale, List<SaleItem>, Boolean) -> Unit = { _, _, _ -> },
@@ -1038,20 +1687,29 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
             baseCustomer.copy(balance = liveBalance)
         } else null
 
+        val activeMode = posSelectedPaymentMode.value
+        val isSplitMode = activeMode.equals(PosCreditSaleLogic.PAYMENT_MODE_SPLIT, ignoreCase = true)
+        val splitCashArg = if (isSplitMode) posSplitCashInput.value else null
+        val splitUpiArg = if (isSplitMode) posSplitUpiInput.value else null
+
         val effectiveReceived = PosCreditSaleLogic.resolveEffectiveReceivedAmount(
-            paymentMode = posSelectedPaymentMode.value,
+            paymentMode = activeMode,
             rawReceivedInput = posCashReceivedInput.value,
-            netPayable = finalTotal
+            netPayable = finalTotal,
+            splitCashInput = splitCashArg,
+            splitUpiInput = splitUpiArg
         )
         val excess = (effectiveReceived - finalTotal).coerceAtLeast(0.0)
 
         val validation = PosCreditSaleLogic.validateSaleSubmission(
             cartNotEmpty = posCartItems.isNotEmpty(),
-            paymentMode = posSelectedPaymentMode.value,
+            paymentMode = activeMode,
             selectedCustomer = latestCustomer,
             rawReceivedInput = posCashReceivedInput.value,
             netPayable = finalTotal,
-            allowCreditLimitOverride = allowCreditLimitOverride
+            allowCreditLimitOverride = allowCreditLimitOverride,
+            splitCashInput = splitCashArg,
+            splitUpiInput = splitUpiArg
         )
 
         when (validation) {
@@ -1074,7 +1732,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
 
                 val resolved = validation.resolvedPayment
                 val customer = latestCustomer
-                val saleId = UUID.randomUUID().toString()
+                val saleId = ensurePosCheckoutId()
                 val timestamp = System.currentTimeMillis()
                 val cartSnapshot = posCartItems.toList()
                 val roundedDiscount = BillDiscountCalculator.round2(calculatedDiscount.coerceAtLeast(0.0))
@@ -1121,6 +1779,42 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                     else -> resolved.receivedAmount
                 }
 
+                val saleNotes = if (resolved.effectivePaymentMode.equals(PosCreditSaleLogic.PAYMENT_MODE_SPLIT, ignoreCase = true)) {
+                    val split = SplitPaymentLogic.resolveSplitSettlement(
+                        cashInput = posSplitCashInput.value,
+                        upiInput = posSplitUpiInput.value,
+                        netPayable = finalTotal
+                    )
+                    SplitPaymentLogic.encodeSplitNotes(
+                        existingNotes = "",
+                        cashApplied = split.cashAppliedToSale,
+                        upiApplied = split.upiAppliedToSale
+                    )
+                } else {
+                    ""
+                }
+
+                val deviceId = StorePreferences.getOrCreateDeviceId(getApplication())
+                val deviceName = StorePreferences.getDeviceDisplayName()
+
+                val safeCouponCode = appliedCouponCode.trim().uppercase()
+                val safeCouponDiscount = if (safeCouponCode.isNotBlank()) {
+                    BillDiscountCalculator.round2(couponDiscountAmount.coerceAtLeast(0.0))
+                } else 0.0
+                val safeRedeemedPoints = if (customer != null) {
+                    loyaltyPointsRedeemed.coerceIn(0.0, customer.loyaltyPoints.coerceAtLeast(0.0))
+                } else 0.0
+                val safeLoyaltyDiscount = if (customer != null && safeRedeemedPoints > 0.001) {
+                    BillDiscountCalculator.round2(loyaltyDiscountAmount.coerceAtLeast(0.0))
+                } else 0.0
+                val predictedEarnedPoints = if (customer != null) {
+                    LoyaltyCouponCalculator.calculatePointsEarned(
+                        netPayable = finalTotal,
+                        dueAmount = resolved.dueAmount,
+                        config = _loyaltyConfig.value
+                    )
+                } else 0.0
+
                 val finalSale = Sale(
                     id = saleId,
                     datetime = timestamp,
@@ -1133,14 +1827,23 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                     customerId = customer?.id ?: "",
                     customerName = customer?.name ?: "Walk-in Customer",
                     isHeld = false,
-                    notes = "",
+                    notes = saleNotes,
                     receivedAmount = persistedReceivedAmount,
                     dueAmount = resolved.dueAmount,
                     previousBalance = customer?.balance ?: 0.0,
                     khataDeposit = extraToDeposit,
                     staffId = staffId,
                     staffName = staffName,
-                    dueDate = resolvedDueDate
+                    dueDate = resolvedDueDate,
+                    roundOffPaise = roundOffPaise,
+                    createdByDeviceId = deviceId,
+                    createdByDeviceName = deviceName,
+                    duplicateDismissed = false,
+                    loyaltyPointsEarned = predictedEarnedPoints,
+                    loyaltyPointsRedeemed = safeRedeemedPoints,
+                    loyaltyDiscountAmount = safeLoyaltyDiscount,
+                    appliedCouponCode = safeCouponCode,
+                    couponDiscountAmount = safeCouponDiscount
                 )
 
                 viewModelScope.launch {
@@ -1152,11 +1855,16 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                         excessAmount = extraToDeposit
                     )
                     if (result.isSuccess) {
+                        posCurrentCheckoutId.value = null
                         posCartItems.clear()
                         posCashReceivedInput.value = null
+                        posSplitCashInput.value = ""
+                        posSplitUpiInput.value = ""
                         posDiscountInput.value = "0"
                         posIsPercentDiscount.value = false
-                        posIsRoundOffEnabled.value = false
+                        clearPosCoupon()
+                        clearPosLoyaltyRedemption()
+                        resetPosRoundOffToDefault()
                         posDepositExtraToKhata.value = true
                         posDueDate.value = ""
                         posSelectedCustomer.value = null
@@ -1192,10 +1900,52 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val _heldBillResumeInFlightId = MutableStateFlow<String?>(null)
+    val heldBillResumeInFlightId: StateFlow<String?> = _heldBillResumeInFlightId.asStateFlow()
+
     fun holdSale(sale: Sale, items: List<SaleItem>, onComplete: () -> Unit = {}) {
         viewModelScope.launch {
             repository.holdSale(sale, items)
             onComplete()
+        }
+    }
+
+    fun resumeHeldBill(
+        sale: Sale,
+        fallbackItems: List<SaleItem>,
+        isBn: Boolean,
+        onClaimed: (Sale, List<SaleItem>) -> Unit,
+        onAlreadyResumed: (String) -> Unit,
+        onError: (String) -> Unit
+    ) {
+        if (_heldBillResumeInFlightId.value != null) return
+        _heldBillResumeInFlightId.value = sale.id
+        viewModelScope.launch {
+            try {
+                when (val res = repository.resumeHeldBill(sale, fallbackItems)) {
+                    is HeldBillResumeResult.Claimed -> {
+                        onClaimed(res.sale, res.items)
+                    }
+                    is HeldBillResumeResult.AlreadyResumed -> {
+                        val msg = if (isBn) {
+                            "এই হোল্ড বিলটি অন্য ডিভাইস থেকে ইতিমধ্যেই রিজিউম করা হয়েছে"
+                        } else {
+                            "Already resumed on another device"
+                        }
+                        onAlreadyResumed(msg)
+                    }
+                    is HeldBillResumeResult.AlreadyInProgress -> Unit
+                    is HeldBillResumeResult.Failed -> {
+                        onError(
+                            res.message.ifBlank {
+                                if (isBn) "বিল রিজিউম করা যায়নি" else "Failed to resume held bill"
+                            }
+                        )
+                    }
+                }
+            } finally {
+                _heldBillResumeInFlightId.value = null
+            }
         }
     }
 
@@ -1209,6 +1959,38 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.deleteSale(saleId)
             onComplete()
+        }
+    }
+
+    fun dismissDuplicateWarning(saleId: String, onComplete: () -> Unit = {}) {
+        viewModelScope.launch {
+            repository.dismissDuplicateWarning(saleId)
+            onComplete()
+        }
+    }
+
+    private val _isLoadingOlderSales = MutableStateFlow(false)
+    val isLoadingOlderSales: StateFlow<Boolean> = _isLoadingOlderSales.asStateFlow()
+
+    fun loadOlderSalesHistory(onResult: (Result<Int>) -> Unit = {}) {
+        if (_isLoadingOlderSales.value) return
+        viewModelScope.launch {
+            _isLoadingOlderSales.value = true
+            try {
+                val earliestCompleted = repository.database.saleDao().getAllSalesSync()
+                    .filter { !it.isHeld && !it.paymentMode.equals("HOLD", ignoreCase = true) && !it.isDeleted }
+                    .minOfOrNull { it.datetime }
+                val anchored = repository.getAnchoredRecentWindowStartMs()
+                val cutoffMs = if (earliestCompleted != null && earliestCompleted > 0L) {
+                    minOf(earliestCompleted, anchored)
+                } else {
+                    anchored
+                }
+                val res = repository.loadOlderSalesHistoryBefore(cutoffMs)
+                onResult(res)
+            } finally {
+                _isLoadingOlderSales.value = false
+            }
         }
     }
 
@@ -1259,6 +2041,15 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     fun resumeFromQuotaPauseAndSync() {
         viewModelScope.launch {
             repository.resumeFromQuotaPauseAndSync()
+        }
+    }
+
+    fun retrySyncAfterQuotaPause() {
+        viewModelScope.launch {
+            repository.triggerManualSync(
+                ignoreQuotaPause = true,
+                restartReason = com.example.util.ListenerRestartReason.QUOTA_ERROR_RETRY
+            )
         }
     }
 
@@ -1704,12 +2495,17 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         posSelectedCustomer.value = null
         posSelectedPaymentMode.value = PosCreditSaleLogic.PAYMENT_MODE_CASH
         posCashReceivedInput.value = null
+        posSplitCashInput.value = ""
+        posSplitUpiInput.value = ""
         posDiscountInput.value = "0"
         posIsPercentDiscount.value = false
-        posIsRoundOffEnabled.value = false
+        clearPosCoupon()
+        clearPosLoyaltyRedemption()
+        resetPosRoundOffToDefault()
         posDepositExtraToKhata.value = true
         posDueDate.value = ""
         posIsCompletingSale.value = false
+        posCurrentCheckoutId.value = null
         posHighlightCustomerError.value = false
         posPendingCreditLimitWarning.value = null
         clearSupplierPurchaseBillDraft()
@@ -2006,5 +2802,216 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
 
     fun clearSyncError() {
         DataSyncManager.clearError()
+    }
+
+    fun saveCashRegisterClosing(
+        closing: CashRegisterClosing,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.saveCashRegisterClosing(closing)
+            if (res.isSuccess) {
+                _lastGallaRetainedFloat.value = repository.getLatestRetainedFloatSync()
+                logStaffActivity(
+                    "Saved Galla closing for ${closing.shiftDate} (Counted ₹${"%.2f".format(closing.countedCash)}, Variance ₹${"%.2f".format(closing.variance)})",
+                    category = "OPERATIONS"
+                )
+            }
+            onResult(res)
+        }
+    }
+
+    fun deleteCashRegisterClosing(
+        closing: CashRegisterClosing,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.deleteCashRegisterClosing(closing.id)
+            if (res.isSuccess) {
+                _lastGallaRetainedFloat.value = repository.getLatestRetainedFloatSync()
+                logStaffActivity(
+                    "Deleted Galla closing for ${closing.shiftDate} (Counted ₹${"%.2f".format(closing.countedCash)})",
+                    category = "OPERATIONS"
+                )
+            }
+            onResult(res)
+        }
+    }
+
+    fun addCashDrawerMovement(
+        movement: CashDrawerMovement,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.addCashDrawerMovement(movement)
+            if (res.isSuccess) {
+                logStaffActivity(
+                    "Recorded ${movement.type} ₹${"%.2f".format(movement.amount)} in Galla drawer",
+                    category = "OPERATIONS"
+                )
+            }
+            onResult(res)
+        }
+    }
+
+    fun updateCashDrawerMovement(
+        movement: CashDrawerMovement,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.updateCashDrawerMovement(movement)
+            if (res.isSuccess) {
+                logStaffActivity(
+                    "Updated ${movement.type} ₹${"%.2f".format(movement.amount)} in Galla drawer",
+                    category = "OPERATIONS"
+                )
+            }
+            onResult(res)
+        }
+    }
+
+    fun deleteCashDrawerMovement(
+        movementId: String,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.deleteCashDrawerMovement(movementId)
+            onResult(res)
+        }
+    }
+
+    fun saveRewardCoupon(
+        coupon: RewardCoupon,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.saveRewardCoupon(coupon)
+            if (res.isSuccess) {
+                logStaffActivity("Saved reward coupon '${coupon.code.trim().uppercase()}'", category = "OPERATIONS")
+            }
+            onResult(res)
+        }
+    }
+
+    fun deleteRewardCoupon(
+        couponId: String,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.deleteRewardCoupon(couponId)
+            onResult(res)
+        }
+    }
+
+    fun adjustCustomerLoyaltyPoints(
+        customerId: String,
+        pointsDelta: Double,
+        note: String,
+        onResult: (Result<Customer>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.adjustCustomerLoyaltyPoints(
+                customerId = customerId,
+                pointsDelta = pointsDelta,
+                note = note,
+                staffId = _activeStaffId.value,
+                staffName = _activeStaffName.value
+            )
+            if (res.isSuccess) {
+                val updated = res.getOrNull()
+                if (updated != null && posSelectedCustomer.value?.id == updated.id) {
+                    posSelectedCustomer.value = updated
+                }
+                logStaffActivity(
+                    "Adjusted loyalty points (${if (pointsDelta >= 0) "+" else ""}${"%.1f".format(pointsDelta)} pts) for ${updated?.name ?: customerId}",
+                    category = "OPERATIONS"
+                )
+            }
+            onResult(res)
+        }
+    }
+
+    /**
+     * Loads the customer's most recent completed bill items into [posCartItems],
+     * respecting live stock availability. Returns Pair(addedLinesCount, skippedOutOfStockCount).
+     */
+    fun repeatCustomerLastBill(
+        customerId: String,
+        onResult: (Result<Pair<Int, Int>>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            try {
+                val lastSale = sales.value
+                    .filter {
+                        !it.isDeleted &&
+                            !it.isHeld &&
+                            !it.paymentMode.equals("HOLD", ignoreCase = true) &&
+                            it.customerId == customerId
+                    }
+                    .maxByOrNull { it.datetime }
+                    ?: return@launch onResult(Result.failure(IllegalStateException("No previous bill found")))
+
+                val prevItems = repository.getItemsForSaleSync(lastSale.id)
+                if (prevItems.isEmpty()) {
+                    return@launch onResult(Result.failure(IllegalStateException("Previous bill has no items")))
+                }
+
+                val prodById = products.value.associateBy { it.id }
+                var addedCount = 0
+                var skippedCount = 0
+
+                ensurePosCheckoutId()
+                for (prev in prevItems) {
+                    val product = prodById[prev.productId]
+                    if (product == null || product.isDeleted || product.currentStock <= 0.0001) {
+                        skippedCount++
+                        continue
+                    }
+                    val baseMult = PosCartLogic.toBaseMultiplier(product, prev.unitType, prev.variantBarcode).coerceAtLeast(0.0001)
+                    val alreadyInCartBase = posCartItems
+                        .filter { it.product.id == product.id }
+                        .sumOf { it.quantity * PosCartLogic.toBaseMultiplier(product, it.unitType, it.variantBarcode) }
+                    val remainingBase = (product.currentStock - alreadyInCartBase).coerceAtLeast(0.0)
+                    val maxOrderUnits = remainingBase / baseMult
+                    val qtyToAdd = prev.quantity.coerceAtMost(maxOrderUnits)
+                    if (qtyToAdd <= 0.0001) {
+                        skippedCount++
+                        continue
+                    }
+                    val existingIdx = posCartItems.indexOfFirst {
+                        it.product.id == product.id &&
+                            it.unitType == prev.unitType &&
+                            it.variantBarcode == prev.variantBarcode
+                    }
+                    if (existingIdx >= 0) {
+                        val existing = posCartItems[existingIdx]
+                        posCartItems[existingIdx] = existing.copy(
+                            quantity = BillDiscountCalculator.round2(existing.quantity + qtyToAdd),
+                            exactSubtotal = null
+                        )
+                    } else {
+                        val unitPrice = if (prev.unitPrice > 0.0) prev.unitPrice else product.sellingPrice
+                        val costPrice = if (prev.costPrice > 0.0) prev.costPrice else product.costPrice
+                        posCartItems.add(
+                            CartItem(
+                                id = UUID.randomUUID().toString(),
+                                product = product,
+                                unitType = prev.unitType.ifBlank { product.unitType },
+                                quantity = BillDiscountCalculator.round2(qtyToAdd),
+                                unitPrice = unitPrice,
+                                costPrice = costPrice,
+                                mrp = product.mrp,
+                                variantBarcode = prev.variantBarcode
+                            )
+                        )
+                    }
+                    addedCount++
+                }
+                onResult(Result.success(addedCount to skippedCount))
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                onResult(Result.failure(e))
+            }
+        }
     }
 }

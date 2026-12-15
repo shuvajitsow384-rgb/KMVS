@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Leaderboard
+import androidx.compose.material.icons.filled.PointOfSale
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.WarningAmber
@@ -47,6 +48,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -92,6 +94,7 @@ import com.example.ui.theme.isTabletWidth
 import com.example.util.BengaliReceiptTranslator
 import com.example.util.BillDiscountCalculator
 import com.example.util.BillReturnStatus
+import com.example.util.CategoryMarginStat
 import com.example.util.ExpenseDateUtils
 import com.example.util.PnlCalculations
 import com.example.util.ReturnExchangeCalculator
@@ -107,16 +110,6 @@ private enum class CategorySortOption(val enLabel: String, val bnLabel: String) 
     MARGIN("Margin %", "মার্জিন %"),
     SALES("Sales", "বিক্রয়")
 }
-
-private data class CategoryMarginStat(
-    val name: String,
-    val sales: Double,
-    val cost: Double,
-    val profit: Double,
-    val marginPct: Double,
-    val salesSharePct: Double,
-    val qty: Double
-)
 
 @Composable
 fun DailySalesSummaryDialog(
@@ -134,9 +127,13 @@ fun DailySalesSummaryDialog(
     canDeleteSales: Boolean = true,
     canDeleteReturns: Boolean = canDeleteSales,
     onDeleteSale: (String) -> Unit = {},
+    onDismissDuplicate: (String) -> Unit = {},
     onDeleteReturn: ((String) -> Unit)? = null,
     onProcessReturn: ((SaleReturn, List<ReturnItem>) -> Unit)? = null,
     onEnsureShareToken: ((String, (String?) -> Unit) -> Unit)? = null,
+    isLoadingOlderHistory: Boolean = false,
+    onLoadOlderHistory: (() -> Unit)? = null,
+    onOpenGallaRegister: (() -> Unit)? = null,
     onDismissRequest: () -> Unit
 ) {
     val context = LocalContext.current
@@ -198,6 +195,10 @@ fun DailySalesSummaryDialog(
 
     val productMap = remember(products) { products.associateBy { it.id } }
     val itemsBySaleId = remember(allSaleItems) { allSaleItems.groupBy { it.saleId } }
+    val allCompletedSalesById = remember(sales) {
+        sales.filter { !it.isHeld && !it.paymentMode.equals("HOLD", ignoreCase = true) }
+            .associateBy { it.id }
+    }
     val suspectedDuplicateIds = remember(sales, itemsBySaleId) {
         SalesHistoryHelper.findSuspectedDuplicateSaleIds(sales, itemsBySaleId)
     }
@@ -205,19 +206,6 @@ fun DailySalesSummaryDialog(
     fun calculateProfitForSale(sale: Sale): Double {
         return PnlCalculations.calculateBillProfit(sale, itemsBySaleId[sale.id].orEmpty(), productMap)
     }
-
-    val returnPnlAdj = remember(filteredReturns, allReturnItems, productMap) {
-        ReturnExchangeCalculator.computePeriodPnlAdjustment(
-            periodReturns = filteredReturns,
-            allReturnItems = allReturnItems,
-            productMap = productMap
-        )
-    }
-
-    // Revenue, Gross Profit & Net Profit (adjusted for returns & replacements)
-    val totalRevenue = filteredSales.sumOf { PnlCalculations.resolveSaleRevenue(it) } + returnPnlAdj.revenueAdjustment
-    val totalProfit = filteredSales.sumOf { calculateProfitForSale(it) } +
-        (returnPnlAdj.revenueAdjustment - returnPnlAdj.cogsAdjustment)
 
     val periodFilteredExpenses = remember(expenses, selectedTimeTab, todayDateStr, yesterdayDateStr) {
         expenses.filter { exp ->
@@ -229,24 +217,45 @@ fun DailySalesSummaryDialog(
         }
     }
 
-    val periodShopExpenses = remember(periodFilteredExpenses) {
-        periodFilteredExpenses.filterNot { exp ->
-            ExpenseDateUtils.isPersonalUseExpense(exp) || ExpenseDateUtils.isStockLossExpense(exp)
-        }.sumOf { it.amount }
-    }
-
-    val periodStockLoss = remember(periodFilteredExpenses, stockOutEntries, productMap, selectedTimeTab, todayStart, yesterdayStart) {
-        val periodStockOuts = stockOutEntries.filter { entry ->
+    val periodStockOuts = remember(stockOutEntries, selectedTimeTab, todayStart, yesterdayStart) {
+        stockOutEntries.filter { entry ->
             when (selectedTimeTab) {
                 0 -> entry.datetime >= todayStart
                 1 -> entry.datetime in yesterdayStart..yesterdayEnd
                 else -> true
             }
         }
-        PnlCalculations.computePeriodStockLoss(periodFilteredExpenses, periodStockOuts, productMap)
     }
 
-    val netProfit = totalProfit - periodShopExpenses - periodStockLoss
+    val periodSummary = remember(
+        filteredSales,
+        filteredReturns,
+        allSaleItems,
+        allReturnItems,
+        products,
+        periodFilteredExpenses,
+        periodStockOuts,
+        allCompletedSalesById
+    ) {
+        PnlCalculations.calculateSummaryFromFiltered(
+            filteredSales = filteredSales,
+            filteredReturns = filteredReturns,
+            allSaleItems = allSaleItems,
+            allReturnItems = allReturnItems,
+            products = products,
+            filteredExpenses = periodFilteredExpenses,
+            filteredStockOutEntries = periodStockOuts,
+            allCompletedSalesById = allCompletedSalesById
+        )
+    }
+    val returnPnlAdj = periodSummary.returnAdjustment
+    val totalRevenue = periodSummary.totalBilledRevenue
+    val totalProfit = periodSummary.grossBilledProfit
+    val totalRoundOffAdjustment = periodSummary.roundOffAdjustment
+    val productProfitBeforeRoundOff = periodSummary.productProfitBeforeRoundOff
+    val periodShopExpenses = periodSummary.shopOperatingExpensesTotal
+    val periodStockLoss = periodSummary.stockLossTotal
+    val netProfit = periodSummary.netBilledProfit
 
     // Payment Mode Aggregations grouped by behavior type (Cash-like, Bank/UPI-like, Credit)
     // Guarantees cashTotal + upiTotal + creditTotal == totalRevenue across built-in, custom, and split bills.
@@ -296,77 +305,25 @@ fun DailySalesSummaryDialog(
         totalRevenue / filteredSales.size
     } else 0.0
 
-    // Category Profit Margins (net of bill discounts, returns & exchanges)
-    val categoryStats = remember(filteredSales, allSaleItems, filteredReturns, allReturnItems, productMap, isBn) {
-        val saleIds = filteredSales.map { it.id }.toSet()
-        val filteredSalesById = filteredSales.associateBy { it.id }
-        val periodItems = allSaleItems.filter { it.saleId in saleIds }
-        val retIds = filteredReturns.map { it.id }.toSet()
-        val periodRetItems = allReturnItems.filter { it.returnId in retIds }
-        if (periodItems.isEmpty() && periodRetItems.isEmpty()) return@remember emptyList()
-
-        val discountSharesBySaleId = filteredSales.associate { s ->
-            s.id to BillDiscountCalculator.resolveItemDiscountShares(s, itemsBySaleId[s.id].orEmpty())
-        }
-
-        val uncategorized = if (isBn) "অন্যান্য" else "Uncategorized"
-        data class CatAccum(var sales: Double = 0.0, var cost: Double = 0.0, var qty: Double = 0.0)
-        val accumByCat = linkedMapOf<String, CatAccum>()
-
-        periodItems.forEach { item ->
-            val catName = productMap[item.productId]?.category?.trim()?.takeIf { it.isNotBlank() } ?: uncategorized
-            val share = discountSharesBySaleId[item.saleId]?.get(item.id) ?: 0.0
-            val itemNetSales = PnlCalculations.resolveSaleItemNetRevenue(item, share)
-            val itemCost = PnlCalculations.resolveSaleItemCost(item, productMap)
-            val acc = accumByCat.getOrPut(catName) { CatAccum() }
-            acc.sales += itemNetSales
-            acc.cost += itemCost
-            acc.qty += item.quantity
-        }
-
-        periodRetItems.forEach { rItem ->
-            val prod = productMap[rItem.productId]
-            val catName = prod?.category?.trim()?.takeIf { it.isNotBlank() } ?: uncategorized
-            val lineCost = ReturnExchangeCalculator.resolveReturnItemLineCost(rItem, prod)
-            val acc = accumByCat.getOrPut(catName) { CatAccum() }
-            if (ReturnExchangeCalculator.isReplacementItem(rItem)) {
-                acc.sales += rItem.subtotal
-                acc.cost += lineCost
-                acc.qty += rItem.quantity
-            } else {
-                acc.sales -= rItem.subtotal
-                acc.cost -= lineCost
-                acc.qty -= rItem.quantity
-            }
-        }
-
-        val nonEmpty = accumByCat.entries.mapNotNull { (name, acc) ->
-            val cleanSales = ReturnExchangeCalculator.round2(acc.sales)
-            val cleanCost = ReturnExchangeCalculator.round2(acc.cost)
-            val cleanProfit = ReturnExchangeCalculator.round2(cleanSales - cleanCost)
-            val cleanQty = ReturnExchangeCalculator.roundQty(acc.qty.coerceAtLeast(0.0))
-            if (abs(cleanSales) <= 0.005 && abs(cleanCost) <= 0.005 && abs(cleanProfit) <= 0.005 && cleanQty <= 0.0005) {
-                null
-            } else {
-                Triple(name, Triple(cleanSales, cleanCost, cleanProfit), cleanQty)
-            }
-        }
-
-        val totalCatSales = nonEmpty.sumOf { it.second.first.coerceAtLeast(0.0) }
-        nonEmpty.map { (name, financials, qty) ->
-            val (salesAmt, costAmt, profitAmt) = financials
-            val marginPct = if (salesAmt > 0.005) (profitAmt / salesAmt) * 100.0 else 0.0
-            val sharePct = if (totalCatSales > 0.005) (salesAmt.coerceAtLeast(0.0) / totalCatSales) * 100.0 else 0.0
-            CategoryMarginStat(
-                name = name,
-                sales = salesAmt,
-                cost = costAmt,
-                profit = profitAmt,
-                marginPct = marginPct,
-                salesSharePct = sharePct,
-                qty = qty
-            )
-        }
+    // Category Profit Margins (net of bill discounts, proportional round-off, returns & exchanges)
+    val categoryStats = remember(
+        filteredSales,
+        allSaleItems,
+        filteredReturns,
+        allReturnItems,
+        products,
+        isBn,
+        allCompletedSalesById
+    ) {
+        PnlCalculations.computeCategoryMarginStats(
+            filteredSales = filteredSales,
+            allSaleItems = allSaleItems,
+            filteredReturns = filteredReturns,
+            allReturnItems = allReturnItems,
+            products = products,
+            isBn = isBn,
+            allSalesById = allCompletedSalesById
+        )
     }
 
     val billAdjBySaleId = remember(filteredSales, allSaleItems, returns, allReturnItems, productMap) {
@@ -421,16 +378,20 @@ fun DailySalesSummaryDialog(
                 ) {
                     val appColors = MaterialTheme.appColors
                     // Header
-                    Row(
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        // Row 1: [bar-chart icon box (44.dp, fixed)] + [Column with weight(1f): title and subtitle] + [Close IconButton]
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = appColors.lightGreenTint,
-                                modifier = Modifier.size(42.dp)
+                                modifier = Modifier.size(44.dp)
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
@@ -441,95 +402,148 @@ fun DailySalesSummaryDialog(
                                     )
                                 }
                             }
-                            Spacer(modifier = Modifier.width(12.dp))
-                            Column {
+
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
                                 Text(
                                     text = if (isBn) "দৈনিক বিক্রয় সারাংশ" else "Daily Sales Summary",
-                                    style = MaterialTheme.typography.titleLarge,
-                                    fontWeight = FontWeight.Bold
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = appColors.textPrimary
                                 )
                                 Text(
                                     text = if (isBn) "মোট বিলিং ও লাভের বিশ্লেষণ" else "Aggregated billing & profit insights",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = appColors.textSecondary
+                                )
+                            }
+
+                            IconButton(
+                                onClick = onDismissRequest,
+                                modifier = Modifier.minimumInteractiveComponentSize()
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = if (isBn) "বন্ধ করুন" else "Close",
+                                    tint = appColors.textSecondary
                                 )
                             }
                         }
 
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = appColors.infoTint,
-                                border = BorderStroke(1.dp, appColors.infoAccent.copy(alpha = 0.45f)),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable {
-                                        salesHistoryInitialSaleId = null
-                                        showSalesHistoryModal = true
-                                    }
-                                    .testTag("daily_summary_open_history_button")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                        // Row 2: "Galla" and "Full History" as two OutlinedButtons, each weight(1f), maxLines = 1, small horizontal content padding, spacedBy 8.dp
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (onOpenGallaRegister != null) {
+                                OutlinedButton(
+                                    onClick = { onOpenGallaRegister() },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, appColors.warningAccent.copy(alpha = 0.5f)),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = appColors.lightGoldTint,
+                                        contentColor = appColors.warningAccent
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .heightIn(min = 40.dp)
+                                        .testTag("daily_summary_galla_button")
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.History,
+                                        imageVector = Icons.Default.PointOfSale,
                                         contentDescription = null,
-                                        tint = appColors.infoAccent,
-                                        modifier = Modifier.size(16.dp)
+                                        modifier = Modifier.size(16.dp),
+                                        tint = appColors.warningAccent
                                     )
-                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = if (isBn) "সব ইতিহাস" else "Full History",
-                                        fontSize = 12.sp,
+                                        text = if (isBn) "গাল্লা" else "Galla",
+                                        style = MaterialTheme.typography.bodySmall,
                                         fontWeight = FontWeight.Bold,
-                                        color = appColors.infoAccent
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        color = appColors.warningAccent
                                     )
                                 }
                             }
 
-                            IconButton(onClick = onDismissRequest) {
-                                Icon(imageVector = Icons.Default.Close, contentDescription = "Close")
-                            }
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.height(14.dp))
-
-                    // Timeframe Chips: Today | Yesterday | All Time (selected = gold)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        listOf(
-                            if (isBn) "আজ" else "Today",
-                            if (isBn) "গতকাল" else "Yesterday",
-                            if (isBn) "সব সময়" else "All Time"
-                        ).forEachIndexed { index, label ->
-                            val isSelected = selectedTimeTab == index
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = if (isSelected) appColors.accentGold else appColors.cardSurface,
-                                border = if (isSelected) null else BorderStroke(1.dp, appColors.cardBorder),
+                            OutlinedButton(
+                                onClick = {
+                                    salesHistoryInitialSaleId = null
+                                    showSalesHistoryModal = true
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, appColors.infoAccent.copy(alpha = 0.45f)),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    containerColor = appColors.infoTint,
+                                    contentColor = appColors.infoAccent
+                                ),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                                 modifier = Modifier
                                     .weight(1f)
-                                    .clickable { selectedTimeTab = index }
+                                    .heightIn(min = 40.dp)
+                                    .testTag("daily_summary_open_history_button")
                             ) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier.padding(vertical = 9.dp)
+                                Icon(
+                                    imageVector = Icons.Default.History,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = appColors.infoAccent
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = if (isBn) "সব ইতিহাস" else "Full History",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = appColors.infoAccent
+                                )
+                            }
+                        }
+
+                        // Row 3: "Today", "Yesterday", "All Time" selector buttons, each weight(1f), maxLines = 1. Selected = gold (0xFFC9981A) with white text, unselected = light lavender (0xFFEDE9FE)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf(
+                                if (isBn) "আজ" else "Today",
+                                if (isBn) "গতকাল" else "Yesterday",
+                                if (isBn) "সব সময়" else "All Time"
+                            ).forEachIndexed { index, label ->
+                                val isSelected = selectedTimeTab == index
+                                val unselectedBg = if (appColors.isDark) Color(0xFF2B2340) else Color(0xFFEDE9FE)
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (isSelected) Color(0xFFC9981A) else unselectedBg,
+                                    border = if (isSelected) null else BorderStroke(1.dp, appColors.cardBorder),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { selectedTimeTab = index }
                                 ) {
-                                    Text(
-                                        text = label,
-                                        color = if (isSelected) {
-                                            if (appColors.isDark) Color(0xFF1F1600) else Color.White
-                                        } else {
-                                            appColors.textPrimary
-                                        },
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 13.sp
-                                    )
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            color = if (isSelected) Color.White else appColors.textPrimary,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 12.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -608,6 +622,55 @@ fun DailySalesSummaryDialog(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
+                        }
+                    }
+
+                    // Round-Off Profit Adjustment banner inside Daily Sales Summary
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = appColors.elevatedSurface,
+                        border = BorderStroke(1.dp, appColors.cardBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("daily_summary_round_off_row")
+                    ) {
+                        val roundSign = if (totalRoundOffAdjustment > 0.005) "+" else ""
+                        val roundColor = when {
+                            totalRoundOffAdjustment > 0.005 -> appColors.successGreen
+                            totalRoundOffAdjustment < -0.005 -> appColors.dangerAccent
+                            else -> appColors.textSecondary
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isBn) "রাউন্ড-অফ সমন্বয় (Round-Off Adjustment)" else "Round-Off Adjustment",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = appColors.textPrimary
+                                )
+                                Text(
+                                    text = if (isBn) {
+                                        "রাউন্ড-অফ বাদে পণ্যের লাভ: ${PnlCalculations.formatInr(productProfitBeforeRoundOff)}"
+                                    } else {
+                                        "Product profit excl. round-off: ${PnlCalculations.formatInr(productProfitBeforeRoundOff)}"
+                                    },
+                                    fontSize = 10.5.sp,
+                                    color = appColors.textSecondary
+                                )
+                            }
+                            Text(
+                                text = "$roundSign${PnlCalculations.formatInr(totalRoundOffAdjustment)}",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = roundColor
+                            )
                         }
                     }
 
@@ -1337,13 +1400,22 @@ fun DailySalesSummaryDialog(
                             onClick = onDismissRequest,
                             modifier = Modifier
                                 .weight(1f)
-                                .then(if (tabletWidth) Modifier.heightIn(min = TABLET_MIN_TOUCH_TARGET) else Modifier),
+                                .then(if (tabletWidth) Modifier.heightIn(min = TABLET_MIN_TOUCH_TARGET) else Modifier)
+                                .testTag("daily_summary_close_button"),
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = appColors.primaryButtonBg,
                                 contentColor = Color.White
                             )
                         ) {
+                            Text(
+                                text = if (isBn) "বন্ধ করুন" else "Close",
+                                fontSize = adaptiveBodySize(14.sp),
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }
@@ -1395,9 +1467,12 @@ fun DailySalesSummaryDialog(
                     canDeleteSales = canDeleteSales,
                     canDeleteReturns = canDeleteReturns,
                     onDeleteSale = onDeleteSale,
+                    onDismissDuplicate = onDismissDuplicate,
                     onDeleteReturn = onDeleteReturn,
                     onProcessReturn = onProcessReturn,
                     onEnsureShareToken = onEnsureShareToken,
+                    isLoadingOlderHistory = isLoadingOlderHistory,
+                    onLoadOlderHistory = onLoadOlderHistory,
                     onDismissRequest = {
                         showSalesHistoryModal = false
                         salesHistoryInitialSaleId = null

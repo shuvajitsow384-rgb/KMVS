@@ -159,7 +159,11 @@ fun ScannerSettingsCard(
             )
             Spacer(modifier = Modifier.width(8.dp))
             Text(
-                text = if (isBn) "টেস্ট স্ক্যান (মান ও ফরম্যাট দেখুন)" else "Test Scan (Decoded Value & Format)",
+                text = if (isBn) {
+                    "স্ক্যানার টেস্ট (রেজোলিউশন, FPS ও ফরম্যাট)"
+                } else {
+                    "Scanner Test (Resolution, FPS & Format)"
+                },
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
                 color = Color.White

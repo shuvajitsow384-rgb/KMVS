@@ -794,4 +794,732 @@ describe("Private Customer Khata Firestore Security Rules", () => {
     await assertSucceeds(custDb.doc(`khata_accounts/${custUid}`).get());
     await assertSucceeds(custDb.collection(`khata_accounts/${custUid}/entries`).get());
   });
+
+  it("allows owner & approved staff to sync held_bills with device attribution and blocks customers, anon, and invalid payloads", async () => {
+    const anonDb = testEnv.unauthenticatedContext().firestore();
+    const custDb = ctxCustomer("custA", "a@example.com").firestore();
+    const staffDb = ctxStaff().firestore();
+    const ownerDb = ctxOwner().firestore();
+
+    const validHeldBill = {
+      id: "held-bill-1",
+      datetime: Date.now(),
+      updatedAt: Date.now(),
+      totalAmount: 60.0,
+      discount: 0.0,
+      discountType: "",
+      discountValue: 0.0,
+      discountPaise: 0,
+      discountPercent: 0.0,
+      finalAmount: 60.0,
+      roundOffPaise: 0,
+      paymentMode: "HOLD",
+      isHeld: true,
+      customerId: "",
+      customerName: "Walk-in Customer",
+      previousBalance: 0.0,
+      notes: "[HELD_MODE:CASH]",
+      staffId: STAFF_EMAIL,
+      staffName: "Cashier",
+      heldByDeviceId: "dev-tablet-1",
+      heldByDeviceName: "Samsung Galaxy Tab",
+      items: [
+        {
+          id: "hi-1",
+          saleId: "held-bill-1",
+          productId: "prod-1",
+          productNameEn: "Potato",
+          unitType: "kg",
+          quantity: 5.0,
+          unitPrice: 12.0,
+          subtotal: 60.0,
+        },
+      ],
+    };
+
+    // Staff creates held bill -> succeeds; owner & staff can read/list -> succeeds
+    await assertSucceeds(staffDb.doc("held_bills/held-bill-1").set(validHeldBill));
+    await assertSucceeds(ownerDb.doc("held_bills/held-bill-1").get());
+    await assertSucceeds(ownerDb.collection("held_bills").get());
+
+    // Anon and signed-in customers CANNOT read, list, create, update, or delete held_bills
+    await assertFails(anonDb.doc("held_bills/held-bill-1").get());
+    await assertFails(anonDb.collection("held_bills").get());
+    await assertFails(anonDb.doc("held_bills/held-anon").set(validHeldBill));
+    await assertFails(custDb.doc("held_bills/held-bill-1").get());
+    await assertFails(custDb.collection("held_bills").get());
+    await assertFails(custDb.doc("held_bills/held-cust").set(validHeldBill));
+    await assertFails(custDb.doc("held_bills/held-bill-1").delete());
+
+    // Invalid types or > 200 items rejected for staff
+    await assertFails(
+      staffDb.doc("held_bills/held-bad-type").set({
+        ...validHeldBill,
+        id: "held-bad-type",
+        finalAmount: "not-a-number",
+      })
+    );
+    const tooManyHeldItems = Array.from({ length: 201 }, (_, i) => ({
+      id: `hi-${i}`,
+      productId: `p-${i}`,
+      quantity: 1,
+      unitPrice: 10,
+      subtotal: 10,
+    }));
+    await assertFails(
+      staffDb.doc("held_bills/held-too-many").set({
+        ...validHeldBill,
+        id: "held-too-many",
+        items: tooManyHeldItems,
+      })
+    );
+
+    // Owner/staff can delete held bill when resumed or discarded
+    await assertSucceeds(ownerDb.doc("held_bills/held-bill-1").delete());
+  });
+
+  it("allows owner & approved staff to write sales with device attribution and duplicateDismissed and validates field types", async () => {
+    const anonDb = testEnv.unauthenticatedContext().firestore();
+    const custDb = ctxCustomer("custA", "a@example.com").firestore();
+    const staffDb = ctxStaff().firestore();
+    const ownerDb = ctxOwner().firestore();
+
+    const validSale = {
+      id: "sale-dedupe-1",
+      datetime: Date.now(),
+      totalAmount: 100.0,
+      discount: 0.0,
+      finalAmount: 100.0,
+      receivedAmount: 100.0,
+      dueAmount: 0.0,
+      paymentMode: "CASH",
+      customerId: "",
+      customerName: "Walk-in Customer",
+      createdByDeviceId: "dev-phone-1",
+      createdByDeviceName: "Redmi Note",
+      duplicateDismissed: false,
+    };
+
+    // Staff can create a sale and later sync duplicateDismissed = true; owner can read & update
+    await assertSucceeds(staffDb.doc("sales/sale-dedupe-1").set(validSale));
+    await assertSucceeds(
+      ownerDb.doc("sales/sale-dedupe-1").set({ duplicateDismissed: true }, { merge: true })
+    );
+    await assertSucceeds(staffDb.doc("sales/sale-dedupe-1").get());
+
+    // Invalid types rejected
+    await assertFails(
+      staffDb.doc("sales/sale-dedupe-bad").set({
+        ...validSale,
+        id: "sale-dedupe-bad",
+        duplicateDismissed: "yes",
+      })
+    );
+    await assertFails(
+      staffDb.doc("sales/sale-dedupe-bad2").set({
+        ...validSale,
+        id: "sale-dedupe-bad2",
+        createdByDeviceId: 12345,
+      })
+    );
+
+    // Anon and customers cannot read or modify /sales
+    await assertFails(anonDb.doc("sales/sale-dedupe-1").get());
+    await assertFails(custDb.doc("sales/sale-dedupe-1").set({ duplicateDismissed: true }, { merge: true }));
+    await assertFails(custDb.doc("sales/sale-dedupe-1").delete());
+
+    // Cleanup by owner succeeds
+    await assertSucceeds(ownerDb.doc("sales/sale-dedupe-1").delete());
+  });
+
+  it("validates isDeleted/deletedAt on sales and allows authorized staff to delete sales, items, ledger, and public_ledger mirrors", async () => {
+    const anonDb = testEnv.unauthenticatedContext().firestore();
+    const custDb = ctxCustomer("custA", "a@example.com").firestore();
+    const staffDb = ctxStaff().firestore();
+    const ownerDb = ctxOwner().firestore();
+
+    await assertSucceeds(
+      staffDb.doc("sales/sale-del-1").set({
+        id: "sale-del-1",
+        datetime: Date.now(),
+        totalAmount: 100,
+        discount: 0,
+        finalAmount: 100,
+        receivedAmount: 40,
+        dueAmount: 60,
+        paymentMode: "CREDIT",
+        customerId: "c-internal-a",
+        customerName: "Customer A",
+        isDeleted: false,
+        deletedAt: 0,
+      })
+    );
+    await assertSucceeds(
+      staffDb.doc("sale_items/si-del-1").set({
+        id: "si-del-1",
+        saleId: "sale-del-1",
+        productId: "p1",
+        quantity: 2,
+        subtotal: 100,
+      })
+    );
+    await assertSucceeds(
+      staffDb.doc("ledger_entries/le-del-1").set({
+        id: "le-del-1",
+        partyType: "CUSTOMER",
+        partyId: "c-internal-a",
+        type: "CREDIT",
+        amount: 60,
+        datetime: Date.now(),
+        referenceId: "sale-del-1",
+      })
+    );
+    await assertSucceeds(
+      staffDb.doc("customers/c-internal-a/public_ledger/le-del-1").set({
+        id: "le-del-1",
+        partyType: "CUSTOMER",
+        partyId: "c-internal-a",
+        type: "CREDIT",
+        amount: 60,
+        datetime: Date.now(),
+        referenceId: "sale-del-1",
+      })
+    );
+
+    // Optional soft-delete fields validate cleanly on update; invalid types rejected
+    await assertSucceeds(
+      staffDb.doc("sales/sale-del-1").set(
+        { isDeleted: true, deletedAt: Date.now() },
+        { merge: true }
+      )
+    );
+    await assertFails(
+      staffDb.doc("sales/sale-del-bad-1").set({
+        id: "sale-del-bad-1",
+        isDeleted: "yes",
+      })
+    );
+    await assertFails(
+      staffDb.doc("sales/sale-del-bad-2").set({
+        id: "sale-del-bad-2",
+        deletedAt: "not-a-number",
+      })
+    );
+
+    // Anon and customers cannot delete sales or public_ledger mirrors
+    await assertFails(anonDb.doc("sales/sale-del-1").delete());
+    await assertFails(custDb.doc("sales/sale-del-1").delete());
+    await assertFails(custDb.doc("customers/c-internal-a/public_ledger/le-del-1").delete());
+
+    // Staff/owner can delete sale, sub-item, ledger entry, and public_ledger mirror
+    await assertSucceeds(staffDb.doc("sales/sale-del-1").delete());
+    await assertSucceeds(staffDb.doc("sale_items/si-del-1").delete());
+    await assertSucceeds(staffDb.doc("ledger_entries/le-del-1").delete());
+    await assertSucceeds(ownerDb.doc("customers/c-internal-a/public_ledger/le-del-1").delete());
+  });
+
+  it("supports incremental updatedAt > watermark queries, 30-day sales queries, and soft-delete tombstones across core collections", async () => {
+    const anonDb = testEnv.unauthenticatedContext().firestore();
+    const custDb = ctxCustomer("custA", "a@example.com").firestore();
+    const staffDb = ctxStaff().firestore();
+    const now = Date.now();
+    const watermark = now - 60_000;
+
+    // Staff writes soft-delete tombstones with updatedAt across products, customers, ledger_entries, sales
+    await assertSucceeds(
+      staffDb.doc("products/prod-tomb-1").set(
+        { id: "prod-tomb-1", isDeleted: true, deletedAt: now, updatedAt: now },
+        { merge: true }
+      )
+    );
+    await assertSucceeds(
+      staffDb.doc("customers/c-tomb-1").set(
+        { id: "c-tomb-1", isDeleted: true, deletedAt: now, updatedAt: now },
+        { merge: true }
+      )
+    );
+    await assertSucceeds(
+      staffDb.doc("ledger_entries/le-tomb-1").set(
+        { id: "le-tomb-1", isDeleted: true, deletedAt: now, updatedAt: now },
+        { merge: true }
+      )
+    );
+    await assertSucceeds(
+      staffDb.doc("sales/sale-tomb-1").set(
+        { id: "sale-tomb-1", datetime: now - 5_000, isDeleted: true, deletedAt: now, updatedAt: now },
+        { merge: true }
+      )
+    );
+
+    // Invalid tombstone field types rejected
+    await assertFails(
+      staffDb.doc("products/prod-bad-tomb").set({ id: "prod-bad-tomb", isDeleted: "true", updatedAt: now })
+    );
+    await assertFails(
+      staffDb.doc("customers/c-bad-tomb").set({ id: "c-bad-tomb", deletedAt: "invalid", updatedAt: now })
+    );
+    await assertFails(
+      staffDb.doc("ledger_entries/le-bad-tomb").set({ id: "le-bad-tomb", updatedAt: "not-epoch" })
+    );
+
+    // Incremental updatedAt > watermark queries succeed for staff
+    await assertSucceeds(staffDb.collection("products").where("updatedAt", ">", watermark).get());
+    await assertSucceeds(staffDb.collection("customers").where("updatedAt", ">", watermark).get());
+    await assertSucceeds(staffDb.collection("ledger_entries").where("updatedAt", ">", watermark).get());
+    await assertSucceeds(staffDb.collection("sales").where("updatedAt", ">", watermark).get());
+
+    // 30-day live sales initial seed & on-demand older sales queries succeed for staff
+    const thirtyDaysAgo = now - 30 * 24 * 60 * 60 * 1000;
+    await assertSucceeds(staffDb.collection("sales").where("datetime", ">=", thirtyDaysAgo).get());
+    await assertSucceeds(
+      staffDb.collection("sales").where("datetime", "<", thirtyDaysAgo).orderBy("datetime", "desc").get()
+    );
+
+    // Anon and customers CANNOT run incremental collection queries
+    await assertFails(anonDb.collection("products").where("updatedAt", ">", watermark).get());
+    await assertFails(anonDb.collection("sales").where("updatedAt", ">", watermark).get());
+    await assertFails(custDb.collection("products").where("updatedAt", ">", watermark).get());
+    await assertFails(custDb.collection("ledger_entries").where("updatedAt", ">", watermark).get());
+    await assertFails(custDb.collection("sales").where("updatedAt", ">", watermark).get());
+    await assertFails(custDb.collection("customers").where("updatedAt", ">", watermark).get());
+  });
+
+  it("enforces staff-only access and schema validation on cash_register_closings, cash_drawer_movements, reward_coupons, loyalty_transactions, and customer/sale loyalty fields", async () => {
+    const anonDb = testEnv.unauthenticatedContext().firestore();
+    const custDb = ctxCustomer("custA", "a@example.com").firestore();
+    const staffDb = ctxStaff().firestore();
+    const ownerDb = ctxOwner().firestore();
+    const now = Date.now();
+
+    // Customer & Sale loyalty/coupon fields validate cleanly
+    await assertSucceeds(
+      staffDb.doc("customers/cust-loyal-1").set({
+        id: "cust-loyal-1",
+        name: "Ramesh Pal",
+        phone: "9876543210",
+        balance: 0,
+        loyaltyPoints: 45,
+        lifetimeLoyaltyPoints: 260,
+        lastPurchaseAt: now,
+        isDeleted: false,
+        deletedAt: 0,
+        updatedAt: now,
+      })
+    );
+    await assertFails(
+      staffDb.doc("customers/cust-loyal-bad").set({
+        id: "cust-loyal-bad",
+        loyaltyPoints: "fifty",
+      })
+    );
+    await assertSucceeds(
+      staffDb.doc("sales/sale-loyal-1").set({
+        id: "sale-loyal-1",
+        datetime: now,
+        totalAmount: 500,
+        discount: 0,
+        finalAmount: 430,
+        receivedAmount: 430,
+        dueAmount: 0,
+        paymentMode: "CASH",
+        customerId: "cust-loyal-1",
+        customerName: "Ramesh Pal",
+        loyaltyPointsEarned: 4,
+        loyaltyPointsRedeemed: 20,
+        loyaltyDiscountAmount: 20,
+        appliedCouponCode: "FEST50",
+        couponDiscountAmount: 50,
+        isDeleted: false,
+        deletedAt: 0,
+        updatedAt: now,
+      })
+    );
+    await assertFails(
+      staffDb.doc("sales/sale-loyal-bad").set({
+        id: "sale-loyal-bad",
+        couponDiscountAmount: "50",
+      })
+    );
+
+    // 1. cash_register_closings
+    await assertSucceeds(
+      staffDb.doc("cash_register_closings/close-1").set({
+        id: "close-1",
+        shiftDate: "2026-12-12",
+        openedAt: now - 3600_000,
+        closedAt: now,
+        openingFloat: 500,
+        expectedCash: 2500,
+        countedCash: 2500,
+        variance: 0,
+        retainedFloatForNextDay: 500,
+        handedOverAmount: 2000,
+        denominationsJson: '{"notes":{"500":4,"100":5},"coinsRupees":0}',
+        closedByStaffId: STAFF_EMAIL,
+        closedByStaffName: "Cashier",
+        isDeleted: false,
+        deletedAt: 0,
+        updatedAt: now,
+      })
+    );
+    await assertFails(
+      staffDb.doc("cash_register_closings/close-bad").set({
+        id: "close-bad",
+        countedCash: "invalid",
+      })
+    );
+    await assertFails(anonDb.doc("cash_register_closings/close-1").get());
+    await assertFails(custDb.collection("cash_register_closings").get());
+    await assertFails(
+      custDb.doc("cash_register_closings/close-cust").set({ id: "close-cust", countedCash: 100 })
+    );
+
+    // 2. cash_drawer_movements
+    await assertSucceeds(
+      staffDb.doc("cash_drawer_movements/mv-1").set({
+        id: "mv-1",
+        datetime: now,
+        type: "CASH_DROP",
+        amount: 1000,
+        note: "Safe drop",
+        staffId: STAFF_EMAIL,
+        staffName: "Cashier",
+        isDeleted: false,
+        deletedAt: 0,
+        updatedAt: now,
+      })
+    );
+    await assertFails(
+      staffDb.doc("cash_drawer_movements/mv-bad-type").set({
+        id: "mv-bad-type",
+        type: "UNKNOWN_TYPE",
+        amount: 100,
+      })
+    );
+    await assertFails(
+      staffDb.doc("cash_drawer_movements/mv-neg").set({
+        id: "mv-neg",
+        type: "FLOAT_IN",
+        amount: -50,
+      })
+    );
+    await assertFails(anonDb.collection("cash_drawer_movements").get());
+    await assertFails(custDb.doc("cash_drawer_movements/mv-1").get());
+
+    // 3. reward_coupons
+    await assertSucceeds(
+      staffDb.doc("reward_coupons/cpn-1").set({
+        id: "cpn-1",
+        code: "FEST50",
+        titleEn: "Festival Flat 50",
+        titleBn: "উৎসব ৫০ টাকা ছাড়",
+        discountType: "FLAT",
+        discountValue: 50,
+        minBillAmount: 300,
+        maxDiscountAmount: 50,
+        maxTotalUses: 100,
+        usedCount: 1,
+        expiryTimestamp: 0,
+        isActive: true,
+        createdAt: now,
+        isDeleted: false,
+        deletedAt: 0,
+        updatedAt: now,
+      })
+    );
+    await assertFails(
+      staffDb.doc("reward_coupons/cpn-bad").set({
+        id: "cpn-bad",
+        discountType: "BOGO",
+        discountValue: 50,
+      })
+    );
+    await assertFails(anonDb.doc("reward_coupons/cpn-1").get());
+    await assertFails(custDb.collection("reward_coupons").get());
+
+    // 4. loyalty_transactions
+    await assertSucceeds(
+      staffDb.doc("loyalty_transactions/ltx-1").set({
+        id: "ltx-1",
+        customerId: "cust-loyal-1",
+        customerName: "Ramesh Pal",
+        saleId: "sale-loyal-1",
+        type: "EARN",
+        pointsDelta: 4,
+        rupeeValue: 4,
+        datetime: now,
+        note: "Earned on Bill #LOYAL1",
+        isDeleted: false,
+        deletedAt: 0,
+        updatedAt: now,
+      })
+    );
+    await assertFails(
+      staffDb.doc("loyalty_transactions/ltx-bad").set({
+        id: "ltx-bad",
+        type: "HACK",
+        pointsDelta: 999,
+      })
+    );
+    await assertFails(anonDb.collection("loyalty_transactions").get());
+    await assertFails(custDb.doc("loyalty_transactions/ltx-1").get());
+
+    // Incremental updatedAt queries succeed for owner/staff & fail for customers
+    await assertSucceeds(ownerDb.collection("cash_register_closings").where("updatedAt", ">", 0).get());
+    await assertSucceeds(staffDb.collection("cash_drawer_movements").where("updatedAt", ">", 0).get());
+    await assertSucceeds(staffDb.collection("reward_coupons").where("updatedAt", ">", 0).get());
+    await assertSucceeds(staffDb.collection("loyalty_transactions").where("updatedAt", ">", 0).get());
+    await assertFails(custDb.collection("reward_coupons").where("updatedAt", ">", 0).get());
+    await assertFails(custDb.collection("loyalty_transactions").where("updatedAt", ">", 0).get());
+  });
+
+  it("enforces strict RBAC and schema validation on private_ai_config/gemini (staff get only, Admin/Owner write & delete only, no public/list access)", async () => {
+    const ADMIN_EMAIL = "store.admin@example.com";
+    const DISABLED_ADMIN_EMAIL = "disabled.admin@example.com";
+
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const db = ctx.firestore();
+      await db.doc(`users/${ADMIN_EMAIL}`).set({
+        email: ADMIN_EMAIL,
+        role: "admin",
+        active: true,
+        disabled: false,
+      });
+      await db.doc(`users/${DISABLED_ADMIN_EMAIL}`).set({
+        email: DISABLED_ADMIN_EMAIL,
+        role: "admin",
+        active: false,
+        disabled: true,
+      });
+    });
+
+    const anonDb = testEnv.unauthenticatedContext().firestore();
+    const custDb = ctxCustomer("custA", "a@example.com").firestore();
+    const staffDb = ctxStaff().firestore();
+    const preStaffDb = ctxPreassignedStaff().firestore();
+    const ownerDb = ctxOwner().firestore();
+    const adminDb = testEnv.authenticatedContext("admin-uid", {
+      email: ADMIN_EMAIL,
+      email_verified: true,
+      firebase: { sign_in_provider: "google.com" },
+    }).firestore();
+    const disabledAdminDb = testEnv.authenticatedContext("disabled-admin-uid", {
+      email: DISABLED_ADMIN_EMAIL,
+      email_verified: true,
+      firebase: { sign_in_provider: "google.com" },
+    }).firestore();
+    const spoofedOwnerDb = testEnv.authenticatedContext("spoof-uid", {
+      email: OWNER_EMAIL,
+      email_verified: false,
+      firebase: { sign_in_provider: "password" },
+    }).firestore();
+
+    const validTs = new Date(Date.now() - 1000);
+    const futureTs = new Date(Date.now() + 60_000);
+
+    // Owner can create private_ai_config/gemini with valid payload (both AIza and AQ formats)
+    await assertSucceeds(
+      ownerDb.doc("private_ai_config/gemini").set({
+        geminiApiKey: "AQ.Ab8RN6ExampleValidFreeKey1234567890ruKQ",
+        updatedAt: validTs,
+        updatedByEmail: OWNER_EMAIL,
+        updatedByName: "Store Owner",
+      })
+    );
+
+    // Active Admin can update private_ai_config/gemini
+    await assertSucceeds(
+      adminDb.doc("private_ai_config/gemini").set({
+        geminiApiKey: "AIzaSyExampleRotatedKey1234567890ABCDEFGH",
+        updatedAt: validTs,
+        updatedByEmail: ADMIN_EMAIL,
+        updatedByName: "Store Admin",
+      })
+    );
+
+    // Owner, Admin, regular Staff, and Preassigned Staff can GET private_ai_config/gemini
+    await assertSucceeds(ownerDb.doc("private_ai_config/gemini").get());
+    await assertSucceeds(adminDb.doc("private_ai_config/gemini").get());
+    await assertSucceeds(staffDb.doc("private_ai_config/gemini").get());
+    await assertSucceeds(preStaffDb.doc("private_ai_config/gemini").get());
+
+    // Collection LIST is denied for EVERYONE (even Owner and Admin)
+    await assertFails(ownerDb.collection("private_ai_config").get());
+    await assertFails(adminDb.collection("private_ai_config").get());
+    await assertFails(staffDb.collection("private_ai_config").get());
+    await assertFails(custDb.collection("private_ai_config").get());
+    await assertFails(anonDb.collection("private_ai_config").get());
+
+    // Unauthenticated, Customers, Disabled Admin, and Unverified Spoofed Owner CANNOT read or write
+    await assertFails(anonDb.doc("private_ai_config/gemini").get());
+    await assertFails(custDb.doc("private_ai_config/gemini").get());
+    await assertFails(disabledAdminDb.doc("private_ai_config/gemini").get());
+    await assertFails(spoofedOwnerDb.doc("private_ai_config/gemini").get());
+    await assertFails(
+      spoofedOwnerDb.doc("private_ai_config/gemini").set({
+        geminiApiKey: "AIzaSySpoofedAttempt1234567890",
+        updatedAt: validTs,
+        updatedByEmail: OWNER_EMAIL,
+      })
+    );
+    await assertFails(
+      disabledAdminDb.doc("private_ai_config/gemini").set({
+        geminiApiKey: "AIzaSyDisabledAdmin1234567890",
+        updatedAt: validTs,
+        updatedByEmail: DISABLED_ADMIN_EMAIL,
+      })
+    );
+
+    // Regular Staff and Preassigned Staff CANNOT create, update, or delete
+    await assertFails(
+      staffDb.doc("private_ai_config/gemini").set({
+        geminiApiKey: "AIzaSyStaffOverride1234567890",
+        updatedAt: validTs,
+        updatedByEmail: STAFF_EMAIL,
+      })
+    );
+    await assertFails(
+      preStaffDb.doc("private_ai_config/gemini").update({
+        geminiApiKey: "AIzaSyPreStaffOverride1234567890",
+        updatedAt: validTs,
+      })
+    );
+    await assertFails(staffDb.doc("private_ai_config/gemini").delete());
+    await assertFails(custDb.doc("private_ai_config/gemini").delete());
+
+    // Schema & security invariants: invalid docId, ghost field, oversized key, short key, future timestamp, spoofed updatedByEmail all fail
+    await assertFails(
+      ownerDb.doc("private_ai_config/other_doc").set({
+        geminiApiKey: "AIzaSyValidKey1234567890",
+        updatedAt: validTs,
+      })
+    );
+    await assertFails(
+      ownerDb.doc("private_ai_config/gemini").set({
+        geminiApiKey: "AIzaSyValidKey1234567890",
+        updatedAt: validTs,
+        ghostField: true,
+      })
+    );
+    await assertFails(
+      ownerDb.doc("private_ai_config/gemini").set({
+        geminiApiKey: "short",
+        updatedAt: validTs,
+      })
+    );
+    await assertFails(
+      ownerDb.doc("private_ai_config/gemini").set({
+        geminiApiKey: "A".repeat(257),
+        updatedAt: validTs,
+      })
+    );
+    await assertFails(
+      ownerDb.doc("private_ai_config/gemini").set({
+        geminiApiKey: "AIzaSyValidKey1234567890",
+        updatedAt: futureTs,
+      })
+    );
+    await assertFails(
+      ownerDb.doc("private_ai_config/gemini").set({
+        geminiApiKey: "AIzaSyValidKey1234567890",
+        updatedAt: validTs,
+        updatedByEmail: ADMIN_EMAIL,
+      })
+    );
+
+    // Admin and Owner CAN delete private_ai_config/gemini to clear key across all devices
+    await assertSucceeds(adminDb.doc("private_ai_config/gemini").delete());
+    await assertSucceeds(
+      ownerDb.doc("private_ai_config/gemini").set({
+        geminiApiKey: "AIzaSyRestoredByOwner1234567890",
+        updatedAt: validTs,
+        updatedByEmail: OWNER_EMAIL,
+        updatedByName: "Owner",
+      })
+    );
+    await assertSucceeds(ownerDb.doc("private_ai_config/gemini").delete());
+  });
+
+  it("enforces staff-only access and strict schema validation on voice_aliases/{aliasId}", async () => {
+    const anonDb = testEnv.unauthenticatedContext().firestore();
+    const custDb = ctxCustomer("custA", "a@example.com").firestore();
+    const staffDb = ctxStaff().firestore();
+    const preStaffDb = ctxPreassignedStaff().firestore();
+    const ownerDb = ctxOwner().firestore();
+
+    const validTs = new Date(Date.now() - 1000);
+    const futureTs = new Date(Date.now() + 60_000);
+
+    const validAlias = {
+      phraseNormalized: "deshi alu",
+      displayPhrase: "Deshi Alu",
+      productId: "prod-1",
+      productName: "Potato",
+      useCount: 1,
+      updatedAt: validTs,
+    };
+
+    // Staff and Owner can create, update, get, list, and delete valid aliases
+    await assertSucceeds(staffDb.doc("voice_aliases/deshi_alu").set(validAlias));
+    await assertSucceeds(staffDb.doc("voice_aliases/deshi_alu").get());
+    await assertSucceeds(staffDb.collection("voice_aliases").get());
+    await assertSucceeds(preStaffDb.collection("voice_aliases").get());
+    await assertSucceeds(
+      ownerDb.doc("voice_aliases/deshi_alu").set({
+        ...validAlias,
+        useCount: 4,
+        updatedAt: validTs,
+      })
+    );
+
+    // Unauthenticated users and customers CANNOT get, list, create, update, or delete voice_aliases
+    await assertFails(anonDb.doc("voice_aliases/deshi_alu").get());
+    await assertFails(anonDb.collection("voice_aliases").get());
+    await assertFails(anonDb.doc("voice_aliases/anon_alias").set(validAlias));
+    await assertFails(custDb.doc("voice_aliases/deshi_alu").get());
+    await assertFails(custDb.collection("voice_aliases").get());
+    await assertFails(custDb.doc("voice_aliases/cust_alias").set(validAlias));
+    await assertFails(custDb.doc("voice_aliases/deshi_alu").delete());
+
+    // Schema & ID invariants: bad ID, ghost field, short phrase, oversized phrase, invalid useCount, future timestamp all fail
+    await assertFails(
+      staffDb.doc("voice_aliases/bad.alias!id").set(validAlias)
+    );
+    await assertFails(
+      staffDb.doc("voice_aliases/ghost_alias").set({
+        ...validAlias,
+        extraField: "not-allowed",
+      })
+    );
+    await assertFails(
+      staffDb.doc("voice_aliases/short_alias").set({
+        ...validAlias,
+        phraseNormalized: "a",
+      })
+    );
+    await assertFails(
+      staffDb.doc("voice_aliases/long_alias").set({
+        ...validAlias,
+        displayPhrase: "x".repeat(81),
+      })
+    );
+    await assertFails(
+      staffDb.doc("voice_aliases/bad_count").set({
+        ...validAlias,
+        useCount: 0,
+      })
+    );
+    await assertFails(
+      staffDb.doc("voice_aliases/future_ts").set({
+        ...validAlias,
+        updatedAt: futureTs,
+      })
+    );
+
+    // Authorized staff can delete learned aliases
+    await assertSucceeds(staffDb.doc("voice_aliases/deshi_alu").delete());
+  });
 });
+
+
+

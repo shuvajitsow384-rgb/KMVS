@@ -65,6 +65,7 @@ fun SuppliersTab(
     val products by viewModel.products.collectAsState()
     val managedCategories by viewModel.managedCategories.collectAsState()
     val purchaseBillDraft by viewModel.purchaseBillDraft.collectAsState()
+    val isSavingPurchaseBill by viewModel.isSavingPurchaseBill.collectAsState()
     val isExpanded = isExpandedTabletWidth()
     val isTablet = isTabletWidth()
 
@@ -462,16 +463,29 @@ fun SuppliersTab(
                 viewModel.clearSupplierPurchaseBillDraft()
             },
             managedCategories = managedCategories,
+            isSaving = isSavingPurchaseBill,
             onSaveNewProduct = { newProd, onResult ->
                 viewModel.saveProduct(newProd, onResult)
             },
-            onDismissRequest = { showPurchaseBillDialog = false },
-            onSavePurchaseBill = { purchase, items, _, priceUpdates ->
-                viewModel.recordPurchase(purchase, items, priceUpdates) {
-                    viewModel.clearSupplierPurchaseBillDraft()
+            onDismissRequest = {
+                if (!isSavingPurchaseBill) {
                     showPurchaseBillDialog = false
-                    Toast.makeText(context, "Purchase Bill Saved Successfully", Toast.LENGTH_SHORT).show()
                 }
+            },
+            onSavePurchaseBill = { purchase, items, _, priceUpdates ->
+                viewModel.recordPurchase(
+                    purchase = purchase,
+                    items = items,
+                    priceUpdates = priceUpdates,
+                    onError = { errMsg ->
+                        Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+                    },
+                    onComplete = {
+                        viewModel.clearSupplierPurchaseBillDraft()
+                        showPurchaseBillDialog = false
+                        Toast.makeText(context, "Purchase bill saved", Toast.LENGTH_SHORT).show()
+                    }
+                )
             }
         )
     }

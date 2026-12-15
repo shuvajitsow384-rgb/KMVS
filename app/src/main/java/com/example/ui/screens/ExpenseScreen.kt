@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.PointOfSale
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Restaurant
 import androidx.compose.material.icons.filled.Restore
@@ -83,6 +84,7 @@ import androidx.compose.ui.platform.LocalContext
 import com.example.data.auth.AuthUser
 import com.example.data.model.Expense
 import com.example.data.model.StockOutEntry
+import com.example.ui.components.GallaRegisterDialog
 import com.example.ui.i18n.AppLanguage
 import com.example.ui.i18n.LanguageState
 import com.example.ui.screens.expense.LogExpenseDialog
@@ -320,6 +322,7 @@ fun ExpenseScreen(
     var viewingPhotoExpense by remember { mutableStateOf<Expense?>(null) }
     var viewingStockOutExpense by remember { mutableStateOf<Expense?>(null) }
     var expenseToDelete by remember { mutableStateOf<Expense?>(null) }
+    var showGallaDialog by remember { mutableStateOf(false) }
 
     val periodLabel = remember(selectedPeriod, periodOffset, isBn) {
         ExpenseDateUtils.formatPeriodLabel(selectedPeriod, periodOffset, isBn)
@@ -409,7 +412,8 @@ fun ExpenseScreen(
                         } else {
                             ExpenseCategory.PERSONAL_USE.key
                         }
-                    }
+                    },
+                    onOpenGalla = { showGallaDialog = true }
                 )
             }
 
@@ -714,6 +718,14 @@ fun ExpenseScreen(
             }
         )
     }
+    if (showGallaDialog) {
+        GallaRegisterDialog(
+            viewModel = viewModel,
+            staffId = currentUser?.email ?: "",
+            staffName = currentUser?.displayName ?: "",
+            onDismissRequest = { showGallaDialog = false }
+        )
+    }
 }
 
 @Composable
@@ -728,7 +740,8 @@ private fun ExpenseSummaryHeaderCard(
     isPersonalFilterActive: Boolean,
     isBn: Boolean,
     onSelectPeriod: (ExpensePeriod) -> Unit,
-    onTogglePersonalFilter: () -> Unit
+    onTogglePersonalFilter: () -> Unit,
+    onOpenGalla: () -> Unit = {}
 ) {
     val appColors = MaterialTheme.appColors
     Surface(
@@ -871,16 +884,52 @@ private fun ExpenseSummaryHeaderCard(
                 color = appColors.textPrimary
             )
 
-            // Row 4: Food & Tea vs Other breakdown
-            Text(
-                text = if (isBn) {
-                    "খাবার ও চা ₹${ExpenseDateUtils.formatMoney(foodTeaTotal)} • অন্যান্য ₹${ExpenseDateUtils.formatMoney(otherShopTotal)}"
-                } else {
-                    "Food & Tea ₹${ExpenseDateUtils.formatMoney(foodTeaTotal)} • Other ₹${ExpenseDateUtils.formatMoney(otherShopTotal)}"
-                },
-                fontSize = 12.sp,
-                color = appColors.textSecondary
-            )
+            // Row 4: Food & Tea vs Other breakdown + Galla Register button
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (isBn) {
+                        "খাবার ও চা ₹${ExpenseDateUtils.formatMoney(foodTeaTotal)} • অন্যান্য ₹${ExpenseDateUtils.formatMoney(otherShopTotal)}"
+                    } else {
+                        "Food & Tea ₹${ExpenseDateUtils.formatMoney(foodTeaTotal)} • Other ₹${ExpenseDateUtils.formatMoney(otherShopTotal)}"
+                    },
+                    fontSize = 12.sp,
+                    color = appColors.textSecondary,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = appColors.lightGoldTint,
+                    border = BorderStroke(1.dp, appColors.warningAccent.copy(alpha = 0.5f)),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onOpenGalla() }
+                        .testTag("expense_open_galla_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PointOfSale,
+                            contentDescription = if (isBn) "গাল্লা হিসাব" else "Galla Register",
+                            tint = appColors.warningAccent,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = if (isBn) "গাল্লা হিসাব" else "Galla",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = appColors.warningAccent
+                        )
+                    }
+                }
+            }
         }
     }
 }

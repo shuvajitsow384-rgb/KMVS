@@ -121,7 +121,10 @@ object PosKhataBreakdownCalculator {
         isRoundOffEnabled: Boolean = false,
         paymentMode: String = PosCreditSaleLogic.PAYMENT_MODE_CASH,
         rawReceivedInput: String? = null,
-        depositExtraToKhata: Boolean = true
+        depositExtraToKhata: Boolean = true,
+        roundOffMode: RoundOffMode? = null,
+        splitCashInput: String? = null,
+        splitUpiInput: String? = null
     ): PosKhataBreakdown {
         val livePreviousDue = LedgerCalculator.calculateCustomerBalance(customerId, ledgerEntries)
         val safeSubtotal = BillDiscountCalculator.round2(rawSubtotal.coerceAtLeast(0.0))
@@ -131,11 +134,14 @@ object PosKhataBreakdownCalculator {
             discountValue = discountValue
         )
         val beforeRoundOff = BillDiscountCalculator.round2((safeSubtotal - discountAmount).coerceAtLeast(0.0))
-        val netPayable = if (isRoundOffEnabled) round(beforeRoundOff) else beforeRoundOff
+        val effectiveRoundMode = roundOffMode ?: if (isRoundOffEnabled) RoundOffMode.NEAREST else RoundOffMode.OFF
+        val netPayable = RoundOffCalculator.calculate(beforeRoundOff, effectiveRoundMode).finalTotal
         val paidNow = PosCreditSaleLogic.resolveEffectiveReceivedAmount(
             paymentMode = paymentMode,
             rawReceivedInput = rawReceivedInput,
-            netPayable = netPayable
+            netPayable = netPayable,
+            splitCashInput = splitCashInput,
+            splitUpiInput = splitUpiInput
         )
         return calculate(
             previousDue = livePreviousDue,

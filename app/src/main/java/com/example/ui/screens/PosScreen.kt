@@ -52,12 +52,15 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Leaderboard
 import androidx.compose.material.icons.filled.LocalOffer
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.PointOfSale
 import androidx.compose.material.icons.filled.Print
+import androidx.compose.material.icons.filled.PushPin
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.ReceiptLong
@@ -99,7 +102,9 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -139,17 +144,26 @@ import com.example.ui.components.BarcodeScannerDialog
 import com.example.ui.components.BarcodeVariant
 import com.example.ui.components.CashCalculatorDialog
 import com.example.ui.components.DailySalesSummaryDialog
+import com.example.ui.components.GallaRegisterDialog
 import com.example.ui.components.HeldBillsDialog
 import com.example.ui.components.ItemQuantityModal
 import com.example.ui.components.ManageCategoriesDialog
 import com.example.ui.components.OfflineLocalModeDialog
 import com.example.ui.components.OrdersDialog
+import com.example.ui.components.PosCheckoutPaymentModeBar
+import com.example.ui.components.PosCouponAndLoyaltyDialog
+import com.example.ui.components.PosCouponLoyaltyAndRepeatRow
+import com.example.ui.components.PosDiscountRoundOffSavingsRow
 import com.example.ui.components.PosKhataSummaryCard
+import com.example.ui.components.PosRecvAndCustomerRow
+import com.example.ui.components.PosSmartQuickCashRow
+import com.example.ui.components.PosSplitPaymentStrip
 import com.example.ui.components.ReceiptModal
 import com.example.ui.components.ReturnsDialog
 import com.example.ui.components.SalesHistoryDialog
 import com.example.ui.components.SelectCustomerDialog
 import com.example.ui.components.UnifiedOffersHubDialog
+import com.example.ui.components.VoiceSearchSheet
 import com.example.ui.i18n.LanguageManager
 import com.example.ui.model.CartItem
 import com.example.ui.theme.AdaptiveDialogContainer
@@ -166,9 +180,11 @@ import com.example.util.HardwareScannerManager
 import com.example.util.InsufficientStockLine
 import com.example.util.PhotoCompressor
 import com.example.util.PnlCalculations
+import com.example.util.PnlTimeRange
 import com.example.util.PosKhataBreakdownCalculator
 import com.example.util.PosCardTapOutcome
 import com.example.util.PosCartLogic
+import com.example.util.PosSavingsCalculator
 import com.example.util.PosScanResolution
 import com.example.util.PosSearchHelper
 import com.example.util.BillDiscountCalculator
@@ -176,7 +192,12 @@ import com.example.util.BillDiscountType
 import com.example.util.PosCreditSaleLogic
 import com.example.util.ProductVariantParser
 import com.example.util.ProductVariantRecord
+import com.example.util.RoundOffCalculator
+import com.example.util.RoundOffMode
+import com.example.util.RoundOffResult
 import com.example.util.SaleCostCalculator
+import com.example.util.SplitPaymentLogic
+import com.example.util.VoiceQueryParser
 import java.util.Calendar
 import java.util.Locale
 import java.util.UUID
@@ -220,6 +241,9 @@ fun PosScreen(
     onRequestOwnerPinUnlock: ((reason: String, onUnlocked: () -> Unit) -> Unit)? = null
 ) {
     val context = LocalContext.current
+    LaunchedEffect(Unit) {
+        com.example.util.BarcodeScannerWarmup.warmUp(context)
+    }
     val isBn = LanguageManager.isBengali
 
     val products by viewModel.products.collectAsState()
@@ -232,6 +256,30 @@ fun PosScreen(
     val ledgerEntries by viewModel.ledgerEntries.collectAsState()
     val customerLedgerBalances by viewModel.customerLedgerBalances.collectAsState()
     val expenses by viewModel.expenses.collectAsState()
+    val purchases by viewModel.purchases.collectAsState()
+    val salaryPayments by viewModel.salaryPayments.collectAsState()
+    val cashDrawerMovements by viewModel.cashDrawerMovements.collectAsState()
+    val cashRegisterClosings by viewModel.cashRegisterClosings.collectAsState()
+    val lastGallaRetainedFloat by viewModel.lastGallaRetainedFloat.collectAsState()
+    val posStoreInfoState by com.example.data.store.StoreInfoManager.state.collectAsState()
+    val liveGallaSummary = remember(
+        sales,
+        allSaleItems,
+        saleReturns,
+        allReturnItems,
+        products,
+        ledgerEntries,
+        expenses,
+        purchases,
+        salaryPayments,
+        cashDrawerMovements,
+        cashRegisterClosings,
+        lastGallaRetainedFloat,
+        posStoreInfoState.paymentModes,
+        posStoreInfoState.paymentModeBehaviorHistory
+    ) {
+        viewModel.buildLiveGallaSummary()
+    }
     val stockOutEntries by viewModel.stockOutEntries.collectAsState()
     val syncStatus by viewModel.syncStatus.collectAsState()
     val pendingCount by viewModel.pendingSyncCount.collectAsState()
@@ -262,13 +310,38 @@ fun PosScreen(
     val selectedCustomerLiveDue = selectedCustomer?.let { customerLedgerBalances[it.id] ?: 0.0 } ?: 0.0
     var selectedPaymentMode by viewModel.posSelectedPaymentMode
     var cashReceivedInput by viewModel.posCashReceivedInput
+    var splitCashInput by viewModel.posSplitCashInput
+    var splitUpiInput by viewModel.posSplitUpiInput
     var discountInput by viewModel.posDiscountInput
     var isPercentDiscount by viewModel.posIsPercentDiscount
-    var isRoundOffEnabled by viewModel.posIsRoundOffEnabled
+    val roundOffMode by viewModel.posRoundOffMode
     var depositExtraToKhata by viewModel.posDepositExtraToKhata
     var isCompletingSale by viewModel.posIsCompletingSale
     val highlightCustomerError by viewModel.posHighlightCustomerError
     val pendingCreditLimitWarning by viewModel.posPendingCreditLimitWarning
+    val pinnedQuickProductIds by viewModel.pinnedQuickProductIds.collectAsState()
+    val voiceLocaleOption by viewModel.voiceLocaleOption.collectAsState()
+    val voiceAutoAddSingleMatch by viewModel.voiceAutoAddSingleMatch.collectAsState()
+    val voiceContinuousMode by viewModel.voiceContinuousMode.collectAsState()
+    val voiceSoundFeedbackEnabled by viewModel.voiceSoundFeedbackEnabled.collectAsState()
+    val voiceSpokenConfirmEnabled by viewModel.voiceSpokenConfirmEnabled.collectAsState()
+    val voiceAiBoostEnabled by viewModel.voiceAiBoostEnabled.collectAsState()
+    val voiceAiBoostState by viewModel.voiceAiBoostState.collectAsState()
+    val rewardCoupons by viewModel.rewardCoupons.collectAsState()
+    val loyaltyConfig by viewModel.loyaltyConfig.collectAsState()
+    val appliedCouponCode by viewModel.posAppliedCouponCode
+    val appliedCouponDiscount by viewModel.posAppliedCouponDiscount
+    val redeemedLoyaltyPoints by viewModel.posRedeemedLoyaltyPoints
+    val loyaltyDiscountAmount by viewModel.posLoyaltyDiscountAmount
+    val posScope = rememberCoroutineScope()
+
+    LaunchedEffect(cartItems.size) {
+        if (cartItems.isNotEmpty()) {
+            viewModel.ensurePosCheckoutId()
+        } else if (!isCompletingSale) {
+            viewModel.resetPosCheckoutId()
+        }
+    }
 
     // Dialog States (Quantity dialog hoisted at PosScreen level above Products/Cart tabs)
     var showQuantityDialog by remember { mutableStateOf(false) }
@@ -294,6 +367,9 @@ fun PosScreen(
     var showAddCustomerModal by remember { mutableStateOf(false) }
     var showDiscountDialog by remember { mutableStateOf(false) }
     var showHeldBillsDialog by remember { mutableStateOf(false) }
+    var showVoiceSearchDialog by remember { mutableStateOf(false) }
+    var showCouponLoyaltyDialog by remember { mutableStateOf(false) }
+    var showGallaDialog by remember { mutableStateOf(false) }
     var completedSaleReceipt by remember { mutableStateOf<Pair<Sale, List<SaleItem>>?>(null) }
     var insufficientStockLines by remember { mutableStateOf<List<InsufficientStockLine>>(emptyList()) }
 
@@ -323,6 +399,9 @@ fun PosScreen(
         barcodeToCreateProduct != null ||
         showManageCategoriesDialog ||
         showBarcodeScanner ||
+        showVoiceSearchDialog ||
+        showCouponLoyaltyDialog ||
+        showGallaDialog ||
         showReturnsDialog ||
         showOffersDialog ||
         showSalesHistory ||
@@ -378,28 +457,11 @@ fun PosScreen(
         }
     }
 
-    // Today's Metrics for Banner
-    val todayStart = remember {
-        Calendar.getInstance().apply {
-            set(Calendar.HOUR_OF_DAY, 0)
-            set(Calendar.MINUTE, 0)
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
-        }.timeInMillis
-    }
-
     val productMap = remember(products) { products.associateBy { it.id } }
     val itemsBySaleId = remember(allSaleItems) { allSaleItems.groupBy { it.saleId } }
-    val todaySales = sales.filter { !it.isHeld && !it.paymentMode.equals("HOLD", ignoreCase = true) && it.datetime >= todayStart }
-    val todayReturns = remember(saleReturns, todayStart) {
-        saleReturns.filter { it.datetime >= todayStart }
-    }
-    val todayReturnAdj = remember(todayReturns, allReturnItems, productMap) {
-        com.example.util.ReturnExchangeCalculator.computePeriodPnlAdjustment(todayReturns, allReturnItems, productMap)
-    }
-    val todaySalesTotal = todaySales.sumOf { PnlCalculations.resolveSaleRevenue(it) } + todayReturnAdj.revenueAdjustment
-    val todayProfit = remember(sales, allSaleItems, products, expenses, stockOutEntries, saleReturns, allReturnItems) {
-        PnlCalculations.calculateTodayDashboardProfit(
+    val todaySummary = remember(sales, allSaleItems, products, expenses, stockOutEntries, saleReturns, allReturnItems) {
+        PnlCalculations.calculatePeriodSalesSummary(
+            period = PnlTimeRange.TODAY,
             sales = sales,
             allSaleItems = allSaleItems,
             products = products,
@@ -409,6 +471,9 @@ fun PosScreen(
             allReturnItems = allReturnItems
         )
     }
+    val todaySales = todaySummary.filteredSales
+    val todaySalesTotal = todaySummary.totalBilledRevenue
+    val todayProfit = todaySummary.grossBilledProfit
 
     // Filtered Products & Dynamic Categories (most products first)
     val categories = remember(products) {
@@ -432,6 +497,31 @@ fun PosScreen(
         )
     }
 
+    val quickPinProducts = remember(products, pinnedQuickProductIds, allSaleItems) {
+        val activeProducts = products.filter { !it.isDeleted }
+        val activeMap = activeProducts.associateBy { it.id }
+        val pinned = pinnedQuickProductIds.mapNotNull { activeMap[it] }
+        val remainingSlots = (10 - pinned.size).coerceAtLeast(0)
+        val topSold = if (remainingSlots > 0) {
+            val qtyByProd = mutableMapOf<String, Double>()
+            allSaleItems.forEach { item ->
+                qtyByProd[item.productId] = (qtyByProd[item.productId] ?: 0.0) + item.quantity
+            }
+            qtyByProd.entries
+                .sortedByDescending { it.value }
+                .mapNotNull { activeMap[it.key] }
+                .filter { it.id !in pinnedQuickProductIds }
+                .take(remainingSlots)
+        } else emptyList()
+        val combined = (pinned + topSold)
+        if (combined.size < 6) {
+            val used = combined.map { it.id }.toSet()
+            combined + activeProducts.filter { it.id !in used && it.currentStock > 0.0 }.take(6 - combined.size)
+        } else {
+            combined
+        }
+    }
+
     // Cart calculations
     val rawSubtotal = BillDiscountCalculator.round2(cartItems.sumOf { it.subtotal })
     val discountVal = discountInput.toDoubleOrNull() ?: 0.0
@@ -441,13 +531,25 @@ fun PosScreen(
         discountType = activeDiscountType,
         discountValue = discountVal
     )
-    val amountBeforeRoundOff = BillDiscountCalculator.round2((rawSubtotal - calculatedDiscount).coerceAtLeast(0.0))
-    val finalTotal = if (isRoundOffEnabled) kotlin.math.round(amountBeforeRoundOff) else amountBeforeRoundOff
+    val afterBillDiscount = (rawSubtotal - calculatedDiscount).coerceAtLeast(0.0)
+    val effectiveCouponDiscount = if (appliedCouponCode.isNotBlank()) {
+        BillDiscountCalculator.round2(appliedCouponDiscount.coerceIn(0.0, afterBillDiscount))
+    } else 0.0
+    val afterCouponDiscount = (afterBillDiscount - effectiveCouponDiscount).coerceAtLeast(0.0)
+    val effectiveLoyaltyDiscount = if (selectedCustomer != null && redeemedLoyaltyPoints > 0.001) {
+        BillDiscountCalculator.round2(loyaltyDiscountAmount.coerceIn(0.0, afterCouponDiscount))
+    } else 0.0
+    val amountBeforeRoundOff = BillDiscountCalculator.round2((afterCouponDiscount - effectiveLoyaltyDiscount).coerceAtLeast(0.0))
+    val roundOffResult = RoundOffCalculator.calculate(amountBeforeRoundOff, roundOffMode)
+    val finalTotal = roundOffResult.finalTotal
+    val isSplitMode = selectedPaymentMode.equals(PosCreditSaleLogic.PAYMENT_MODE_SPLIT, ignoreCase = true)
 
     val effectiveCashReceived = PosCreditSaleLogic.resolveEffectiveReceivedAmount(
         paymentMode = selectedPaymentMode,
         rawReceivedInput = cashReceivedInput,
-        netPayable = finalTotal
+        netPayable = finalTotal,
+        splitCashInput = if (isSplitMode) splitCashInput else null,
+        splitUpiInput = if (isSplitMode) splitUpiInput else null
     )
 
     val onHoldBillAction: () -> Unit = onHoldBillActionLabel@{
@@ -493,19 +595,32 @@ fun PosScreen(
             customerId = selectedCustomer?.id ?: "",
             customerName = selectedCustomer?.name ?: "Walk-in Customer",
             isHeld = true,
-            notes = PosCreditSaleLogic.encodeHeldBillNotes(selectedPaymentMode),
+            notes = PosCreditSaleLogic.encodeHeldBillNotes(
+                paymentMode = selectedPaymentMode,
+                splitCashAmount = if (isSplitMode) (splitCashInput.toDoubleOrNull() ?: 0.0) else 0.0,
+                splitUpiAmount = if (isSplitMode) (splitUpiInput.toDoubleOrNull() ?: 0.0) else 0.0
+            ),
             receivedAmount = 0.0,
             dueAmount = 0.0,
             previousBalance = selectedCustomerLiveDue,
             staffId = billStaffId,
             staffName = billStaffName,
-            dueDate = ""
+            dueDate = "",
+            roundOffPaise = roundOffResult.deltaPaise,
+            heldByDeviceId = StorePreferences.getOrCreateDeviceId(context),
+            heldByDeviceName = StorePreferences.getDeviceDisplayName()
         )
-        viewModel.recordSale(heldSale, saleItemList) {
+        viewModel.holdSale(heldSale, saleItemList) {
+            viewModel.resetPosCheckoutId()
             cartItems.clear()
             cashReceivedInput = null
+            splitCashInput = ""
+            splitUpiInput = ""
             discountInput = "0"
             isPercentDiscount = false
+            viewModel.clearPosCoupon()
+            viewModel.clearPosLoyaltyRedemption()
+            viewModel.resetPosRoundOffToDefault()
             depositExtraToKhata = true
             viewModel.onPosCustomerSelected(null)
             viewModel.onPosPaymentModeChanged(PosCreditSaleLogic.PAYMENT_MODE_CASH)
@@ -525,7 +640,12 @@ fun PosScreen(
             isBn = isBn,
             discountType = if (calculatedDiscount > 0.0) activeDiscountType.storageKey else "",
             discountValue = if (calculatedDiscount > 0.0) BillDiscountCalculator.round2(discountVal) else 0.0,
+            roundOffPaise = roundOffResult.deltaPaise,
             allowCreditLimitOverride = allowCreditLimitOverride,
+            loyaltyPointsRedeemed = redeemedLoyaltyPoints,
+            loyaltyDiscountAmount = effectiveLoyaltyDiscount,
+            appliedCouponCode = appliedCouponCode,
+            couponDiscountAmount = effectiveCouponDiscount,
             onEmptyCart = {
                 Toast.makeText(context, if (isBn) "কার্ট খালি" else "Cart is empty", Toast.LENGTH_SHORT).show()
             },
@@ -600,7 +720,7 @@ fun PosScreen(
     }
 
     val onCompleteSaleAction: () -> Unit = onCompleteSaleActionLabel@{
-        if (isCompletingSale) return@onCompleteSaleActionLabel
+        if (isCompletingSale || viewModel.posIsCompletingSale.value) return@onCompleteSaleActionLabel
         if (cartItems.isEmpty()) {
             Toast.makeText(context, if (isBn) "কার্ট খালি" else "Cart is empty", Toast.LENGTH_SHORT).show()
             return@onCompleteSaleActionLabel
@@ -681,6 +801,46 @@ fun PosScreen(
                                 color = if (isGlobalWholesaleMode) MaterialTheme.colorScheme.onPrimary else appColors.successGreen,
                                 fontSize = adaptiveBodySize(12.sp, 14.sp),
                                 fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+
+                    val isGallaClosedToday = liveGallaSummary.todayClosingsCount > 0
+                    val gallaBadgeBg = if (isGallaClosedToday) appColors.lightGreenTint else appColors.lightGoldTint
+                    val gallaBadgeAccent = if (isGallaClosedToday) appColors.successGreen else appColors.warningAccent
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = gallaBadgeBg,
+                        border = BorderStroke(1.dp, gallaBadgeAccent.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .then(if (isTablet) Modifier.minimumInteractiveComponentSize() else Modifier)
+                            .clickable { showGallaDialog = true }
+                            .testTag("pos_live_galla_badge")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = if (isTablet) 8.dp else 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .background(gallaBadgeAccent, CircleShape)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Icon(
+                                imageVector = Icons.Default.PointOfSale,
+                                contentDescription = if (isBn) "দৈনিক গাল্লা খুলুন" else "Open Daily Galla",
+                                tint = gallaBadgeAccent,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "${if (isBn) "গাল্লা" else "Galla"} ${PnlCalculations.formatInr(liveGallaSummary.expectedCash)}${if (isGallaClosedToday) " ✓" else ""}",
+                                color = gallaBadgeAccent,
+                                fontSize = adaptiveBodySize(12.sp, 14.sp),
+                                fontWeight = FontWeight.ExtraBold,
                                 maxLines = 1,
                                 softWrap = false
                             )
@@ -916,7 +1076,7 @@ fun PosScreen(
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "${if (isBn) "আজকের বিক্রয়:" else "Today's Sales:"} ₹${"%.2f".format(todaySalesTotal)}",
+                                text = "${if (isBn) "আজকের বিক্রয়:" else "Today's Sales:"} ${PnlCalculations.formatInr(todaySalesTotal)}",
                                 fontWeight = FontWeight.Bold,
                                 fontSize = adaptiveBodySize(13.sp, 14.sp),
                                 color = appColors.successGreen
@@ -925,9 +1085,9 @@ fun PosScreen(
 
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = "${if (isBn) "লাভ:" else "Profit:"} ₹${"%.2f".format(todayProfit)}",
+                                text = "${if (isBn) "লাভ:" else "Profit:"} ${PnlCalculations.formatInr(todayProfit)}",
                                 fontSize = adaptiveBodySize(12.sp, 14.sp),
-                                color = appColors.successGreen,
+                                color = if (todayProfit < -0.005) appColors.dangerAccent else appColors.successGreen,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Spacer(modifier = Modifier.width(8.dp))
@@ -1007,6 +1167,28 @@ fun PosScreen(
 
                     Spacer(modifier = Modifier.width(8.dp))
 
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = appColors.infoTint,
+                        border = BorderStroke(1.dp, appColors.infoAccent.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .size(52.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { showVoiceSearchDialog = true }
+                            .testTag("pos_voice_search_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Mic,
+                                contentDescription = if (isBn) "ভয়েস সার্চ" else "Voice item search",
+                                tint = appColors.infoAccent,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
                     Button(
                         onClick = { showBarcodeScanner = true },
                         shape = RoundedCornerShape(12.dp),
@@ -1052,6 +1234,67 @@ fun PosScreen(
                                 color = if (isSelected) MaterialTheme.colorScheme.onPrimary else appColors.textPrimary,
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = if (isTablet) 10.dp else 7.dp)
                             )
+                        }
+                    }
+                }
+
+                // Quick-Pin Favorites / Fast-Moving Rush-Hour Bar
+                if (quickPinProducts.isNotEmpty() && searchQuery.isBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    LazyRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("pos_quick_pin_strip"),
+                        contentPadding = PaddingValues(horizontal = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(quickPinProducts, key = { "qpin_${it.id}" }) { quickProd ->
+                            val isPinned = quickProd.id in pinnedQuickProductIds
+                            val quickLabel = if (isBn && quickProd.nameBn.isNotBlank()) quickProd.nameBn else quickProd.nameEn.ifBlank { quickProd.nameBn }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isPinned) appColors.lightGoldTint else appColors.elevatedSurface,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isPinned) appColors.warningAccent.copy(alpha = 0.5f) else appColors.cardBorder
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        val unit = PosCartLogic.resolveQuickAddUnit(quickProd)
+                                        PosCartLogic.addOrMergeItem(
+                                            cartItems = cartItems,
+                                            product = quickProd,
+                                            unitType = unit,
+                                            quantity = 1.0,
+                                            isGlobalWholesaleMode = isGlobalWholesaleMode
+                                        )
+                                    }
+                                    .testTag("pos_quick_pin_${quickProd.id}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    if (isPinned) {
+                                        Icon(
+                                            imageVector = Icons.Default.PushPin,
+                                            contentDescription = null,
+                                            tint = appColors.warningAccent,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = "$quickLabel • ₹${formatPosStockValue(quickProd.sellingPrice)}",
+                                        fontSize = 11.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = appColors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -1162,6 +1405,8 @@ fun PosScreen(
                                 cartItem = cartItem,
                                 isBn = isBn,
                                 isCompactFiveCol = isExpanded,
+                                isPinned = product.id in pinnedQuickProductIds,
+                                onTogglePin = { viewModel.togglePinnedQuickProduct(product.id) },
                                 onCardClick = {
                                     val variants = parsePosBarcodeVariants(product)
                                     val isInBill = cartItem != null && cartItem.quantity > 0.0
@@ -1269,6 +1514,11 @@ fun PosScreen(
             }
         }
 
+        val customerHasPriorBills = remember(selectedCustomer?.id, sales) {
+            val cid = selectedCustomer?.id ?: return@remember false
+            sales.any { !it.isDeleted && !it.isHeld && !it.paymentMode.equals("HOLD", ignoreCase = true) && it.customerId == cid }
+        }
+
         val cartPaneContent: @Composable (Boolean) -> Unit = { isEmbeddedRightPane ->
             PosCartView(
                 cartItems = cartItems,
@@ -1278,11 +1528,18 @@ fun PosScreen(
                 selectedCustomerPreviousDue = selectedCustomerLiveDue,
                 selectedPaymentMode = selectedPaymentMode,
                 cashReceivedInput = cashReceivedInput,
+                splitCashInput = splitCashInput,
+                splitUpiInput = splitUpiInput,
                 discountInput = discountInput,
-                isRoundOffEnabled = isRoundOffEnabled,
+                roundOffResult = roundOffResult,
                 depositExtraToKhata = depositExtraToKhata,
                 rawSubtotal = rawSubtotal,
                 calculatedDiscount = calculatedDiscount,
+                appliedCouponCode = appliedCouponCode,
+                appliedCouponDiscount = effectiveCouponDiscount,
+                redeemedLoyaltyPoints = redeemedLoyaltyPoints,
+                loyaltyDiscountAmount = effectiveLoyaltyDiscount,
+                customerHasPriorBills = customerHasPriorBills,
                 finalTotal = finalTotal,
                 effectiveCashReceived = effectiveCashReceived,
                 isBn = isBn,
@@ -1293,15 +1550,20 @@ fun PosScreen(
                     PosCreditSaleLogic.isCreditMissingCustomer(selectedPaymentMode, selectedCustomer),
                 onBackToProducts = { selectedPosTab = 0 },
                 onSelectPaymentMode = { mode ->
-                    viewModel.onPosPaymentModeChanged(mode)
+                    viewModel.onPosPaymentModeChanged(mode, currentNetPayable = finalTotal)
                     if (mode.equals(PosCreditSaleLogic.PAYMENT_MODE_CREDIT, ignoreCase = true) && selectedCustomer == null) {
                         showSelectCustomerDialog = true
                     }
                 },
                 onCashReceivedChange = { cashReceivedInput = it },
+                onSplitInputsChange = { cashVal, upiVal ->
+                    splitCashInput = cashVal
+                    splitUpiInput = upiVal
+                },
                 onToggleDepositExtraToKhata = { depositExtraToKhata = it },
                 onOpenCashCalculator = { showCashCalculator = true },
                 onOpenSelectCustomer = { showSelectCustomerDialog = true },
+                onClearCustomer = { viewModel.onPosCustomerSelected(null) },
                 onOpenAddCustomer = { showAddCustomerModal = true },
                 onOpenDiscountDialog = {
                     if (currentUser?.canGiveDiscount != false) {
@@ -1318,7 +1580,13 @@ fun PosScreen(
                         ).show()
                     }
                 },
-                onToggleRoundOff = { isRoundOffEnabled = !isRoundOffEnabled },
+                onClearDiscount = {
+                    discountInput = "0"
+                    isPercentDiscount = false
+                },
+                onSelectRoundOffMode = { mode ->
+                    viewModel.onPosRoundOffModeChanged(mode)
+                },
                 onUpdateItemQty = { itemId, newQty ->
                     val idx = cartItems.indexOfFirst { it.id == itemId }
                     if (idx >= 0) {
@@ -1358,16 +1626,49 @@ fun PosScreen(
                     cartItems.removeAll { it.id == itemId }
                 },
                 onClearCart = {
-                    cartItems.clear()
-                    cashReceivedInput = null
-                    discountInput = "0"
-                    isPercentDiscount = false
-                    isRoundOffEnabled = false
-                    depositExtraToKhata = true
-                    viewModel.onPosCustomerSelected(null)
-                    viewModel.onPosPaymentModeChanged(PosCreditSaleLogic.PAYMENT_MODE_CASH)
+                    if (!isCompletingSale) {
+                        viewModel.resetPosCheckoutId()
+                        cartItems.clear()
+                        cashReceivedInput = null
+                        splitCashInput = ""
+                        splitUpiInput = ""
+                        discountInput = "0"
+                        isPercentDiscount = false
+                        viewModel.clearPosCoupon()
+                        viewModel.clearPosLoyaltyRedemption()
+                        viewModel.resetPosRoundOffToDefault()
+                        depositExtraToKhata = true
+                        viewModel.onPosCustomerSelected(null)
+                        viewModel.onPosPaymentModeChanged(PosCreditSaleLogic.PAYMENT_MODE_CASH)
+                    }
                 },
-                onHoldBill = onHoldBillAction,
+                onOpenCouponLoyalty = { showCouponLoyaltyDialog = true },
+                onRepeatLastBill = {
+                    val cust = selectedCustomer
+                    if (cust != null) {
+                        viewModel.repeatCustomerLastBill(cust.id) { res ->
+                            res.onSuccess { (addedCount, skippedCount) ->
+                                posScope.launch {
+                                    val msg = if (isBn) {
+                                        if (skippedCount > 0) "আগের বিল থেকে $addedCount টি পণ্য যোগ হয়েছে ($skippedCount টি স্টকহীন)"
+                                        else "আগের বিলের $addedCount টি পণ্য কার্টে যোগ হয়েছে"
+                                    } else {
+                                        if (skippedCount > 0) "Added $addedCount items from last bill ($skippedCount unavailable)"
+                                        else "Repeated $addedCount items from last bill"
+                                    }
+                                    snackbarHostState.showSnackbar(msg, duration = SnackbarDuration.Short)
+                                }
+                            }.onFailure { err ->
+                                Toast.makeText(context, err.message ?: "No repeat bill available", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                },
+                onHoldBill = {
+                    if (!isCompletingSale) {
+                        onHoldBillAction()
+                    }
+                },
                 onCompleteSale = onCompleteSaleAction
             )
         }
@@ -1730,15 +2031,31 @@ fun PosScreen(
         )
     }
 
-    // Dialog: Cash Received Calculator (matching Screenshot 22-02-15)
+    // Dialog: Cash Received Calculator
     if (showCashCalculator) {
         CashCalculatorDialog(
             netBillAmount = finalTotal,
-            initialCashReceived = effectiveCashReceived,
-            allowZeroInitial = selectedPaymentMode.equals(PosCreditSaleLogic.PAYMENT_MODE_CREDIT, ignoreCase = true),
+            initialCashReceived = if (isSplitMode) {
+                splitCashInput.toDoubleOrNull() ?: 0.0
+            } else {
+                effectiveCashReceived
+            },
+            allowZeroInitial = isSplitMode ||
+                selectedPaymentMode.equals(PosCreditSaleLogic.PAYMENT_MODE_CREDIT, ignoreCase = true),
             onDismissRequest = { showCashCalculator = false },
             onApplyCash = { newCash ->
-                cashReceivedInput = if (newCash % 1.0 == 0.0) "${newCash.toInt()}" else "%.2f".format(newCash)
+                val formatted = if (newCash % 1.0 == 0.0) {
+                    "${newCash.toInt()}"
+                } else {
+                    String.format(Locale.US, "%.2f", newCash)
+                }
+                if (isSplitMode) {
+                    val remainingUpi = SplitPaymentLogic.suggestComplementaryUpi(formatted, finalTotal)
+                    splitCashInput = formatted
+                    splitUpiInput = SplitPaymentLogic.formatSplitInputValue(remainingUpi)
+                } else {
+                    cashReceivedInput = formatted
+                }
             }
         )
     }
@@ -1885,6 +2202,7 @@ fun PosScreen(
     }
 
     // Dialog: Daily Sales Summary (matching Screenshot 22-03-14 & 22-03-19)
+    val isLoadingOlderSales by viewModel.isLoadingOlderSales.collectAsState()
     if (showDailySummary) {
         DailySalesSummaryDialog(
             sales = sales,
@@ -1910,6 +2228,14 @@ fun PosScreen(
                         viewModel.logStaffActivity("Deleted sale #$saleId (Owner PIN override)", "OPERATIONS")
                     }
                 }
+            },
+            onDismissDuplicate = { saleId ->
+                viewModel.dismissDuplicateWarning(saleId)
+                Toast.makeText(
+                    context,
+                    if (isBn) "ডুপ্লিকেট নয় হিসেবে চিহ্নিত হয়েছে" else "Marked as not a duplicate",
+                    Toast.LENGTH_SHORT
+                ).show()
             },
             onDeleteReturn = { returnId ->
                 val doUndo = {
@@ -1937,7 +2263,35 @@ fun PosScreen(
                     callback(res.getOrNull()?.shareToken?.trim()?.takeIf { com.example.util.KhataLinkHelper.isValidShareToken(it) })
                 }
             },
+            isLoadingOlderHistory = isLoadingOlderSales,
+            onLoadOlderHistory = {
+                viewModel.loadOlderSalesHistory { res ->
+                    res.onSuccess { loaded ->
+                        val msg = if (isBn) {
+                            if (loaded > 0) "$loaded টি পুরনো বিল লোড হয়েছে" else "আর কোনো পুরনো বিল নেই"
+                        } else {
+                            if (loaded > 0) "Loaded $loaded older bills" else "No more older bills found"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "Failed to load older bills", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onOpenGallaRegister = {
+                showDailySummary = false
+                showGallaDialog = true
+            },
             onDismissRequest = { showDailySummary = false }
+        )
+    }
+
+    if (showGallaDialog) {
+        GallaRegisterDialog(
+            viewModel = viewModel,
+            staffId = billStaffId,
+            staffName = billStaffName,
+            onDismissRequest = { showGallaDialog = false }
         )
     }
 
@@ -1966,6 +2320,14 @@ fun PosScreen(
                     }
                 }
             },
+            onDismissDuplicate = { saleId ->
+                viewModel.dismissDuplicateWarning(saleId)
+                Toast.makeText(
+                    context,
+                    if (isBn) "ডুপ্লিকেট নয় হিসেবে চিহ্নিত হয়েছে" else "Marked as not a duplicate",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
             onDeleteReturn = { returnId ->
                 val doUndo = {
                     viewModel.deleteSaleReturn(returnId) {
@@ -1990,6 +2352,21 @@ fun PosScreen(
             onEnsureShareToken = { customerId, callback ->
                 viewModel.ensureCustomerShareLink(customerId, regenerate = false) { res ->
                     callback(res.getOrNull()?.shareToken?.trim()?.takeIf { com.example.util.KhataLinkHelper.isValidShareToken(it) })
+                }
+            },
+            isLoadingOlderHistory = isLoadingOlderSales,
+            onLoadOlderHistory = {
+                viewModel.loadOlderSalesHistory { res ->
+                    res.onSuccess { loaded ->
+                        val msg = if (isBn) {
+                            if (loaded > 0) "$loaded টি পুরনো বিল লোড হয়েছে" else "আর কোনো পুরনো বিল নেই"
+                        } else {
+                            if (loaded > 0) "Loaded $loaded older bills" else "No more older bills found"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "Failed to load older bills", Toast.LENGTH_LONG).show()
+                    }
                 }
             },
             onDismissRequest = { showSalesHistory = false }
@@ -2048,10 +2425,326 @@ fun PosScreen(
         )
     }
 
-    // Dialog: Unified Offers Hub (matching Screenshot 22-03-57, 22-04-00, 22-04-04)
+    // Dialog: Unified Offers Hub & Coupons
     if (showOffersDialog) {
         UnifiedOffersHubDialog(
+            rewardCoupons = rewardCoupons,
+            onSaveCoupon = { coupon -> viewModel.saveRewardCoupon(coupon) },
+            onDeleteCoupon = { couponId -> viewModel.deleteRewardCoupon(couponId) },
             onDismissRequest = { showOffersDialog = false }
+        )
+    }
+
+    // Dialog: Smart Voice Billing 2.0
+    if (showVoiceSearchDialog) {
+        val canGiveDiscountPerm = currentUser?.canGiveDiscount != false
+        val activeVoiceDiscountLabel = remember(discountInput, isPercentDiscount) {
+            val dVal = discountInput.toDoubleOrNull() ?: 0.0
+            when {
+                dVal <= 0.0 -> ""
+                isPercentDiscount -> "${PosCartLogic.formatCleanNumber(dVal)}%"
+                else -> "₹${PosCartLogic.formatCleanNumber(dVal)}"
+            }
+        }
+        VoiceSearchSheet(
+            products = products,
+            isGlobalWholesaleMode = isGlobalWholesaleMode,
+            localeOption = voiceLocaleOption,
+            autoAddSingleMatch = voiceAutoAddSingleMatch,
+            continuousMode = voiceContinuousMode,
+            soundFeedbackEnabled = voiceSoundFeedbackEnabled,
+            spokenConfirmEnabled = voiceSpokenConfirmEnabled,
+            aiBoostEnabled = voiceAiBoostEnabled,
+            aiBoostState = voiceAiBoostState,
+            cartItems = cartItems.toList(),
+            selectedCustomerName = selectedCustomer?.name.orEmpty(),
+            selectedPaymentMode = selectedPaymentMode,
+            discountLabel = activeVoiceDiscountLabel,
+            payableTotal = finalTotal,
+            canGiveDiscount = canGiveDiscountPerm,
+            isBn = isBn,
+            onLocaleChange = { viewModel.setVoiceLocaleOption(it) },
+            onToggleAutoAdd = { viewModel.setVoiceAutoAddSingleMatch(it) },
+            onToggleContinuousMode = { viewModel.setVoiceContinuousMode(it) },
+            onToggleSoundFeedback = { viewModel.setVoiceSoundFeedbackEnabled(it) },
+            onToggleSpokenConfirm = { viewModel.setVoiceSpokenConfirmEnabled(it) },
+            onToggleAiBoost = { viewModel.setVoiceAiBoostEnabled(it) },
+            onTriggerAiBoost = { spoken, hypotheses, onResolved ->
+                viewModel.resolveVoiceOrderWithAi(
+                    spokenTranscript = spoken,
+                    hypotheses = hypotheses,
+                    isGlobalWholesaleMode = isGlobalWholesaleMode,
+                    isBn = isBn,
+                    onResolved = onResolved
+                )
+            },
+            onTriggerAiBoostWithCommands = { spoken, hypotheses, onResolved ->
+                viewModel.resolveVoiceOrderAndCommandsWithAi(
+                    spokenTranscript = spoken,
+                    hypotheses = hypotheses,
+                    isGlobalWholesaleMode = isGlobalWholesaleMode,
+                    isBn = isBn,
+                    onResolved = onResolved
+                )
+            },
+            onResetAiBoost = { viewModel.resetVoiceAiBoostState() },
+            onCommitLinesToCart = { lines ->
+                val batch = VoiceQueryParser.commitStagedLinesToCart(
+                    cartItems = cartItems,
+                    lines = lines,
+                    isGlobalWholesaleMode = isGlobalWholesaleMode,
+                    isBn = isBn
+                )
+                if (batch != null) {
+                    posScope.launch {
+                        snackbarHostState.showSnackbar(
+                            message = if (isBn) batch.summaryBn else batch.summaryEn,
+                            duration = SnackbarDuration.Short
+                        )
+                    }
+                }
+                batch
+            },
+            onUndoCartBatch = { batch ->
+                val reverted = VoiceQueryParser.undoVoiceCartBatch(cartItems, batch)
+                if (reverted > 0) {
+                    posScope.launch {
+                        snackbarHostState.showSnackbar(
+                            message = if (isBn) "শেষ ভয়েস অর্ডার বাতিল করা হয়েছে" else "Undid last voice order",
+                            duration = SnackbarDuration.Short
+                        )
+                    }
+                }
+            },
+            onExecuteBillCommand = { cmd ->
+                when (cmd) {
+                    is com.example.util.VoiceBillCommand.RemoveCartItem -> {
+                        val target = if (cmd.removeLast || cmd.itemQuery.isBlank()) {
+                            cartItems.lastOrNull()
+                        } else {
+                            com.example.util.VoiceBillCommandParser.matchCartItem(
+                                itemQuery = cmd.itemQuery,
+                                cartItems = cartItems,
+                                learnedAliases = com.example.data.ai.VoiceAliasStore.aliases.value
+                            )
+                        }
+                        if (target != null) {
+                            cartItems.removeAll { it.id == target.id }
+                            val label = if (isBn && target.product.nameBn.isNotBlank()) target.product.nameBn else target.product.nameEn.ifBlank { target.product.nameBn }
+                            com.example.ui.components.VoiceCommandExecutionResult(
+                                success = true,
+                                message = if (isBn) "বিল থেকে সরানো হয়েছে: $label" else "Removed from bill: $label"
+                            )
+                        } else {
+                            com.example.ui.components.VoiceCommandExecutionResult(
+                                success = false,
+                                message = if (isBn) "বিলে সেই পণ্যটি পাওয়া যায়নি" else "Couldn't find that item in the bill"
+                            )
+                        }
+                    }
+
+                    is com.example.util.VoiceBillCommand.UpdateCartItemQty -> {
+                        val target = com.example.util.VoiceBillCommandParser.matchCartItem(
+                            itemQuery = cmd.itemQuery,
+                            cartItems = cartItems,
+                            learnedAliases = com.example.data.ai.VoiceAliasStore.aliases.value
+                        )
+                        if (target != null) {
+                            val idx = cartItems.indexOfFirst { it.id == target.id }
+                            if (idx >= 0) {
+                                val (resolvedQty, resolvedUnit) = VoiceQueryParser.resolveSuggestedQtyAndUnit(
+                                    parsedQty = cmd.quantity,
+                                    parsedUnit = cmd.unitHint,
+                                    product = target.product
+                                )
+                                val effPrice = PosCartLogic.resolveEffectiveUnitPrice(
+                                    product = target.product,
+                                    unitType = resolvedUnit,
+                                    isWholesale = isGlobalWholesaleMode
+                                )
+                                cartItems[idx] = target.copy(
+                                    quantity = resolvedQty,
+                                    unitType = resolvedUnit,
+                                    unitPrice = effPrice,
+                                    exactSubtotal = null
+                                )
+                                val label = if (isBn && target.product.nameBn.isNotBlank()) target.product.nameBn else target.product.nameEn.ifBlank { target.product.nameBn }
+                                com.example.ui.components.VoiceCommandExecutionResult(
+                                    success = true,
+                                    message = if (isBn) {
+                                        "$label আপডেট হয়েছে: ${PosCartLogic.formatCleanNumber(resolvedQty)} $resolvedUnit"
+                                    } else {
+                                        "Updated $label to ${PosCartLogic.formatCleanNumber(resolvedQty)} $resolvedUnit"
+                                    }
+                                )
+                            } else {
+                                com.example.ui.components.VoiceCommandExecutionResult(
+                                    success = false,
+                                    message = if (isBn) "বিলে সেই পণ্যটি পাওয়া যায়নি" else "Item not found in bill"
+                                )
+                            }
+                        } else {
+                            com.example.ui.components.VoiceCommandExecutionResult(
+                                success = false,
+                                message = if (isBn) "বিলে \"${cmd.itemQuery}\" পাওয়া যায়নি" else "Couldn't find \"${cmd.itemQuery}\" in bill"
+                            )
+                        }
+                    }
+
+                    is com.example.util.VoiceBillCommand.ApplyDiscount -> {
+                        if (!canGiveDiscountPerm) {
+                            com.example.ui.components.VoiceCommandExecutionResult(
+                                success = false,
+                                message = if (isBn) "আপনার ছাড় দেওয়ার অনুমতি নেই" else "Your role does not have discount permission"
+                            )
+                        } else if (cmd.value <= 0.0) {
+                            discountInput = "0"
+                            isPercentDiscount = false
+                            com.example.ui.components.VoiceCommandExecutionResult(
+                                success = true,
+                                message = if (isBn) "ছাড় মুছে ফেলা হয়েছে" else "Discount cleared"
+                            )
+                        } else {
+                            val clamped = if (cmd.isPercent) cmd.value.coerceIn(0.0, 100.0) else cmd.value.coerceIn(0.0, 100_000.0)
+                            isPercentDiscount = cmd.isPercent
+                            discountInput = PosCartLogic.formatCleanNumber(clamped)
+                            val label = if (cmd.isPercent) "${PosCartLogic.formatCleanNumber(clamped)}%" else "₹${PosCartLogic.formatCleanNumber(clamped)}"
+                            com.example.ui.components.VoiceCommandExecutionResult(
+                                success = true,
+                                message = if (isBn) "ছাড় প্রয়োগ হয়েছে: $label" else "Applied $label discount"
+                            )
+                        }
+                    }
+
+                    is com.example.util.VoiceBillCommand.SelectCustomer -> {
+                        val matchedCustomer = com.example.util.VoiceBillCommandParser.matchCustomer(
+                            customerQuery = cmd.customerQuery,
+                            customers = customers
+                        )
+                        if (matchedCustomer != null) {
+                            viewModel.onPosCustomerSelected(matchedCustomer)
+                            com.example.ui.components.VoiceCommandExecutionResult(
+                                success = true,
+                                message = if (isBn) "কাস্টমার নির্বাচিত: ${matchedCustomer.name}" else "Selected customer: ${matchedCustomer.name}"
+                            )
+                        } else {
+                            com.example.ui.components.VoiceCommandExecutionResult(
+                                success = false,
+                                message = if (isBn) "\"${cmd.customerQuery}\" নামে কোনো কাস্টমার মেলেনি" else "No customer found matching \"${cmd.customerQuery}\""
+                            )
+                        }
+                    }
+
+                    is com.example.util.VoiceBillCommand.SetPaymentMode -> {
+                        val canonical = when (cmd.mode.uppercase(Locale.ROOT)) {
+                            "UPI" -> PosCreditSaleLogic.PAYMENT_MODE_UPI
+                            "CREDIT", "KHATA" -> PosCreditSaleLogic.PAYMENT_MODE_CREDIT
+                            else -> PosCreditSaleLogic.PAYMENT_MODE_CASH
+                        }
+                        viewModel.onPosPaymentModeChanged(canonical)
+                        val modeLabel = when (canonical) {
+                            PosCreditSaleLogic.PAYMENT_MODE_UPI -> "UPI"
+                            PosCreditSaleLogic.PAYMENT_MODE_CREDIT -> if (isBn) "খাতা (বাকি)" else "Khata (Credit)"
+                            else -> if (isBn) "ক্যাশ" else "Cash"
+                        }
+                        com.example.ui.components.VoiceCommandExecutionResult(
+                            success = true,
+                            message = if (isBn) "পেমেন্ট মোড: $modeLabel" else "Payment mode set to $modeLabel"
+                        )
+                    }
+
+                    com.example.util.VoiceBillCommand.HoldBill -> {
+                        if (cartItems.isEmpty()) {
+                            com.example.ui.components.VoiceCommandExecutionResult(
+                                success = false,
+                                message = if (isBn) "হোল্ড করার জন্য বিলে কোনো আইটেম নেই" else "No items in bill to hold"
+                            )
+                        } else {
+                            onHoldBillAction()
+                            com.example.ui.components.VoiceCommandExecutionResult(
+                                success = true,
+                                message = if (isBn) "বিল হোল্ড করা হয়েছে" else "Bill placed on hold"
+                            )
+                        }
+                    }
+
+                    com.example.util.VoiceBillCommand.RequestClearBill -> {
+                        com.example.ui.components.VoiceCommandExecutionResult(
+                            success = true,
+                            message = "",
+                            requiresClearConfirm = true
+                        )
+                    }
+
+                    com.example.util.VoiceBillCommand.OpenCheckout -> {
+                        com.example.ui.components.VoiceCommandExecutionResult(
+                            success = true,
+                            message = ""
+                        )
+                    }
+                }
+            },
+            onConfirmClearBill = {
+                viewModel.resetPosCheckoutId()
+                cartItems.clear()
+                discountInput = "0"
+                isPercentDiscount = false
+                viewModel.clearPosCoupon()
+                viewModel.clearPosLoyaltyRedemption()
+                viewModel.resetPosRoundOffToDefault()
+            },
+            onAdjustCartItemQty = { item, deltaSign ->
+                val idx = cartItems.indexOfFirst { it.id == item.id }
+                if (idx >= 0) {
+                    val unitLower = item.unitType.trim().lowercase(Locale.ROOT)
+                    val step = when (unitLower) {
+                        "kg", "l", "ltr", "liter", "litre" -> 0.5
+                        "gm", "g", "gram", "ml" -> 100.0
+                        else -> 1.0
+                    }
+                    val nextQty = item.quantity + (deltaSign * step)
+                    if (nextQty <= 0.001) {
+                        cartItems.removeAt(idx)
+                    } else {
+                        cartItems[idx] = item.copy(quantity = nextQty, exactSubtotal = null)
+                    }
+                }
+            },
+            onRemoveCartItem = { item ->
+                cartItems.removeAll { it.id == item.id }
+            },
+            onOpenViewBill = {
+                viewModel.resetVoiceAiBoostState()
+                selectedPosTab = 1
+                showVoiceSearchDialog = false
+            },
+            onApplyAsSearchFilter = { queryText ->
+                searchQuery = queryText
+            },
+            onDismissRequest = {
+                viewModel.resetVoiceAiBoostState()
+                showVoiceSearchDialog = false
+            }
+        )
+    }
+
+    // Dialog: POS Coupon & Loyalty Points Redemption
+    if (showCouponLoyaltyDialog) {
+        PosCouponAndLoyaltyDialog(
+            eligibleBillAmount = afterBillDiscount,
+            selectedCustomer = selectedCustomer,
+            coupons = rewardCoupons,
+            loyaltyConfig = loyaltyConfig,
+            appliedCouponCode = appliedCouponCode,
+            appliedCouponDiscount = effectiveCouponDiscount,
+            redeemedPoints = redeemedLoyaltyPoints,
+            loyaltyDiscountAmount = effectiveLoyaltyDiscount,
+            isBn = isBn,
+            onApplyCoupon = { code, eligible -> viewModel.applyPosCoupon(code, eligible) },
+            onClearCoupon = { viewModel.clearPosCoupon() },
+            onApplyLoyalty = { req, payable -> viewModel.applyPosLoyaltyRedemption(req, payable) },
+            onClearLoyalty = { viewModel.clearPosLoyaltyRedemption() },
+            onDismissRequest = { showCouponLoyaltyDialog = false }
         )
     }
 
@@ -2098,78 +2791,100 @@ fun PosScreen(
 
     // Dialog: Held Bills
     if (showHeldBillsDialog) {
+        val resumingHeldBillId by viewModel.heldBillResumeInFlightId.collectAsState()
         HeldBillsDialog(
             heldSales = heldSales,
             allSaleItems = allSaleItems,
+            resumingBillId = resumingHeldBillId,
             onResumeBill = { sale, items ->
-                cartItems.clear()
-                items.forEach { item ->
-                    val prod = products.find { it.id == item.productId } ?: Product(
-                        id = item.productId,
-                        nameEn = item.productNameEn,
-                        nameBn = item.productNameBn,
-                        sellingPrice = item.unitPrice,
-                        costPrice = item.costPrice
-                    )
-                    val resolvedCost = if (item.costPrice > 0.0) {
-                        item.costPrice
-                    } else {
-                        SaleCostCalculator.resolveUnitCost(prod, item.unitType, item.variantBarcode)
+                viewModel.resumeHeldBill(
+                    sale = sale,
+                    fallbackItems = items,
+                    isBn = isBn,
+                    onClaimed = { claimedSale, claimedItems ->
+                        cartItems.clear()
+                        claimedItems.forEach { item ->
+                            val prod = products.find { it.id == item.productId } ?: Product(
+                                id = item.productId,
+                                nameEn = item.productNameEn,
+                                nameBn = item.productNameBn,
+                                sellingPrice = item.unitPrice,
+                                costPrice = item.costPrice
+                            )
+                            val resolvedCost = if (item.costPrice > 0.0) {
+                                item.costPrice
+                            } else {
+                                SaleCostCalculator.resolveUnitCost(prod, item.unitType, item.variantBarcode)
+                            }
+                            val wsPrice = PosCartLogic.resolveWholesaleUnitPrice(prod, item.unitType)
+                            val isWsApplied = item.variantBarcode.isBlank() && wsPrice != null &&
+                                kotlin.math.abs(item.unitPrice - wsPrice) < 1e-4
+                            cartItems.add(
+                                CartItem(
+                                    id = item.id,
+                                    product = prod,
+                                    unitType = item.unitType,
+                                    quantity = item.quantity,
+                                    unitPrice = item.unitPrice,
+                                    costPrice = resolvedCost,
+                                    mrp = item.mrp,
+                                    variantBarcode = item.variantBarcode,
+                                    isWholesaleApplied = isWsApplied,
+                                    isBoxApplied = item.unitType.equals("box", ignoreCase = true) && prod.boxPrice > 0.0,
+                                    isBulkApplied = PosCartLogic.isBulkTierUnit(prod, item.unitType)
+                                )
+                            )
+                        }
+                        val restoredCustomer = if (claimedSale.customerId.isNotBlank()) {
+                            customers.find { it.id == claimedSale.customerId }
+                        } else {
+                            null
+                        }
+                        val restoredMode = PosCreditSaleLogic.extractHeldPaymentMode(claimedSale)
+                        viewModel.onPosHeldBillRestored(restoredMode, restoredCustomer, heldSale = claimedSale)
+                        if (claimedSale.discount > 0) {
+                            val restoredPercent = claimedSale.discountType.equals(BillDiscountType.PERCENT.storageKey, ignoreCase = true)
+                            isPercentDiscount = restoredPercent
+                            val restoredVal = if (claimedSale.discountValue > 0.0) claimedSale.discountValue else claimedSale.discount
+                            discountInput = BillDiscountCalculator.formatInputNumber(restoredVal)
+                        } else {
+                            discountInput = "0"
+                            isPercentDiscount = false
+                        }
+                        showHeldBillsDialog = false
+                        selectedPosTab = 1
+                        if (PosCreditSaleLogic.isCreditMissingCustomer(restoredMode, restoredCustomer)) {
+                            Toast.makeText(
+                                context,
+                                if (isBn) PosCreditSaleLogic.CREDIT_CUSTOMER_REQUIRED_MESSAGE_BN
+                                else PosCreditSaleLogic.CREDIT_CUSTOMER_REQUIRED_MESSAGE_EN,
+                                Toast.LENGTH_LONG
+                            ).show()
+                        } else {
+                            Toast.makeText(
+                                context,
+                                if (isBn) "হোল্ড বিল রিস্টোর করা হয়েছে" else "Held bill restored to cart",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                    onAlreadyResumed = { msg ->
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    },
+                    onError = { msg ->
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                     }
-                    val wsPrice = PosCartLogic.resolveWholesaleUnitPrice(prod, item.unitType)
-                    val isWsApplied = item.variantBarcode.isBlank() && wsPrice != null &&
-                        kotlin.math.abs(item.unitPrice - wsPrice) < 1e-4
-                    cartItems.add(
-                        CartItem(
-                            id = item.id,
-                            product = prod,
-                            unitType = item.unitType,
-                            quantity = item.quantity,
-                            unitPrice = item.unitPrice,
-                            costPrice = resolvedCost,
-                            mrp = item.mrp,
-                            variantBarcode = item.variantBarcode,
-                            isWholesaleApplied = isWsApplied,
-                            isBoxApplied = item.unitType.equals("box", ignoreCase = true) && prod.boxPrice > 0.0,
-                            isBulkApplied = PosCartLogic.isBulkTierUnit(prod, item.unitType)
-                        )
-                    )
-                }
-                val restoredCustomer = if (sale.customerId.isNotBlank()) {
-                    customers.find { it.id == sale.customerId }
-                } else {
-                    null
-                }
-                val restoredMode = PosCreditSaleLogic.extractHeldPaymentMode(sale)
-                viewModel.onPosHeldBillRestored(restoredMode, restoredCustomer)
-                if (sale.discount > 0) {
-                    val restoredPercent = sale.discountType.equals(BillDiscountType.PERCENT.storageKey, ignoreCase = true)
-                    isPercentDiscount = restoredPercent
-                    val restoredVal = if (sale.discountValue > 0.0) sale.discountValue else sale.discount
-                    discountInput = BillDiscountCalculator.formatInputNumber(restoredVal)
-                } else {
-                    discountInput = "0"
-                    isPercentDiscount = false
-                }
-                viewModel.deleteHeldSale(sale.id)
-                showHeldBillsDialog = false
-                selectedPosTab = 1
-                if (PosCreditSaleLogic.isCreditMissingCustomer(restoredMode, restoredCustomer)) {
-                    Toast.makeText(
-                        context,
-                        if (isBn) PosCreditSaleLogic.CREDIT_CUSTOMER_REQUIRED_MESSAGE_BN
-                        else PosCreditSaleLogic.CREDIT_CUSTOMER_REQUIRED_MESSAGE_EN,
-                        Toast.LENGTH_LONG
-                    ).show()
-                } else {
-                    Toast.makeText(context, if (isBn) "হোল্ড বিল রিস্টোর করা হয়েছে" else "Held bill restored to cart", Toast.LENGTH_SHORT).show()
-                }
+                )
             },
             onDeleteHeldBill = { saleId ->
                 viewModel.deleteHeldSale(saleId)
                 Toast.makeText(context, if (isBn) "হোল্ড বিল ডিলিট করা হয়েছে" else "Held bill deleted", Toast.LENGTH_SHORT).show()
             },
-            onDismissRequest = { showHeldBillsDialog = false }
+            onDismissRequest = {
+                if (resumingHeldBillId == null) {
+                    showHeldBillsDialog = false
+                }
+            }
         )
     }
 
@@ -2182,6 +2897,7 @@ fun PosScreen(
             initialDiscount = discountInput,
             initialIsPercent = isPercentDiscount,
             hasAppliedDiscount = calculatedDiscount > 0.0,
+            roundOffMode = roundOffMode,
             isBn = isBn,
             onDismissRequest = { showDiscountDialog = false },
             onRemoveDiscount = {
@@ -2408,6 +3124,8 @@ private fun PosProductGridCard(
     cartItem: CartItem?,
     isBn: Boolean,
     isCompactFiveCol: Boolean = false,
+    isPinned: Boolean = false,
+    onTogglePin: (() -> Unit)? = null,
     onCardClick: () -> Unit,
     onAddClick: () -> Unit,
     onPhotoClick: () -> Unit,
@@ -2533,6 +3251,28 @@ private fun PosProductGridCard(
                                 color = appColors.textSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (onTogglePin != null) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .clickable { onTogglePin() }
+                                .testTag("pos_pin_toggle_${product.id}")
+                        ) {
+                            Icon(
+                                imageVector = if (isPinned) Icons.Default.PushPin else Icons.Outlined.PushPin,
+                                contentDescription = if (isPinned) {
+                                    if (isBn) "পিন সরান" else "Unpin quick item"
+                                } else {
+                                    if (isBn) "পিন করুন" else "Pin to quick strip"
+                                },
+                                tint = if (isPinned) appColors.warningAccent else appColors.textMuted,
+                                modifier = Modifier.size(15.dp)
                             )
                         }
                     }
@@ -3210,11 +3950,18 @@ private fun PosCartView(
     selectedCustomerPreviousDue: Double = 0.0,
     selectedPaymentMode: String,
     cashReceivedInput: String?,
+    splitCashInput: String,
+    splitUpiInput: String,
     discountInput: String,
-    isRoundOffEnabled: Boolean,
+    roundOffResult: RoundOffResult,
     depositExtraToKhata: Boolean = true,
     rawSubtotal: Double,
     calculatedDiscount: Double,
+    appliedCouponCode: String = "",
+    appliedCouponDiscount: Double = 0.0,
+    redeemedLoyaltyPoints: Double = 0.0,
+    loyaltyDiscountAmount: Double = 0.0,
+    customerHasPriorBills: Boolean = false,
     finalTotal: Double,
     effectiveCashReceived: Double,
     isBn: Boolean,
@@ -3225,31 +3972,39 @@ private fun PosCartView(
     onBackToProducts: () -> Unit,
     onSelectPaymentMode: (String) -> Unit,
     onCashReceivedChange: (String?) -> Unit,
+    onSplitInputsChange: (String, String) -> Unit,
     onToggleDepositExtraToKhata: (Boolean) -> Unit = {},
     onOpenCashCalculator: () -> Unit,
     onOpenSelectCustomer: () -> Unit,
+    onClearCustomer: () -> Unit,
     onOpenAddCustomer: () -> Unit,
     onOpenDiscountDialog: () -> Unit,
-    onToggleRoundOff: () -> Unit,
+    onClearDiscount: () -> Unit,
+    onSelectRoundOffMode: (RoundOffMode) -> Unit,
     onUpdateItemQty: (String, Double) -> Unit,
     onTapItemQuantity: (CartItem) -> Unit,
     onToggleWholesale: (String) -> Unit,
     onRemoveItem: (String) -> Unit,
     onClearCart: () -> Unit,
+    onOpenCouponLoyalty: () -> Unit = {},
+    onRepeatLastBill: () -> Unit = {},
     onHoldBill: () -> Unit,
     onCompleteSale: () -> Unit
 ) {
     val appColors = MaterialTheme.appColors
-    val totalMrpSavings = cartItems.sumOf { item ->
-        val effectiveMrp = when {
-            item.mrp > item.unitPrice -> item.mrp
-            item.unitType == item.product.secondaryUnitType && item.product.boxMrp > item.unitPrice -> item.product.boxMrp
-            item.product.mrp > item.unitPrice -> item.product.mrp
-            else -> item.unitPrice
-        }
-        (effectiveMrp - item.unitPrice).coerceAtLeast(0.0) * item.quantity
+    val savingsBreakdown = remember(
+        cartItems.toList(),
+        calculatedDiscount,
+        appliedCouponDiscount,
+        loyaltyDiscountAmount,
+        roundOffResult
+    ) {
+        PosSavingsCalculator.calculate(
+            cartItems = cartItems,
+            calculatedDiscount = calculatedDiscount + appliedCouponDiscount + loyaltyDiscountAmount,
+            roundOffResult = roundOffResult
+        )
     }
-    val totalSavedAmount = totalMrpSavings + calculatedDiscount
 
     Column(modifier = Modifier.fillMaxSize()) {
 
@@ -3306,7 +4061,7 @@ private fun PosCartView(
                         border = BorderStroke(1.dp, appColors.warningAccent.copy(alpha = 0.45f)),
                         modifier = Modifier
                             .size(if (isTablet) 40.dp else 34.dp)
-                            .clickable { onHoldBill() }
+                            .clickable(enabled = !isCompletingSale) { onHoldBill() }
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
@@ -3636,20 +4391,53 @@ private fun PosCartView(
                                         ) {
                                             stepperAndDeleteContent()
                                         }
+                                        }
+                                    } else {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            if (showWholesaleChip) {
+                                                wholesaleChipContent()
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                            } else {
+                                                Spacer(modifier = Modifier.width(1.dp))
+                                            }
+                                            stepperAndDeleteContent()
+                                        }
                                     }
-                                } else {
+                                }
+
+                                if (!PosCartLogic.isFreeGiftLine(item)) {
+                                    Spacer(modifier = Modifier.height(6.dp))
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        horizontalArrangement = Arrangement.End,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        if (showWholesaleChip) {
-                                            wholesaleChipContent()
-                                            Spacer(modifier = Modifier.width(8.dp))
-                                        } else {
-                                            Spacer(modifier = Modifier.width(1.dp))
+                                        listOf(1.0, 2.0, 5.0).forEachIndexed { stepIdx, step ->
+                                            if (stepIdx > 0) Spacer(modifier = Modifier.width(5.dp))
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = appColors.elevatedSurface,
+                                                border = BorderStroke(1.dp, appColors.cardBorder),
+                                                modifier = Modifier
+                                                    .clip(RoundedCornerShape(6.dp))
+                                                    .clickable {
+                                                        onUpdateItemQty(item.id, item.quantity + step)
+                                                    }
+                                                    .testTag("cart_quick_step_${step.toInt()}_${item.id}")
+                                            ) {
+                                                Text(
+                                                    text = "+${step.toInt()}",
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                )
+                                            }
                                         }
-                                        stepperAndDeleteContent()
                                     }
                                 }
                             }
@@ -3657,7 +4445,6 @@ private fun PosCartView(
                     }
                 }
             }
-        }
 
         // Bottom Payment Section
         Surface(
@@ -3668,90 +4455,21 @@ private fun PosCartView(
         ) {
             Column(modifier = Modifier.padding(12.dp)) {
 
-                // Payment Mode Buttons: Built-in (Cash, UPI, Credit) + Custom Modes from Settings
+                // Payment Mode Buttons: Built-in (Cash, UPI, Split, Credit) + Custom Modes from Settings
                 val storeInfoState by com.example.data.store.StoreInfoManager.state.collectAsState()
                 val visiblePaymentModes = remember(storeInfoState.paymentModes) {
                     com.example.data.model.PaymentModeRegistry.visibleModes(storeInfoState.paymentModes)
                 }
 
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    visiblePaymentModes.chunked(3).forEach { rowModes ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            rowModes.forEach { option ->
-                                val modeKey = option.storageKey
-                                val label = when {
-                                    option.id == com.example.data.model.PaymentModeRegistry.ID_CASH ->
-                                        if (isBn) "নগদ" else "Cash"
-                                    option.id == com.example.data.model.PaymentModeRegistry.ID_UPI -> "UPI"
-                                    option.id == com.example.data.model.PaymentModeRegistry.ID_CREDIT ->
-                                        if (isBn) "বাকি" else "Credit"
-                                    else -> option.displayLabel(isBn)
-                                }
-                                val icon = when {
-                                    option.behavior == com.example.data.model.PaymentModeBehavior.CREDIT ->
-                                        Icons.Default.PointOfSale
-                                    option.id == com.example.data.model.PaymentModeRegistry.ID_UPI ->
-                                        Icons.Default.QrCode
-                                    option.behavior == com.example.data.model.PaymentModeBehavior.UPI_LIKE ->
-                                        Icons.Default.AccountBalance
-                                    else -> Icons.Default.Payments
-                                }
-                                val isSelected = selectedPaymentMode.equals(modeKey, ignoreCase = true)
-                                val isCashLike = option.behavior == com.example.data.model.PaymentModeBehavior.CASH_LIKE
-                                val selectedColor = if (isCashLike) PosSuccessGreen else MaterialTheme.colorScheme.primary
-                                val selectedContentColor = if (isCashLike) Color.White else MaterialTheme.colorScheme.onPrimary
-
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = if (isSelected) selectedColor else appColors.elevatedSurface,
-                                    border = BorderStroke(
-                                        1.dp,
-                                        if (isSelected) selectedColor else appColors.cardBorder
-                                    ),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clickable { onSelectPaymentMode(modeKey) }
-                                        .testTag("pos_payment_mode_${option.id}")
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp),
-                                        horizontalArrangement = Arrangement.Center,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Icon(
-                                            imageVector = icon,
-                                            contentDescription = null,
-                                            tint = if (isSelected) selectedContentColor else appColors.textPrimary,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text(
-                                            text = label,
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 12.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            color = if (isSelected) selectedContentColor else appColors.textPrimary
-                                        )
-                                    }
-                                }
-                            }
-                            repeat(3 - rowModes.size) {
-                                Spacer(modifier = Modifier.weight(1f))
-                            }
-                        }
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
+                PosCheckoutPaymentModeBar(
+                    visiblePaymentModes = visiblePaymentModes,
+                    selectedPaymentMode = selectedPaymentMode,
+                    isBn = isBn,
+                    onSelectPaymentMode = onSelectPaymentMode
+                )
 
                 val isCreditMode = selectedPaymentMode.equals(PosCreditSaleLogic.PAYMENT_MODE_CREDIT, ignoreCase = true)
+                val isSplitMode = selectedPaymentMode.equals(PosCreditSaleLogic.PAYMENT_MODE_SPLIT, ignoreCase = true)
                 val creditOrange = Color(0xFFEA580C)
                 val due = (finalTotal - effectiveCashReceived).coerceAtLeast(0.0)
                 val excess = (effectiveCashReceived - finalTotal).coerceAtLeast(0.0)
@@ -3763,14 +4481,17 @@ private fun PosCartView(
                     paidNow = effectiveCashReceived,
                     depositExtraToKhata = depositExtraToKhata
                 )
-                val isDepositingExtra = selectedCustomer != null && hasExcess && depositExtraToKhata
-                val effectiveChangeToReturn = if (isDepositingExtra) 0.0 else excess
-                val projectedBalanceAfterSale = khataBreakdown.rawProjectedBalance
 
-                val settlementPreview = PosCreditSaleLogic.calculateSettlementPreview(
-                    effectiveReceived = effectiveCashReceived,
-                    netPayable = finalTotal
+                PosSplitPaymentStrip(
+                    visible = isSplitMode,
+                    netPayable = finalTotal,
+                    splitCashInput = splitCashInput,
+                    splitUpiInput = splitUpiInput,
+                    isBn = isBn,
+                    onSplitInputsChange = onSplitInputsChange
                 )
+
+                Spacer(modifier = Modifier.height(8.dp))
 
                 if (isCreditMode) {
                     Text(
@@ -3782,180 +4503,25 @@ private fun PosCartView(
                     )
                 }
 
-                // Recv / Paid Cash Input Box with Calc Button + Customer + Add Customer
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = appColors.elevatedSurface,
-                        border = BorderStroke(
-                            1.dp,
-                            when {
-                                isCreditMode && hasDue -> creditOrange
-                                settlementPreview.hasChangeToReturn -> appColors.successGreen
-                                settlementPreview.hasBalanceDue -> appColors.dangerAccent
-                                else -> appColors.cardBorder
-                            }
-                        ),
-                        modifier = Modifier.weight(1.35f)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                Icon(
-                                    imageVector = Icons.Default.Payments,
-                                    contentDescription = null,
-                                    tint = when {
-                                        isCreditMode -> creditOrange
-                                        settlementPreview.hasBalanceDue -> appColors.dangerAccent
-                                        else -> appColors.successGreen
-                                    },
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = if (isCreditMode) {
-                                            "Paid: ₹${PosKhataBreakdownCalculator.formatAmount(effectiveCashReceived)}"
-                                        } else {
-                                            "Recv: ₹${PosKhataBreakdownCalculator.formatAmount(effectiveCashReceived)}"
-                                        },
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = appColors.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    if (isDepositingExtra) {
-                                        val isAdvance = projectedBalanceAfterSale < -0.005
-                                        Text(
-                                            text = if (isAdvance) {
-                                                "New Adv: ₹${PosKhataBreakdownCalculator.formatAmount(khataBreakdown.newAdvanceBalance)}"
-                                            } else {
-                                                "New Due: ₹${PosKhataBreakdownCalculator.formatAmount(khataBreakdown.newTotalDue)}"
-                                            },
-                                            fontSize = 10.5.sp,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            color = if (isAdvance || !khataBreakdown.hasNewDue) appColors.successGreen else creditOrange,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.testTag("pos_recv_inline_change")
-                                        )
-                                    } else if (effectiveChangeToReturn > 0.005) {
-                                        Text(
-                                            text = "${if (isBn) "ফেরত:" else "Change:"} ₹${PosKhataBreakdownCalculator.formatAmount(effectiveChangeToReturn)}",
-                                            fontSize = 10.5.sp,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            color = appColors.successGreen,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.testTag("pos_recv_inline_change")
-                                        )
-                                    } else if (hasDue || isCreditMode) {
-                                        Text(
-                                            text = "Due: ₹${PosKhataBreakdownCalculator.formatAmount(due)}",
-                                            fontSize = 10.5.sp,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            color = if (isCreditMode) creditOrange else appColors.dangerAccent,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            modifier = Modifier.testTag("pos_recv_inline_due")
-                                        )
-                                    }
-                                }
-                            }
-
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = appColors.subtleSurface,
-                                modifier = Modifier.clickable { onOpenCashCalculator() }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(imageVector = Icons.Default.Edit, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(10.dp))
-                                    Spacer(modifier = Modifier.width(2.dp))
-                                    Text("Calc", fontSize = 10.sp, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
-                                }
-                            }
-                        }
-                    }
-
-                    val showRedCustomerBorder = highlightCustomerError || (isCreditMode && selectedCustomer == null)
-                    val customerDueSuffix = selectedCustomer?.let {
-                        PosKhataBreakdownCalculator.formatDueSuffix(selectedCustomerPreviousDue, isBn)
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (showRedCustomerBorder) appColors.lightRedTint else appColors.elevatedSurface,
-                        border = BorderStroke(
-                            if (showRedCustomerBorder) 1.5.dp else 1.dp,
-                            if (showRedCustomerBorder) appColors.dangerAccent else appColors.cardBorder
-                        ),
-                        modifier = Modifier
-                            .weight(1.35f)
-                            .clickable { onOpenSelectCustomer() }
-                            .testTag("pos_customer_selector")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Person,
-                                contentDescription = null,
-                                tint = if (selectedCustomerPreviousDue > 0.005 || showRedCustomerBorder) appColors.dangerAccent else MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(14.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = selectedCustomer?.name ?: (if (isBn) "গ্রাহক" else "Customer"),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                color = if (showRedCustomerBorder) appColors.dangerAccent else appColors.textPrimary,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
-                            if (customerDueSuffix != null) {
-                                Text(
-                                    text = customerDueSuffix,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    maxLines = 1,
-                                    softWrap = false,
-                                    color = if (selectedCustomerPreviousDue > 0.005) appColors.dangerAccent else appColors.successGreen,
-                                    modifier = Modifier.testTag("pos_customer_selector_due_badge")
-                                )
-                            }
-                        }
-                    }
-
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = appColors.returnTint,
-                        border = BorderStroke(1.dp, appColors.returnBorder),
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clickable { onOpenAddCustomer() }
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(imageVector = Icons.Default.PersonAdd, contentDescription = "Add Customer", tint = appColors.returnBorder, modifier = Modifier.size(17.dp))
-                        }
-                    }
-                }
+                PosRecvAndCustomerRow(
+                    isCreditMode = isCreditMode,
+                    isSplitMode = isSplitMode,
+                    effectiveCashReceived = effectiveCashReceived,
+                    finalTotal = finalTotal,
+                    selectedCustomer = selectedCustomer,
+                    selectedCustomerPreviousDue = selectedCustomerPreviousDue,
+                    khataBreakdown = khataBreakdown,
+                    depositExtraToKhata = depositExtraToKhata,
+                    highlightCustomerError = highlightCustomerError,
+                    isBn = isBn,
+                    onOpenCashCalculator = onOpenCashCalculator,
+                    onOpenSelectCustomer = onOpenSelectCustomer,
+                    onClearCustomer = onClearCustomer,
+                    onOpenAddCustomer = onOpenAddCustomer
+                )
 
                 // Live compact Khata Summary breakdown directly under Customer/Paid row
-                // Shown whenever a customer is selected across ALL payment tabs (Cash, UPI, Credit).
-                // Walk-in Cash/UPI sales show no card.
+                // Shown whenever a customer is selected across ALL payment tabs (Cash, UPI, Split, Credit).
                 if (selectedCustomer != null) {
                     Spacer(modifier = Modifier.height(6.dp))
                     PosKhataSummaryCard(
@@ -3967,125 +4533,55 @@ private fun PosCartView(
 
                 Spacer(modifier = Modifier.height(6.dp))
 
-                // Quick Cash Denomination Chips
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    val chips = if (isCreditMode) {
-                        listOf(
-                            "Full Credit (₹0)" to 0.0,
-                            "₹100 Paid" to 100.0,
-                            "₹500 Paid" to 500.0,
-                            "₹1000 Paid" to 1000.0
-                        )
-                    } else {
-                        listOf(
-                            "Exact ₹${"%.2f".format(finalTotal)}" to finalTotal,
-                            "₹100" to 100.0,
-                            "₹500" to 500.0,
-                            "₹1000" to 1000.0,
-                            "₹2000" to 2000.0,
-                            "₹5000" to 5000.0
-                        )
-                    }
-
-                    items(chips) { (label, value) ->
-                        val isSelected = kotlin.math.abs(effectiveCashReceived - value) < 0.01
-                        val chipActiveBorder = if (isCreditMode) creditOrange else appColors.successGreen
-                        val chipActiveText = if (isCreditMode) creditOrange else appColors.successGreen
-                        Surface(
-                            shape = RoundedCornerShape(8.dp),
-                            color = if (isSelected) appColors.selectedQuickCashBg else appColors.elevatedSurface,
-                            border = BorderStroke(
-                                1.dp,
-                                if (isSelected) chipActiveBorder else appColors.cardBorder
-                            ),
-                            modifier = Modifier.clickable {
-                                if (!isCreditMode && kotlin.math.abs(value - finalTotal) < 0.005) {
-                                    onCashReceivedChange(null)
-                                } else {
-                                    onCashReceivedChange(if (value % 1.0 == 0.0) "${value.toInt()}" else "$value")
-                                }
-                            }
-                        ) {
-                            Text(
-                                text = label,
-                                fontSize = 11.sp,
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (isSelected) chipActiveText else appColors.textPrimary,
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                            )
+                PosSmartQuickCashRow(
+                    finalTotal = finalTotal,
+                    effectiveCashReceived = effectiveCashReceived,
+                    splitCashAmount = splitCashInput.toDoubleOrNull() ?: 0.0,
+                    isCreditMode = isCreditMode,
+                    isSplitMode = isSplitMode,
+                    isBn = isBn,
+                    onSelectChipAmount = { amount, isExact ->
+                        val formatted = if (amount % 1.0 == 0.0) {
+                            "${amount.toInt()}"
+                        } else {
+                            String.format(Locale.US, "%.2f", amount)
+                        }
+                        if (isSplitMode) {
+                            val remainingUpi = SplitPaymentLogic.suggestComplementaryUpi(formatted, finalTotal)
+                            onSplitInputsChange(formatted, SplitPaymentLogic.formatSplitInputValue(remainingUpi))
+                        } else if (!isCreditMode && isExact) {
+                            onCashReceivedChange(null)
+                        } else {
+                            onCashReceivedChange(formatted)
                         }
                     }
-                }
+                )
 
-                Spacer(modifier = Modifier.height(8.dp))
+                PosCouponLoyaltyAndRepeatRow(
+                    selectedCustomer = selectedCustomer,
+                    customerHasPriorBills = customerHasPriorBills,
+                    appliedCouponCode = appliedCouponCode,
+                    appliedCouponDiscount = appliedCouponDiscount,
+                    redeemedPoints = redeemedLoyaltyPoints,
+                    loyaltyDiscountAmount = loyaltyDiscountAmount,
+                    isBn = isBn,
+                    onOpenCouponLoyalty = onOpenCouponLoyalty,
+                    onRepeatLastBill = onRepeatLastBill
+                )
 
-                // + Discount, Round Off, total Save chip & Subtotal
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    FlowRow(
-                        modifier = Modifier.weight(1f),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(7.dp),
-                            color = appColors.elevatedSurface,
-                            border = BorderStroke(1.dp, appColors.cardBorder),
-                            modifier = Modifier.clickable { onOpenDiscountDialog() }
-                        ) {
-                            Text(
-                                text = if (calculatedDiscount > 0) "-₹${"%.2f".format(calculatedDiscount)}" else "+ Discount",
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (calculatedDiscount > 0) appColors.dangerAccent else appColors.textPrimary,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
-                            )
-                        }
+                Spacer(modifier = Modifier.height(6.dp))
 
-                        Surface(
-                            shape = RoundedCornerShape(7.dp),
-                            color = if (isRoundOffEnabled) appColors.subtleSurface else appColors.elevatedSurface,
-                            border = BorderStroke(1.dp, if (isRoundOffEnabled) MaterialTheme.colorScheme.primary else appColors.cardBorder),
-                            modifier = Modifier.clickable { onToggleRoundOff() }
-                        ) {
-                            Text(
-                                text = "Round Off",
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (isRoundOffEnabled) MaterialTheme.colorScheme.primary else appColors.textPrimary,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
-                            )
-                        }
-
-                        Surface(
-                            shape = RoundedCornerShape(7.dp),
-                            color = appColors.lightGreenTint,
-                            border = BorderStroke(1.dp, appColors.selectedQuickCashBg)
-                        ) {
-                            Text(
-                                text = "Save ₹${formatPosStockValue(totalSavedAmount)}",
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = appColors.successGreen,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.width(6.dp))
-
-                    Text(
-                        text = "Subtotal: ₹${"%.2f".format(rawSubtotal)}",
-                        fontSize = 11.5.sp,
-                        color = appColors.textSecondary
-                    )
-                }
+                PosDiscountRoundOffSavingsRow(
+                    calculatedDiscount = calculatedDiscount,
+                    roundOffResult = roundOffResult,
+                    savingsBreakdown = savingsBreakdown,
+                    rawSubtotal = rawSubtotal,
+                    isBn = isBn,
+                    onOpenDiscountDialog = onOpenDiscountDialog,
+                    onClearDiscount = onClearDiscount,
+                    onSelectRoundOffMode = onSelectRoundOffMode,
+                    formatStockValue = { formatPosStockValue(it) }
+                )
 
                 Spacer(modifier = Modifier.height(6.dp))
 
@@ -4166,16 +4662,21 @@ private fun PosCartView(
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onOpenSelectCustomer() }
                             .testTag("pos_balance_due_banner")
                     ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
                                 Icon(
                                     imageVector = Icons.Default.Payments,
                                     contentDescription = null,
@@ -4184,20 +4685,21 @@ private fun PosCartView(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = if (isCreditMode) {
-                                        "Due: ₹${"%.2f".format(due)}"
+                                    text = if (isBn) {
+                                        "বাকি থাকবে → গ্রাহকের খাতা নির্বাচন করুন"
                                     } else {
-                                        if (isBn) "বাকি থাকবে (Balance Due):" else "Balance Due:"
+                                        "Balance Due → Tap to link Customer Khata"
                                     },
                                     fontWeight = FontWeight.Bold,
-                                    fontSize = 13.sp,
+                                    fontSize = 12.sp,
                                     color = if (isCreditMode) creditOrange else appColors.dangerAccent
                                 )
                             }
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = "₹${"%.2f".format(due)}",
                                 fontWeight = FontWeight.ExtraBold,
-                                fontSize = 16.sp,
+                                fontSize = 15.sp,
                                 color = if (isCreditMode) creditOrange else appColors.dangerAccent
                             )
                         }
@@ -4206,12 +4708,13 @@ private fun PosCartView(
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                // Two Bottom Actions: Cancel & Primary ✓ ₹amount Pay / Credit Sale
+                // Two Bottom Actions: Cancel & Primary ✓ ₹amount Pay / Credit Sale / Pay + Khata
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedButton(
+                        enabled = !isCompletingSale,
                         onClick = onClearCart,
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, appColors.dangerAccent),
@@ -4237,8 +4740,12 @@ private fun PosCartView(
                         onClick = onCompleteSale,
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (isCreditMode) creditOrange else MaterialTheme.colorScheme.primary,
-                            contentColor = if (isCreditMode) Color.White else MaterialTheme.colorScheme.onPrimary
+                            containerColor = when {
+                                isCreditMode -> creditOrange
+                                hasDue && selectedCustomer != null -> creditOrange
+                                else -> MaterialTheme.colorScheme.primary
+                            },
+                            contentColor = Color.White
                         ),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                         modifier = Modifier
@@ -4251,6 +4758,12 @@ private fun PosCartView(
                                 text = when {
                                     isCompletingSale -> if (isBn) "সংরক্ষণ হচ্ছে..." else "Saving..."
                                     isCreditMode -> "✓ ₹${"%.2f".format(finalTotal)} Credit Sale"
+                                    isSplitMode && hasDue && selectedCustomer != null ->
+                                        "✓ ₹${"%.2f".format(finalTotal)} Split + Khata"
+                                    hasDue && selectedCustomer != null ->
+                                        "✓ ₹${"%.2f".format(finalTotal)} Pay + Khata"
+                                    isSplitMode ->
+                                        "✓ ₹${"%.2f".format(finalTotal)} Split Pay"
                                     else -> "✓ ₹${"%.2f".format(finalTotal)} Pay"
                                 },
                                 fontWeight = FontWeight.Bold,
@@ -4258,7 +4771,7 @@ private fun PosCartView(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            if (isCreditMode && !isCompletingSale && selectedCustomer != null) {
+                            if ((isCreditMode || hasDue) && !isCompletingSale && selectedCustomer != null) {
                                 Text(
                                     text = PosKhataBreakdownCalculator.formatCreditButtonDueSubLine(
                                         newTotalDue = khataBreakdown.newTotalDue,

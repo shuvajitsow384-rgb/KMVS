@@ -507,4 +507,126 @@ class ReturnExchangeCalculatorTest {
         assertEquals(120.0, ReturnExchangeCalculator.resolveReturnItemLineCost(items[0], soap), eps)
         assertEquals(20.0, ReturnExchangeCalculator.resolveReturnItemLineCost(items[1], sugar), eps)
     }
+
+    @Test
+    fun bill50695dExchange_computesExactProfitWithAndWithoutEmbeddedReturnItems() {
+        val now = System.currentTimeMillis()
+        val dishwash = Product(
+            id = "p_dishwash",
+            nameEn = "Tao Lime Dishwash 500g",
+            category = "Cleaning",
+            unitType = "piece",
+            costPrice = 44.17,
+            sellingPrice = 50.0,
+            currentStock = 10.0
+        )
+        val soap = Product(
+            id = "p_mini_soap",
+            nameEn = "Mini Bar",
+            category = "Personal Care",
+            unitType = "piece",
+            costPrice = 3.65,
+            sellingPrice = 5.0,
+            currentStock = 20.0
+        )
+        val bill50695d = Sale(
+            id = "bill_50695D",
+            datetime = now,
+            totalAmount = 50.0,
+            finalAmount = 50.0,
+            paymentMode = "CASH",
+            receivedAmount = 50.0
+        )
+        val billItems = listOf(
+            SaleItem(
+                id = "si_dish",
+                saleId = bill50695d.id,
+                productId = dishwash.id,
+                productNameEn = dishwash.nameEn,
+                unitType = "piece",
+                quantity = 1.0,
+                unitPrice = 50.0,
+                costPrice = 44.17,
+                subtotal = 50.0,
+                totalCost = 44.17
+            )
+        )
+        val exchangeReturn = SaleReturn(
+            id = "ret_50695D",
+            saleId = bill50695d.id,
+            type = ReturnExchangeCalculator.TYPE_REPLACE,
+            totalRefundAmount = 45.0,
+            returnedAmount = 50.0,
+            exchangeAmount = 5.0,
+            paymentMode = ReturnExchangeCalculator.MODE_CASH,
+            datetime = now
+        )
+        val exchangeItems = listOf(
+            ReturnItem(
+                id = "ri_ret_dish",
+                returnId = exchangeReturn.id,
+                productId = dishwash.id,
+                productNameEn = dishwash.nameEn,
+                unitType = "piece",
+                quantity = 1.0,
+                unitPrice = 50.0,
+                subtotal = 50.0,
+                action = ReturnExchangeCalculator.ACTION_REFUND
+            ),
+            ReturnItem(
+                id = "ri_rep_soap",
+                returnId = exchangeReturn.id,
+                productId = soap.id,
+                productNameEn = soap.nameEn,
+                unitType = "piece",
+                quantity = 1.0,
+                unitPrice = 5.0,
+                subtotal = 5.0,
+                action = ReturnExchangeCalculator.ACTION_REPLACE
+            )
+        )
+        val products = listOf(dishwash, soap)
+        val prodMap = products.associateBy { it.id }
+
+        // 1) With full ReturnItems (phone & synced tablet): profit = (5 - 3.65) + (50 - 44.17) - (50 - 44.17) = 1.35
+        val fullAdjs = ReturnExchangeCalculator.computeBillReturnAdjustments(
+            sales = listOf(bill50695d),
+            allSaleItems = billItems,
+            allReturns = listOf(exchangeReturn),
+            allReturnItems = exchangeItems,
+            productMap = prodMap
+        )
+        val adjFull = fullAdjs[bill50695d.id]!!
+        assertEquals(50.0, adjFull.returnedValue, eps)
+        assertEquals(5.0, adjFull.replacementValue, eps)
+        assertEquals(5.0, adjFull.effectiveRevenue, eps)
+        assertEquals(1.35, adjFull.effectiveProfit, eps)
+        assertEquals(BillReturnStatus.EXCHANGED, adjFull.status)
+
+        // 2) Legacy record without ReturnItems, only returnedAmount/exchangeAmount:
+        //    must still show Returned ₹50 / Exchange ₹5 / Net ₹5 and never collapse to -₹39.17
+        val fallbackAdjs = ReturnExchangeCalculator.computeBillReturnAdjustments(
+            sales = listOf(bill50695d),
+            allSaleItems = billItems,
+            allReturns = listOf(exchangeReturn),
+            allReturnItems = emptyList(),
+            productMap = prodMap
+        )
+        val adjFallback = fallbackAdjs[bill50695d.id]!!
+        assertEquals(50.0, adjFallback.returnedValue, eps)
+        assertEquals(5.0, adjFallback.replacementValue, eps)
+        assertEquals(5.0, adjFallback.effectiveRevenue, eps)
+        assertTrue("Expected non-negative profit without full items, got ${adjFallback.effectiveProfit}", adjFallback.effectiveProfit > 0.0)
+
+        // 3) Even if product catalog costPrice later changes from 44.17 to 55.0, historical sold cost (44.17) is preserved
+        val repricedCatalog = mapOf(dishwash.id to dishwash.copy(costPrice = 55.0), soap.id to soap)
+        val repricedAdjs = ReturnExchangeCalculator.computeBillReturnAdjustments(
+            sales = listOf(bill50695d),
+            allSaleItems = billItems,
+            allReturns = listOf(exchangeReturn),
+            allReturnItems = exchangeItems,
+            productMap = repricedCatalog
+        )
+        assertEquals(1.35, repricedAdjs[bill50695d.id]!!.effectiveProfit, eps)
+    }
 }

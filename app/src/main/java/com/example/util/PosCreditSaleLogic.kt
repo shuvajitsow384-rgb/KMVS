@@ -14,6 +14,7 @@ object PosCreditSaleLogic {
     const val PAYMENT_MODE_CASH = "CASH"
     const val PAYMENT_MODE_UPI = "UPI"
     const val PAYMENT_MODE_CREDIT = "CREDIT"
+    const val PAYMENT_MODE_SPLIT = SplitPaymentLogic.PAYMENT_MODE_SPLIT
 
     const val CREDIT_CUSTOMER_REQUIRED_MESSAGE_EN =
         "Credit sale needs a customer. Please select or add a customer."
@@ -72,9 +73,22 @@ object PosCreditSaleLogic {
     fun resolveEffectiveReceivedAmount(
         paymentMode: String,
         rawReceivedInput: String?,
-        netPayable: Double
+        netPayable: Double,
+        splitCashInput: String? = null,
+        splitUpiInput: String? = null
     ): Double {
         val safeNetPayable = netPayable.coerceAtLeast(0.0)
+        if (paymentMode.trim().equals(PAYMENT_MODE_SPLIT, ignoreCase = true)) {
+            if (splitCashInput != null || splitUpiInput != null) {
+                return SplitPaymentLogic.resolveSplitSettlement(
+                    cashInput = splitCashInput,
+                    upiInput = splitUpiInput,
+                    netPayable = safeNetPayable
+                ).totalEntered
+            }
+            val parsedSplit = rawReceivedInput?.trim()?.toDoubleOrNull()?.coerceAtLeast(0.0)
+            return parsedSplit ?: safeNetPayable
+        }
         val parsed = rawReceivedInput?.trim()?.toDoubleOrNull()?.coerceAtLeast(0.0)
         return if (paymentMode.trim().equals(PAYMENT_MODE_CREDIT, ignoreCase = true)) {
             parsed ?: 0.0
@@ -92,22 +106,33 @@ object PosCreditSaleLogic {
     fun resolvePaymentAmounts(
         paymentMode: String,
         rawReceivedInput: String?,
-        netPayable: Double
+        netPayable: Double,
+        splitCashInput: String? = null,
+        splitUpiInput: String? = null
     ): ResolvedPayment {
         val safeNetPayable = netPayable.coerceAtLeast(0.0)
         val normalizedMode = PaymentModeRegistry.canonicalStorageKey(
             rawMode = paymentMode,
             configuredModes = StoreInfoManager.currentPaymentModes
         )
-        val received = resolveEffectiveReceivedAmount(normalizedMode, rawReceivedInput, safeNetPayable)
+        val received = resolveEffectiveReceivedAmount(
+            paymentMode = normalizedMode,
+            rawReceivedInput = rawReceivedInput,
+            netPayable = safeNetPayable,
+            splitCashInput = splitCashInput,
+            splitUpiInput = splitUpiInput
+        )
         val due = (safeNetPayable - received).coerceAtLeast(0.0)
-        val receivedAmount = received.coerceAtMost(safeNetPayable)
+        val autoSwitched = normalizedMode == PAYMENT_MODE_CREDIT &&
+            safeNetPayable > AMOUNT_EPSILON &&
+            due <= AMOUNT_EPSILON
+        val effectiveMode = if (autoSwitched) PAYMENT_MODE_CASH else normalizedMode
 
         return ResolvedPayment(
-            effectivePaymentMode = normalizedMode,
-            receivedAmount = receivedAmount,
-            dueAmount = due,
-            autoSwitchedFromCreditToCash = false
+            effectivePaymentMode = effectiveMode,
+            receivedAmount = received,
+            dueAmount = if (autoSwitched) 0.0 else due,
+            autoSwitchedFromCreditToCash = autoSwitched
         )
     }
 
@@ -121,18 +146,25 @@ object PosCreditSaleLogic {
         selectedCustomer: Customer?,
         rawReceivedInput: String?,
         netPayable: Double,
-        allowCreditLimitOverride: Boolean = false
+        allowCreditLimitOverride: Boolean = false,
+        splitCashInput: String? = null,
+        splitUpiInput: String? = null
     ): PayValidationResult {
         if (!cartNotEmpty) return PayValidationResult.EmptyCart
 
         val resolved = resolvePaymentAmounts(
             paymentMode = paymentMode,
             rawReceivedInput = rawReceivedInput,
-            netPayable = netPayable
+            netPayable = netPayable,
+            splitCashInput = splitCashInput,
+            splitUpiInput = splitUpiInput
         )
 
         val isCredit = paymentMode.trim().equals(PAYMENT_MODE_CREDIT, ignoreCase = true)
-        if ((resolved.dueAmount > AMOUNT_EPSILON || isCredit) && selectedCustomer == null) {
+        if (isCredit && selectedCustomer == null) {
+            return PayValidationResult.MissingCustomerForCredit()
+        }
+        if (resolved.dueAmount > AMOUNT_EPSILON && selectedCustomer == null) {
             return PayValidationResult.MissingCustomerForCredit(dueAmount = resolved.dueAmount)
         }
 
@@ -181,12 +213,25 @@ object PosCreditSaleLogic {
      * Encodes the active payment mode inside the existing `Sale.notes` string when holding a bill
      * (without adding any new fields to the Firestore/Room schema).
      */
-    fun encodeHeldBillNotes(paymentMode: String): String {
+    fun encodeHeldBillNotes(
+        paymentMode: String,
+        splitCashAmount: Double? = null,
+        splitUpiAmount: Double? = null
+    ): String {
         val canonical = PaymentModeRegistry.canonicalStorageKey(
             rawMode = paymentMode,
             configuredModes = StoreInfoManager.currentPaymentModes
         ).replace("]", "").trim().ifBlank { PAYMENT_MODE_CASH }
-        return "Held Bill [MODE:$canonical]"
+        val base = "Held Bill [MODE:$canonical]"
+        return if (canonical == PAYMENT_MODE_SPLIT && (splitCashAmount != null || splitUpiAmount != null)) {
+            SplitPaymentLogic.encodeSplitNotes(
+                existingNotes = base,
+                cashApplied = splitCashAmount ?: 0.0,
+                upiApplied = splitUpiAmount ?: 0.0
+            )
+        } else {
+            base
+        }
     }
 
     /**
@@ -199,6 +244,9 @@ object PosCreditSaleLogic {
                 rawMode = match.groupValues[1],
                 configuredModes = StoreInfoManager.currentPaymentModes
             )
+        }
+        if (SplitPaymentLogic.parseSplitAmounts(sale.notes) != null) {
+            return PAYMENT_MODE_SPLIT
         }
         if (sale.paymentMode.equals(PAYMENT_MODE_CREDIT, ignoreCase = true) || sale.dueAmount > AMOUNT_EPSILON) {
             return PAYMENT_MODE_CREDIT

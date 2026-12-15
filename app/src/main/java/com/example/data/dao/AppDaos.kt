@@ -5,6 +5,8 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import com.example.data.model.CashDrawerMovement
+import com.example.data.model.CashRegisterClosing
 import com.example.data.model.Customer
 import com.example.data.model.Employee
 import com.example.data.model.EmployeeAdvance
@@ -13,6 +15,7 @@ import com.example.data.model.EmployeeSalaryDue
 import com.example.data.model.EmployeeSalaryPayment
 import com.example.data.model.Expense
 import com.example.data.model.LedgerEntry
+import com.example.data.model.LoyaltyTransaction
 import com.example.data.model.Offer
 import com.example.data.model.PaymentClaim
 import com.example.data.model.Product
@@ -20,6 +23,7 @@ import com.example.data.model.ProductBatch
 import com.example.data.model.Purchase
 import com.example.data.model.PurchaseItem
 import com.example.data.model.ReturnItem
+import com.example.data.model.RewardCoupon
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.model.SaleReturn
@@ -29,20 +33,29 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface ProductDao {
-    @Query("SELECT * FROM products ORDER BY nameEn ASC")
+    @Query("SELECT * FROM products WHERE isDeleted = 0 ORDER BY nameEn ASC")
     fun getAllProducts(): Flow<List<Product>>
 
-    @Query("SELECT * FROM products WHERE id = :id LIMIT 1")
+    @Query("SELECT * FROM products WHERE id = :id AND isDeleted = 0 LIMIT 1")
     suspend fun getProductById(id: String): Product?
 
-    @Query("SELECT * FROM products WHERE barcode = :barcode LIMIT 1")
+    @Query("SELECT * FROM products WHERE id = :id LIMIT 1")
+    suspend fun getProductByIdIncludingDeleted(id: String): Product?
+
+    @Query("SELECT * FROM products WHERE barcode = :barcode AND isDeleted = 0 LIMIT 1")
     suspend fun getProductByBarcode(barcode: String): Product?
 
-    @Query("SELECT * FROM products WHERE currentStock <= lowStockThreshold ORDER BY currentStock ASC")
+    @Query("SELECT * FROM products WHERE isDeleted = 0 AND currentStock <= lowStockThreshold ORDER BY currentStock ASC")
     fun getLowStockProducts(): Flow<List<Product>>
 
-    @Query("SELECT * FROM products WHERE needsSync = 1")
+    @Query("SELECT * FROM products WHERE isDeleted = 0 AND needsSync = 1")
     suspend fun getProductsNeedingSync(): List<Product>
+
+    @Query("SELECT * FROM products WHERE isDeleted = 1 AND needsSync = 1")
+    suspend fun getDeletedProductsNeedingSync(): List<Product>
+
+    @Query("SELECT id FROM products WHERE isDeleted = 1")
+    suspend fun getDeletedProductIdsSync(): List<String>
 
     @Query("SELECT COUNT(*) FROM products WHERE needsSync = 1")
     suspend fun countPendingSync(): Int
@@ -56,19 +69,25 @@ interface ProductDao {
     @Update
     suspend fun updateProduct(product: Product)
 
+    @Query("UPDATE products SET isDeleted = 1, deletedAt = :deletedAt, needsSync = 1 WHERE id = :id")
+    suspend fun softDeleteProduct(id: String, deletedAt: Long = System.currentTimeMillis())
+
     @Query("DELETE FROM products WHERE id = :id")
     suspend fun deleteProductById(id: String)
 
-    @Query("SELECT COUNT(*) FROM products")
+    @Query("DELETE FROM products WHERE id = :id")
+    suspend fun deleteProductFromSync(id: String)
+
+    @Query("SELECT COUNT(*) FROM products WHERE isDeleted = 0")
     suspend fun getProductCount(): Int
 
-    @Query("SELECT * FROM products")
+    @Query("SELECT * FROM products WHERE isDeleted = 0")
     suspend fun getAllProductsSync(): List<Product>
 
-    @Query("SELECT * FROM products WHERE id IN (:ids)")
+    @Query("SELECT * FROM products WHERE id IN (:ids) AND isDeleted = 0")
     suspend fun getProductsByIds(ids: List<String>): List<Product>
 
-    @Query("SELECT id FROM products WHERE LENGTH(imageUri) > :maxChars")
+    @Query("SELECT id FROM products WHERE isDeleted = 0 AND LENGTH(imageUri) > :maxChars")
     suspend fun getProductIdsWithOversizedImage(maxChars: Int): List<String>
 
     @Query("SELECT imageUri FROM products WHERE id = :id LIMIT 1")
@@ -80,13 +99,16 @@ interface ProductDao {
     @Query("UPDATE products SET imageUri = '' WHERE LENGTH(imageUri) > :hardLimitChars")
     suspend fun clearCorruptOversizedProductImages(hardLimitChars: Int): Int
 
-    @Query("SELECT id FROM products WHERE needsSync = 0")
+    @Query("SELECT id FROM products WHERE isDeleted = 0 AND needsSync = 0")
     suspend fun getSyncedProductIds(): List<String>
 
     @Query("DELETE FROM products WHERE id IN (:ids)")
     suspend fun deleteProductsByIds(ids: List<String>)
 
-    @Query("UPDATE products SET needsSync = 1")
+    @Query("DELETE FROM products WHERE id IN (:ids)")
+    suspend fun deleteProductsByIdsFromSync(ids: List<String>)
+
+    @Query("UPDATE products SET needsSync = 1 WHERE isDeleted = 0")
     suspend fun markAllProductsNeedsSync(): Int
 
     @Query("DELETE FROM products")
@@ -143,17 +165,26 @@ interface ProductBatchDao {
 
 @Dao
 interface CustomerDao {
-    @Query("SELECT * FROM customers ORDER BY name ASC")
+    @Query("SELECT * FROM customers WHERE isDeleted = 0 ORDER BY name ASC")
     fun getAllCustomers(): Flow<List<Customer>>
 
-    @Query("SELECT * FROM customers ORDER BY name ASC")
+    @Query("SELECT * FROM customers WHERE isDeleted = 0 ORDER BY name ASC")
     suspend fun getAllCustomersSync(): List<Customer>
 
-    @Query("SELECT * FROM customers WHERE id = :id LIMIT 1")
+    @Query("SELECT * FROM customers WHERE id = :id AND isDeleted = 0 LIMIT 1")
     suspend fun getCustomerById(id: String): Customer?
 
-    @Query("SELECT * FROM customers WHERE needsSync = 1")
+    @Query("SELECT * FROM customers WHERE id = :id LIMIT 1")
+    suspend fun getCustomerByIdIncludingDeleted(id: String): Customer?
+
+    @Query("SELECT * FROM customers WHERE isDeleted = 0 AND needsSync = 1")
     suspend fun getCustomersNeedingSync(): List<Customer>
+
+    @Query("SELECT * FROM customers WHERE isDeleted = 1 AND needsSync = 1")
+    suspend fun getDeletedCustomersNeedingSync(): List<Customer>
+
+    @Query("SELECT id FROM customers WHERE isDeleted = 1")
+    suspend fun getDeletedCustomerIdsSync(): List<String>
 
     @Query("SELECT COUNT(*) FROM customers WHERE needsSync = 1")
     suspend fun countPendingSync(): Int
@@ -164,22 +195,31 @@ interface CustomerDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertCustomers(customers: List<Customer>)
 
+    @Query("UPDATE customers SET isDeleted = 1, deletedAt = :deletedAt, needsSync = 1 WHERE id = :id")
+    suspend fun softDeleteCustomer(id: String, deletedAt: Long = System.currentTimeMillis())
+
     @Query("DELETE FROM customers WHERE id = :id")
     suspend fun deleteCustomerById(id: String)
 
-    @Query("SELECT * FROM customers WHERE shareToken = :token LIMIT 1")
+    @Query("DELETE FROM customers WHERE id = :id")
+    suspend fun deleteCustomerFromSync(id: String)
+
+    @Query("SELECT * FROM customers WHERE shareToken = :token AND isDeleted = 0 LIMIT 1")
     suspend fun getCustomerByShareToken(token: String): Customer?
 
-    @Query("SELECT COUNT(*) FROM customers")
+    @Query("SELECT COUNT(*) FROM customers WHERE isDeleted = 0")
     suspend fun getCustomerCount(): Int
 
-    @Query("SELECT id FROM customers WHERE needsSync = 0")
+    @Query("SELECT id FROM customers WHERE isDeleted = 0 AND needsSync = 0")
     suspend fun getSyncedCustomerIds(): List<String>
 
     @Query("DELETE FROM customers WHERE id IN (:ids)")
     suspend fun deleteCustomersByIds(ids: List<String>)
 
-    @Query("UPDATE customers SET needsSync = 1")
+    @Query("DELETE FROM customers WHERE id IN (:ids)")
+    suspend fun deleteCustomersByIdsFromSync(ids: List<String>)
+
+    @Query("UPDATE customers SET needsSync = 1 WHERE isDeleted = 0")
     suspend fun markAllCustomersNeedsSync(): Int
 
     @Query("UPDATE customers SET dontSendSms = :dontSendSms WHERE id = :id")
@@ -230,20 +270,35 @@ interface SupplierDao {
 
 @Dao
 interface SaleDao {
-    @Query("SELECT * FROM sales ORDER BY datetime DESC")
+    @Query("SELECT * FROM sales WHERE isDeleted = 0 ORDER BY datetime DESC")
     fun getAllSales(): Flow<List<Sale>>
 
-    @Query("SELECT * FROM sales ORDER BY datetime DESC")
+    @Query("SELECT * FROM sales WHERE isDeleted = 0 ORDER BY datetime DESC")
     suspend fun getAllSalesSync(): List<Sale>
 
-    @Query("SELECT * FROM sales WHERE id = :id LIMIT 1")
+    @Query("SELECT * FROM sales WHERE id = :id AND isDeleted = 0 LIMIT 1")
     suspend fun getSaleById(id: String): Sale?
 
-    @Query("SELECT * FROM sales WHERE isHeld = 1 OR paymentMode = 'HOLD' ORDER BY datetime DESC")
+    @Query("SELECT * FROM sales WHERE id = :id LIMIT 1")
+    suspend fun getSaleByIdIncludingDeleted(id: String): Sale?
+
+    @Query("SELECT * FROM sales WHERE isDeleted = 0 AND (isHeld = 1 OR paymentMode = 'HOLD') ORDER BY datetime DESC")
     fun getHeldSales(): Flow<List<Sale>>
 
-    @Query("SELECT * FROM sales WHERE needsSync = 1")
-    suspend fun getSalesNeedingSync(): List<Sale>
+    @Query("SELECT * FROM sales WHERE isDeleted = 0 AND (isHeld = 1 OR paymentMode = 'HOLD') ORDER BY datetime DESC")
+    suspend fun getAllHeldSalesSync(): List<Sale>
+
+    @Query("SELECT * FROM sales WHERE isDeleted = 0 AND needsSync = 1 AND isHeld = 0 AND paymentMode != 'HOLD'")
+    suspend fun getCompletedSalesNeedingSync(): List<Sale>
+
+    @Query("SELECT * FROM sales WHERE isDeleted = 0 AND (isHeld = 1 OR paymentMode = 'HOLD') AND needsSync = 1")
+    suspend fun getHeldSalesNeedingSync(): List<Sale>
+
+    @Query("SELECT * FROM sales WHERE isDeleted = 1 AND needsSync = 1 ORDER BY deletedAt ASC")
+    suspend fun getDeletedSalesNeedingSync(): List<Sale>
+
+    @Query("SELECT id FROM sales WHERE isDeleted = 1")
+    suspend fun getDeletedSaleIdsSync(): List<String>
 
     @Query("SELECT COUNT(*) FROM sales WHERE needsSync = 1")
     suspend fun countPendingSync(): Int
@@ -254,28 +309,51 @@ interface SaleDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertSales(sales: List<Sale>)
 
+    @Query("UPDATE sales SET isDeleted = 1, deletedAt = :deletedAt, needsSync = 1 WHERE id = :saleId")
+    suspend fun softDeleteSale(saleId: String, deletedAt: Long)
+
     @Query("DELETE FROM sales WHERE id = :id")
     suspend fun deleteSaleById(id: String)
 
-    @Query("SELECT COUNT(*) FROM sales WHERE isHeld = 0 AND paymentMode != 'HOLD'")
+    /**
+     * Hard-deletes a local sale row strictly from cloud sync confirmation or a remote
+     * REMOVED / isDeleted = true event. Never marks needsSync = 1 or triggers re-upload.
+     */
+    @Query("DELETE FROM sales WHERE id = :id")
+    suspend fun deleteSaleFromSync(id: String)
+
+    /**
+     * Batch hard-delete of local sale rows strictly from cloud sync reconciliation.
+     * Never marks needsSync = 1 or triggers re-upload.
+     */
+    @Query("DELETE FROM sales WHERE id IN (:ids)")
+    suspend fun deleteSalesByIdsFromSync(ids: List<String>)
+
+    @Query("SELECT COUNT(*) FROM sales WHERE isDeleted = 0 AND isHeld = 0 AND paymentMode != 'HOLD'")
     suspend fun getSaleCount(): Int
 
-    @Query("SELECT id FROM sales WHERE needsSync = 0 AND isHeld = 0 AND paymentMode != 'HOLD'")
+    @Query("SELECT id FROM sales WHERE isDeleted = 0 AND needsSync = 0 AND isHeld = 0 AND paymentMode != 'HOLD'")
     suspend fun getSyncedNonHeldSaleIds(): List<String>
 
-    @Query("SELECT id FROM sales WHERE needsSync = 0 AND isHeld = 0 AND paymentMode != 'HOLD' AND datetime >= :sinceMillis")
+    @Query("SELECT id FROM sales WHERE isDeleted = 0 AND needsSync = 0 AND isHeld = 0 AND paymentMode != 'HOLD' AND datetime >= :sinceMillis")
     suspend fun getSyncedNonHeldSaleIdsSince(sinceMillis: Long): List<String>
 
-    @Query("SELECT id FROM sales WHERE isHeld = 1 OR paymentMode = 'HOLD'")
+    @Query("SELECT id FROM sales WHERE isDeleted = 0 AND (isHeld = 1 OR paymentMode = 'HOLD') AND needsSync = 0")
+    suspend fun getSyncedHeldSaleIds(): List<String>
+
+    @Query("SELECT id FROM sales WHERE isDeleted = 0 AND (isHeld = 1 OR paymentMode = 'HOLD')")
     suspend fun getHeldSaleIdsSync(): List<String>
 
     @Query("DELETE FROM sales WHERE id IN (:ids)")
     suspend fun deleteSalesByIds(ids: List<String>)
 
-    @Query("UPDATE sales SET needsSync = 1 WHERE isHeld = 0 AND paymentMode != 'HOLD'")
+    @Query("UPDATE sales SET needsSync = 1 WHERE isDeleted = 0 AND isHeld = 0 AND paymentMode != 'HOLD'")
     suspend fun markAllNonHeldSalesNeedsSync(): Int
 
-    @Query("SELECT * FROM sales WHERE isHeld = 0 AND paymentMode != 'HOLD' AND datetime >= :startMs AND datetime < :endMs ORDER BY datetime DESC")
+    @Query("UPDATE sales SET needsSync = 1 WHERE isDeleted = 0 AND (isHeld = 1 OR paymentMode = 'HOLD')")
+    suspend fun markAllHeldSalesNeedsSync(): Int
+
+    @Query("SELECT * FROM sales WHERE isDeleted = 0 AND isHeld = 0 AND paymentMode != 'HOLD' AND datetime >= :startMs AND datetime < :endMs ORDER BY datetime DESC")
     suspend fun getCompletedSalesBetweenSync(startMs: Long, endMs: Long): List<Sale>
 
     @Query("UPDATE sales SET publicBillToken = :token, billLinkSharedAtMs = :sharedAtMs, needsSync = 1 WHERE id = :saleId")
@@ -284,25 +362,34 @@ interface SaleDao {
     @Query("UPDATE sales SET billLinkSharedAtMs = :sharedAtMs, needsSync = 1 WHERE id = :saleId")
     suspend fun updateBillLinkSharedAt(saleId: String, sharedAtMs: Long)
 
+    @Query("UPDATE sales SET duplicateDismissed = :dismissed, needsSync = 1 WHERE id = :saleId")
+    suspend fun updateDuplicateDismissed(saleId: String, dismissed: Boolean = true)
+
+    @Query("UPDATE sales SET needsSync = 0 WHERE id = :saleId")
+    suspend fun markSaleSynced(saleId: String)
+
     @Query("DELETE FROM sales")
     suspend fun deleteAllSales()
 }
 
 @Dao
 interface SaleItemDao {
-    @Query("SELECT * FROM sale_items WHERE saleId = :saleId")
+    @Query("SELECT * FROM sale_items WHERE saleId = :saleId AND NOT EXISTS (SELECT 1 FROM sales s WHERE s.id = sale_items.saleId AND s.isDeleted = 1)")
     fun getItemsForSale(saleId: String): Flow<List<SaleItem>>
 
-    @Query("SELECT * FROM sale_items WHERE saleId = :saleId")
+    @Query("SELECT * FROM sale_items WHERE saleId = :saleId AND NOT EXISTS (SELECT 1 FROM sales s WHERE s.id = sale_items.saleId AND s.isDeleted = 1)")
     suspend fun getItemsForSaleSync(saleId: String): List<SaleItem>
 
-    @Query("SELECT * FROM sale_items")
+    @Query("SELECT * FROM sale_items WHERE saleId = :saleId")
+    suspend fun getItemsForSaleIncludingDeletedSync(saleId: String): List<SaleItem>
+
+    @Query("SELECT * FROM sale_items WHERE NOT EXISTS (SELECT 1 FROM sales s WHERE s.id = sale_items.saleId AND s.isDeleted = 1)")
     fun getAllSaleItems(): Flow<List<SaleItem>>
 
-    @Query("SELECT * FROM sale_items WHERE saleId IN (:saleIds)")
+    @Query("SELECT * FROM sale_items WHERE saleId IN (:saleIds) AND NOT EXISTS (SELECT 1 FROM sales s WHERE s.id = sale_items.saleId AND s.isDeleted = 1)")
     suspend fun getItemsForSaleIdsSync(saleIds: List<String>): List<SaleItem>
 
-    @Query("SELECT * FROM sale_items")
+    @Query("SELECT * FROM sale_items WHERE NOT EXISTS (SELECT 1 FROM sales s WHERE s.id = sale_items.saleId AND s.isDeleted = 1)")
     suspend fun getAllSaleItemsSync(): List<SaleItem>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
@@ -310,6 +397,13 @@ interface SaleItemDao {
 
     @Query("DELETE FROM sale_items WHERE saleId = :saleId")
     suspend fun deleteItemsForSale(saleId: String)
+
+    /**
+     * Removes local sale items strictly from cloud sync confirmation or remote deletion.
+     * Never triggers re-upload.
+     */
+    @Query("DELETE FROM sale_items WHERE saleId = :saleId")
+    suspend fun deleteItemsForSaleFromSync(saleId: String)
 
     @Query("DELETE FROM sale_items WHERE id IN (:ids)")
     suspend fun deleteSaleItemsByIds(ids: List<String>)
@@ -506,20 +600,26 @@ interface PurchaseItemDao {
 
 @Dao
 interface LedgerDao {
-    @Query("SELECT * FROM ledger_entries ORDER BY datetime DESC")
+    @Query("SELECT * FROM ledger_entries WHERE isDeleted = 0 ORDER BY datetime DESC")
     fun getAllLedgerEntries(): Flow<List<LedgerEntry>>
 
-    @Query("SELECT * FROM ledger_entries WHERE partyId = :partyId ORDER BY datetime DESC")
+    @Query("SELECT * FROM ledger_entries WHERE partyId = :partyId AND isDeleted = 0 ORDER BY datetime DESC")
     fun getEntriesForParty(partyId: String): Flow<List<LedgerEntry>>
 
-    @Query("SELECT * FROM ledger_entries WHERE partyId = :partyId ORDER BY datetime ASC")
+    @Query("SELECT * FROM ledger_entries WHERE partyId = :partyId AND isDeleted = 0 ORDER BY datetime ASC")
     suspend fun getEntriesForPartySync(partyId: String): List<LedgerEntry>
 
-    @Query("SELECT * FROM ledger_entries ORDER BY datetime ASC")
+    @Query("SELECT * FROM ledger_entries WHERE isDeleted = 0 ORDER BY datetime ASC")
     suspend fun getAllLedgerEntriesSync(): List<LedgerEntry>
 
-    @Query("SELECT * FROM ledger_entries WHERE needsSync = 1")
+    @Query("SELECT * FROM ledger_entries WHERE isDeleted = 0 AND needsSync = 1")
     suspend fun getLedgerEntriesNeedingSync(): List<LedgerEntry>
+
+    @Query("SELECT * FROM ledger_entries WHERE isDeleted = 1 AND needsSync = 1")
+    suspend fun getDeletedLedgerEntriesNeedingSync(): List<LedgerEntry>
+
+    @Query("SELECT id FROM ledger_entries WHERE isDeleted = 1")
+    suspend fun getDeletedLedgerEntryIdsSync(): List<String>
 
     @Query("SELECT COUNT(*) FROM ledger_entries WHERE needsSync = 1")
     suspend fun countPendingSync(): Int
@@ -530,11 +630,20 @@ interface LedgerDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertLedgerEntries(entries: List<LedgerEntry>)
 
-    @Query("SELECT * FROM ledger_entries WHERE id = :id LIMIT 1")
+    @Query("SELECT * FROM ledger_entries WHERE id = :id AND isDeleted = 0 LIMIT 1")
     suspend fun getLedgerEntryById(id: String): LedgerEntry?
 
-    @Query("SELECT * FROM ledger_entries WHERE referenceId = :referenceId")
+    @Query("SELECT * FROM ledger_entries WHERE id = :id LIMIT 1")
+    suspend fun getLedgerEntryByIdIncludingDeleted(id: String): LedgerEntry?
+
+    @Query("SELECT * FROM ledger_entries WHERE referenceId = :referenceId AND isDeleted = 0")
     suspend fun getEntriesByReferenceId(referenceId: String): List<LedgerEntry>
+
+    @Query("UPDATE ledger_entries SET isDeleted = 1, deletedAt = :deletedAt, needsSync = 1 WHERE id = :id")
+    suspend fun softDeleteLedgerEntry(id: String, deletedAt: Long = System.currentTimeMillis())
+
+    @Query("UPDATE ledger_entries SET isDeleted = 1, deletedAt = :deletedAt, needsSync = 1 WHERE referenceId = :referenceId")
+    suspend fun softDeleteLedgerEntriesByReferenceId(referenceId: String, deletedAt: Long = System.currentTimeMillis())
 
     @Query("DELETE FROM ledger_entries WHERE referenceId = :referenceId")
     suspend fun deleteEntriesByReferenceId(referenceId: String)
@@ -542,16 +651,22 @@ interface LedgerDao {
     @Query("DELETE FROM ledger_entries WHERE id = :id")
     suspend fun deleteLedgerEntryById(id: String)
 
-    @Query("SELECT id FROM ledger_entries WHERE needsSync = 0")
+    @Query("DELETE FROM ledger_entries WHERE id = :id")
+    suspend fun deleteLedgerEntryFromSync(id: String)
+
+    @Query("SELECT id FROM ledger_entries WHERE isDeleted = 0 AND needsSync = 0")
     suspend fun getSyncedLedgerEntryIds(): List<String>
 
-    @Query("SELECT id FROM ledger_entries WHERE needsSync = 0 AND datetime >= :sinceMillis")
+    @Query("SELECT id FROM ledger_entries WHERE isDeleted = 0 AND needsSync = 0 AND datetime >= :sinceMillis")
     suspend fun getSyncedLedgerEntryIdsSince(sinceMillis: Long): List<String>
 
     @Query("DELETE FROM ledger_entries WHERE id IN (:ids)")
     suspend fun deleteLedgerEntriesByIds(ids: List<String>)
 
-    @Query("UPDATE ledger_entries SET needsSync = 1")
+    @Query("DELETE FROM ledger_entries WHERE id IN (:ids)")
+    suspend fun deleteLedgerEntriesByIdsFromSync(ids: List<String>)
+
+    @Query("UPDATE ledger_entries SET needsSync = 1 WHERE isDeleted = 0")
     suspend fun markAllLedgerEntriesNeedsSync(): Int
 
     @Query("UPDATE ledger_entries SET smsStatus = :status, smsSentAt = :sentAt WHERE id = :id")
@@ -566,10 +681,10 @@ interface LedgerDao {
     @Query("UPDATE ledger_entries SET smsRetryCount = :retryCount WHERE id IN (:ids)")
     suspend fun updateLedgerEntriesSmsRetryCount(ids: List<String>, retryCount: Int)
 
-    @Query("SELECT * FROM ledger_entries WHERE (partyType = 'CUSTOMER' OR partyType = '') AND UPPER(smsStatus) = 'FAILED' ORDER BY datetime DESC")
+    @Query("SELECT * FROM ledger_entries WHERE isDeleted = 0 AND (partyType = 'CUSTOMER' OR partyType = '') AND UPPER(smsStatus) = 'FAILED' ORDER BY datetime DESC")
     suspend fun getFailedSmsLedgerEntriesSync(): List<LedgerEntry>
 
-    @Query("SELECT * FROM ledger_entries WHERE partyId = :customerId AND (partyType = 'CUSTOMER' OR partyType = '') AND UPPER(smsStatus) = 'FAILED' ORDER BY datetime DESC")
+    @Query("SELECT * FROM ledger_entries WHERE isDeleted = 0 AND partyId = :customerId AND (partyType = 'CUSTOMER' OR partyType = '') AND UPPER(smsStatus) = 'FAILED' ORDER BY datetime DESC")
     suspend fun getFailedSmsLedgerEntriesForCustomerSync(customerId: String): List<LedgerEntry>
 
     @Query("DELETE FROM ledger_entries")
@@ -736,4 +851,205 @@ interface PaymentClaimDao {
 
     @Query("DELETE FROM payment_claims")
     suspend fun deleteAllClaims()
+}
+
+@Dao
+interface CashRegisterClosingDao {
+    @Query("SELECT * FROM cash_register_closings WHERE isDeleted = 0 ORDER BY closedAt DESC")
+    fun getAllClosings(): Flow<List<CashRegisterClosing>>
+
+    @Query("SELECT * FROM cash_register_closings WHERE isDeleted = 0 ORDER BY closedAt DESC")
+    suspend fun getAllClosingsSync(): List<CashRegisterClosing>
+
+    @Query("SELECT * FROM cash_register_closings WHERE id = :id AND isDeleted = 0 LIMIT 1")
+    suspend fun getClosingById(id: String): CashRegisterClosing?
+
+    @Query("SELECT * FROM cash_register_closings WHERE id = :id LIMIT 1")
+    suspend fun getClosingByIdIncludingDeleted(id: String): CashRegisterClosing?
+
+    @Query("SELECT * FROM cash_register_closings WHERE isDeleted = 0 ORDER BY closedAt DESC LIMIT 1")
+    suspend fun getLatestClosingSync(): CashRegisterClosing?
+
+    @Query("SELECT * FROM cash_register_closings WHERE isDeleted = 0 AND needsSync = 1")
+    suspend fun getClosingsNeedingSync(): List<CashRegisterClosing>
+
+    @Query("SELECT * FROM cash_register_closings WHERE isDeleted = 1 AND needsSync = 1")
+    suspend fun getDeletedClosingsNeedingSync(): List<CashRegisterClosing>
+
+    @Query("SELECT id FROM cash_register_closings WHERE isDeleted = 1")
+    suspend fun getDeletedClosingIdsSync(): List<String>
+
+    @Query("SELECT COUNT(*) FROM cash_register_closings WHERE needsSync = 1")
+    suspend fun countPendingSync(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertClosing(closing: CashRegisterClosing)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertClosings(closings: List<CashRegisterClosing>)
+
+    @Query("UPDATE cash_register_closings SET isDeleted = 1, deletedAt = :deletedAt, updatedAt = :deletedAt, needsSync = 1 WHERE id = :id")
+    suspend fun softDeleteClosing(id: String, deletedAt: Long = System.currentTimeMillis())
+
+    @Query("DELETE FROM cash_register_closings WHERE id = :id")
+    suspend fun deleteClosingFromSync(id: String)
+
+    @Query("DELETE FROM cash_register_closings WHERE id IN (:ids)")
+    suspend fun deleteClosingsByIdsFromSync(ids: List<String>)
+
+    @Query("UPDATE cash_register_closings SET needsSync = 1 WHERE isDeleted = 0")
+    suspend fun markAllClosingsNeedsSync(): Int
+
+    @Query("DELETE FROM cash_register_closings")
+    suspend fun deleteAllClosings()
+}
+
+@Dao
+interface CashDrawerMovementDao {
+    @Query("SELECT * FROM cash_drawer_movements WHERE isDeleted = 0 ORDER BY datetime DESC")
+    fun getAllMovements(): Flow<List<CashDrawerMovement>>
+
+    @Query("SELECT * FROM cash_drawer_movements WHERE isDeleted = 0 ORDER BY datetime DESC")
+    suspend fun getAllMovementsSync(): List<CashDrawerMovement>
+
+    @Query("SELECT * FROM cash_drawer_movements WHERE id = :id AND isDeleted = 0 LIMIT 1")
+    suspend fun getMovementById(id: String): CashDrawerMovement?
+
+    @Query("SELECT * FROM cash_drawer_movements WHERE id = :id LIMIT 1")
+    suspend fun getMovementByIdIncludingDeleted(id: String): CashDrawerMovement?
+
+    @Query("SELECT * FROM cash_drawer_movements WHERE isDeleted = 0 AND needsSync = 1")
+    suspend fun getMovementsNeedingSync(): List<CashDrawerMovement>
+
+    @Query("SELECT * FROM cash_drawer_movements WHERE isDeleted = 1 AND needsSync = 1")
+    suspend fun getDeletedMovementsNeedingSync(): List<CashDrawerMovement>
+
+    @Query("SELECT id FROM cash_drawer_movements WHERE isDeleted = 1")
+    suspend fun getDeletedMovementIdsSync(): List<String>
+
+    @Query("SELECT COUNT(*) FROM cash_drawer_movements WHERE needsSync = 1")
+    suspend fun countPendingSync(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMovement(movement: CashDrawerMovement)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertMovements(movements: List<CashDrawerMovement>)
+
+    @Query("UPDATE cash_drawer_movements SET isDeleted = 1, deletedAt = :deletedAt, updatedAt = :deletedAt, needsSync = 1 WHERE id = :id")
+    suspend fun softDeleteMovement(id: String, deletedAt: Long = System.currentTimeMillis())
+
+    @Query("DELETE FROM cash_drawer_movements WHERE id = :id")
+    suspend fun deleteMovementFromSync(id: String)
+
+    @Query("DELETE FROM cash_drawer_movements WHERE id IN (:ids)")
+    suspend fun deleteMovementsByIdsFromSync(ids: List<String>)
+
+    @Query("UPDATE cash_drawer_movements SET needsSync = 1 WHERE isDeleted = 0")
+    suspend fun markAllMovementsNeedsSync(): Int
+
+    @Query("DELETE FROM cash_drawer_movements")
+    suspend fun deleteAllMovements()
+}
+
+@Dao
+interface RewardCouponDao {
+    @Query("SELECT * FROM reward_coupons WHERE isDeleted = 0 ORDER BY createdAt DESC")
+    fun getAllCoupons(): Flow<List<RewardCoupon>>
+
+    @Query("SELECT * FROM reward_coupons WHERE isDeleted = 0 ORDER BY createdAt DESC")
+    suspend fun getAllCouponsSync(): List<RewardCoupon>
+
+    @Query("SELECT * FROM reward_coupons WHERE id = :id AND isDeleted = 0 LIMIT 1")
+    suspend fun getCouponById(id: String): RewardCoupon?
+
+    @Query("SELECT * FROM reward_coupons WHERE id = :id LIMIT 1")
+    suspend fun getCouponByIdIncludingDeleted(id: String): RewardCoupon?
+
+    @Query("SELECT * FROM reward_coupons WHERE UPPER(code) = UPPER(:code) AND isDeleted = 0 LIMIT 1")
+    suspend fun getCouponByCode(code: String): RewardCoupon?
+
+    @Query("SELECT * FROM reward_coupons WHERE isDeleted = 0 AND needsSync = 1")
+    suspend fun getCouponsNeedingSync(): List<RewardCoupon>
+
+    @Query("SELECT * FROM reward_coupons WHERE isDeleted = 1 AND needsSync = 1")
+    suspend fun getDeletedCouponsNeedingSync(): List<RewardCoupon>
+
+    @Query("SELECT id FROM reward_coupons WHERE isDeleted = 1")
+    suspend fun getDeletedCouponIdsSync(): List<String>
+
+    @Query("SELECT COUNT(*) FROM reward_coupons WHERE needsSync = 1")
+    suspend fun countPendingSync(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCoupon(coupon: RewardCoupon)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCoupons(coupons: List<RewardCoupon>)
+
+    @Query("UPDATE reward_coupons SET isDeleted = 1, deletedAt = :deletedAt, updatedAt = :deletedAt, needsSync = 1 WHERE id = :id")
+    suspend fun softDeleteCoupon(id: String, deletedAt: Long = System.currentTimeMillis())
+
+    @Query("DELETE FROM reward_coupons WHERE id = :id")
+    suspend fun deleteCouponFromSync(id: String)
+
+    @Query("DELETE FROM reward_coupons WHERE id IN (:ids)")
+    suspend fun deleteCouponsByIdsFromSync(ids: List<String>)
+
+    @Query("UPDATE reward_coupons SET needsSync = 1 WHERE isDeleted = 0")
+    suspend fun markAllCouponsNeedsSync(): Int
+
+    @Query("DELETE FROM reward_coupons")
+    suspend fun deleteAllCoupons()
+}
+
+@Dao
+interface LoyaltyTransactionDao {
+    @Query("SELECT * FROM loyalty_transactions WHERE isDeleted = 0 ORDER BY datetime DESC")
+    fun getAllLoyaltyTransactions(): Flow<List<LoyaltyTransaction>>
+
+    @Query("SELECT * FROM loyalty_transactions WHERE isDeleted = 0 ORDER BY datetime DESC")
+    suspend fun getAllLoyaltyTransactionsSync(): List<LoyaltyTransaction>
+
+    @Query("SELECT * FROM loyalty_transactions WHERE customerId = :customerId AND isDeleted = 0 ORDER BY datetime DESC")
+    fun getLoyaltyTransactionsForCustomer(customerId: String): Flow<List<LoyaltyTransaction>>
+
+    @Query("SELECT * FROM loyalty_transactions WHERE customerId = :customerId AND isDeleted = 0 ORDER BY datetime DESC")
+    suspend fun getLoyaltyTransactionsForCustomerSync(customerId: String): List<LoyaltyTransaction>
+
+    @Query("SELECT * FROM loyalty_transactions WHERE id = :id LIMIT 1")
+    suspend fun getTransactionByIdIncludingDeleted(id: String): LoyaltyTransaction?
+
+    @Query("SELECT * FROM loyalty_transactions WHERE isDeleted = 0 AND needsSync = 1")
+    suspend fun getLoyaltyTransactionsNeedingSync(): List<LoyaltyTransaction>
+
+    @Query("SELECT * FROM loyalty_transactions WHERE isDeleted = 1 AND needsSync = 1")
+    suspend fun getDeletedLoyaltyTransactionsNeedingSync(): List<LoyaltyTransaction>
+
+    @Query("SELECT id FROM loyalty_transactions WHERE isDeleted = 1")
+    suspend fun getDeletedLoyaltyTransactionIdsSync(): List<String>
+
+    @Query("SELECT COUNT(*) FROM loyalty_transactions WHERE needsSync = 1")
+    suspend fun countPendingSync(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTransaction(tx: LoyaltyTransaction)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTransactions(txs: List<LoyaltyTransaction>)
+
+    @Query("UPDATE loyalty_transactions SET isDeleted = 1, deletedAt = :deletedAt, updatedAt = :deletedAt, needsSync = 1 WHERE id = :id")
+    suspend fun softDeleteTransaction(id: String, deletedAt: Long = System.currentTimeMillis())
+
+    @Query("DELETE FROM loyalty_transactions WHERE id = :id")
+    suspend fun deleteTransactionFromSync(id: String)
+
+    @Query("DELETE FROM loyalty_transactions WHERE id IN (:ids)")
+    suspend fun deleteTransactionsByIdsFromSync(ids: List<String>)
+
+    @Query("UPDATE loyalty_transactions SET needsSync = 1 WHERE isDeleted = 0")
+    suspend fun markAllLoyaltyTransactionsNeedsSync(): Int
+
+    @Query("DELETE FROM loyalty_transactions")
+    suspend fun deleteAllLoyaltyTransactions()
 }

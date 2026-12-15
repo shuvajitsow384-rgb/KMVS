@@ -1,5 +1,6 @@
-import { doc, getDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+import { doc } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { db } from "/shop/firebase-config.js";
+import { initReadCounterDebugFooter, trackedGetDoc, trackedOnSnapshot } from "/shop/firestore-reads.js";
 import { formatErrorDetail, loadSavedLang, saveLang, toBnDigits } from "/shop/cart.js";
 import { resolveTrackOrderBillSummary } from "/shop/delivery-pricing.js";
 
@@ -251,12 +252,16 @@ function renderView() {
   timeline.replaceChildren(frag);
 }
 
+function unsubscribeOrder() {
+  if (typeof state.unsubscribe === "function") {
+    state.unsubscribe();
+    state.unsubscribe = null;
+  }
+}
+
 function subscribeToOrderRef(orderNumber) {
   try {
-    if (typeof state.unsubscribe === "function") {
-      state.unsubscribe();
-      state.unsubscribe = null;
-    }
+    unsubscribeOrder();
     const clean = String(orderNumber || "").replace(/^#/, "").trim();
     state.orderNumber = clean;
     $("lookupInput").value = clean;
@@ -273,7 +278,7 @@ function subscribeToOrderRef(orderNumber) {
     renderView();
 
     const refDoc = doc(db, "order_refs", clean);
-    state.unsubscribe = onSnapshot(
+    state.unsubscribe = trackedOnSnapshot(
       refDoc,
       (snap) => {
         if (!snap.exists()) {
@@ -288,7 +293,8 @@ function subscribeToOrderRef(orderNumber) {
       },
       (err) => {
         showTrackError("errorDesc", err);
-      }
+      },
+      "order_refs"
     );
   } catch (err) {
     showTrackError("errorDesc", err);
@@ -297,7 +303,7 @@ function subscribeToOrderRef(orderNumber) {
 
 async function fetchStoreName() {
   try {
-    const snap = await getDoc(doc(db, "store_settings", "main_store_profile"));
+    const snap = await trackedGetDoc(doc(db, "store_settings", "main_store_profile"), "store_settings");
     if (snap.exists()) {
       const s = snap.data() || {};
       state.storeNameEn = String(s.storeName || s.store_name || s.shopName || "KMVS Store").trim();
@@ -346,11 +352,11 @@ function initEvents() {
       showTrackError("errorDesc", err);
     }
   });
-  window.addEventListener("beforeunload", () => {
-    if (typeof state.unsubscribe === "function") state.unsubscribe();
-  });
+  window.addEventListener("pagehide", unsubscribeOrder);
+  window.addEventListener("beforeunload", unsubscribeOrder);
 }
 
+initReadCounterDebugFooter();
 initEvents();
 renderI18n();
 void fetchStoreName();

@@ -232,6 +232,84 @@ fun DeliveryChargeSettingsCard(
                 modifier = Modifier.testTag("offer_whatsapp_bill_switch")
             )
         }
+
+        HorizontalDivider(
+            modifier = Modifier.padding(vertical = 12.dp),
+            color = SettingsPalette.Divider
+        )
+
+        var defaultRoundOffMode by remember {
+            mutableStateOf(StorePreferences.getDefaultPosRoundOffMode(context))
+        }
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("default_pos_round_off_section")
+        ) {
+            Text(
+                text = if (isBn) "নতুন বিলের ডিফল্ট রাউন্ড-অফ মোড" else "Default POS Round-Off Mode (New Bills)",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SettingsPalette.TextPrimary
+            )
+            Text(
+                text = if (isBn) {
+                    "প্রতিটি বিল সম্পন্ন হওয়ার পর রাউন্ড-অফ এই ডিফল্ট মোডে রিসেট হবে"
+                } else {
+                    "Each completed, held, or cleared POS bill resets Round-Off to this default mode"
+                },
+                fontSize = 11.sp,
+                color = SettingsPalette.TextSecondary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                com.example.util.RoundOffMode.entries.forEach { modeOpt ->
+                    val isSelected = defaultRoundOffMode == modeOpt
+                    Surface(
+                        onClick = {
+                            defaultRoundOffMode = modeOpt
+                            StorePreferences.setDefaultPosRoundOffMode(context, modeOpt)
+                            Toast.makeText(
+                                context,
+                                if (isBn) {
+                                    "ডিফল্ট রাউন্ড-অফ: ${modeOpt.label(true)}"
+                                } else {
+                                    "Default Round-Off: ${modeOpt.label(false)}"
+                                },
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isSelected) SettingsPalette.MaroonSoftBg else SettingsPalette.CardSurface,
+                        border = BorderStroke(
+                            1.dp,
+                            if (isSelected) SettingsPalette.Maroon else SettingsPalette.CardBorder
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("default_round_off_mode_${modeOpt.key.lowercase()}")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 6.dp, vertical = 9.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = modeOpt.label(isBn),
+                                fontSize = 11.5.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) SettingsPalette.Maroon else SettingsPalette.TextPrimary,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

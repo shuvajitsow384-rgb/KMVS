@@ -952,6 +952,7 @@ object CustomerNotificationService {
         return when (paymentMode.trim().uppercase(Locale.US)) {
             "UPI", "ONLINE" -> "UPI"
             "CASH", "" -> "Cash"
+            "SPLIT" -> "Cash + UPI"
             "CARD" -> "Card"
             "BANK", "BANK_TRANSFER" -> "Bank"
             else -> paymentMode.trim()

@@ -29,36 +29,51 @@ object SalesHistoryHelper {
             .sortedByDescending { it.datetime }
     }
 
+    const val DEFAULT_DUPLICATE_WINDOW_MS: Long = 5_000L
+
+    private fun buildDuplicateSignature(
+        sale: Sale,
+        itemsBySaleId: Map<String, List<SaleItem>>
+    ): String {
+        val cust = if (sale.customerId.isNotBlank()) {
+            "id:${sale.customerId.trim()}"
+        } else {
+            val cleanName = sale.customerName.trim().lowercase().ifBlank { "walk-in customer" }
+            "walkin:$cleanName"
+        }
+        val mode = sale.paymentMode.trim().uppercase()
+        val amount = String.format(java.util.Locale.US, "%.2f", sale.finalAmount)
+        val staff = "${sale.staffId.trim().lowercase()}|${sale.staffName.trim().lowercase()}"
+        val deviceId = sale.createdByDeviceId.trim().lowercase()
+        val deviceNameFallback = if (deviceId.isBlank()) sale.createdByDeviceName.trim().lowercase() else ""
+        val device = "$deviceId|$deviceNameFallback"
+        val items = itemsBySaleId[sale.id].orEmpty()
+            .sortedBy {
+                "${it.productId.trim()}:${it.unitType.trim().lowercase()}:${it.variantBarcode.trim()}:${it.quantity}:${it.unitPrice}"
+            }
+            .joinToString(",") {
+                "${it.productId.trim()}:${it.unitType.trim().lowercase()}:${it.variantBarcode.trim()}:" +
+                    "${String.format(java.util.Locale.US, "%.3f", it.quantity)}:" +
+                    String.format(java.util.Locale.US, "%.2f", it.unitPrice)
+            }
+        return "$cust|$mode|$amount|$staff|$device|$items"
+    }
+
     /**
-     * Flags completed sales that match another completed sale on customer, payment mode,
-     * final amount, close timestamps (within 2 minutes), and item signature (when items exist).
+     * Flags completed, non-dismissed sales ONLY when ALL of the following match within 5 seconds:
+     * same items & quantities, same total, same payment method, same customer, same staff, and same device.
      */
     fun findSuspectedDuplicateSaleIds(
         sales: List<Sale>,
         itemsBySaleId: Map<String, List<SaleItem>>,
-        windowMillis: Long = 120_000L
+        windowMillis: Long = DEFAULT_DUPLICATE_WINDOW_MS
     ): Set<String> {
-        val completed = completedSalesOnly(sales)
+        if (windowMillis < 0L) return emptySet()
+        val completed = completedSalesOnly(sales).filterNot { it.duplicateDismissed }
         if (completed.size < 2) return emptySet()
 
-        fun saleSignature(sale: Sale): String {
-            val cust = if (sale.customerId.isNotBlank()) {
-                "id:${sale.customerId.trim()}"
-            } else {
-                "walkin:${sale.customerName.trim().lowercase()}"
-            }
-            val mode = sale.paymentMode.trim().uppercase()
-            val amount = "%.2f".format(sale.finalAmount)
-            val items = itemsBySaleId[sale.id].orEmpty()
-                .sortedBy { "${it.productId}:${it.unitType}:${it.variantBarcode}" }
-                .joinToString(",") {
-                    "${it.productId}:${it.unitType}:${"%.3f".format(it.quantity)}:${"%.2f".format(it.unitPrice)}"
-                }
-            return "$cust|$mode|$amount|$items"
-        }
-
         val duplicateIds = mutableSetOf<String>()
-        val bySignature = completed.groupBy { saleSignature(it) }
+        val bySignature = completed.groupBy { buildDuplicateSignature(it, itemsBySaleId) }
         for ((_, group) in bySignature) {
             if (group.size < 2) continue
             val sorted = group.sortedBy { it.datetime }
@@ -72,6 +87,29 @@ object SalesHistoryHelper {
             }
         }
         return duplicateIds
+    }
+
+    /**
+     * Finds the closest matching duplicate counterpart bill for side-by-side delete confirmation.
+     */
+    fun findCounterpartDuplicateSale(
+        targetSale: Sale,
+        sales: List<Sale>,
+        itemsBySaleId: Map<String, List<SaleItem>>,
+        windowMillis: Long = DEFAULT_DUPLICATE_WINDOW_MS
+    ): Sale? {
+        if (windowMillis < 0L || targetSale.duplicateDismissed) return null
+        if (targetSale.isHeld || targetSale.paymentMode.equals("HOLD", ignoreCase = true)) return null
+        val targetSig = buildDuplicateSignature(targetSale, itemsBySaleId)
+        return completedSalesOnly(sales)
+            .asSequence()
+            .filter { candidate ->
+                candidate.id != targetSale.id &&
+                    !candidate.duplicateDismissed &&
+                    abs(candidate.datetime - targetSale.datetime) <= windowMillis &&
+                    buildDuplicateSignature(candidate, itemsBySaleId) == targetSig
+            }
+            .minByOrNull { abs(it.datetime - targetSale.datetime) }
     }
 
     fun filterSales(
@@ -109,11 +147,31 @@ object SalesHistoryHelper {
                     configuredModes = configuredModes,
                     behaviorHistory = behaviorHistory
                 )
+                val isSplitSale = sale.paymentMode.trim().equals(SplitPaymentLogic.PAYMENT_MODE_SPLIT, ignoreCase = true)
+                val splitParsed = if (isSplitSale) SplitPaymentLogic.parseSplitAmounts(sale.notes) else null
                 when (paymentFilter) {
                     SalesHistoryPaymentFilter.ALL -> Unit
-                    SalesHistoryPaymentFilter.CASH -> if (behavior != com.example.data.model.PaymentModeBehavior.CASH_LIKE) return@filter false
-                    SalesHistoryPaymentFilter.UPI -> if (behavior != com.example.data.model.PaymentModeBehavior.UPI_LIKE) return@filter false
-                    SalesHistoryPaymentFilter.CREDIT -> if (behavior != com.example.data.model.PaymentModeBehavior.CREDIT) return@filter false
+                    SalesHistoryPaymentFilter.CASH -> {
+                        val hasCash = if (isSplitSale) {
+                            (splitParsed?.cashAmount ?: 0.0) > 0.005 || splitParsed == null
+                        } else {
+                            behavior == com.example.data.model.PaymentModeBehavior.CASH_LIKE
+                        }
+                        if (!hasCash) return@filter false
+                    }
+                    SalesHistoryPaymentFilter.UPI -> {
+                        val hasUpi = if (isSplitSale) {
+                            (splitParsed?.upiAmount ?: 0.0) > 0.005
+                        } else {
+                            behavior == com.example.data.model.PaymentModeBehavior.UPI_LIKE
+                        }
+                        if (!hasUpi) return@filter false
+                    }
+                    SalesHistoryPaymentFilter.CREDIT -> {
+                        val hasDue = behavior == com.example.data.model.PaymentModeBehavior.CREDIT ||
+                            sale.dueAmount > 0.005
+                        if (!hasDue) return@filter false
+                    }
                 }
             }
 
@@ -131,13 +189,14 @@ object SalesHistoryHelper {
                     isBn = true,
                     configuredModes = configuredModes
                 ).lowercase()
+                val visibleNotes = SplitPaymentLogic.stripInternalTags(sale.notes).lowercase()
                 val matchesSaleMeta = sale.customerName.lowercase().contains(query) ||
                     sale.id.lowercase().contains(query) ||
                     sale.paymentMode.lowercase().contains(query) ||
                     modeDisplayEn.contains(query) ||
                     modeDisplayBn.contains(query) ||
                     sale.staffName.lowercase().contains(query) ||
-                    sale.notes.lowercase().contains(query)
+                    visibleNotes.contains(query)
                 val matchesItem = items.any { item ->
                     item.productNameEn.lowercase().contains(query) ||
                         item.productNameBn.lowercase().contains(query) ||

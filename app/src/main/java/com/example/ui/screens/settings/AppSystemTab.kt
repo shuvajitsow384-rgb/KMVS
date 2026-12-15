@@ -48,8 +48,10 @@ import com.example.BuildConfig
 import com.example.data.auth.AuthManager
 import com.example.data.auth.AuthUser
 import com.example.data.model.Product
+import com.example.data.model.ReturnItem
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
+import com.example.data.model.SaleReturn
 import com.example.ui.i18n.AppLanguage
 import com.example.ui.i18n.LanguageState
 import com.example.ui.screens.NavTab
@@ -71,7 +73,9 @@ fun AppSystemTab(
     lowStockProducts: List<Product>,
     currentUser: AuthUser?,
     authManager: AuthManager?,
-    onNavigateToTab: (NavTab) -> Unit
+    onNavigateToTab: (NavTab) -> Unit,
+    saleReturns: List<SaleReturn> = emptyList(),
+    allReturnItems: List<ReturnItem> = emptyList()
 ) {
     val context = LocalContext.current
 
@@ -93,6 +97,18 @@ fun AppSystemTab(
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            // 0. Free Gemini API Key (Synced across authorized phone & tablet; Admin/Owner edit only)
+            item {
+                val isAdminOrOwner = (authManager?.isOwnerOrAdminDevice() == true) ||
+                    (currentUser != null && (currentUser.role == com.example.data.auth.UserRole.ADMIN || currentUser.isPermanentAdmin))
+                GeminiAiSettingsCard(
+                    isBn = isBn,
+                    isAdminOrOwner = isAdminOrOwner,
+                    currentUserEmail = currentUser?.email.orEmpty(),
+                    currentUserName = currentUser?.displayName.orEmpty()
+                )
+            }
+
             // 1 & 2. App Theme Mode + Brand Color Theme (2 columns on Expanded tablet)
             item {
                 AdaptiveTwoCardRow(
@@ -301,7 +317,9 @@ fun AppSystemTab(
                 saleItems = saleItems,
                 products = products,
                 lowStockProducts = lowStockProducts,
-                onQuickNavigate = onNavigateToTab
+                onQuickNavigate = onNavigateToTab,
+                saleReturns = saleReturns,
+                allReturnItems = allReturnItems
             )
         }
 

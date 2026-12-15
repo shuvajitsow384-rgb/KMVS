@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.Button
@@ -66,6 +67,7 @@ import com.example.ui.theme.isTabletWidth
 import com.example.util.CloudDiagnosticGuidanceKind
 import com.example.util.CloudDiagnosticsEvaluator
 import com.example.util.CloudDiagnosticsUiState
+import com.example.util.FirestoreReadTelemetry
 import com.example.util.FirestoreSyncErrorHelper
 import com.example.util.QuotaCircuitBreaker
 import com.example.util.QuotaResetCalculator
@@ -93,6 +95,7 @@ fun OfflineLocalModeDialog(
     val appColors = MaterialTheme.appColors
     val observedError by DataSyncManager.lastError.collectAsState()
     val quotaState by QuotaCircuitBreaker.state.collectAsState()
+    val telemetryState by FirestoreReadTelemetry.state.collectAsState()
     val rawError = lastError ?: observedError
     val classifiedError = rawError?.takeIf { it.isNotBlank() }?.let {
         FirestoreSyncErrorHelper.classifyMessage(it)
@@ -117,6 +120,7 @@ fun OfflineLocalModeDialog(
 
     LaunchedEffect(Unit) {
         QuotaCircuitBreaker.init(context)
+        FirestoreReadTelemetry.init(context)
     }
 
     val tabletWidth = isTabletWidth()
@@ -294,6 +298,193 @@ fun OfflineLocalModeDialog(
                                     color = if (quotaState.isDailyBudgetReached) appColors.accentGold else MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.testTag("quota_daily_budget_text")
                                 )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (isBn) "সেশন রিডস:" else "Session Reads:",
+                                    fontSize = 12.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "${telemetryState.totalReadsSession} (L:${telemetryState.listenerReadsSession} • G:${telemetryState.getDocumentReadsSession} • Q:${telemetryState.queryGetReadsSession})",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.testTag("dialog_reads_session_text")
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = if (isBn) "আজকের রিডস:" else "Firestore Reads Today:",
+                                    fontSize = 12.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "${telemetryState.totalReadsToday} (L:${telemetryState.listenerReadsToday} • G:${telemetryState.getDocumentReadsToday} • Q:${telemetryState.queryGetReadsToday})",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.testTag("dialog_reads_today_text")
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "getDocument() Lookups:",
+                                    fontSize = 12.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = "${telemetryState.getDocumentLookupsToday}",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.testTag("dialog_get_doc_lookups_text")
+                                )
+                            }
+                        }
+                    }
+
+                    if (telemetryState.isHighReadWarning) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = appColors.lightRedTint,
+                            border = BorderStroke(1.dp, appColors.dangerAccent.copy(alpha = 0.55f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("dialog_high_read_warning_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.ErrorOutline,
+                                    contentDescription = if (isBn) "অতিরিক্ত রিড সতর্কতা" else "High read warning",
+                                    tint = appColors.dangerAccent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (isBn) {
+                                        "সতর্কতা: ৩০,০০০ রিড অতিক্রম করেছে (${telemetryState.totalReadsSession} সেশন • ${telemetryState.totalReadsToday} আজ)।"
+                                    } else {
+                                        "High Read Warning: Exceeded 30,000 reads (${telemetryState.totalReadsSession} session • ${telemetryState.totalReadsToday} today). Check listener restarts."
+                                    },
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = appColors.dangerAccent,
+                                    lineHeight = 16.sp
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    val restartTimeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dialog_top_listeners_card"),
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(containerColor = appColors.elevatedSurface)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = if (isBn) "লিসেনার প্রতি রিডস (সেশন ও আজ)" else "Reads per Listener (Session & Today)",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            val sessionListeners = telemetryState.topListenersSession
+                            val displayListeners = if (sessionListeners.isNotEmpty()) {
+                                sessionListeners
+                            } else {
+                                telemetryState.topListenersToday
+                            }
+                            if (displayListeners.isEmpty()) {
+                                Text(
+                                    text = if (isBn) "কোনো লিসেনার রিড রেকর্ড হয়নি।" else "No listener reads recorded yet.",
+                                    fontSize = 11.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            } else {
+                                displayListeners.forEachIndexed { idx, stat ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "${idx + 1}. ${stat.listenerName}",
+                                            fontSize = 11.5.sp,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "S:${stat.readsSession} (${stat.startsSession}x) • T:${stat.readsToday}",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = appColors.navyPrimary
+                                        )
+                                    }
+                                }
+                            }
+
+                            val recentRestarts = telemetryState.recentRestarts.take(4)
+                            if (recentRestarts.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Text(
+                                    text = if (isBn) "সাম্প্রতিক লিসেনার রিস্টার্ট:" else "Recent Listener (Re)Starts:",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                recentRestarts.forEach { evt ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "${evt.listenerName} • ${restartTimeFmt.format(Date(evt.timestampMillis))}",
+                                            fontSize = 11.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = evt.reason.label,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = appColors.infoAccent
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

@@ -29,11 +29,13 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.ReceiptLong
+import androidx.activity.compose.BackHandler
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -97,6 +99,7 @@ fun SupplierPurchaseBillDialog(
     onDraftChange: ((SupplierPurchaseBillDraftState) -> SupplierPurchaseBillDraftState) -> Unit = {},
     onClearDraft: () -> Unit = {},
     managedCategories: List<String>? = null,
+    isSaving: Boolean = false,
     onSaveNewProduct: ((Product, (Result<Unit>) -> Unit) -> Unit)? = null,
     onDismissRequest: () -> Unit,
     onOpenNewProduct: (Product) -> Unit = {},
@@ -110,6 +113,9 @@ fun SupplierPurchaseBillDialog(
     val context = LocalContext.current
     val isBn = LanguageManager.isBengali
     val appColors = MaterialTheme.appColors
+    // Generated once when dialog opens (never regenerated on Save tap) so repeat taps share the exact same ID
+    val fallbackBillId = remember { UUID.randomUUID().toString() }
+    val stableBillId = draftState.billId.ifBlank { fallbackBillId }
 
     var supplierDropdownExpanded by remember { mutableStateOf(false) }
     var showBarcodeScanner by remember { mutableStateOf(false) }
@@ -167,6 +173,7 @@ fun SupplierPurchaseBillDialog(
     }
 
     fun handleAttemptClose() {
+        if (isSaving) return
         if (draftState.hasUnsavedChanges()) {
             showDiscardConfirmDialog = true
         } else {
@@ -180,9 +187,13 @@ fun SupplierPurchaseBillDialog(
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
             decorFitsSystemWindows = false,
-            dismissOnClickOutside = false
+            dismissOnClickOutside = false,
+            dismissOnBackPress = !isSaving
         )
     ) {
+        BackHandler(enabled = isSaving) {
+            // Block hardware/gesture back press while purchase bill is saving
+        }
         if (showBarcodeScanner) {
             BarcodeScannerDialog(
                 onDismissRequest = { showBarcodeScanner = false },
@@ -337,6 +348,7 @@ fun SupplierPurchaseBillDialog(
 
                         IconButton(
                             onClick = { handleAttemptClose() },
+                            enabled = !isSaving,
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
                                 .testTag("purchase_bill_close_button")
@@ -791,6 +803,7 @@ fun SupplierPurchaseBillDialog(
                     ) {
                         OutlinedButton(
                             onClick = { handleAttemptClose() },
+                            enabled = !isSaving,
                             modifier = Modifier
                                 .heightIn(min = if (tabletWidth) TABLET_MIN_TOUCH_TARGET else 48.dp)
                                 .testTag("purchase_bill_cancel_button"),
@@ -803,6 +816,7 @@ fun SupplierPurchaseBillDialog(
 
                         Button(
                             onClick = {
+                                if (isSaving) return@Button
                                 val sup = selectedSupplier
                                 if (sup == null) {
                                     Toast.makeText(
@@ -820,7 +834,7 @@ fun SupplierPurchaseBillDialog(
                                     ).show()
                                     return@Button
                                 }
-                                val purchaseId = UUID.randomUUID().toString()
+                                val purchaseId = stableBillId
                                 val purchaseObj = Purchase(
                                     id = purchaseId,
                                     datetime = draftState.billDateMillis.takeIf { it > 0L } ?: System.currentTimeMillis(),
@@ -848,6 +862,7 @@ fun SupplierPurchaseBillDialog(
                                 }
                                 onSavePurchaseBill(purchaseObj, itemsWithPurchaseId, totals.paidNowAmount, priceUpdates)
                             },
+                            enabled = !isSaving,
                             modifier = Modifier
                                 .weight(1f, fill = false)
                                 .heightIn(min = if (tabletWidth) TABLET_MIN_TOUCH_TARGET else 48.dp)
@@ -855,14 +870,31 @@ fun SupplierPurchaseBillDialog(
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF881337))
                         ) {
-                            Text(
-                                text = "Save Purchase Bill (₹${PurchaseBillHelper.formatCurrency(totals.todayBillTotal)})",
-                                fontSize = adaptiveBodySize(14.sp),
-                                fontWeight = FontWeight.Bold,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            if (isSaving) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color.White
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (isBn) "সংরক্ষণ হচ্ছে…" else "Saving…",
+                                    fontSize = adaptiveBodySize(14.sp),
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            } else {
+                                Text(
+                                    text = "Save Purchase Bill (₹${PurchaseBillHelper.formatCurrency(totals.todayBillTotal)})",
+                                    fontSize = adaptiveBodySize(14.sp),
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }

@@ -61,7 +61,11 @@ data class BillDiscountEvaluation(
     val isLoss: Boolean,
     val lossAmount: Double,
     val canApply: Boolean,
-    val errorMessage: String?
+    val errorMessage: String?,
+    val roundOffMode: RoundOffMode = RoundOffMode.OFF,
+    val roundOffDelta: Double = 0.0,
+    val finalTotalAfterRoundOff: Double = newTotal,
+    val unroundedProfitAfterDiscount: Double = profitAfterDiscount
 )
 
 data class AppliedBillDiscount(
@@ -232,7 +236,8 @@ object BillDiscountCalculator {
         rawTotalCost: Double,
         inputText: String,
         mode: BillDiscountType,
-        isBn: Boolean = false
+        isBn: Boolean = false,
+        roundOffMode: RoundOffMode = RoundOffMode.OFF
     ): BillDiscountEvaluation {
         val subtotal = round2(rawSubtotal.coerceAtLeast(0.0))
         val totalCost = round2(rawTotalCost.coerceAtLeast(0.0))
@@ -284,11 +289,16 @@ object BillDiscountCalculator {
 
         val canApply = isValidInput && discountAmount > 0.0
         val newTotal = round2((subtotal - discountAmount).coerceAtLeast(0.0))
-        val profitAfterDiscount = round2(newTotal - totalCost)
+        val roundOffResult = RoundOffCalculator.calculate(newTotal, roundOffMode)
+        val finalTotalAfterRoundOff = roundOffResult.finalTotal
+        val roundOffDelta = roundOffResult.delta
+        val unroundedProfitAfterDiscount = round2(newTotal - totalCost)
+        val profitAfterDiscount = round2(finalTotalAfterRoundOff - totalCost)
         val profitStatus = resolveProfitStatus(profitAfterDiscount)
         val isLoss = canApply && profitAfterDiscount < 0.0
         val lossAmount = if (isLoss) round2(-profitAfterDiscount) else 0.0
-        val isAboveSafeLimit = canApply && discountAmount > safeDiscountLimit + 0.0001
+        val effectiveSafeLimit = round2((safeDiscountLimit + roundOffDelta).coerceAtLeast(0.0))
+        val isAboveSafeLimit = canApply && discountAmount > effectiveSafeLimit + 0.0001
 
         return BillDiscountEvaluation(
             subtotal = subtotal,
@@ -305,7 +315,11 @@ object BillDiscountCalculator {
             isLoss = isLoss,
             lossAmount = lossAmount,
             canApply = canApply,
-            errorMessage = errorMessage
+            errorMessage = errorMessage,
+            roundOffMode = roundOffMode,
+            roundOffDelta = roundOffDelta,
+            finalTotalAfterRoundOff = finalTotalAfterRoundOff,
+            unroundedProfitAfterDiscount = unroundedProfitAfterDiscount
         )
     }
 
@@ -423,6 +437,108 @@ object BillDiscountCalculator {
         } else {
             items.associate { it.id to 0.0 }
         }
+    }
+
+    /**
+     * Resolves signed round-off adjustment in paise for a [Sale].
+     * Uses [Sale.roundOffPaise] when non-zero; otherwise infers sub-₹1 round-off delta
+     * from [Sale.finalAmount], [Sale.totalAmount], [Sale.discount], and [Sale.deliveryChargePaise].
+     */
+    fun resolveSaleRoundOffPaise(sale: Sale?): Long {
+        if (sale == null) return 0L
+        if (sale.roundOffPaise != 0L) return sale.roundOffPaise
+        if (sale.totalAmount <= 0.0 || sale.finalAmount <= 0.0) return 0L
+        val beforeRoundPaise = (CompleteOrderCheckoutLogic.rupeesToPaise(sale.totalAmount) -
+            CompleteOrderCheckoutLogic.rupeesToPaise(sale.discount.coerceAtLeast(0.0)) -
+            CompleteOrderCheckoutLogic.rupeesToPaise(sale.couponDiscountAmount.coerceAtLeast(0.0)) -
+            CompleteOrderCheckoutLogic.rupeesToPaise(sale.loyaltyDiscountAmount.coerceAtLeast(0.0))).coerceAtLeast(0L)
+        val productFinalPaise = (CompleteOrderCheckoutLogic.rupeesToPaise(sale.finalAmount) -
+            sale.deliveryChargePaise.coerceAtLeast(0L)).coerceAtLeast(0L)
+        val diff = productFinalPaise - beforeRoundPaise
+        return if (abs(diff) in 1L..99L) diff else 0L
+    }
+
+    /**
+     * Allocates signed [roundOffPaise] proportionally across [items] by post-discount item revenue
+     * using largest-remainder paise allocation so the item shares sum to [roundOffPaise] exactly.
+     */
+    fun allocateRoundOffProportionally(
+        items: List<SaleItem>,
+        discountShares: Map<String, Double>,
+        roundOffPaise: Long
+    ): Map<String, Double> {
+        if (items.isEmpty()) return emptyMap()
+        if (roundOffPaise == 0L) return items.associate { it.id to 0.0 }
+
+        val postDiscountWeights = items.map { item ->
+            val gross = (if (item.subtotal > 0.0) item.subtotal else item.unitPrice * item.quantity).coerceAtLeast(0.0)
+            val disc = (discountShares[item.id] ?: 0.0).coerceAtLeast(0.0)
+            item.id to (gross - disc).coerceAtLeast(0.0)
+        }
+        val totalPostDiscount = postDiscountWeights.sumOf { it.second }
+        val weights: List<Pair<String, Double>> = if (totalPostDiscount > 0.0) {
+            postDiscountWeights
+        } else {
+            val grossWeights = items.map { item ->
+                val gross = (if (item.subtotal > 0.0) item.subtotal else item.unitPrice * item.quantity).coerceAtLeast(0.0)
+                item.id to gross
+            }
+            if (grossWeights.sumOf { it.second } > 0.0) {
+                grossWeights
+            } else {
+                items.map { it.id to 1.0 }
+            }
+        }
+        val totalWeight = weights.sumOf { it.second }.coerceAtLeast(1e-9)
+        val absTargetPaise = abs(roundOffPaise)
+        val sign = if (roundOffPaise < 0L) -1L else 1L
+
+        data class RoundShareWork(
+            val itemId: String,
+            val weight: Double,
+            var paise: Long,
+            val remainder: Double
+        )
+
+        val work = weights.map { (id, w) ->
+            if (w <= 0.0) {
+                RoundShareWork(id, 0.0, 0L, 0.0)
+            } else {
+                val exact = absTargetPaise.toDouble() * (w / totalWeight)
+                val floored = floor(exact).toLong()
+                RoundShareWork(id, w, floored, exact - floored)
+            }
+        }
+
+        var remaining = absTargetPaise - work.sumOf { it.paise }
+        if (remaining > 0L) {
+            val candidates = work
+                .filter { it.weight > 0.0 }
+                .sortedWith(compareByDescending<RoundShareWork> { it.remainder }.thenByDescending { it.weight })
+            if (candidates.isNotEmpty()) {
+                var idx = 0
+                while (remaining > 0L) {
+                    candidates[idx % candidates.size].paise += 1L
+                    remaining -= 1L
+                    idx++
+                }
+            }
+        }
+
+        return work.associate { it.itemId to CompleteOrderCheckoutLogic.paiseToRupees(it.paise * sign) }
+    }
+
+    /**
+     * Resolves per-item signed round-off adjustment shares (in ₹) for a [Sale].
+     */
+    fun resolveItemRoundOffShares(
+        sale: Sale?,
+        items: List<SaleItem>,
+        discountShares: Map<String, Double> = resolveItemDiscountShares(sale, items)
+    ): Map<String, Double> {
+        if (items.isEmpty()) return emptyMap()
+        val roundOffPaise = resolveSaleRoundOffPaise(sale)
+        return allocateRoundOffProportionally(items, discountShares, roundOffPaise)
     }
 
     /**

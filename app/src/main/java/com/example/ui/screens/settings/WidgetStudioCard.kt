@@ -67,8 +67,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.Product
+import com.example.data.model.ReturnItem
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
+import com.example.data.model.SaleReturn
 import com.example.ui.screens.NavTab
 import com.example.ui.screens.StorePreferences
 import com.example.ui.theme.adaptiveBodySize
@@ -146,7 +148,9 @@ fun computeTodayWidgetSnapshot(
     dailyGoal: Int,
     nowMillis: Long = System.currentTimeMillis(),
     configuredModes: List<com.example.data.model.PaymentModeOption> = com.example.data.store.StoreInfoManager.currentPaymentModes,
-    behaviorHistory: Map<String, String> = com.example.data.store.StoreInfoManager.currentPaymentModeBehaviorHistory
+    behaviorHistory: Map<String, String> = com.example.data.store.StoreInfoManager.currentPaymentModeBehaviorHistory,
+    saleReturns: List<SaleReturn> = emptyList(),
+    allReturnItems: List<ReturnItem> = emptyList()
 ): WidgetTodaySnapshot {
     val cal = Calendar.getInstance().apply { timeInMillis = nowMillis }
     cal.set(Calendar.HOUR_OF_DAY, 0)
@@ -161,19 +165,41 @@ fun computeTodayWidgetSnapshot(
     val yesterdayStart = todayStart - 24L * 60L * 60L * 1000L
 
     val completedSales = sales.filter { !it.isHeld && !it.paymentMode.equals("HOLD", ignoreCase = true) }
+    val completedSalesById = completedSales.associateBy { it.id }
     val todaySales = completedSales.filter { it.datetime in todayStart until tomorrowStart }
     val yesterdaySales = completedSales.filter { it.datetime in yesterdayStart until todayStart }
+    val todayReturns = saleReturns.filter { it.datetime in todayStart until tomorrowStart }
+    val yesterdayReturns = saleReturns.filter { it.datetime in yesterdayStart until todayStart }
+
+    val productMap = products.associateBy { it.id }
+    val todaySummary = com.example.util.PnlCalculations.calculateSummaryFromFiltered(
+        filteredSales = todaySales,
+        filteredReturns = todayReturns,
+        allSaleItems = saleItems,
+        allReturnItems = allReturnItems,
+        products = products,
+        filteredExpenses = emptyList(),
+        filteredStockOutEntries = emptyList(),
+        allCompletedSalesById = completedSalesById
+    )
+    val yesterdayReturnAdj = com.example.util.ReturnExchangeCalculator.computePeriodPnlAdjustment(
+        periodReturns = yesterdayReturns,
+        allReturnItems = allReturnItems,
+        productMap = productMap,
+        allSaleItems = saleItems,
+        salesById = completedSalesById
+    )
 
     val paymentSummary = com.example.data.model.PaymentModeRegistry.summarizeSales(
         sales = todaySales,
         configuredModes = configuredModes,
-        behaviorHistory = behaviorHistory
+        behaviorHistory = behaviorHistory,
+        saleRevenueResolver = { com.example.util.PnlCalculations.resolveSaleRevenue(it) },
+        returnModeAdjustments = todaySummary.returnAdjustment.modeAdjustments
     )
-    // Invariant: todayTotal == cashTotal + upiTotal + creditTotal
-    val todayTotal = paymentSummary.grandTotal
-    val yesterdayTotal = yesterdaySales.sumOf {
-        if (it.finalAmount > 0.0 || it.totalAmount <= 0.0) it.finalAmount else (it.totalAmount - it.discount).coerceAtLeast(0.0)
-    }
+    val todayTotal = todaySummary.totalBilledRevenue
+    val yesterdayTotal = yesterdaySales.sumOf { com.example.util.PnlCalculations.resolveSaleRevenue(it) } +
+        yesterdayReturnAdj.revenueAdjustment
     val deltaAmount = todayTotal - yesterdayTotal
     val deltaPct = when {
         yesterdayTotal > 0.0 -> ((deltaAmount / yesterdayTotal) * 100.0).roundToInt()
@@ -184,7 +210,7 @@ fun computeTodayWidgetSnapshot(
     val cashTotal = paymentSummary.cashLikeTotal
     val upiTotal = paymentSummary.upiLikeTotal
     val creditTotal = paymentSummary.creditTotal
-    val customEntriesToday = paymentSummary.entries.filter { !it.isBuiltIn && it.amount > 0.005 }
+    val customEntriesToday = paymentSummary.entries.filter { !it.isBuiltIn && kotlin.math.abs(it.amount) > 0.005 }
     val customModeSummary = if (customEntriesToday.isNotEmpty()) {
         customEntriesToday.joinToString(" • ") { entry ->
             "${entry.displayNameEn} ${formatRupee(entry.amount)}"
@@ -193,22 +219,13 @@ fun computeTodayWidgetSnapshot(
         ""
     }
 
-    val todaySaleIds = todaySales.mapTo(HashSet()) { it.id }
-    val itemsBySaleId = saleItems.filter { it.saleId in todaySaleIds }.groupBy { it.saleId }
-
-    val profitAmount = todaySales.sumOf { sale ->
-        val items = itemsBySaleId[sale.id].orEmpty()
-        if (items.isNotEmpty()) {
-            val totalCost = items.sumOf { item ->
-                if (item.totalCost > 0.0) item.totalCost else item.costPrice * item.quantity
-            }
-            sale.finalAmount - totalCost
-        } else {
-            0.0
-        }
+    val profitAmount = if (saleItems.isEmpty() && saleReturns.isEmpty()) {
+        0.0
+    } else {
+        todaySummary.grossBilledProfit
     }
 
-    val profitMarginPct = if (todayTotal > 0.0) {
+    val profitMarginPct = if (todayTotal > 0.005) {
         ((profitAmount / todayTotal) * 100.0).roundToInt()
     } else {
         0
@@ -261,7 +278,9 @@ fun WidgetStudioCard(
     saleItems: List<SaleItem>,
     products: List<Product>,
     lowStockProducts: List<Product>,
-    onQuickNavigate: (NavTab) -> Unit
+    onQuickNavigate: (NavTab) -> Unit,
+    saleReturns: List<SaleReturn> = emptyList(),
+    allReturnItems: List<ReturnItem> = emptyList()
 ) {
     val context = LocalContext.current
 
@@ -295,7 +314,9 @@ fun WidgetStudioCard(
         lowStockProducts,
         dailyGoal,
         storeInfoState.paymentModes,
-        storeInfoState.paymentModeBehaviorHistory
+        storeInfoState.paymentModeBehaviorHistory,
+        saleReturns,
+        allReturnItems
     ) {
         computeTodayWidgetSnapshot(
             sales = sales,
@@ -304,7 +325,9 @@ fun WidgetStudioCard(
             lowStockProducts = lowStockProducts,
             dailyGoal = dailyGoal,
             configuredModes = storeInfoState.paymentModes,
-            behaviorHistory = storeInfoState.paymentModeBehaviorHistory
+            behaviorHistory = storeInfoState.paymentModeBehaviorHistory,
+            saleReturns = saleReturns,
+            allReturnItems = allReturnItems
         )
     }
 

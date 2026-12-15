@@ -327,6 +327,8 @@ fun AiBusinessAdvisorCard(
     savedAnalysis: SavedAiAnalysis?,
     advisorState: AiAdvisorUiState,
     activeAdvisorPeriod: PnlTimeRange?,
+    liveTeaser: String = "",
+    cooldownUntilMs: Long = 0L,
     isBn: Boolean,
     onRefreshClick: () -> Unit,
     onGenerateNewClick: () -> Unit,
@@ -335,28 +337,7 @@ fun AiBusinessAdvisorCard(
     val isThisPeriodActive = activeAdvisorPeriod == period
     val isLoading = isThisPeriodActive && (advisorState is AiAdvisorUiState.Loading || advisorState is AiAdvisorUiState.Streaming)
     val streamingText = if (isThisPeriodActive && advisorState is AiAdvisorUiState.Streaming) advisorState.partialText else ""
-    val errorState = if (isThisPeriodActive) advisorState as? AiAdvisorUiState.Error else null
-    val errorMsg = errorState?.message
     val periodLabel = if (isBn) period.bnLabel else period.enLabel
-
-    var remainingCooldownSec by remember(errorState?.failedAtMillis, errorState?.retryAfterSeconds) {
-        mutableIntStateOf(errorState?.remainingCooldownSeconds() ?: 0)
-    }
-
-    LaunchedEffect(errorState?.failedAtMillis, errorState?.retryAfterSeconds) {
-        if (errorState != null && errorState.retryAfterSeconds > 0) {
-            while (true) {
-                val left = errorState.remainingCooldownSeconds()
-                remainingCooldownSec = left
-                if (left <= 0) break
-                delay(1_000L)
-            }
-        } else {
-            remainingCooldownSec = 0
-        }
-    }
-
-    val isActionEnabled = !isLoading && remainingCooldownSec <= 0
 
     Card(
         modifier = Modifier
@@ -401,10 +382,12 @@ fun AiBusinessAdvisorCard(
                         Text(
                             text = when {
                                 isLoading -> if (isBn) "$periodLabel বিশ্লেষণ চলছে..." else "Analyzing $periodLabel..."
-                                savedAnalysis != null && savedAnalysis.generatedAtMillis > 0L ->
-                                    if (isBn) "সংরক্ষিত • ${StorePreferences.formatTimestamp(savedAnalysis.generatedAtMillis)}"
-                                    else "Saved • ${StorePreferences.formatTimestamp(savedAnalysis.generatedAtMillis)}"
-                                else -> if (isBn) "Gemini 3.5 Flash-Lite রিয়েল-টাইম পরামর্শ" else "Gemini 3.5 Flash-Lite real-time advice"
+                                savedAnalysis != null && savedAnalysis.generatedAtMillis > 0L -> {
+                                    val hhmm = StorePreferences.formatTimeHHmm(savedAnalysis.generatedAtMillis)
+                                    if (isBn) "তাৎক্ষণিক স্টোর বিশ্লেষণ • তৈরি হয়েছে $hhmm"
+                                    else "Instant store insights • Generated at $hhmm"
+                                }
+                                else -> if (isBn) "তাৎক্ষণিক স্টোর বিশ্লেষণ" else "Instant store insights"
                             },
                             fontSize = 11.sp,
                             color = PnlPurpleInk,
@@ -416,7 +399,7 @@ fun AiBusinessAdvisorCard(
 
                 IconButton(
                     onClick = onRefreshClick,
-                    enabled = isActionEnabled,
+                    enabled = !isLoading,
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
                         .testTag("ai_advisor_refresh_button")
@@ -430,11 +413,35 @@ fun AiBusinessAdvisorCard(
                     } else {
                         Icon(
                             imageVector = Icons.Default.Refresh,
-                            contentDescription = if (isBn) "বিশ্লেষণ রিফ্রেশ করুন" else "Refresh AI Analysis",
-                            tint = if (isActionEnabled) PnlPurpleInk else PnlPurpleInk.copy(alpha = 0.45f),
+                            contentDescription = if (isBn) "অফলাইন বিশ্লেষণ রিফ্রেশ করুন" else "Refresh Offline Insights",
+                            tint = PnlPurpleInk,
                             modifier = Modifier.size(20.dp)
                         )
                     }
+                }
+            }
+
+            if (liveTeaser.isNotBlank()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = PnlCardSurface,
+                    border = BorderStroke(1.dp, PnlPurpleBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onGenerateNewClick() }
+                        .testTag("ai_advisor_live_teaser")
+                ) {
+                    Text(
+                        text = liveTeaser,
+                        fontSize = adaptiveBodySize(12.sp, 13.5.sp),
+                        fontWeight = FontWeight.SemiBold,
+                        color = PnlDarkInk,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                    )
                 }
             }
 
@@ -492,8 +499,14 @@ fun AiBusinessAdvisorCard(
                                     shape = RoundedCornerShape(6.dp),
                                     color = PnlPurpleChipBg
                                 ) {
+                                    val savedHhmm = StorePreferences.formatTimeHHmm(savedAnalysis.generatedAtMillis)
                                     Text(
-                                        text = if (isBn) "সর্বশেষ সংরক্ষিত ($periodLabel)" else "Last Saved ($periodLabel)",
+                                        text = if (savedHhmm.isNotBlank()) {
+                                            if (isBn) "তৈরি হয়েছে $savedHhmm ($periodLabel)"
+                                            else "Generated at $savedHhmm ($periodLabel)"
+                                        } else {
+                                            if (isBn) "সর্বশেষ সংরক্ষিত ($periodLabel)" else "Last Saved ($periodLabel)"
+                                        },
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = PnlPurpleInk,
@@ -544,7 +557,7 @@ fun AiBusinessAdvisorCard(
                     }
                 }
 
-                else -> {
+                liveTeaser.isBlank() -> {
                     Text(
                         text = if (isBn) {
                             "আপনার বিক্রয় আয়, খরচ কাঠামো এবং পণ্যের চাহিদা বিশ্লেষণ করে স্টক রি-অর্ডার ও লাভ বাড়ানোর কার্যকরী উপায় পান।"
@@ -558,47 +571,6 @@ fun AiBusinessAdvisorCard(
                 }
             }
 
-            if (!errorMsg.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    color = if (MaterialTheme.appColors.isDark) Color(0xFF3A1219) else Color(0xFFFEF2F2),
-                    border = BorderStroke(1.dp, PnlBrightRed.copy(alpha = 0.35f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("ai_advisor_inline_error_banner")
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = errorMsg,
-                            fontSize = 11.5.sp,
-                            lineHeight = 16.sp,
-                            color = PnlBrightRed,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (remainingCooldownSec > 0) {
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = PnlBrightRed.copy(alpha = 0.14f)
-                            ) {
-                                Text(
-                                    text = "${remainingCooldownSec}s",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = PnlBrightRed,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
             Spacer(modifier = Modifier.height(12.dp))
             Box(
                 modifier = Modifier
@@ -607,14 +579,10 @@ fun AiBusinessAdvisorCard(
                     .clip(RoundedCornerShape(12.dp))
                     .background(
                         Brush.horizontalGradient(
-                            if (isActionEnabled) {
-                                listOf(Color(0xFF7C3AED), Color(0xFF4F46E5))
-                            } else {
-                                listOf(Color(0xFF7C3AED).copy(alpha = 0.55f), Color(0xFF4F46E5).copy(alpha = 0.55f))
-                            }
+                            listOf(Color(0xFF7C3AED), Color(0xFF4F46E5))
                         )
                     )
-                    .clickable(enabled = isActionEnabled) { onGenerateNewClick() }
+                    .clickable { onGenerateNewClick() }
                     .testTag("analyze_ai_advisor_button"),
                 contentAlignment = Alignment.Center
             ) {
@@ -640,15 +608,7 @@ fun AiBusinessAdvisorCard(
                         Spacer(modifier = Modifier.width(8.dp))
                     }
                     Text(
-                        text = when {
-                            remainingCooldownSec > 0 ->
-                                if (isBn) "${remainingCooldownSec} সেকেন্ড পর আবার চেষ্টা করুন"
-                                else "Retry in ${remainingCooldownSec}s"
-                            savedAnalysis != null ->
-                                if (isBn) "নতুন বিশ্লেষণ তৈরি করুন" else "Generate New Analysis"
-                            else ->
-                                if (isBn) "AI অ্যাডভাইজার দিয়ে বিশ্লেষণ করুন" else "Analyze with AI Advisor"
-                        },
+                        text = if (isBn) "AI অ্যাডভাইজার খুলুন" else "Open AI Advisor",
                         color = Color.White,
                         fontWeight = FontWeight.Bold,
                         fontSize = 13.5.sp
@@ -985,6 +945,47 @@ fun PnlBreakdownCard(
                 valueColor = if (snapshot.grossProfit >= 0) PnlDarkInk else PnlBrightRed,
                 isBold = true
             )
+
+            val roundAdj = snapshot.roundOffAdjustment
+            val hasRoundAdj = kotlin.math.abs(roundAdj) >= 0.005
+            val roundAdjColor = when {
+                roundAdj > 0.005 -> PnlGreen
+                roundAdj < -0.005 -> PnlBrightRed
+                else -> PnlSlate
+            }
+            val roundAdjSignPrefix = if (roundAdj > 0.005) "+" else ""
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("pnl_round_off_adjustment_row"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isBn) "রাউন্ড-অফ সমন্বয় (Round-Off Adjustment)" else "Round-Off Adjustment",
+                        fontSize = adaptiveBodySize(12.5.sp, 13.5.sp),
+                        fontWeight = FontWeight.Medium,
+                        color = if (hasRoundAdj) roundAdjColor else PnlSlate
+                    )
+                    val unroundedMarginStr = String.format(Locale.US, "%.1f", snapshot.productMarginBeforeRoundOffPct)
+                    Text(
+                        text = if (isBn) {
+                            "পণ্যের প্রকৃত মুনাফা (রাউন্ড-অফ বাদে): ${PnlCalculations.formatInr(snapshot.productGrossProfitBeforeRoundOff)} ($unroundedMarginStr%)"
+                        } else {
+                            "Product profit excl. round-off: ${PnlCalculations.formatInr(snapshot.productGrossProfitBeforeRoundOff)} ($unroundedMarginStr% margin)"
+                        },
+                        fontSize = 10.5.sp,
+                        color = PnlSlate
+                    )
+                }
+                Text(
+                    text = "$roundAdjSignPrefix${PnlCalculations.formatInr(roundAdj)}",
+                    fontSize = adaptiveBodySize(12.5.sp, 13.5.sp),
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (hasRoundAdj) roundAdjColor else PnlSlate
+                )
+            }
 
             if (snapshot.deliveryIncome > 0.005) {
                 Row(

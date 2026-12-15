@@ -13,7 +13,12 @@ import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.GetCredentialException
 import androidx.credentials.exceptions.NoCredentialException
 import com.example.data.repository.StoreRepository
+import com.example.data.sync.SingletonListenerGuard
 import com.example.data.sync.SyncWorker
+import com.example.util.FirestoreReadTelemetry
+import com.example.util.ListenerRestartReason
+import com.example.util.getDocumentTracked
+import com.example.util.getQueryTracked
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -28,6 +33,8 @@ import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.ListenerRegistration
+import com.google.firebase.firestore.MetadataChanges
 import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -65,6 +72,21 @@ class AuthManager private constructor(private val appContext: Context) {
     private val _lastDiagnostic = MutableStateFlow<DiagnosticReport?>(null)
     val lastDiagnostic: StateFlow<DiagnosticReport?> = _lastDiagnostic.asStateFlow()
 
+    private val _pendingAccessRequests = MutableStateFlow<List<StaffAccessRequest>>(emptyList())
+    val pendingAccessRequests: StateFlow<List<StaffAccessRequest>> = _pendingAccessRequests.asStateFlow()
+
+    private val accessRequestsGuard = SingletonListenerGuard()
+    private val accessListenerLock = Any()
+    @Volatile
+    private var reqListenerReg: ListenerRegistration? = null
+    @Volatile
+    private var usersListenerReg: ListenerRegistration? = null
+
+    @Volatile
+    private var cachedAppUsers: List<AppUserRecord>? = null
+    @Volatile
+    private var cachedAppUsersScopeKey: String? = null
+
     private val prefs = appContext.getSharedPreferences("amar_dukan_auth_prefs", Context.MODE_PRIVATE)
     private val uiPrefs = appContext.getSharedPreferences("amar_dukan_auth_ui_prefs", Context.MODE_PRIVATE)
 
@@ -77,6 +99,8 @@ class AuthManager private constructor(private val appContext: Context) {
             ) {
                 Log.i(TAG, "FirebaseAuth session ended; stopping sync and returning to Protected Store Gate.")
                 StoreRepository.stopSyncIfInitialized()
+                stopAccessRequestListener()
+                invalidateAppUsersCache()
                 SyncWorker.cancelPeriodicSync(appContext)
                 clearCachedUser()
                 _currentUser.value = null
@@ -86,6 +110,7 @@ class AuthManager private constructor(private val appContext: Context) {
     }
 
     init {
+        FirestoreReadTelemetry.init(appContext)
         if (isFirebaseInitialized()) {
             try {
                 FirebaseAuth.getInstance().addAuthStateListener(firebaseAuthStateListener)
@@ -528,7 +553,8 @@ class AuthManager private constructor(private val appContext: Context) {
                 var resolvedName = initialName
                 try {
                     val existingOwnerDoc = withTimeout(FIRESTORE_ROLE_READ_TIMEOUT_MS) {
-                        db.collection("users").document(email).get().await()
+                        db.collection("users").document(email)
+                            .getDocumentTracked(appContext, "users/$email")
                     }
                     if (existingOwnerDoc.exists()) {
                         resolvedName = existingOwnerDoc.getString("name")?.takeIf { it.isNotBlank() } ?: initialName
@@ -596,7 +622,8 @@ class AuthManager private constructor(private val appContext: Context) {
         // Step 1: Direct lookup users/{lowercaseEmail}
         try {
             val direct = withTimeout(FIRESTORE_ROLE_READ_TIMEOUT_MS) {
-                db.collection("users").document(email).get().await()
+                db.collection("users").document(email)
+                    .getDocumentTracked(appContext, "users/$email")
             }
             if (direct.exists()) {
                 userDoc = direct
@@ -618,7 +645,8 @@ class AuthManager private constructor(private val appContext: Context) {
         if (userDoc == null && !lookupTimedOut) {
             val preassignedDoc = try {
                 withTimeout(FIRESTORE_ROLE_READ_TIMEOUT_MS) {
-                    db.collection("preassigned_roles").document(email).get().await()
+                    db.collection("preassigned_roles").document(email)
+                        .getDocumentTracked(appContext, "preassigned_roles/$email")
                 }
             } catch (e: FirebaseFirestoreException) {
                 Log.w(TAG, "preassigned_roles/$email lookup failed (${e.code}): ${e.message}")
@@ -837,6 +865,7 @@ class AuthManager private constructor(private val appContext: Context) {
         }
         if (nextState !is AuthUiState.Authenticated) {
             StoreRepository.stopSyncIfInitialized()
+            stopAccessRequestListener()
             SyncWorker.cancelPeriodicSync(appContext)
         }
         _authState.value = nextState
@@ -896,79 +925,173 @@ class AuthManager private constructor(private val appContext: Context) {
         }
     }
 
-    fun observePendingAccessRequests(): Flow<List<StaffAccessRequest>> = callbackFlow {
-        if (!isFirebaseInitialized() || FirebaseAuth.getInstance().currentUser == null) {
-            trySend(emptyList())
-            close()
-            return@callbackFlow
+    /**
+     * Starts app-wide singleton listeners for `staff_access_requests` and `users` ONCE per authorized
+     * owner/settings-admin session. Never restarted on Settings screen navigation or recomposition.
+     */
+    fun startAccessRequestListenerIfAuthorized(
+        restartReason: ListenerRestartReason = ListenerRestartReason.APP_START
+    ) {
+        if (!isFirebaseInitialized() || !isAuthorizedStaff()) {
+            stopAccessRequestListener()
+            return
         }
-        val db = com.example.data.firestore.FirestoreProvider.getDatabase(appContext)
-        val reqMap = linkedMapOf<String, StaffAccessRequest>()
-        val userPendingMap = linkedMapOf<String, StaffAccessRequest>()
-
-        fun emitMerged() {
-            val merged = linkedMapOf<String, StaffAccessRequest>()
-            userPendingMap.forEach { (k, v) -> merged[k] = v }
-            reqMap.forEach { (k, v) -> merged[k] = v }
-            trySend(merged.values.sortedByDescending { it.requestedAt })
+        val fbUser = runCatching { FirebaseAuth.getInstance().currentUser }.getOrNull() ?: return
+        val current = _currentUser.value
+        val canAuditRequests = current != null && (
+            current.role == UserRole.ADMIN || current.isPermanentAdmin || current.canAccessSettings
+        )
+        if (!canAuditRequests) {
+            // Non-admin/cashier devices never audit staff requests — skip attaching these two listeners completely.
+            stopAccessRequestListener()
+            return
         }
 
-        val reqListener = db.collection("staff_access_requests")
-            .whereEqualTo("status", "PENDING")
-            .addSnapshotListener { snap, err ->
-                if (err != null) {
-                    Log.w(TAG, "staff_access_requests listener error: ${err.message}")
-                    return@addSnapshotListener
-                }
-                reqMap.clear()
-                snap?.documents?.forEach { doc ->
-                    val email = (doc.getString("email") ?: doc.id).trim().lowercase()
-                    if (email.isNotBlank()) {
-                        reqMap[email] = StaffAccessRequest(
-                            email = email,
-                            uid = doc.getString("uid") ?: "",
-                            displayName = doc.getString("name")?.takeIf { it.isNotBlank() } ?: email.substringBefore("@"),
-                            requestedAt = doc.getLong("requestedAt") ?: doc.getLong("updatedAt") ?: 0L,
-                            status = doc.getString("status") ?: "PENDING",
-                            note = doc.getString("note") ?: ""
-                        )
-                    }
-                }
-                emitMerged()
+        val dbId = com.example.data.firestore.FirestoreProvider.resolveDatabaseId(appContext)
+        val scopeKey = "${fbUser.uid}_${dbId}_${current?.role?.name.orEmpty()}"
+
+        synchronized(accessListenerLock) {
+            val isRunning = reqListenerReg != null || usersListenerReg != null
+            val decision = accessRequestsGuard.acquire(
+                scopeKey = scopeKey,
+                isActuallyRunning = isRunning
+            )
+            if (decision is SingletonListenerGuard.AcquireDecision.AlreadyActive) {
+                return
             }
 
-        val usersListener = db.collection("users")
-            .addSnapshotListener { snap, err ->
-                if (err != null) {
-                    Log.w(TAG, "users pending listener error: ${err.message}")
-                    return@addSnapshotListener
-                }
-                userPendingMap.clear()
-                snap?.documents?.forEach { doc ->
-                    val rawRole = doc.getString("role")?.trim()?.uppercase() ?: ""
-                    val isPendingRole = rawRole.isBlank() || rawRole == "UNASSIGNED" || rawRole == "PENDING"
-                    val isDisabled = doc.getBoolean("disabled") == true || doc.getBoolean("active") == false
-                    if (isPendingRole && !isDisabled) {
+            // Tear down any previous scope's listeners cleanly before attaching new ones
+            runCatching { reqListenerReg?.remove() }
+            runCatching { usersListenerReg?.remove() }
+            reqListenerReg = null
+            usersListenerReg = null
+
+            val db = com.example.data.firestore.FirestoreProvider.getDatabase(appContext)
+            val reqMap = linkedMapOf<String, StaffAccessRequest>()
+            val userPendingMap = linkedMapOf<String, StaffAccessRequest>()
+            var reqInitialServerDone = false
+            var usersInitialServerDone = false
+
+            fun emitMerged() {
+                val merged = linkedMapOf<String, StaffAccessRequest>()
+                userPendingMap.forEach { (k, v) -> merged[k] = v }
+                reqMap.forEach { (k, v) -> merged[k] = v }
+                _pendingAccessRequests.value = merged.values.sortedByDescending { it.requestedAt }
+            }
+
+            FirestoreReadTelemetry.recordListenerRestart(
+                context = appContext,
+                listenerName = "staff_access_requests",
+                reason = restartReason,
+                detail = "singleton start #${(decision as SingletonListenerGuard.AcquireDecision.StartNew).startCountForScope}"
+            )
+            reqListenerReg = db.collection("staff_access_requests")
+                .whereEqualTo("status", "PENDING")
+                .addSnapshotListener(MetadataChanges.EXCLUDE) { snap, err ->
+                    if (err != null) {
+                        Log.w(TAG, "staff_access_requests listener error: ${err.message}")
+                        return@addSnapshotListener
+                    }
+                    if (snap != null) {
+                        val fromCache = snap.metadata.isFromCache
+                        val isInitial = !fromCache && !reqInitialServerDone
+                        if (!fromCache) reqInitialServerDone = true
+                        FirestoreReadTelemetry.recordListenerSnapshot(
+                            context = appContext,
+                            listenerName = "staff_access_requests",
+                            docCount = snap.documents.size,
+                            changeCount = snap.documentChanges.size,
+                            isInitialServerSnapshot = isInitial,
+                            isFromCache = fromCache
+                        )
+                    }
+                    reqMap.clear()
+                    snap?.documents?.forEach { doc ->
                         val email = (doc.getString("email") ?: doc.id).trim().lowercase()
-                        if (email.isNotBlank() && email !in AuthUser.PERMANENT_ADMIN_EMAILS) {
-                            userPendingMap[email] = StaffAccessRequest(
+                        if (email.isNotBlank()) {
+                            reqMap[email] = StaffAccessRequest(
                                 email = email,
                                 uid = doc.getString("uid") ?: "",
                                 displayName = doc.getString("name")?.takeIf { it.isNotBlank() } ?: email.substringBefore("@"),
-                                requestedAt = doc.getLong("createdAt") ?: doc.getLong("lastSignInAt") ?: 0L,
-                                status = "PENDING",
-                                note = ""
+                                requestedAt = doc.getLong("requestedAt") ?: doc.getLong("updatedAt") ?: 0L,
+                                status = doc.getString("status") ?: "PENDING",
+                                note = doc.getString("note") ?: ""
                             )
                         }
                     }
+                    emitMerged()
                 }
-                emitMerged()
-            }
 
-        awaitClose {
-            reqListener.remove()
-            usersListener.remove()
+            FirestoreReadTelemetry.recordListenerRestart(
+                context = appContext,
+                listenerName = "users",
+                reason = restartReason,
+                detail = "singleton start #${decision.startCountForScope}"
+            )
+            usersListenerReg = db.collection("users")
+                .addSnapshotListener(MetadataChanges.EXCLUDE) { snap, err ->
+                    if (err != null) {
+                        Log.w(TAG, "users pending listener error: ${err.message}")
+                        return@addSnapshotListener
+                    }
+                    if (snap != null) {
+                        val fromCache = snap.metadata.isFromCache
+                        val isInitial = !fromCache && !usersInitialServerDone
+                        if (!fromCache) usersInitialServerDone = true
+                        FirestoreReadTelemetry.recordListenerSnapshot(
+                            context = appContext,
+                            listenerName = "users",
+                            docCount = snap.documents.size,
+                            changeCount = snap.documentChanges.size,
+                            isInitialServerSnapshot = isInitial,
+                            isFromCache = fromCache
+                        )
+                    }
+                    userPendingMap.clear()
+                    snap?.documents?.forEach { doc ->
+                        val rawRole = doc.getString("role")?.trim()?.uppercase() ?: ""
+                        val isPendingRole = rawRole.isBlank() || rawRole == "UNASSIGNED" || rawRole == "PENDING"
+                        val isDisabled = doc.getBoolean("disabled") == true || doc.getBoolean("active") == false
+                        if (isPendingRole && !isDisabled) {
+                            val email = (doc.getString("email") ?: doc.id).trim().lowercase()
+                            if (email.isNotBlank() && email !in AuthUser.PERMANENT_ADMIN_EMAILS) {
+                                userPendingMap[email] = StaffAccessRequest(
+                                    email = email,
+                                    uid = doc.getString("uid") ?: "",
+                                    displayName = doc.getString("name")?.takeIf { it.isNotBlank() } ?: email.substringBefore("@"),
+                                    requestedAt = doc.getLong("createdAt") ?: doc.getLong("lastSignInAt") ?: 0L,
+                                    status = "PENDING",
+                                    note = ""
+                                )
+                            }
+                        }
+                    }
+                    emitMerged()
+                }
         }
+    }
+
+    fun stopAccessRequestListener() {
+        synchronized(accessListenerLock) {
+            runCatching { reqListenerReg?.remove() }
+            runCatching { usersListenerReg?.remove() }
+            reqListenerReg = null
+            usersListenerReg = null
+            accessRequestsGuard.resetScope()
+            _pendingAccessRequests.value = emptyList()
+        }
+    }
+
+    fun invalidateAppUsersCache() {
+        cachedAppUsers = null
+        cachedAppUsersScopeKey = null
+    }
+
+    fun observePendingAccessRequests(
+        restartReason: ListenerRestartReason = ListenerRestartReason.APP_START
+    ): Flow<List<StaffAccessRequest>> {
+        startAccessRequestListenerIfAuthorized(restartReason)
+        return pendingAccessRequests
     }
 
     suspend fun approvePendingUser(targetEmail: String, assignedRole: UserRole): Result<Unit> =
@@ -1024,6 +1147,7 @@ class AuthManager private constructor(private val appContext: Context) {
         } catch (e: Exception) {
             Log.w(TAG, "Non-critical staff_access_requests approval update skipped: ${e.message}")
         }
+        invalidateAppUsersCache()
         Result.success(Unit)
     }
 
@@ -1057,7 +1181,8 @@ class AuthManager private constructor(private val appContext: Context) {
             ).await()
             // If an UNASSIGNED/PENDING user doc exists, mark it disabled so it leaves the queue
             try {
-                val userDoc = db.collection("users").document(normalized).get().await()
+                val userDoc = db.collection("users").document(normalized)
+                    .getDocumentTracked(appContext, "users/$normalized")
                 if (userDoc.exists()) {
                     val r = userDoc.getString("role")?.trim()?.uppercase() ?: ""
                     if (r.isBlank() || r == "UNASSIGNED" || r == "PENDING") {
@@ -1069,6 +1194,7 @@ class AuthManager private constructor(private val appContext: Context) {
                 }
             } catch (_: Exception) {
             }
+            invalidateAppUsersCache()
             Result.success(Unit)
         } catch (e: Exception) {
             recordDiagnostic("Reject Access Request Error", e)
@@ -1157,7 +1283,7 @@ class AuthManager private constructor(private val appContext: Context) {
         }
     }
 
-    suspend fun fetchAllAppUsers(): Result<List<AppUserRecord>> = withContext(Dispatchers.IO) {
+    suspend fun fetchAllAppUsers(forceRefresh: Boolean = false): Result<List<AppUserRecord>> = withContext(Dispatchers.IO) {
         if (!isFirebaseInitialized()) {
             val current = _currentUser.value
             return@withContext Result.success(
@@ -1175,11 +1301,20 @@ class AuthManager private constructor(private val appContext: Context) {
             )
         }
 
+        val currentUid = _currentUser.value?.uid ?: ""
+        val dbId = com.example.data.firestore.FirestoreProvider.resolveDatabaseId(appContext)
+        val cacheScope = "${currentUid}_$dbId"
+        if (!forceRefresh && cachedAppUsersScopeKey == cacheScope) {
+            cachedAppUsers?.let { cached ->
+                return@withContext Result.success(cached)
+            }
+        }
+
         return@withContext try {
             val db = com.example.data.firestore.FirestoreProvider.getDatabase(appContext)
-            val usersSnap = db.collection("users").get().await()
+            val usersSnap = db.collection("users").getQueryTracked(appContext, "users")
             val preSnap = try {
-                db.collection("preassigned_roles").get().await()
+                db.collection("preassigned_roles").getQueryTracked(appContext, "preassigned_roles")
             } catch (_: Exception) {
                 null
             }
@@ -1233,6 +1368,8 @@ class AuthManager private constructor(private val appContext: Context) {
                     }
                 }.thenByDescending { maxOf(it.lastSignInAt, it.updatedAt, it.createdAt) }
             )
+            cachedAppUsers = sorted
+            cachedAppUsersScopeKey = cacheScope
             Result.success(sorted)
         } catch (e: Exception) {
             recordDiagnostic("Fetch App Users Error", e)
@@ -1265,6 +1402,7 @@ class AuthManager private constructor(private val appContext: Context) {
             )
             permissions?.forEach { (k, v) -> payload[k] = v }
             db.collection("users").document(normalized).set(payload, SetOptions.merge()).await()
+            invalidateAppUsersCache()
             Result.success(Unit)
         } catch (e: Exception) {
             recordDiagnostic("Update User Role Error", e)
@@ -1313,6 +1451,8 @@ class AuthManager private constructor(private val appContext: Context) {
     fun signOut() {
         // Stop Firestore sync and background workers immediately BEFORE signing out to avoid PERMISSION_DENIED races
         StoreRepository.stopSyncIfInitialized()
+        stopAccessRequestListener()
+        invalidateAppUsersCache()
         SyncWorker.cancelPeriodicSync(appContext)
         com.example.notifications.LowStockSummaryWorker.cancelDaily(appContext)
         clearCachedUser()

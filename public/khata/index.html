@@ -3,15 +3,25 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <meta name="theme-color" content="#0C831F">
+  <meta name="theme-color" content="#146C43">
   <meta name="robots" content="noindex, nofollow">
   <title>Customer Khata Statement</title>
+  <script>
+    (function () {
+      try {
+        var m = localStorage.getItem("kmvs_web_theme") || "auto";
+        var dark = m === "dark" || (m === "auto" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+      } catch (e) {}
+    })();
+  </script>
   <link rel="icon" href="/shop/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/shop/icon-192.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Bengali:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/khata/style.css">
+  <link rel="stylesheet" href="/shared/theme.css">
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js" defer onerror="this.onerror=null;this.src='https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js'"></script>
 </head>
 <body>
@@ -22,18 +32,21 @@
         <div class="store-brand">
           <div class="brand-badge" aria-hidden="true">
             <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M6 2L3 6v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6l-3-4z"></path>
-              <line x1="3" y1="6" x2="21" y2="6"></line>
-              <path d="M16 10a4 4 0 0 1-8 0"></path>
+              <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+              <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
             </svg>
           </div>
           <div class="brand-text">
             <h1 id="storeName" class="store-name">Customer Khata</h1>
-            <p id="headerSubtitle" class="header-subtitle" data-i18n="statementSubtitle">Digital Khata Statement</p>
+            <p id="headerSubtitle" class="header-subtitle" data-i18n="statementSubtitle">Digital Khata Passbook</p>
           </div>
         </div>
         <div class="header-right-actions">
           <a href="/shop/" class="shop-pill-link" data-i18n="visitShopBtn">Shop</a>
+          <button id="themeToggleBtn" type="button" class="theme-toggle-btn" aria-label="Toggle dark mode" aria-pressed="false">
+            <span class="theme-toggle-icon" aria-hidden="true">🌙</span>
+            <span class="theme-toggle-label">Dark</span>
+          </button>
           <div class="lang-toggle" role="group" aria-label="Language toggle">
             <button id="langEnBtn" type="button" class="lang-btn active" data-lang="en">EN</button>
             <button id="langBnBtn" type="button" class="lang-btn" data-lang="bn">বাংলা</button>
@@ -69,6 +82,7 @@
         <p id="invalidDesc" class="state-desc" data-i18n="invalidLinkDesc">
           This Khata link is invalid, expired, or has been revoked. Please ask the store for a fresh link.
         </p>
+        <button id="khataRetryBtn" type="button" class="m3-btn m3-btn-filled hidden" data-i18n="tryAgainBtn">Retry</button>
         <a href="/shop/" class="m3-btn m3-btn-tonal" data-i18n="browseStoreCta">Browse Online Store</a>
         <details id="invalidTechDetails" class="tech-details hidden">
           <summary data-i18n="technicalDetails">Technical details</summary>
@@ -78,17 +92,36 @@
 
       <!-- Active Khata Statement View -->
       <div id="statementView" class="statement-view hidden">
-        <!-- Total Due Hero Card -->
+        <!-- Total Due Visual Passbook Hero Card -->
         <section id="dueCard" class="m3-card due-card due-clear" aria-live="polite">
           <div class="due-card-top">
             <span id="dueLabel" class="due-label" data-i18n="totalDue">Total due</span>
-            <span id="liveBadge" class="live-chip">
-              <span class="live-dot" aria-hidden="true"></span>
-              <span data-i18n="liveLabel">Live</span>
-            </span>
+            <div class="due-top-right">
+              <button id="heroRefreshBtn" type="button" class="refresh-chip-btn" aria-label="Refresh statement" title="Refresh">
+                <span aria-hidden="true">↻</span>
+                <span data-i18n="refreshBtn">Refresh</span>
+              </button>
+              <span id="liveBadge" class="live-chip">
+                <span class="live-dot" aria-hidden="true"></span>
+                <span data-i18n="liveLabel">Live</span>
+              </span>
+            </div>
           </div>
+
           <div id="dueAmount" class="due-amount">₹0.00</div>
           <p id="dueStatusText" class="due-status-text" data-i18n="noDues">No dues</p>
+
+          <!-- Visual Paid Ratio Progress Bar -->
+          <div id="khataHealthMeterWrap" class="khata-health-wrap">
+            <div class="khata-health-head">
+              <span id="khataHealthLabel" data-i18n="paidProgressLabel">Repayment progress</span>
+              <strong id="khataHealthPct">100%</strong>
+            </div>
+            <div class="khata-health-track" aria-hidden="true">
+              <div id="khataHealthBarFill" class="khata-health-fill" style="width: 100%;"></div>
+            </div>
+          </div>
+
           <div class="due-summary-row">
             <div class="due-stat">
               <span class="stat-label" data-i18n="totalBaki">Total credit</span>
@@ -99,6 +132,22 @@
               <span class="stat-label" data-i18n="totalPaid">Total paid</span>
               <strong id="totalCreditText" class="stat-value">₹0.00</strong>
             </div>
+          </div>
+
+          <!-- Quick Passbook Action Pills -->
+          <div class="hero-quick-actions">
+            <button id="heroPayNowBtn" type="button" class="hero-qa-btn hero-qa-primary hidden">
+              <span aria-hidden="true">💳</span>
+              <span data-i18n="payNowShort">Pay Now</span>
+            </button>
+            <button id="heroShareWaBtn" type="button" class="hero-qa-btn hero-qa-wa">
+              <span aria-hidden="true">💬</span>
+              <span data-i18n="shareSummaryBtn">WhatsApp</span>
+            </button>
+            <button id="heroPrintBtn" type="button" class="hero-qa-btn">
+              <span aria-hidden="true">🖨</span>
+              <span data-i18n="printBtn">Print / PDF</span>
+            </button>
           </div>
         </section>
 
@@ -111,16 +160,37 @@
           </div>
         </section>
 
+        <!-- Recent Payment Claims Tracker Card -->
+        <section id="claimTrackerCard" class="m3-card claim-tracker-card hidden" aria-label="Recent payment reports">
+          <div class="section-head compact-head">
+            <h2 class="section-title" data-i18n="claimTrackerTitle">Your Payment Reports</h2>
+            <span id="claimTrackerCount" class="count-chip">0</span>
+          </div>
+          <ul id="claimTrackerList" class="claim-tracker-list"></ul>
+        </section>
+
         <!-- Pay Now Section -->
         <section id="paySection" class="m3-card pay-card hidden">
           <div class="section-head">
             <div>
               <h2 class="section-title" data-i18n="payNowTitle">Pay Now</h2>
-              <p class="section-sub" data-i18n="payNowSub">Scan the QR code in any UPI app or copy the UPI ID below.</p>
+              <p class="section-sub" data-i18n="payNowSub">Choose an amount, pay via UPI app or QR, then tap "I've Paid".</p>
             </div>
           </div>
 
           <div id="upiReadyBox" class="upi-ready-box">
+            <!-- Quick Full / Partial / Custom Payment Amount Chips -->
+            <div id="upiAmountChips" class="upi-amount-chips" role="group" aria-label="Select payment amount">
+              <button type="button" class="upi-amt-chip active" data-amt-mode="FULL" data-i18n="payChipFull">Full Due</button>
+              <button type="button" class="upi-amt-chip" data-amt-mode="500">₹500</button>
+              <button type="button" class="upi-amt-chip" data-amt-mode="200">₹200</button>
+              <button type="button" class="upi-amt-chip" data-amt-mode="CUSTOM" data-i18n="payChipCustom">Custom</button>
+            </div>
+            <div id="upiCustomAmtWrap" class="upi-custom-amt-wrap hidden">
+              <label for="upiCustomAmtInput" class="upi-custom-label" data-i18n="customAmtLabel">Enter amount (₹)</label>
+              <input id="upiCustomAmtInput" type="number" inputmode="decimal" min="1" step="0.01" class="m3-input upi-custom-input" placeholder="e.g. 300">
+            </div>
+
             <div class="qr-frame">
               <canvas id="upiQrCanvas" width="240" height="240" aria-label="UPI Payment QR Code"></canvas>
             </div>
@@ -131,6 +201,12 @@
                 <code id="upiIdValue" class="upi-id-code">—</code>
               </div>
             </div>
+
+            <a id="openUpiAppBtn" href="#" class="m3-btn m3-btn-saffron full-width hidden">
+              <span aria-hidden="true">⚡</span>
+              <span data-i18n="openUpiAppBtn">Open in UPI App</span>
+            </a>
+
             <div class="pay-actions-grid">
               <button id="copyUpiBtn" type="button" class="m3-btn m3-btn-tonal">
                 <span data-i18n="copyUpiId">Copy UPI ID</span>
@@ -167,10 +243,17 @@
               <h2 class="section-title" data-i18n="transactionsTitle">Transactions</h2>
               <span id="txCountChip" class="count-chip">0</span>
             </div>
-            <button id="printStatementBtn" type="button" class="print-btn" data-i18n="printBtn">Print / PDF</button>
+            <div class="ledger-head-actions">
+              <button id="shareSummaryWaBtn" type="button" class="print-btn print-btn-wa" data-i18n="shareSummaryBtn">WhatsApp</button>
+              <button id="printStatementBtn" type="button" class="print-btn" data-i18n="printBtn">Print / PDF</button>
+            </div>
           </div>
 
-          <div id="txFilterBar" class="tx-filter-bar" role="tablist" aria-label="Filter transactions">
+          <!-- Monthly & Period Filter Chips -->
+          <div id="txMonthFilterBar" class="tx-month-bar" role="tablist" aria-label="Filter transactions by month"></div>
+
+          <!-- Type Filter Chips -->
+          <div id="txFilterBar" class="tx-filter-bar" role="tablist" aria-label="Filter transactions by type">
             <button id="txFilterAll" type="button" role="tab" aria-selected="true" data-tx-filter="ALL" class="tx-filter-chip active">
               <span data-i18n="filterAll">All</span>
               <span id="txCountAll" class="tx-filter-count">0</span>
@@ -224,8 +307,32 @@
     <footer class="page-footer">
       <span id="footerStoreName">KMVS</span>
       <span aria-hidden="true">•</span>
-      <span data-i18n="footerNote">Read-only customer statement</span>
+      <span data-i18n="footerNote">Read-only customer passbook</span>
     </footer>
+  </div>
+
+  <!-- Itemized Bill Drawer / Sheet -->
+  <div id="billDrawerBackdrop" class="modal-backdrop bill-drawer-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="billDrawerTitle">
+    <div class="modal-sheet bill-drawer-sheet">
+      <div class="modal-header">
+        <div>
+          <h2 id="billDrawerTitle" class="modal-title" data-i18n="billDrawerTitle">Bill Details</h2>
+          <p id="billDrawerSub" class="bill-drawer-sub"></p>
+        </div>
+        <button id="closeBillDrawerBtn" type="button" class="icon-close-btn" aria-label="Close">×</button>
+      </div>
+      <div id="billDrawerBody" class="bill-drawer-body"></div>
+      <div class="bill-drawer-actions">
+        <button id="billDrawerWaBtn" type="button" class="m3-btn khata-wa-btn">
+          <span aria-hidden="true">💬</span>
+          <span data-i18n="shareBillWaBtn">Share Bill</span>
+        </button>
+        <button id="billDrawerPrintBtn" type="button" class="m3-btn m3-btn-outlined">
+          <span aria-hidden="true">🖨</span>
+          <span data-i18n="printBillBtn">Print Bill</span>
+        </button>
+      </div>
+    </div>
   </div>
 
   <!-- "I've Paid" Payment Claim Modal -->

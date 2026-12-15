@@ -32,6 +32,8 @@ data class Product(
     val bulkUnitType: String = "",
     val bulkQuantity: Double = 0.0,
     val bulkPrice: Double = 0.0,
+    val isDeleted: Boolean = false,
+    val deletedAt: Long = 0L,
     val needsSync: Boolean = false
 )
 
@@ -61,6 +63,11 @@ data class Customer(
     val customInterestRate: Double = 0.0,
     val customGracePeriodDays: Int = 0,
     val dontSendSms: Boolean = false,
+    val loyaltyPoints: Double = 0.0,
+    val lifetimeLoyaltyPoints: Double = 0.0,
+    val lastPurchaseAt: Long = 0L,
+    val isDeleted: Boolean = false,
+    val deletedAt: Long = 0L,
     val needsSync: Boolean = false
 )
 
@@ -109,6 +116,18 @@ data class Sale(
     val approvedBy: String? = null,
     val publicBillToken: String = "",
     val billLinkSharedAtMs: Long = 0L,
+    val heldByDeviceId: String = "",
+    val heldByDeviceName: String = "",
+    val createdByDeviceId: String = "",
+    val createdByDeviceName: String = "",
+    val duplicateDismissed: Boolean = false,
+    val loyaltyPointsEarned: Double = 0.0,
+    val loyaltyPointsRedeemed: Double = 0.0,
+    val loyaltyDiscountAmount: Double = 0.0,
+    val appliedCouponCode: String = "",
+    val couponDiscountAmount: Double = 0.0,
+    val isDeleted: Boolean = false,
+    val deletedAt: Long = 0L,
     val needsSync: Boolean = false
 )
 
@@ -139,6 +158,8 @@ data class SaleReturn(
     val customerId: String = "",
     val customerName: String = "",
     val totalRefundAmount: Double = 0.0,
+    val returnedAmount: Double = 0.0,
+    val exchangeAmount: Double = 0.0,
     val paymentMode: String = "CASH",
     val type: String = "RETURN", // RETURN, REPLACE
     val note: String = "",
@@ -226,6 +247,8 @@ data class LedgerEntry(
     val smsSentAt: Long = 0L,
     val smsError: String = "",
     val smsRetryCount: Int = 0,
+    val isDeleted: Boolean = false,
+    val deletedAt: Long = 0L,
     val needsSync: Boolean = false
 )
 
@@ -369,3 +392,95 @@ data class PaymentClaim(
     val screenshotData: String = "",
     val screenshotUrl: String = ""
 )
+
+@Entity(tableName = "cash_register_closings")
+data class CashRegisterClosing(
+    @PrimaryKey val id: String = "",
+    val shiftDate: String = "", // yyyy-MM-dd
+    val openedAt: Long = 0L,
+    val closedAt: Long = System.currentTimeMillis(),
+    val openingFloat: Double = 0.0,
+    val expectedCash: Double = 0.0,
+    val countedCash: Double = 0.0,
+    val variance: Double = 0.0,
+    val cashSalesTotal: Double = 0.0,
+    val upiSalesTotal: Double = 0.0,
+    val creditSalesTotal: Double = 0.0,
+    val khataCashCollected: Double = 0.0,
+    val cashRefundsTotal: Double = 0.0,
+    val cashExpensesTotal: Double = 0.0,
+    val cashPurchasesTotal: Double = 0.0,
+    val cashPayrollTotal: Double = 0.0,
+    val cashAddedTotal: Double = 0.0,
+    val cashDroppedTotal: Double = 0.0,
+    val retainedFloatForNextDay: Double = 0.0,
+    val handedOverAmount: Double = 0.0,
+    val denominationsJson: String = "{}",
+    val closedByStaffId: String = "",
+    val closedByStaffName: String = "",
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val notes: String = "",
+    val updatedAt: Long = System.currentTimeMillis(),
+    val isDeleted: Boolean = false,
+    val deletedAt: Long = 0L,
+    val needsSync: Boolean = false
+)
+
+@Entity(tableName = "cash_drawer_movements")
+data class CashDrawerMovement(
+    @PrimaryKey val id: String = "",
+    val datetime: Long = System.currentTimeMillis(),
+    val type: String = "CASH_DROP", // FLOAT_IN, CASH_DROP, OWNER_DRAWING
+    val amount: Double = 0.0,
+    val note: String = "",
+    val staffId: String = "",
+    val staffName: String = "",
+    val deviceId: String = "",
+    val deviceName: String = "",
+    val updatedAt: Long = System.currentTimeMillis(),
+    val isDeleted: Boolean = false,
+    val deletedAt: Long = 0L,
+    val needsSync: Boolean = false
+)
+
+@Entity(tableName = "reward_coupons")
+data class RewardCoupon(
+    @PrimaryKey val id: String = "",
+    val code: String = "",
+    val titleEn: String = "",
+    val titleBn: String = "",
+    val discountType: String = "FLAT", // PERCENT, FLAT
+    val discountValue: Double = 0.0,
+    val minBillAmount: Double = 0.0,
+    val maxDiscountAmount: Double = 0.0,
+    val maxTotalUses: Int = 0, // 0 = unlimited
+    val usedCount: Int = 0,
+    val expiryTimestamp: Long = 0L, // 0L = no expiry
+    val isActive: Boolean = true,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val isDeleted: Boolean = false,
+    val deletedAt: Long = 0L,
+    val needsSync: Boolean = false
+)
+
+@Entity(tableName = "loyalty_transactions")
+data class LoyaltyTransaction(
+    @PrimaryKey val id: String = "",
+    val customerId: String = "",
+    val customerName: String = "",
+    val saleId: String = "",
+    val type: String = "EARN", // EARN, REDEEM, REVERSE, BONUS
+    val pointsDelta: Double = 0.0,
+    val rupeeValue: Double = 0.0,
+    val datetime: Long = System.currentTimeMillis(),
+    val note: String = "",
+    val staffId: String = "",
+    val staffName: String = "",
+    val updatedAt: Long = System.currentTimeMillis(),
+    val isDeleted: Boolean = false,
+    val deletedAt: Long = 0L,
+    val needsSync: Boolean = false
+)
+

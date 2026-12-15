@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Group
@@ -493,11 +494,11 @@ fun AllAppUsersAuditDialog(
     var loadError by remember { mutableStateOf<String?>(null) }
     var userToEditRole by remember { mutableStateOf<AppUserRecord?>(null) }
 
-    fun reloadUsers() {
+    fun reloadUsers(forceRefresh: Boolean = false) {
         scope.launch {
             isLoading = true
             loadError = null
-            val res = authManager?.fetchAllAppUsers()
+            val res = authManager?.fetchAllAppUsers(forceRefresh = forceRefresh)
             isLoading = false
             if (res == null) {
                 users = emptyList()
@@ -510,7 +511,7 @@ fun AllAppUsersAuditDialog(
     }
 
     LaunchedEffect(Unit) {
-        reloadUsers()
+        reloadUsers(forceRefresh = false)
     }
 
     Dialog(
@@ -532,7 +533,10 @@ fun AllAppUsersAuditDialog(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Icon(Icons.Outlined.Group, contentDescription = null, tint = SettingsPalette.Blue)
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
@@ -541,8 +545,21 @@ fun AllAppUsersAuditDialog(
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Default.Close, contentDescription = "Close")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { reloadUsers(forceRefresh = true) },
+                            enabled = !isLoading,
+                            modifier = Modifier.testTag("refresh_app_users_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = if (isBn) "রিফ্রেশ" else "Refresh users",
+                                tint = SettingsPalette.Blue
+                            )
+                        }
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Default.Close, contentDescription = "Close")
+                        }
                     }
                 }
 

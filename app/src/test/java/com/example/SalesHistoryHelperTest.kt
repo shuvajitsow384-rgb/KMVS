@@ -14,49 +14,125 @@ import java.util.Calendar
 class SalesHistoryHelperTest {
 
     @Test
-    fun `detects suspected duplicate bills with identical amount mode customer and items within 2 minutes`() {
-        val baseTime = 1_763_442_360_000L // 10:26 am
+    fun `detects suspected duplicate bills only when all fields match within 5 seconds`() {
+        val baseTime = 1_763_442_360_000L // 10:26:00 am
         val sale1 = Sale(
             id = "sale_1",
             datetime = baseTime,
             totalAmount = 359.0,
             finalAmount = 359.0,
             paymentMode = "CASH",
-            customerName = "Walk-in Customer"
+            customerName = "Walk-in Customer",
+            staffId = "staff_1",
+            staffName = "Raju",
+            createdByDeviceId = "dev_phone_a",
+            createdByDeviceName = "Phone A"
         )
         val sale2 = Sale(
             id = "sale_2",
-            datetime = baseTime + 1500L,
+            datetime = baseTime + 4_500L, // within 5s, all fields identical
             totalAmount = 359.0,
             finalAmount = 359.0,
             paymentMode = "CASH",
-            customerName = "Walk-in Customer"
+            customerName = "Walk-in Customer",
+            staffId = "staff_1",
+            staffName = "Raju",
+            createdByDeviceId = "dev_phone_a",
+            createdByDeviceName = "Phone A"
         )
-        val sale3 = Sale(
-            id = "sale_3",
-            datetime = baseTime - 3_600_000L,
-            totalAmount = 40.0,
-            finalAmount = 40.0,
+        val saleTooLate = Sale(
+            id = "sale_late",
+            datetime = baseTime + 12_000L, // > 5s apart -> never flagged
+            totalAmount = 359.0,
+            finalAmount = 359.0,
             paymentMode = "CASH",
-            customerName = "shuk"
+            customerName = "Walk-in Customer",
+            staffId = "staff_1",
+            staffName = "Raju",
+            createdByDeviceId = "dev_phone_a",
+            createdByDeviceName = "Phone A"
+        )
+        val saleOtherDevice = Sale(
+            id = "sale_other_device",
+            datetime = baseTime + 1_000L,
+            totalAmount = 359.0,
+            finalAmount = 359.0,
+            paymentMode = "CASH",
+            customerName = "Walk-in Customer",
+            staffId = "staff_1",
+            staffName = "Raju",
+            createdByDeviceId = "dev_tablet_b",
+            createdByDeviceName = "Tablet B"
+        )
+        val saleOtherStaff = Sale(
+            id = "sale_other_staff",
+            datetime = baseTime + 1_000L,
+            totalAmount = 359.0,
+            finalAmount = 359.0,
+            paymentMode = "CASH",
+            customerName = "Walk-in Customer",
+            staffId = "staff_2",
+            staffName = "Amit",
+            createdByDeviceId = "dev_phone_a",
+            createdByDeviceName = "Phone A"
         )
 
+        val sharedItems = listOf(
+            SaleItem(id = "i", saleId = "x", productId = "p1", unitType = "piece", quantity = 9.0, unitPrice = 39.89)
+        )
         val itemsMap = mapOf(
-            "sale_1" to listOf(
-                SaleItem(id = "i1", saleId = "sale_1", productId = "p1", unitType = "piece", quantity = 9.0, unitPrice = 39.89)
-            ),
-            "sale_2" to listOf(
-                SaleItem(id = "i2", saleId = "sale_2", productId = "p1", unitType = "piece", quantity = 9.0, unitPrice = 39.89)
-            ),
-            "sale_3" to listOf(
-                SaleItem(id = "i3", saleId = "sale_3", productId = "p2", unitType = "piece", quantity = 1.0, unitPrice = 40.0)
-            )
+            "sale_1" to sharedItems.map { it.copy(id = "i1", saleId = "sale_1") },
+            "sale_2" to sharedItems.map { it.copy(id = "i2", saleId = "sale_2") },
+            "sale_late" to sharedItems.map { it.copy(id = "i3", saleId = "sale_late") },
+            "sale_other_device" to sharedItems.map { it.copy(id = "i4", saleId = "sale_other_device") },
+            "sale_other_staff" to sharedItems.map { it.copy(id = "i5", saleId = "sale_other_staff") }
         )
 
-        val dupes = SalesHistoryHelper.findSuspectedDuplicateSaleIds(listOf(sale1, sale2, sale3), itemsMap)
-        assertTrue("sale_1" in dupes)
-        assertTrue("sale_2" in dupes)
-        assertFalse("sale_3" in dupes)
+        val dupes = SalesHistoryHelper.findSuspectedDuplicateSaleIds(
+            listOf(sale1, sale2, saleTooLate, saleOtherDevice, saleOtherStaff),
+            itemsMap
+        )
+        assertEquals(setOf("sale_1", "sale_2"), dupes)
+
+        val counterpart = SalesHistoryHelper.findCounterpartDuplicateSale(
+            targetSale = sale1,
+            sales = listOf(sale1, sale2, saleTooLate, saleOtherDevice, saleOtherStaff),
+            itemsBySaleId = itemsMap
+        )
+        assertEquals("sale_2", counterpart?.id)
+    }
+
+    @Test
+    fun `excludes dismissed bills from suspected duplicates and count`() {
+        val baseTime = 1_763_442_360_000L
+        val sale1 = Sale(
+            id = "s1",
+            datetime = baseTime,
+            finalAmount = 10.0,
+            paymentMode = "CASH",
+            customerName = "Walk-in Customer",
+            staffId = "st1",
+            createdByDeviceId = "dev1",
+            duplicateDismissed = true
+        )
+        val sale2 = Sale(
+            id = "s2",
+            datetime = baseTime + 2_000L,
+            finalAmount = 10.0,
+            paymentMode = "CASH",
+            customerName = "Walk-in Customer",
+            staffId = "st1",
+            createdByDeviceId = "dev1",
+            duplicateDismissed = false
+        )
+        val itemsMap = mapOf(
+            "s1" to listOf(SaleItem(id = "a", saleId = "s1", productId = "bidi", unitType = "piece", quantity = 1.0, unitPrice = 10.0)),
+            "s2" to listOf(SaleItem(id = "b", saleId = "s2", productId = "bidi", unitType = "piece", quantity = 1.0, unitPrice = 10.0))
+        )
+
+        val dupes = SalesHistoryHelper.findSuspectedDuplicateSaleIds(listOf(sale1, sale2), itemsMap)
+        assertTrue(dupes.isEmpty())
+        assertEquals(null, SalesHistoryHelper.findCounterpartDuplicateSale(sale2, listOf(sale1, sale2), itemsMap))
     }
 
     @Test

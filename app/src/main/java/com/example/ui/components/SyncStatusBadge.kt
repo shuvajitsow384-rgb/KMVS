@@ -57,12 +57,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import com.example.data.sync.SyncLog
 import com.example.data.sync.SyncStatus
 import com.example.ui.i18n.AppLanguage
 import com.example.ui.i18n.LanguageState
 import com.example.ui.theme.BrandGreen
 import com.example.ui.theme.appColors
+import com.example.util.FirestoreReadTelemetry
 import com.example.util.FirestoreSyncErrorHelper
 import com.google.firebase.FirebaseApp
 import java.text.SimpleDateFormat
@@ -215,6 +218,10 @@ fun SyncDetailsDialog(
         SimpleDateFormat("hh:mm:ss a, dd MMM", Locale.getDefault()).format(Date(it))
     } ?: if (isBn) "এখনও হয়নি" else "Not yet synced"
     val context = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(Unit) {
+        FirestoreReadTelemetry.init(context)
+    }
+    val telemetryState by FirestoreReadTelemetry.state.collectAsState()
     val activeProjectId = remember {
         com.example.data.firestore.FirestoreProvider.getConnectedProjectId()
     }
@@ -332,6 +339,101 @@ fun SyncDetailsDialog(
                             label = if (isBn) "ফায়ারবেস প্রজেক্ট" else "Firebase Project",
                             value = "$activeProjectId • $activeDatabaseLabel"
                         )
+                        DetailLine(
+                            label = if (isBn) "সেশন রিডস" else "Reads (This Session)",
+                            value = "${telemetryState.totalReadsSession} (L:${telemetryState.listenerReadsSession} G:${telemetryState.getDocumentReadsSession} Q:${telemetryState.queryGetReadsSession})"
+                        )
+                        DetailLine(
+                            label = if (isBn) "আজকের রিডস" else "Reads Today",
+                            value = "${telemetryState.totalReadsToday} (L:${telemetryState.listenerReadsToday} G:${telemetryState.getDocumentReadsToday} Q:${telemetryState.queryGetReadsToday})"
+                        )
+                        DetailLine(
+                            label = "getDocument() Lookups",
+                            value = "${telemetryState.getDocumentLookupsToday}"
+                        )
+                    }
+                }
+
+                if (telemetryState.isHighReadWarning) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        border = androidx.compose.foundation.BorderStroke(
+                            1.dp,
+                            appColors.dangerAccent.copy(alpha = 0.5f)
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sync_high_read_warning_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ErrorOutline,
+                                contentDescription = if (isBn) "অতিরিক্ত রিড সতর্কতা" else "High Firestore read warning",
+                                tint = appColors.dangerAccent,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = if (isBn) {
+                                    "সতর্কতা: ৩০,০০০ রিড সীমা অতিক্রম করেছে (${telemetryState.totalReadsToday} আজ / ${telemetryState.totalReadsSession} সেশন)। লিসেনার রিস্টার্ট যাচাই করুন।"
+                                } else {
+                                    "High Read Warning: Exceeded 30,000 reads (${telemetryState.totalReadsSession} session • ${telemetryState.totalReadsToday} today). Check listener restarts below."
+                                },
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = appColors.elevatedSurface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("sync_details_top_listeners_card")
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = if (isBn) "লিসেনার প্রতি রিডস (এই সেশন ও আজ)" else "Reads per Listener (Session & Today)",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = appColors.textPrimary
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        val sessionListeners = telemetryState.topListenersSession
+                        val displayListeners = if (sessionListeners.isNotEmpty()) {
+                            sessionListeners
+                        } else {
+                            telemetryState.topListenersToday
+                        }
+                        if (displayListeners.isEmpty()) {
+                            Text(
+                                text = if (isBn) "কোনো লিসেনার রিড রেকর্ড হয়নি" else "No listener reads recorded yet.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = appColors.textSecondary
+                            )
+                        } else {
+                            displayListeners.forEachIndexed { idx, stat ->
+                                DetailLine(
+                                    label = "${idx + 1}. ${stat.listenerName}",
+                                    value = "S:${stat.readsSession} (${stat.startsSession}x) • T:${stat.readsToday}"
+                                )
+                            }
+                        }
+                        val latestRestart = telemetryState.latestRestart
+                        if (latestRestart != null) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                            DetailLine(
+                                label = if (isBn) "সর্বশেষ রিস্টার্ট" else "Last Restart",
+                                value = "${latestRestart.listenerName} (${latestRestart.reason.label})"
+                            )
+                        }
                     }
                 }
 

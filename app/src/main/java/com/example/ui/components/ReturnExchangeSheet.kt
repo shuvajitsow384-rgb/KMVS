@@ -1252,6 +1252,8 @@ fun ReturnItemsSelectionDialog(
                                     customerId = sale.customerId,
                                     customerName = sale.customerName.ifBlank { "Walk-in Customer" },
                                     totalRefundAmount = if (isReturnOnly) totalReturnValue else settlement.signedRefundAmount,
+                                    returnedAmount = totalReturnValue,
+                                    exchangeAmount = if (isReturnOnly) 0.0 else totalReplacementValue,
                                     paymentMode = resolvedMode,
                                     type = if (isReturnOnly) ReturnExchangeCalculator.TYPE_RETURN else ReturnExchangeCalculator.TYPE_REPLACE,
                                     note = noteText.trim().ifBlank { if (isReturnOnly) "Return Only" else "Replace / Exchange" },

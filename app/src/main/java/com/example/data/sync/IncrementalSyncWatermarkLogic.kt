@@ -1,0 +1,107 @@
+package com.example.data.sync
+
+/**
+ * Pure Kotlin policy & math for incremental `updatedAt > lastSyncTimestamp` Firestore sync,
+ * first-install initial seeding, clock-skew-safe watermark advancement, and 30-day live sales bounds.
+ */
+object IncrementalSyncWatermarkLogic {
+
+    const val THIRTY_DAYS_MS: Long = 30L * 24L * 60L * 60L * 1000L
+    const val WINDOW_REANCHOR_INTERVAL_MS: Long = 24L * 60L * 60L * 1000L
+    const val CLOCK_SKEW_GRACE_MS: Long = 60_000L
+
+    enum class SyncCollection(val firestoreName: String, val isSalesBounded: Boolean = false) {
+        PRODUCTS("products"),
+        CUSTOMERS("customers"),
+        LEDGER_ENTRIES("ledger_entries"),
+        SALES("sales", isSalesBounded = true),
+        CASH_REGISTER_CLOSINGS("cash_register_closings"),
+        CASH_DRAWER_MOVEMENTS("cash_drawer_movements"),
+        REWARD_COUPONS("reward_coupons"),
+        LOYALTY_TRANSACTIONS("loyalty_transactions")
+    }
+
+    data class IncrementalQueryPlan(
+        val collection: SyncCollection,
+        val requiresInitialSeed: Boolean,
+        val initialSeedSinceMs: Long?,
+        val storedWatermarkMs: Long
+    )
+
+    /**
+     * Computes a stable 30-day cutoff aligned to midnight UTC/epoch-day boundary so Firestore's
+     * persistent local cache sees the exact same query signature across sessions within the same day.
+     */
+    fun computeDayAlignedWindowStartMs(
+        nowMs: Long = System.currentTimeMillis(),
+        windowMs: Long = THIRTY_DAYS_MS
+    ): Long {
+        val raw = (nowMs - windowMs).coerceAtLeast(0L)
+        val dayMs = 24L * 60L * 60L * 1000L
+        return (raw / dayMs) * dayMs
+    }
+
+    fun resolveAnchoredWindowStartMs(
+        storedAnchorMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+        windowMs: Long = THIRTY_DAYS_MS
+    ): Pair<Long, Boolean> {
+        if (storedAnchorMs <= 0L) {
+            return computeDayAlignedWindowStartMs(nowMs, windowMs) to true
+        }
+        val currentTarget = computeDayAlignedWindowStartMs(nowMs, windowMs)
+        val drift = currentTarget - storedAnchorMs
+        return if (drift >= WINDOW_REANCHOR_INTERVAL_MS || storedAnchorMs > nowMs) {
+            currentTarget to true
+        } else {
+            storedAnchorMs to false
+        }
+    }
+
+    fun buildQueryPlan(
+        collection: SyncCollection,
+        storedWatermarkMs: Long,
+        initialSeedDone: Boolean,
+        anchoredSalesWindowStartMs: Long,
+        nowMs: Long = System.currentTimeMillis()
+    ): IncrementalQueryPlan {
+        val seedDone = initialSeedDone && storedWatermarkMs > 0L
+        val windowStart = if (collection.isSalesBounded) {
+            resolveAnchoredWindowStartMs(anchoredSalesWindowStartMs, nowMs).first
+        } else {
+            null
+        }
+        return IncrementalQueryPlan(
+            collection = collection,
+            requiresInitialSeed = !seedDone,
+            initialSeedSinceMs = windowStart,
+            storedWatermarkMs = if (seedDone) storedWatermarkMs else 0L
+        )
+    }
+
+    /**
+     * Computes the initial watermark after a first-install seed fetch completes.
+     * Uses the highest observed `updatedAt` from fetched docs when available; otherwise anchors
+     * slightly before [seedStartedAtMs] to avoid missing concurrent writes due to device clock skew.
+     */
+    fun computeSeedWatermark(
+        seedStartedAtMs: Long,
+        observedUpdatedAtMs: Iterable<Long>
+    ): Long {
+        val maxObserved = observedUpdatedAtMs.filter { it > 0L }.maxOrNull()
+        val fallback = (seedStartedAtMs - CLOCK_SKEW_GRACE_MS).coerceAtLeast(1L)
+        return (maxObserved ?: fallback).coerceAtLeast(1L)
+    }
+
+    /**
+     * Monotonically advances the saved watermark ONLY using server-confirmed document timestamps
+     * (never jumping past remote devices' clock-skewed writes).
+     */
+    fun advanceWatermark(
+        currentWatermarkMs: Long,
+        observedUpdatedAtMs: Iterable<Long>
+    ): Long {
+        val maxObserved = observedUpdatedAtMs.filter { it > 0L }.maxOrNull() ?: 0L
+        return maxOf(currentWatermarkMs, maxObserved)
+    }
+}

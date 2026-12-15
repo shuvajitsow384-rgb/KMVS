@@ -196,12 +196,15 @@ fun KhataScreen(
     val allSaleItems by viewModel.allSaleItems.collectAsState()
     val products by viewModel.products.collectAsState()
     val allLedgerEntries by viewModel.ledgerEntries.collectAsState()
+    val loyaltyTransactions by viewModel.loyaltyTransactions.collectAsState()
+    val loyaltyConfig by viewModel.loyaltyConfig.collectAsState()
     val paymentClaims by viewModel.paymentClaims.collectAsState()
     val pendingKhataRequests by viewModel.pendingKhataRequests.collectAsState()
     val rejectedOrRevokedKhataRequests by viewModel.rejectedOrRevokedKhataRequests.collectAsState()
     val approvedCustomerAccounts by viewModel.approvedCustomerAccounts.collectAsState()
     val managedCategories by viewModel.managedCategories.collectAsState()
     val purchaseBillDraft by viewModel.purchaseBillDraft.collectAsState()
+    val isSavingPurchaseBill by viewModel.isSavingPurchaseBill.collectAsState()
     val signedInStaffUser by com.example.data.auth.AuthManager.getInstance(context).currentUser.collectAsState()
     val reviewerLabel = remember(signedInStaffUser) {
         signedInStaffUser?.email?.ifBlank { signedInStaffUser?.displayName.orEmpty() }.orEmpty().ifBlank { "Staff" }
@@ -2024,18 +2027,29 @@ fun KhataScreen(
                 viewModel.clearSupplierPurchaseBillDraft()
             },
             managedCategories = managedCategories,
+            isSaving = isSavingPurchaseBill,
             onSaveNewProduct = { newProd, onResult ->
                 viewModel.saveProduct(newProd, onResult)
             },
             onDismissRequest = {
-                showSupplierPurchaseBillDialog = false
+                if (!isSavingPurchaseBill) {
+                    showSupplierPurchaseBillDialog = false
+                }
             },
             onSavePurchaseBill = { purchase, items, _, priceUpdates ->
-                viewModel.recordPurchase(purchase, items, priceUpdates) {
-                    viewModel.clearSupplierPurchaseBillDraft()
-                    showSupplierPurchaseBillDialog = false
-                    Toast.makeText(context, "Purchase Bill Saved Successfully", Toast.LENGTH_SHORT).show()
-                }
+                viewModel.recordPurchase(
+                    purchase = purchase,
+                    items = items,
+                    priceUpdates = priceUpdates,
+                    onError = { errMsg ->
+                        Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+                    },
+                    onComplete = {
+                        viewModel.clearSupplierPurchaseBillDraft()
+                        showSupplierPurchaseBillDialog = false
+                        Toast.makeText(context, "Purchase bill saved", Toast.LENGTH_SHORT).show()
+                    }
+                )
             }
         )
     }
@@ -2146,6 +2160,11 @@ fun KhataScreen(
             allLedgerEntries = allLedgerEntries,
             sales = sales,
             allSaleItems = allSaleItems,
+            loyaltyTransactions = loyaltyTransactions,
+            loyaltyConfig = loyaltyConfig,
+            onAdjustLoyaltyPoints = { delta, note, cb ->
+                viewModel.adjustCustomerLoyaltyPoints(activeCustomer.id, delta, note, cb)
+            },
             onDismiss = { selectedCustomerForLedger = null },
             onRecordPayment = { amount, mode, note ->
                 if (amount <= 0.0) return@CustomerLedgerDialog

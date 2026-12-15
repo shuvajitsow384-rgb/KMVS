@@ -1,7 +1,8 @@
 import {
-  Timestamp, collection, doc, getCountFromServer, getDoc, getDocs, limit, onSnapshot, orderBy, query, startAfter, where
+  collection, doc, query, where
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { DATABASE_ID, db, firebaseConfig } from "/shop/firebase-config.js";
+import { initReadCounterDebugFooter, trackedGetDoc, trackedGetDocs } from "/shop/firestore-reads.js";
 import {
   SHOP_STRINGS as STRINGS, computeCartSavings, computeCartSummary, computeLineSubtotal,
   computeOptionDiscount, findMatchingPurchaseOption, formatErrorDetail, formatLooseQtyLabel, fromSmallIntUnits,
@@ -10,7 +11,9 @@ import {
   resolveEffectiveLimits, roundClean, sanitizeProductImageUrl, saveLang, setCartLineQuantity,
   shouldUseAddDialog, toBnDigits, toSmallIntUnits, withTimeout
 } from "/shop/cart.js";
-import { applyCatalogDeltaToCache, loadCachedCatalog, replaceCachedCatalog } from "/shop/catalog-cache.js";
+import {
+  clearLocalCatalogCache, loadLocalCatalogCache, patchLocalCatalogCache, saveLocalCatalogCache
+} from "/shop/catalog-cache.js";
 import { createQuantityDialogController } from "/shop/qty-dialog.js";
 import { createAuthUiController, initAuthSession } from "/shop/auth.js";
 import { createCheckoutController } from "/shop/checkout.js";
@@ -23,13 +26,14 @@ import {
   loadFavorites, loadRecentSearches, mergeGuestFavoritesIntoUser, reconcileReorderIntoCart,
   recordRecentSearch, removeRecentSearch, saveFavorites, saveRecentSearches, toggleFavoriteId
 } from "/shop/shop-features.js";
+import { bindThemeToggleButton, initSharedTheme } from "/shared/theme.js";
+import {
+  buildProductWhatsAppText, buildShopCartWhatsAppText, buildWhatsAppShareUrl, matchesProductSearch
+} from "/shared/web-helpers.js";
 
-const PAGE_SIZE = 40;
-const DELTA_PAGE_SIZE = 100;
 const RENDER_CHUNK_SIZE = 24;
 const LOAD_TIMEOUT_MS = 10000;
 const SEARCH_DEBOUNCE_MS = 220;
-const FOCUS_DELTA_COOLDOWN_MS = 60000;
 const PENDING_CHECKOUT_KEY = "kmvs_pending_checkout";
 const CACHE_NAMESPACE = `${firebaseConfig.projectId}:${DATABASE_ID}`;
 
@@ -47,7 +51,6 @@ const state = {
     deliveryChargePaise: 0,
     freeDeliveryAbovePaise: 0
   },
-  storeProfileUnsub: null,
   products: [],
   productsById: new Map(),
   filteredProducts: [],
@@ -68,10 +71,9 @@ const state = {
   selectedCategory: "ALL",
   offersOnly: false,
   inStockOnly: false,
+  under100Only: false,
   sortBy: "RECOMMENDED",
-  lastSyncedMs: 0,
-  catalogSyncStatus: "idle", // "idle" | "loading_all" | "syncing_delta"
-  catalogTotalExpected: 0,
+  catalogSyncStatus: "idle", // "idle" | "refreshing"
   catalogSyncRunId: 0,
   searchTimer: null,
   storeProfilePromise: null,
@@ -406,6 +408,20 @@ function renderStaticI18n() {
   document.documentElement.lang = state.lang;
   $("langEnBtn").classList.toggle("active", state.lang === "en");
   $("langBnBtn").classList.toggle("active", state.lang === "bn");
+  const isBn = state.lang === "bn";
+  const u100Label = $("under100Label");
+  if (u100Label) u100Label.textContent = isBn ? "₹১০০-এর নিচে" : "Under ₹100";
+  const shareCartLbl = $("shareCartWaLabel");
+  if (shareCartLbl) shareCartLbl.textContent = isBn ? "WhatsApp-এ তালিকা পাঠান" : "Share List on WhatsApp";
+  const relTitle = $("photoPreviewRelatedTitle");
+  if (relTitle) relTitle.textContent = isBn ? "একই ধরনের আরও পণ্য" : "Similar Items";
+  const shareProdBtn = $("photoPreviewShareBtn");
+  if (shareProdBtn) {
+    const shareTitle = isBn ? "WhatsApp-এ শেয়ার করুন" : "Share on WhatsApp";
+    shareProdBtn.setAttribute("aria-label", shareTitle);
+    shareProdBtn.title = shareTitle;
+  }
+  themeToggleHandle?.refresh?.();
   document.querySelectorAll("[data-i18n]").forEach((n) => {
     const k = n.getAttribute("data-i18n");
     if (STRINGS[k]) n.textContent = t(k);
@@ -418,21 +434,12 @@ function renderStaticI18n() {
 
 function updateCatalogSyncBar() {
   const bar = $("catalogSyncBar");
-  const textEl = $("catalogSyncText");
-  if (!bar || !textEl) return;
-
-  if (state.catalogSyncStatus === "loading_all") {
-    const loaded = state.products.length;
-    const total = Math.max(loaded, state.catalogTotalExpected || 0);
-    textEl.textContent = state.catalogTotalExpected > 0
-      ? t("loadingAllProgress").replace("{loaded}", fmtDigits(loaded)).replace("{total}", fmtDigits(total))
-      : t("loadingAllProgressUnknown").replace("{loaded}", fmtDigits(loaded));
-    bar.classList.remove("hidden");
-  } else if (state.catalogSyncStatus === "syncing_delta") {
-    textEl.textContent = t("syncingUpdates");
-    bar.classList.remove("hidden");
-  } else {
-    bar.classList.add("hidden");
+  const refreshBtn = $("refreshCatalogBtn");
+  if (bar) bar.classList.add("hidden");
+  if (refreshBtn) {
+    const busy = state.catalogSyncStatus === "refreshing";
+    refreshBtn.disabled = busy;
+    refreshBtn.textContent = busy ? t("refreshingCatalogBtn") : t("refreshCatalogBtn");
   }
 }
 
@@ -461,6 +468,12 @@ function renderFilterToolbarState() {
   const stockBtn = $("inStockOnlyBtn");
   stockBtn.classList.toggle("active", state.inStockOnly);
   stockBtn.setAttribute("aria-pressed", String(state.inStockOnly));
+
+  const under100Btn = $("under100OnlyBtn");
+  if (under100Btn) {
+    under100Btn.classList.toggle("active", state.under100Only);
+    under100Btn.setAttribute("aria-pressed", String(state.under100Only));
+  }
 
   $("sortSelect").value = state.sortBy;
 }
@@ -633,13 +646,13 @@ function renderCategories() {
 }
 
 function productMatchesFilters(p) {
-  const q = state.searchText.trim().toLowerCase();
   const cat = state.selectedCategory;
   if (cat !== "ALL" && p.category.toLowerCase() !== cat.toLowerCase()) return false;
   if (state.favoritesOnly && !state.favorites.has(p.id)) return false;
   if (state.inStockOnly && !p.inStock) return false;
+  if (state.under100Only && getActiveOption(p).price > 100.001) return false;
   if (state.offersOnly && computeOptionDiscount(p, getActiveOption(p)).savings <= 0) return false;
-  if (q && !p.nameEn.toLowerCase().includes(q) && !p.nameBn.toLowerCase().includes(q) && !p.category.toLowerCase().includes(q)) {
+  if (state.searchText.trim() && !matchesProductSearch(p, state.searchText)) {
     return false;
   }
   return true;
@@ -670,6 +683,7 @@ function hasActiveFilters() {
     state.favoritesOnly ||
     state.offersOnly ||
     state.inStockOnly ||
+    state.under100Only ||
     state.sortBy !== "RECOMMENDED"
   );
 }
@@ -742,9 +756,9 @@ function renderProducts() {
     grid.replaceChildren();
     grid.classList.add("hidden");
     if (sentinel) sentinel.classList.add("hidden");
-    metaEl.classList.toggle("hidden", state.catalogSyncStatus === "idle");
+    metaEl.classList.toggle("hidden", state.products.length === 0);
     updateCatalogSyncBar();
-    if (state.catalogSyncStatus !== "idle") {
+    if (state.products.length > 0) {
       $("resultsCountText").textContent = t("showingCount")
         .replace("{shown}", fmtDigits(0))
         .replace("{total}", fmtDigits(state.products.length));
@@ -766,26 +780,6 @@ function renderProducts() {
   grid.replaceChildren();
   appendNextProductChunk();
   ensureGridObserver();
-}
-
-function renderProductsIncrementalAppend(newItems) {
-  renderFilterToolbarState();
-  // If user is sorting by something other than RECOMMENDED or grid was previously empty, do a clean render
-  if (state.sortBy !== "RECOMMENDED" || state.filteredProducts.length === 0) {
-    renderProducts();
-    return;
-  }
-  const matchingNew = newItems.filter(productMatchesFilters);
-  if (matchingNew.length > 0) {
-    state.filteredProducts.push(...matchingNew);
-    const sentinel = $("gridRenderSentinel");
-    if (state.renderedCount < RENDER_CHUNK_SIZE) {
-      appendNextProductChunk();
-    } else if (sentinel) {
-      sentinel.classList.remove("hidden");
-    }
-  }
-  updateResultsCountDisplay();
 }
 
 function buildProductActionControl(product, activeOption, lineKey, currentQty, buttonVariant = "m3-btn-add") {
@@ -971,6 +965,8 @@ function renderCartDrawer() {
   const payLabel = $("cartPayableLabel");
   const payVal = $("cartPayableValue");
 
+  const freeBarWrap = $("cartFreeDeliveryBarWrap");
+  const freeBarFill = $("cartFreeDeliveryBarFill");
   if (showDeliverySummary) {
     delRow.classList.remove("hidden");
     delLabel.textContent = isBn ? "ডেলিভারি চার্জ" : "Delivery charge";
@@ -979,6 +975,15 @@ function renderCartDrawer() {
       delVal.appendChild(el("span", "delivery-free-badge", isBn ? "ফ্রি" : "Free"));
     } else {
       delVal.textContent = fmtMoney(pricing.deliveryChargePaise / 100);
+    }
+
+    if (freeBarWrap && freeBarFill && state.store.freeDeliveryAbovePaise > 0) {
+      const pct = Math.max(0, Math.min(100, Math.round((itemsSubtotalPaise / state.store.freeDeliveryAbovePaise) * 100)));
+      freeBarFill.style.width = `${pct}%`;
+      freeBarFill.classList.toggle("is-complete", pct >= 100);
+      freeBarWrap.classList.remove("hidden");
+    } else if (freeBarWrap) {
+      freeBarWrap.classList.add("hidden");
     }
 
     if (pricing.amountNeededForFreeDeliveryPaise > 0) {
@@ -1010,6 +1015,7 @@ function renderCartDrawer() {
   } else {
     delRow.classList.add("hidden");
     hintBtn.classList.add("hidden");
+    if (freeBarWrap) freeBarWrap.classList.add("hidden");
     if (state.cart.length > 0 && pricing.roundOffPaise !== 0) {
       roRow.classList.remove("hidden");
       roLabel.textContent = isBn ? "রাউন্ড অফ" : "Round off";
@@ -1035,6 +1041,8 @@ function renderCartDrawer() {
   const paused = !state.store.onlineOrderingEnabled;
   $("checkoutBtn").disabled = paused || state.cart.length === 0;
   $("checkoutBtn").textContent = paused ? t("orderingPausedBanner") : t("checkoutBtn");
+  const shareCartBtn = $("shareCartWaBtn");
+  if (shareCartBtn) shareCartBtn.disabled = state.cart.length === 0;
   $("checkoutNote").textContent = paused ? t("orderingPausedNote") : t("checkoutSignInHint");
 
   const listEl = $("cartList"), emptyEl = $("cartEmptyState");
@@ -1154,26 +1162,13 @@ function applyStoreProfileData(s) {
   khataTabController.refreshI18n();
 }
 
-function subscribeStoreProfileLive() {
-  if (typeof state.storeProfileUnsub === "function") return;
-  try {
-    state.storeProfileUnsub = onSnapshot(
-      doc(db, "store_settings", "main_store_profile"),
-      (snap) => {
-        if (snap.exists()) {
-          applyStoreProfileData(snap.data() || {});
-        }
-      },
-      () => {
-        // Keep current defaults gracefully if live listener temporarily drops
-      }
-    );
-  } catch { /* fallback to one-time fetchStoreProfile */ }
-}
-
 async function fetchStoreProfile() {
   try {
-    const snap = await withTimeout(getDoc(doc(db, "store_settings", "main_store_profile")), LOAD_TIMEOUT_MS, "Store profile");
+    const snap = await withTimeout(
+      trackedGetDoc(doc(db, "store_settings", "main_store_profile"), "store_settings"),
+      LOAD_TIMEOUT_MS,
+      "Store profile"
+    );
     if (snap.exists()) {
       applyStoreProfileData(snap.data() || {});
       return;
@@ -1193,7 +1188,11 @@ async function reconcileCartFromCatalog() {
   if (missingIds.length > 0) {
     await Promise.all(missingIds.map(async (pid) => {
       try {
-        const snap = await withTimeout(getDoc(doc(db, "public_catalog", pid)), LOAD_TIMEOUT_MS, `Product ${pid}`);
+        const snap = await withTimeout(
+          trackedGetDoc(doc(db, "public_catalog", pid), "public_catalog"),
+          LOAD_TIMEOUT_MS,
+          `Product ${pid}`
+        );
         if (snap.exists()) checkMap.set(pid, normalizeProductDoc(snap));
       } catch {
         const ex = state.cart.find((l) => l.productId === pid);
@@ -1213,285 +1212,82 @@ async function reconcileCartFromCatalog() {
   return affectedIds;
 }
 
-async function fetchExpectedCatalogCount() {
-  try {
-    const snap = await withTimeout(
-      getCountFromServer(query(collection(db, "public_catalog"), where("visible", "==", true))),
-      5000,
-      "Catalog count"
-    );
-    const count = Number(snap?.data?.().count);
-    return Number.isFinite(count) && count > 0 ? count : 0;
-  } catch {
-    return 0;
-  }
+async function fetchFullVisibleCatalogOnce() {
+  const snap = await withTimeout(
+    trackedGetDocs(query(collection(db, "public_catalog"), where("visible", "==", true)), "public_catalog"),
+    LOAD_TIMEOUT_MS,
+    "Catalog query"
+  );
+  const docs = snap.docs || [];
+  return sortProductsBySortKey(docs.map(normalizeProductDoc).filter((p) => p.visible === true));
 }
 
-async function fetchCatalogPageRaw(cursorDoc, forceFallback = false) {
-  let docs = [];
-  let usedFallback = forceFallback;
-
-  if (!forceFallback) {
-    try {
-      const constraints = [where("visible", "==", true), orderBy("sortKey")];
-      if (cursorDoc) constraints.push(startAfter(cursorDoc));
-      constraints.push(limit(PAGE_SIZE));
-      const snap = await withTimeout(getDocs(query(collection(db, "public_catalog"), ...constraints)), LOAD_TIMEOUT_MS, "Catalog query");
-      docs = snap.docs || [];
-    } catch (err) {
-      const code = String(err?.code || "").toLowerCase();
-      const msg = String(err?.message || "").toLowerCase();
-      if (code.includes("failed-precondition") || msg.includes("index")) {
-        usedFallback = true;
-      } else {
-        throw err;
-      }
-    }
-  }
-
-  if (usedFallback) {
-    const fallbackConstraints = [orderBy("sortKey")];
-    if (cursorDoc) fallbackConstraints.push(startAfter(cursorDoc));
-    fallbackConstraints.push(limit(PAGE_SIZE * 3));
-    const snap = await withTimeout(getDocs(query(collection(db, "public_catalog"), ...fallbackConstraints)), LOAD_TIMEOUT_MS, "Catalog fallback query");
-    docs = snap.docs || [];
-  }
-
-  const items = docs.map(normalizeProductDoc).filter((p) => p.visible === true);
-  const lastDoc = docs.length > 0 ? docs[docs.length - 1] : null;
-  const pageCap = usedFallback ? PAGE_SIZE * 3 : PAGE_SIZE;
-  const hasMore = docs.length === pageCap;
-  return { docs, items, lastDoc, hasMore, usedFallback };
-}
-
-function computeMaxUpdatedAtMs(products, fallbackMs) {
-  let maxMs = 0;
-  for (const p of products) {
-    const ms = Number(p?.updatedAtMs) || 0;
-    if (ms > maxMs) maxMs = ms;
-  }
-  return maxMs > 0 ? maxMs : (Number(fallbackMs) || Date.now());
-}
-
-async function loadRemainingPagesInBackground(runId, firstCursor, firstFallback, countPromise) {
-  let cursor = firstCursor;
-  let useFallback = firstFallback;
-  let hasMore = Boolean(cursor);
-
-  // Attach expected total count whenever ready without blocking page fetching
-  void Promise.resolve(countPromise).then((total) => {
-    if (runId !== state.catalogSyncRunId) return;
-    if (total > 0) {
-      state.catalogTotalExpected = total;
-      updateCatalogSyncBar();
-    }
-  });
-
-  try {
-    while (hasMore && runId === state.catalogSyncRunId) {
-      const page = await fetchCatalogPageRaw(cursor, useFallback);
-      if (runId !== state.catalogSyncRunId) return;
-
-      useFallback = page.usedFallback;
-      cursor = page.lastDoc;
-      hasMore = page.hasMore && Boolean(cursor);
-
-      const newlyAdded = [];
-      for (const item of page.items) {
-        if (!state.productsById.has(item.id)) {
-          state.products.push(item);
-          newlyAdded.push(item);
-        } else {
-          const idx = state.products.findIndex((p) => p.id === item.id);
-          if (idx >= 0) state.products[idx] = item;
-        }
-        state.productsById.set(item.id, item);
-      }
-
-      if (newlyAdded.length > 0) {
-        renderCategories();
-        renderProductsIncrementalAppend(newlyAdded);
-      } else {
-        updateCatalogSyncBar();
-      }
-    }
-
-    if (runId !== state.catalogSyncRunId) return;
-    state.catalogTotalExpected = state.products.length;
-    state.lastSyncedMs = computeMaxUpdatedAtMs(state.products, Date.now());
-    state.catalogSyncStatus = "idle";
-    updateCatalogSyncBar();
-
-    const affected = await reconcileCartFromCatalog();
-    refreshCartUiOnly(affected);
-    await replaceCachedCatalog(CACHE_NAMESPACE, state.products, state.lastSyncedMs);
-  } catch {
-    if (runId !== state.catalogSyncRunId) return;
-    state.catalogSyncStatus = "idle";
-    updateCatalogSyncBar();
-  }
-}
-
-let deltaSyncInFlight = false;
-let lastDeltaCheckMs = 0;
-
-async function syncCatalogDeltaInBackground(showSyncIndicator = false) {
-  if (deltaSyncInFlight || state.catalogSyncStatus === "loading_all") return;
-  if (!(state.lastSyncedMs > 0)) return;
-  deltaSyncInFlight = true;
-  if (showSyncIndicator) {
-    state.catalogSyncStatus = "syncing_delta";
-    updateCatalogSyncBar();
-  }
-
-  try {
-    const sinceTs = Timestamp.fromMillis(state.lastSyncedMs);
-    let cursor = null;
-    let hasMore = true;
-    const upserts = [];
-    const removeIds = [];
-    let maxUpdatedMs = state.lastSyncedMs;
-
-    while (hasMore) {
-      const constraints = [
-        where("updatedAt", ">", sinceTs),
-        orderBy("updatedAt")
-      ];
-      if (cursor) constraints.push(startAfter(cursor));
-      constraints.push(limit(DELTA_PAGE_SIZE));
-
-      const snap = await withTimeout(
-        getDocs(query(collection(db, "public_catalog"), ...constraints)),
-        LOAD_TIMEOUT_MS,
-        "Catalog delta sync"
-      );
-      const docs = snap.docs || [];
-      for (const docSnap of docs) {
-        const item = normalizeProductDoc(docSnap);
-        if (item.updatedAtMs > maxUpdatedMs) maxUpdatedMs = item.updatedAtMs;
-        if (item.visible === true) {
-          upserts.push(item);
-        } else {
-          removeIds.push(item.id);
-        }
-      }
-      cursor = docs.length > 0 ? docs[docs.length - 1] : null;
-      hasMore = docs.length === DELTA_PAGE_SIZE && Boolean(cursor);
-    }
-
-    lastDeltaCheckMs = Date.now();
-    state.lastSyncedMs = maxUpdatedMs;
-
-    if (upserts.length > 0 || removeIds.length > 0) {
-      let structuralChange = false;
-      const updatedExistingIds = [];
-
-      for (const id of removeIds) {
-        if (state.productsById.has(id)) {
-          state.productsById.delete(id);
-          structuralChange = true;
-        }
-      }
-      for (const item of upserts) {
-        if (!state.productsById.has(item.id)) {
-          structuralChange = true;
-        } else {
-          updatedExistingIds.push(item.id);
-        }
-        state.productsById.set(item.id, item);
-      }
-
-      state.products = sortProductsBySortKey([...state.productsById.values()]);
-      await applyCatalogDeltaToCache(CACHE_NAMESPACE, upserts, removeIds, state.lastSyncedMs, state.products.length);
-
-      const affectedCartIds = await reconcileCartFromCatalog();
-      renderCategories();
-      if (structuralChange || state.sortBy !== "RECOMMENDED" || state.offersOnly || state.inStockOnly) {
-        refreshAllViews();
-      } else {
-        refreshCartUiOnly([...updatedExistingIds, ...affectedCartIds]);
-      }
-    }
-  } catch {
-    // Keep cached catalog seamlessly if offline or delta query temporarily fails
-  } finally {
-    deltaSyncInFlight = false;
-    if (state.catalogSyncStatus === "syncing_delta") {
-      state.catalogSyncStatus = "idle";
-      updateCatalogSyncBar();
-    }
-  }
-}
-
-async function loadInitialStore() {
+async function loadInitialStore(forceRefresh = false) {
   const runId = ++state.catalogSyncRunId;
-  state.catalogSyncStatus = "idle";
-  state.catalogTotalExpected = 0;
+  state.catalogSyncStatus = forceRefresh ? "refreshing" : "idle";
+  updateCatalogSyncBar();
 
   $("errorState").classList.add("hidden");
   $("emptyState").classList.add("hidden");
-  state.storeProfilePromise = fetchStoreProfile();
-
-  // 1. Instant render from IndexedDB cache on returning visits
-  const cached = await loadCachedCatalog(CACHE_NAMESPACE);
-  if (runId !== state.catalogSyncRunId) return;
-
-  if (cached && cached.products.length > 0) {
-    state.products = sortProductsBySortKey(cached.products);
-    state.productsById = new Map(state.products.map((p) => [p.id, p]));
-    state.lastSyncedMs = cached.lastSyncedMs;
-    state.catalogTotalExpected = state.products.length;
-
-    $("skeletonGrid").classList.add("hidden");
-    renderCategories();
-    refreshAllViews();
-
-    // Reconcile cart & fetch only docs updated since lastSyncedMs
-    await state.storeProfilePromise;
-    if (runId !== state.catalogSyncRunId) return;
-    const affected = await reconcileCartFromCatalog();
-    refreshCartUiOnly(affected);
-    void syncCatalogDeltaInBackground(true);
-    return;
+  if (!state.storeProfilePromise || forceRefresh) {
+    state.storeProfilePromise = fetchStoreProfile();
   }
 
-  // 2. Cold start: show skeleton, fetch Page 1 fast, then load remaining pages in background
-  $("skeletonGrid").classList.remove("hidden");
-  $("productGrid").classList.add("hidden");
-  $("catalogResultsMeta").classList.add("hidden");
+  if (forceRefresh) {
+    clearLocalCatalogCache(CACHE_NAMESPACE);
+  } else {
+    // Reuse 10-minute localStorage catalog cache across page navigations and reloads
+    const cached = loadLocalCatalogCache(CACHE_NAMESPACE);
+    if (cached && cached.products.length > 0) {
+      state.products = sortProductsBySortKey(cached.products.slice());
+      state.productsById = new Map(state.products.map((p) => [p.id, p]));
+      $("skeletonGrid").classList.add("hidden");
+      renderCategories();
+      refreshAllViews();
+      await state.storeProfilePromise;
+      if (runId !== state.catalogSyncRunId) return;
+      const affected = await reconcileCartFromCatalog();
+      refreshCartUiOnly(affected);
+      return;
+    }
+  }
+
+  if (state.products.length === 0) {
+    $("skeletonGrid").classList.remove("hidden");
+    $("productGrid").classList.add("hidden");
+    $("catalogResultsMeta").classList.add("hidden");
+  }
 
   try {
-    const countPromise = fetchExpectedCatalogCount();
-    const [, firstPage] = await Promise.all([state.storeProfilePromise, fetchCatalogPageRaw(null, false)]);
+    const [, items] = await Promise.all([state.storeProfilePromise, fetchFullVisibleCatalogOnce()]);
     if (runId !== state.catalogSyncRunId) return;
 
-    state.products = firstPage.items.slice();
+    state.products = items;
     state.productsById = new Map(state.products.map((p) => [p.id, p]));
+    saveLocalCatalogCache(CACHE_NAMESPACE, state.products);
 
     await reconcileCartFromCatalog();
     $("skeletonGrid").classList.add("hidden");
-
-    if (firstPage.hasMore && firstPage.lastDoc) {
-      state.catalogSyncStatus = "loading_all";
-    } else {
-      state.catalogTotalExpected = state.products.length;
-      state.lastSyncedMs = computeMaxUpdatedAtMs(state.products, Date.now());
-      void replaceCachedCatalog(CACHE_NAMESPACE, state.products, state.lastSyncedMs);
-    }
+    state.catalogSyncStatus = "idle";
 
     renderCategories();
     refreshAllViews();
-
-    if (firstPage.hasMore && firstPage.lastDoc) {
-      void loadRemainingPagesInBackground(runId, firstPage.lastDoc, firstPage.usedFallback, countPromise);
+    if (forceRefresh) {
+      showToast(t("catalogRefreshedToast"));
     }
   } catch (err) {
     if (runId !== state.catalogSyncRunId) return;
+    state.catalogSyncStatus = "idle";
+    updateCatalogSyncBar();
     $("skeletonGrid").classList.add("hidden");
-    $("errorState").classList.remove("hidden");
-    const detail = formatErrorDetail(err);
-    $("techText").textContent = detail;
-    $("techDetails").classList.toggle("hidden", !detail);
+    if (state.products.length === 0) {
+      $("errorState").classList.remove("hidden");
+      const detail = formatErrorDetail(err);
+      $("techText").textContent = detail;
+      $("techDetails").classList.toggle("hidden", !detail);
+    } else {
+      showActionError(t("errorTitle"), err);
+    }
   }
 }
 
@@ -1538,7 +1334,11 @@ async function tryFetchFullResImage(productId) {
   if (!productId || state.fullImageCache.has(productId) || state.fullImageTried.has(productId)) return;
   state.fullImageTried.add(productId);
   try {
-    const snap = await withTimeout(getDoc(doc(db, "product_full_images", productId)), 5000, "Full photo");
+    const snap = await withTimeout(
+      trackedGetDoc(doc(db, "product_full_images", productId), "product_full_images"),
+      5000,
+      "Full photo"
+    );
     if (!snap.exists()) return;
     const data = snap.data() || {};
     const hdUrl = sanitizeProductImageUrl(data.fullImageData || data.fullImageUrl || data.imageUrl);
@@ -1684,6 +1484,33 @@ function renderPhotoPreviewModal(product) {
   noticeEl.textContent = notice || "";
   noticeEl.classList.toggle("hidden", !notice);
 
+  const relatedWrap = $("photoPreviewRelatedWrap");
+  const relatedList = $("photoPreviewRelatedList");
+  if (relatedWrap && relatedList) {
+    relatedList.replaceChildren();
+    const catLower = String(product.category || "").toLowerCase();
+    const related = catLower
+      ? state.products
+          .filter((p) => p.id !== product.id && p.inStock && String(p.category || "").toLowerCase() === catLower)
+          .slice(0, 4)
+      : [];
+    if (related.length > 0) {
+      for (const rel of related) {
+        const relOpt = getActiveOption(rel);
+        const relCard = el("button", "related-prod-chip");
+        relCard.type = "button";
+        const relName = el("span", "related-prod-name", getLocalizedProductName(rel));
+        const relPrice = el("span", "related-prod-price", `${fmtMoney(relOpt.price, Number.isInteger(relOpt.price) ? 0 : 2)} / ${relOpt.unit}`);
+        relCard.append(relName, relPrice);
+        relCard.addEventListener("click", safeAction(() => openPhotoPreview(rel)));
+        relatedList.appendChild(relCard);
+      }
+      relatedWrap.classList.remove("hidden");
+    } else {
+      relatedWrap.classList.add("hidden");
+    }
+  }
+
   const actionWrap = $("photoPreviewActionWrap");
   actionWrap.replaceChildren(
     buildProductActionControl(product, activeOption, lineKey, currentQty, "m3-btn-filled")
@@ -1768,6 +1595,8 @@ const checkoutController = createCheckoutController({
   getLang: () => state.lang,
   getCart: () => state.cart,
   getStoreSettings: () => ({
+    storeName: getStoreDisplayName(),
+    storePhone: state.store.phone,
     onlineOrderingEnabled: state.store.onlineOrderingEnabled,
     homeDeliveryEnabled: state.store.homeDeliveryEnabled,
     deliveryChargeEnabled: state.store.deliveryChargeEnabled,
@@ -1807,7 +1636,7 @@ const checkoutController = createCheckoutController({
         }
       }
       if (upserts.length > 0 || removeIds.length > 0) {
-        void applyCatalogDeltaToCache(CACHE_NAMESPACE, upserts, removeIds, state.lastSyncedMs || Date.now(), state.products.length);
+        patchLocalCatalogCache(CACHE_NAMESPACE, upserts, removeIds);
       }
       renderCategories();
     }
@@ -1818,6 +1647,12 @@ const checkoutController = createCheckoutController({
     } else {
       refreshCartUiOnly([...touchedIds]);
     }
+  },
+  onOpenCheckout: async (uid) => {
+    await khataTabController.syncStatusForCheckout?.(uid);
+  },
+  onOrderPlaced: (placedOrder) => {
+    ordersTabController.addPlacedOrder?.(placedOrder);
   },
   onToast: showToast
 });
@@ -1868,6 +1703,56 @@ async function handleCheckoutButtonClick() {
   }
 }
 
+function handleShareCartWhatsApp() {
+  if (state.cart.length === 0) return;
+  const isBn = state.lang === "bn";
+  let itemsSubtotalPaise = 0;
+  const items = state.cart.map((line) => {
+    const lineTotal = computeLineSubtotal(line);
+    itemsSubtotalPaise += Math.round(lineTotal * 100);
+    const isLoose = line.unitQtyInBase === 1 && isLooseUnit(line.unit);
+    return {
+      name: isBn ? (line.nameBn || line.nameEn) : (line.nameEn || line.nameBn),
+      qtyLabel: isLoose ? formatLooseQtyLabel(line.qty, line.unit, state.lang) : `${fmtQty(line.qty)} ${line.unit}`,
+      lineTotal
+    };
+  });
+  const deliveryPreviewType = state.store.homeDeliveryEnabled ? "DELIVERY" : "PICKUP";
+  const pricing = calculateWebDeliveryPricing({
+    itemsSubtotalPaise,
+    orderType: deliveryPreviewType,
+    deliverySettings: state.store
+  });
+  const totalSavings = computeCartSavings(state.cart, state.productsById);
+  const msg = buildShopCartWhatsAppText({
+    storeName: getStoreDisplayName(),
+    items,
+    subtotal: itemsSubtotalPaise / 100,
+    deliveryFee: pricing.deliveryChargeEnabled ? (pricing.deliveryChargePaise / 100) : 0,
+    total: pricing.totalPaise / 100,
+    savings: totalSavings,
+    lang: state.lang,
+    shopUrl: `${window.location.origin}/shop/`
+  });
+  window.open(buildWhatsAppShareUrl(state.store.phone, msg), "_blank", "noopener,noreferrer");
+}
+
+function handleShareProductWhatsApp(product) {
+  if (!product) return;
+  const activeOption = getActiveOption(product);
+  const { effectiveMrp } = computeOptionDiscount(product, activeOption);
+  const msg = buildProductWhatsAppText({
+    storeName: getStoreDisplayName(),
+    productName: getLocalizedProductName(product),
+    price: activeOption.price,
+    mrp: effectiveMrp,
+    unitLabel: activeOption.unit,
+    lang: state.lang,
+    shopUrl: `${window.location.origin}/shop/`
+  });
+  window.open(buildWhatsAppShareUrl("", msg), "_blank", "noopener,noreferrer");
+}
+
 function resetAllFilters() {
   $("searchInput").value = "";
   $("clearSearchBtn").classList.add("hidden");
@@ -1876,6 +1761,7 @@ function resetAllFilters() {
   state.favoritesOnly = false;
   state.offersOnly = false;
   state.inStockOnly = false;
+  state.under100Only = false;
   state.sortBy = "RECOMMENDED";
   renderCategories();
   renderProducts();
@@ -1967,6 +1853,10 @@ function initEvents() {
     state.inStockOnly = !state.inStockOnly;
     renderProducts();
   }));
+  $("under100OnlyBtn")?.addEventListener("click", safeAction(() => {
+    state.under100Only = !state.under100Only;
+    renderProducts();
+  }));
   $("sortSelect").addEventListener("change", safeAction((e) => {
     state.sortBy = e.target.value || "RECOMMENDED";
     renderProducts();
@@ -1985,7 +1875,8 @@ function initEvents() {
   }));
 
   $("closeActionErrorBtn").addEventListener("click", safeAction(clearActionError));
-  $("retryBtn").addEventListener("click", safeAction(() => loadInitialStore()));
+  $("retryBtn").addEventListener("click", safeAction(() => loadInitialStore(true)));
+  $("refreshCatalogBtn")?.addEventListener("click", safeAction(() => loadInitialStore(true)));
 
   const openCart = safeAction(() => { renderCartDrawer(); setCartOpen(true); });
   $("openCartBtn").addEventListener("click", openCart);
@@ -1997,7 +1888,13 @@ function initEvents() {
     khataTabController.setActiveView("SHOP");
     $("productGrid")?.scrollIntoView({ behavior: "smooth", block: "start" });
   }));
+  $("shareCartWaBtn")?.addEventListener("click", safeAction(() => handleShareCartWhatsApp()));
 
+  $("photoPreviewShareBtn")?.addEventListener("click", safeAction(() => {
+    if (!state.previewProductId) return;
+    const p = state.productsById.get(state.previewProductId);
+    if (p) handleShareProductWhatsApp(p);
+  }));
   $("photoPreviewFavBtn")?.addEventListener("click", safeAction(() => {
     if (state.previewProductId) handleToggleFavorite(state.previewProductId);
   }));
@@ -2015,15 +1912,12 @@ function initEvents() {
   });
 }
 
-async function refreshDeltaOnFocus() {
-  if (state.catalogSyncStatus === "loading_all" || deltaSyncInFlight) return;
-  const now = Date.now();
-  if (now - lastDeltaCheckMs < FOCUS_DELTA_COOLDOWN_MS) return;
-  lastDeltaCheckMs = now;
-  await Promise.all([fetchStoreProfile(), syncCatalogDeltaInBackground(false)]);
-}
+let themeToggleHandle = null;
 
 async function bootApp() {
+  initSharedTheme();
+  themeToggleHandle = bindThemeToggleButton($("themeToggleBtn"), () => state.lang);
+  initReadCounterDebugFooter();
   renderStaticI18n();
   renderHeader();
   renderStickyCartBar();
@@ -2034,19 +1928,11 @@ async function bootApp() {
   checkoutController.refreshI18n();
   khataTabController.refreshI18n();
   ordersTabController.refreshI18n();
-  const [authInit] = await Promise.all([initAuthSession(), loadInitialStore()]);
-  subscribeStoreProfileLive();
-  lastDeltaCheckMs = Date.now();
+  const [authInit] = await Promise.all([initAuthSession(), loadInitialStore(false)]);
   if (authInit?.redirectError) showActionError(authController.getSignInErrorLabel(), authInit.redirectError);
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") void refreshDeltaOnFocus();
-  });
-  window.addEventListener("pageshow", (e) => {
-    if (e.persisted) void refreshDeltaOnFocus();
-  });
-  window.addEventListener("beforeunload", () => {
-    if (typeof state.storeProfileUnsub === "function") state.storeProfileUnsub();
+  window.addEventListener("pagehide", () => {
     ordersTabController.destroy();
+    khataTabController.destroy();
   });
 }
 

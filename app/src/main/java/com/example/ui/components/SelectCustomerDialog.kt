@@ -215,6 +215,15 @@ fun SelectCustomerDialog(
                                             color = appColors.textSecondary
                                         )
                                     }
+                                    if (customer.loyaltyPoints > 0.0 || customer.lifetimeLoyaltyPoints > 0.0) {
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        LoyaltyTierBadge(
+                                            tier = com.example.util.LoyaltyCouponCalculator.resolveTier(customer),
+                                            points = customer.loyaltyPoints,
+                                            isBn = isBn,
+                                            modifier = Modifier.testTag("select_customer_loyalty_${customer.id}")
+                                        )
+                                    }
                                 }
 
                                 val liveBalance = if (customerBalances != null) {

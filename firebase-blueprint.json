@@ -44,7 +44,10 @@
         "imageUri": { "type": "string" },
         "mrp": { "type": "number" },
         "wholesalePrice": { "type": "number" },
-        "isOnlineVisible": { "type": "boolean" }
+        "isOnlineVisible": { "type": "boolean" },
+        "isDeleted": { "type": "boolean" },
+        "deletedAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
       }
     },
     "ProductFullImage": {
@@ -74,7 +77,13 @@
         "shareToken": { "type": "string" },
         "interestExempt": { "type": "boolean" },
         "customInterestRate": { "type": "number" },
-        "customGracePeriodDays": { "type": "number" }
+        "customGracePeriodDays": { "type": "number" },
+        "loyaltyPoints": { "type": "number" },
+        "lifetimeLoyaltyPoints": { "type": "number" },
+        "lastPurchaseAt": { "type": "number" },
+        "isDeleted": { "type": "boolean" },
+        "deletedAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
       }
     },
     "LedgerEntry": {
@@ -90,7 +99,10 @@
         "amount": { "type": "number" },
         "datetime": { "type": "number" },
         "note": { "type": "string" },
-        "referenceId": { "type": "string" }
+        "referenceId": { "type": "string" },
+        "isDeleted": { "type": "boolean" },
+        "deletedAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
       }
     },
     "PaymentClaim": {
@@ -121,7 +133,50 @@
         "customerId": { "type": "string" },
         "customerName": { "type": "string" },
         "receivedAmount": { "type": "number" },
-        "dueAmount": { "type": "number" }
+        "dueAmount": { "type": "number" },
+        "createdByDeviceId": { "type": "string" },
+        "createdByDeviceName": { "type": "string" },
+        "duplicateDismissed": { "type": "boolean" },
+        "loyaltyPointsEarned": { "type": "number" },
+        "loyaltyPointsRedeemed": { "type": "number" },
+        "loyaltyDiscountAmount": { "type": "number" },
+        "appliedCouponCode": { "type": "string" },
+        "couponDiscountAmount": { "type": "number" },
+        "isDeleted": { "type": "boolean" },
+        "deletedAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      }
+    },
+    "HeldBill": {
+      "title": "HeldBill",
+      "description": "POS held bill header with embedded line items and holding device metadata, synced live across devices.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "datetime": { "type": "number" },
+        "updatedAt": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "discount": { "type": "number" },
+        "discountType": { "type": "string" },
+        "discountValue": { "type": "number" },
+        "discountPaise": { "type": "number" },
+        "discountPercent": { "type": "number" },
+        "finalAmount": { "type": "number" },
+        "roundOffPaise": { "type": "number" },
+        "paymentMode": { "type": "string" },
+        "isHeld": { "type": "boolean" },
+        "customerId": { "type": "string" },
+        "customerName": { "type": "string" },
+        "previousBalance": { "type": "number" },
+        "notes": { "type": "string" },
+        "staffId": { "type": "string" },
+        "staffName": { "type": "string" },
+        "heldByDeviceId": { "type": "string" },
+        "heldByDeviceName": { "type": "string" },
+        "items": {
+          "type": "array",
+          "items": { "type": "object" }
+        }
       }
     },
     "Supplier": {
@@ -146,6 +201,32 @@
         "id": { "type": "string" },
         "updatedAt": { "type": "number" }
       }
+    },
+    "PrivateAiConfig": {
+      "title": "PrivateAiConfig",
+      "description": "Private store-wide Gemini API key configuration synced to authorized staff devices and writable only by Admin or Owner.",
+      "type": "object",
+      "properties": {
+        "geminiApiKey": { "type": "string", "description": "Trimmed Google AI Studio Gemini API key (12-256 chars)" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()" },
+        "updatedByEmail": { "type": "string", "format": "email", "description": "Normalized email of Admin or Owner who last updated the key" },
+        "updatedByName": { "type": "string", "description": "Display name of Admin or Owner who last updated the key" }
+      },
+      "required": ["geminiApiKey", "updatedAt"]
+    },
+    "VoiceAlias": {
+      "title": "VoiceAlias",
+      "description": "Shop-specific learned spoken pronunciation mapped to a product ID, synced across authorized staff devices.",
+      "type": "object",
+      "properties": {
+        "phraseNormalized": { "type": "string", "description": "Normalized spoken phrase (2-80 chars)" },
+        "displayPhrase": { "type": "string", "description": "Human-readable spoken phrase (2-80 chars)" },
+        "productId": { "type": "string", "description": "Target product ID in products collection (1-128 chars)" },
+        "productName": { "type": "string", "description": "Display name of the mapped product (1-160 chars)" },
+        "useCount": { "type": "integer", "description": "Number of times this alias was confirmed or used (1-100000)" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()" }
+      },
+      "required": ["phraseNormalized", "displayPhrase", "productId", "productName", "updatedAt"]
     }
   },
   "firestore": {
@@ -237,6 +318,10 @@
       "schema": { "$ref": "#/entities/StoreRecord" },
       "description": "Line items belonging to sales."
     },
+    "/held_bills/{heldId}": {
+      "schema": { "$ref": "#/entities/HeldBill" },
+      "description": "POS held bills synced live across store devices until resumed or deleted."
+    },
     "/sales_returns/{returnId}": {
       "schema": { "$ref": "#/entities/StoreRecord" },
       "description": "Sales return and exchange headers."
@@ -304,6 +389,30 @@
     "/payment_claims/{claimId}": {
       "schema": { "$ref": "#/entities/PaymentClaim" },
       "description": "Top-level payment claims collection."
+    },
+    "/cash_register_closings/{closingId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Daily Galla cash register reconciliation and Z-report closing snapshots."
+    },
+    "/cash_drawer_movements/{movementId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Mid-day cash drawer float additions, safe drops, and owner drawings."
+    },
+    "/reward_coupons/{couponId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Promotional POS reward coupon codes and usage counters."
+    },
+    "/loyalty_transactions/{txId}": {
+      "schema": { "$ref": "#/entities/StoreRecord" },
+      "description": "Customer loyalty points earn, redeem, reverse, and manual bonus ledger."
+    },
+    "/private_ai_config/{configId}": {
+      "schema": { "$ref": "#/entities/PrivateAiConfig" },
+      "description": "Private AI configuration (such as /private_ai_config/gemini) readable by authorized staff only and writable or deletable by Admin and Owner only."
+    },
+    "/voice_aliases/{aliasId}": {
+      "schema": { "$ref": "#/entities/VoiceAlias" },
+      "description": "Learned shop pronunciation aliases for Smart Voice Billing, readable and writable by authorized staff only."
     }
   }
 }

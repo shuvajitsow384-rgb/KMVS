@@ -53,8 +53,10 @@ import com.example.util.ExpiryUrgency
 import com.example.util.ExpiryUtils
 import com.example.util.HardwareScannerManager
 import com.example.util.PhotoCompressor
+import com.example.util.ProductMarginCalculator
 import com.example.util.ProductVariantParser
 import java.util.UUID
+import kotlin.math.roundToInt
 
 @Composable
 fun StockScreen(
@@ -180,8 +182,10 @@ fun StockScreen(
     val potentialProfit = remember(totalRetailValuation, totalCostValuation) {
         totalRetailValuation - totalCostValuation
     }
-    val profitMarginPercent = remember(potentialProfit, totalCostValuation) {
-        if (totalCostValuation > 0.0) Math.round((potentialProfit / totalCostValuation) * 100.0).toInt() else 0
+    val profitMarginPercent = remember(totalRetailValuation, totalCostValuation) {
+        if (totalCostValuation > 0.0 && totalRetailValuation > 0.0) {
+            ProductMarginCalculator.calculateMarginFromTotals(totalRetailValuation, totalCostValuation).roundToInt()
+        } else 0
     }
     val totalUnitsInStock = remember(products) {
         products.sumOf { it.currentStock.coerceAtLeast(0.0) }
@@ -1802,8 +1806,9 @@ private fun ProductStockCard(
     onDelete: () -> Unit
 ) {
     val isLowStock = product.currentStock <= 0.0 || product.currentStock <= product.lowStockThreshold
-    val profitAmount = (product.sellingPrice - product.costPrice).coerceAtLeast(0.0)
-    val profitPercent = if (product.costPrice > 0) Math.round((profitAmount / product.costPrice) * 100) else 0
+    val productMargin = ProductMarginCalculator.calculateProductMargin(product)
+    val profitAmount = productMargin?.profitPerBaseUnit ?: 0.0
+    val marginPercent = productMargin?.marginPercent
     val displayName = product.nameBn.ifBlank { product.nameEn }
     val parsedBulkTiers = remember(product.bulkUnitType, product.bulkQuantity, product.bulkPrice, product.barcodeVariantsJson) {
         ProductVariantParser.parseBulkTiers(product)
@@ -2061,15 +2066,31 @@ private fun ProductStockCard(
                 )
 
                 if (canViewCostPrice) {
+                    val isNegativeMargin = (marginPercent ?: 0.0) < 0.0
+                    val chipBg = when {
+                        marginPercent == null -> MaterialTheme.appColors.elevatedSurface
+                        isNegativeMargin -> MaterialTheme.colorScheme.errorContainer
+                        else -> MaterialTheme.appColors.lightGreenTint
+                    }
+                    val chipTint = when {
+                        marginPercent == null -> MaterialTheme.appColors.textSecondary
+                        isNegativeMargin -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.appColors.successGreen
+                    }
+                    val chipText = if (marginPercent != null) {
+                        "Profit: ₹${"%.2f".format(profitAmount)} (${"%.1f".format(marginPercent)}%)"
+                    } else {
+                        "No cost price"
+                    }
                     Surface(
                         shape = RoundedCornerShape(8.dp),
-                        color = MaterialTheme.appColors.lightGreenTint
+                        color = chipBg
                     ) {
                         Text(
-                            text = "Profit: ₹${"%.2f".format(profitAmount)} ($profitPercent%)",
+                            text = chipText,
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.appColors.successGreen,
+                            color = chipTint,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }

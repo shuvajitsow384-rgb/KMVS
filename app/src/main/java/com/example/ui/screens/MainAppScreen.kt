@@ -201,6 +201,9 @@ fun MainAppScreen(
     }
 
     val context = LocalContext.current
+    LaunchedEffect(Unit) {
+        com.example.util.BarcodeScannerWarmup.warmUp(context)
+    }
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val notifPrefsStore = remember(context) { NotificationPreferencesStore.getInstance(context) }
     val notificationSettings by notifPrefsStore.settingsFlow.collectAsState(initial = NotificationSettingsState())
@@ -236,12 +239,16 @@ fun MainAppScreen(
 
     val widgetSales by storeViewModel.sales.collectAsState()
     val widgetSaleItems by storeViewModel.allSaleItems.collectAsState()
+    val widgetSaleReturns by storeViewModel.saleReturns.collectAsState()
+    val widgetReturnItems by storeViewModel.allReturnItems.collectAsState()
     val widgetProducts by storeViewModel.products.collectAsState()
     val widgetLowStock by storeViewModel.lowStockProducts.collectAsState()
     val widgetStoreInfo by com.example.data.store.StoreInfoManager.state.collectAsState()
     LaunchedEffect(
         widgetSales,
         widgetSaleItems,
+        widgetSaleReturns,
+        widgetReturnItems,
         widgetProducts,
         widgetLowStock,
         widgetStoreInfo.paymentModes,
@@ -255,7 +262,9 @@ fun MainAppScreen(
             lowStockProducts = widgetLowStock,
             dailyGoal = dailyGoal,
             configuredModes = widgetStoreInfo.paymentModes,
-            behaviorHistory = widgetStoreInfo.paymentModeBehaviorHistory
+            behaviorHistory = widgetStoreInfo.paymentModeBehaviorHistory,
+            saleReturns = widgetSaleReturns,
+            allReturnItems = widgetReturnItems
         )
         com.example.widget.AmarDukanWidgetProvider.persistSnapshot(
             context = context,

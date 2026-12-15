@@ -227,7 +227,7 @@ object ReceiptExportHelper {
             }
             add(Triple(BengaliReceiptTranslator.netTotalLabel(isBengali), BengaliReceiptTranslator.formatCurrency(totals.netTotal, isBengali), true))
             if (totals.showKhataBlock) {
-                add(Triple(BengaliReceiptTranslator.paymentModeLabel(isBengali), BengaliReceiptTranslator.translatePaymentMode(sale.paymentMode, isBengali), false))
+                add(Triple(BengaliReceiptTranslator.paymentModeLabel(isBengali), BengaliReceiptTranslator.translateSalePaymentMode(sale, isBengali), false))
                 BengaliReceiptTranslator.buildKhataReceiptRows(
                     totals = totals,
                     isBengali = isBengali,
@@ -240,7 +240,7 @@ object ReceiptExportHelper {
                 if (totals.change > 0.005) {
                     add(Triple(BengaliReceiptTranslator.changeLabel(isBengali), BengaliReceiptTranslator.formatCurrency(totals.change, isBengali), false))
                 }
-                add(Triple(BengaliReceiptTranslator.paymentModeLabel(isBengali), BengaliReceiptTranslator.translatePaymentMode(sale.paymentMode, isBengali), false))
+                add(Triple(BengaliReceiptTranslator.paymentModeLabel(isBengali), BengaliReceiptTranslator.translateSalePaymentMode(sale, isBengali), false))
             }
         }
 

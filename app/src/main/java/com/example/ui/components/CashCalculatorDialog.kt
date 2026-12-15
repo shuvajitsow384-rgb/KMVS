@@ -254,22 +254,21 @@ fun CashCalculatorDialog(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // Preset Denomination Chips (Exact, 50, 100, 200, 500)
+                // Smart Preset Denomination Chips (Exact + dynamic steps above bill + standard notes)
+                val smartPresets = remember(netBillAmount, isBn) {
+                    com.example.util.SmartCashChipCalculator.generateChips(
+                        netPayable = netBillAmount,
+                        isCreditMode = false,
+                        isBn = isBn,
+                        maxNoteChips = 4
+                    )
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    val presets = listOf(
-                        "Exact" to netBillAmount,
-                        "₹50" to 50.0,
-                        "₹100" to 100.0,
-                        "₹200" to 200.0,
-                        "₹500" to 500.0
-                    )
-                    presets.forEach { (label, value) ->
-                        val isExact = label == "Exact"
-                        val displayLabel = if (isExact) "Exact (₹${"%.0f".format(value)})" else label
-                        val isSelected = cashReceived == value
+                    smartPresets.forEach { chip ->
+                        val isSelected = kotlin.math.abs(cashReceived - chip.amount) < 0.01
                         Surface(
                             shape = RoundedCornerShape(8.dp),
                             color = if (isSelected) appColors.primaryButtonBg else appColors.elevatedSurface,
@@ -278,20 +277,26 @@ fun CashCalculatorDialog(
                                 if (isSelected) appColors.primaryButtonBg else appColors.cardBorder
                             ),
                             modifier = Modifier
-                                .weight(if (isExact) 1.5f else 1f)
+                                .weight(if (chip.isExact) 1.45f else 1f)
                                 .clickable {
-                                    inputString = if (value % 1.0 == 0.0) "${value.toInt()}" else "$value"
+                                    inputString = if (chip.amount % 1.0 == 0.0) {
+                                        "${chip.amount.toInt()}"
+                                    } else {
+                                        java.lang.String.format(java.util.Locale.US, "%.2f", chip.amount)
+                                    }
                                 }
                         ) {
                             Box(
                                 contentAlignment = Alignment.Center,
-                                modifier = Modifier.padding(vertical = 8.dp)
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 8.dp)
                             ) {
                                 Text(
-                                    text = displayLabel,
+                                    text = chip.label,
                                     fontSize = 11.sp,
                                     fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (isSelected) Color.White else appColors.textPrimary
+                                    color = if (isSelected) Color.White else appColors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                                 )
                             }
                         }

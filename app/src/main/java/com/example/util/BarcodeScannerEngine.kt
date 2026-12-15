@@ -1,23 +1,28 @@
 package com.example.util
 
+import android.annotation.SuppressLint
 import android.content.Context
-import android.graphics.ImageFormat
 import android.media.ToneGenerator
 import android.os.Build
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.util.Log
+import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import com.example.data.model.Product
 import com.example.ui.model.CartItem
 import com.example.ui.screens.StorePreferences
+import com.google.mlkit.vision.barcode.BarcodeScanner
 import com.google.mlkit.vision.barcode.BarcodeScannerOptions
-import com.google.mlkit.vision.barcode.ZoomSuggestionOptions
+import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.common.InputImage
 import java.nio.ByteBuffer
 import java.util.Locale
-import kotlin.math.abs
-import kotlin.math.ceil
+import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class ScannerSettings(
     val beepEnabled: Boolean = true,
@@ -47,27 +52,21 @@ data class NormalizedScanRect(
     val height: Float get() = (bottom - top).coerceAtLeast(0f)
 }
 
-data class PixelCropRect(
-    val left: Int,
-    val top: Int,
-    val width: Int,
-    val height: Int
-) {
-    val right: Int get() = left + width
-    val bottom: Int get() = top + height
-}
-
-data class CroppedNv21Frame(
-    val nv21: ByteArray,
-    val width: Int,
-    val height: Int,
-    val rotationDegrees: Int
-)
-
 data class DecodedBarcodeResult(
     val rawValue: String,
     val format: Int,
-    val formatName: String
+    val formatName: String,
+    val decodeTimeMs: Long = 0L
+)
+
+data class ScannerTelemetry(
+    val analysisWidth: Int = 0,
+    val analysisHeight: Int = 0,
+    val fps: Float = 0f,
+    val decodeTimeMs: Long? = null,
+    val lastRawValue: String = "",
+    val lastFormatName: String = "",
+    val rotationDegrees: Int = 0
 )
 
 sealed class PosScanResolution {
@@ -94,39 +93,25 @@ sealed class PosScanResolution {
 }
 
 /**
- * Pure scanner utilities: restricted ML Kit formats, centered ROI cropping,
- * low-light luminance detection, 1.5s same-code debouncing, POS scan resolution,
- * and exact-barcode-first search ranking.
+ * Core 1D barcode scanner engine:
+ * - ML Kit 1D retail/logistics formats ONLY (no QR or any 2D format)
+ * - 1500 ms same-barcode debounce
+ * - Full-frame rotation-aware decoding
+ * - POS catalog lookup, cart resolution, and haptic/audio feedback
  */
 object BarcodeScannerEngine {
 
-    const val SAME_BARCODE_DEBOUNCE_MS = 1200L
-    const val IDLE_REFOCUS_INTERVAL_MS = 2000L
-    const val GLARE_HINT_DELAY_MS = 3000L
+    const val SAME_BARCODE_DEBOUNCE_MS = 1500L
+    const val MIN_ABSENT_GAP_MS = 450L
     const val TARGET_ANALYSIS_WIDTH = 1280
     const val TARGET_ANALYSIS_HEIGHT = 720
-    const val MAX_AUTO_ZOOM_RATIO = 1.8f
 
     const val LOW_LIGHT_ENTER_LUMA = 52.0
     const val LOW_LIGHT_EXIT_LUMA = 68.0
     const val LOW_LIGHT_CONFIRM_FRAMES = 3
 
-    // Camera2 CameraMetadata.CONTROL_AF_MODE_* constants (kept pure-JVM safe for unit tests)
-    const val AF_MODE_OFF = 0
-    const val AF_MODE_AUTO = 1
-    const val AF_MODE_MACRO = 2
-    const val AF_MODE_CONTINUOUS_VIDEO = 3
-    const val AF_MODE_CONTINUOUS_PICTURE = 4
-
-    const val DEFAULT_CLOSE_UP_ZOOM_RATIO = 1.6f
-    const val LONG_MIN_FOCUS_CLOSE_UP_ZOOM_RATIO = 1.8f
-    const val MAX_CLOSE_UP_ZOOM_RATIO = 2.2f
-    const val BLUR_SHARPNESS_THRESHOLD = 8.5
-    const val BLUR_CONFIRM_FRAMES = 3
-    const val AUTO_REFOCUS_COOLDOWN_MS = 3500L
-
     /**
-     * Supported 1D product barcode formats only (QR and all other 2D formats are disabled).
+     * Supported 1D barcode formats ONLY (no QR or any 2D format).
      */
     val SUPPORTED_MLKIT_FORMATS: IntArray = intArrayOf(
         Barcode.FORMAT_EAN_13,
@@ -135,50 +120,13 @@ object BarcodeScannerEngine {
         Barcode.FORMAT_UPC_E,
         Barcode.FORMAT_CODE_128,
         Barcode.FORMAT_CODE_39,
+        Barcode.FORMAT_CODE_93,
+        Barcode.FORMAT_CODABAR,
         Barcode.FORMAT_ITF
     )
 
     /**
-     * Picks the best hardware-supported 30 fps AE target range from Camera2
-     * `CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES` so low light does not throttle the camera
-     * down to ~7 fps and starve continuous autofocus.
-     *
-     * Priority:
-     * 1. Exact fixed [30, 30] if supported
-     * 2. Variable range whose upper bound is 30 with the highest lower bound (e.g. [24, 30] or [15, 30])
-     * 3. Any range containing 30 (lower <= 30 <= upper) with highest lower bound and lowest upper bound
-     * 4. Range with upper closest to 30
-     */
-    fun selectOptimalTargetFpsRange(availableRanges: List<Pair<Int, Int>>?): Pair<Int, Int>? {
-        if (availableRanges.isNullOrEmpty()) return null
-        val valid = availableRanges.filter { (minFps, maxFps) -> minFps > 0 && maxFps >= minFps }
-        if (valid.isEmpty()) return null
-
-        // 1. Fixed 30 fps
-        valid.firstOrNull { (minFps, maxFps) -> minFps == 30 && maxFps == 30 }?.let { return it }
-
-        // 2. Upper == 30 with highest lower bound (keeps frame rate high in indoor lighting)
-        val upper30 = valid.filter { (_, maxFps) -> maxFps == 30 }
-        if (upper30.isNotEmpty()) {
-            return upper30.maxByOrNull { (minFps, _) -> minFps }
-        }
-
-        // 3. Contains 30 (e.g. [15, 60] or [24, 60]) — prefer highest lower, then smallest upper
-        val containing30 = valid.filter { (minFps, maxFps) -> minFps <= 30 && maxFps >= 30 }
-        if (containing30.isNotEmpty()) {
-            return containing30.sortedWith(
-                compareByDescending<Pair<Int, Int>> { it.first }.thenBy { it.second }
-            ).first()
-        }
-
-        // 4. Fallback: highest upper bound closest to 30
-        return valid.minWithOrNull(
-            compareBy<Pair<Int, Int>> { abs(it.second - 30) }.thenByDescending { it.first }
-        )
-    }
-
-    /**
-     * Centered scan frame in upright preview coordinates (78% width x 42% height, centered).
+     * Centered visual viewfinder frame (used only to draw the UI reticle; decoding runs full-frame).
      */
     val DEFAULT_CENTERED_ROI = NormalizedScanRect(
         left = 0.11f,
@@ -187,58 +135,22 @@ object BarcodeScannerEngine {
         bottom = 0.71f
     )
 
-    /**
-     * Slightly padded center crop around [DEFAULT_CENTERED_ROI] (retained for compatibility helpers).
-     */
-    val ANALYSIS_CROP_ROI = NormalizedScanRect(
-        left = 0.06f,
-        top = 0.18f,
-        right = 0.94f,
-        bottom = 0.82f
-    )
+    fun isSupportedFormat(format: Int): Boolean = format in SUPPORTED_MLKIT_FORMATS
 
-    fun isSupportedFormat(format: Int, includeQrCode: Boolean = false): Boolean {
-        if (includeQrCode && format == Barcode.FORMAT_QR_CODE) return true
-        return format in SUPPORTED_MLKIT_FORMATS
-    }
-
-    fun buildScannerOptions(
-        zoomCallback: ZoomSuggestionOptions.ZoomCallback? = null,
-        maxZoomRatio: Float = MAX_AUTO_ZOOM_RATIO,
-        includeQrCode: Boolean = false
-    ): BarcodeScannerOptions {
-        val builder = BarcodeScannerOptions.Builder()
-        if (includeQrCode) {
-            builder.setBarcodeFormats(
+    fun buildScannerOptions(): BarcodeScannerOptions =
+        BarcodeScannerOptions.Builder()
+            .setBarcodeFormats(
                 Barcode.FORMAT_EAN_13,
                 Barcode.FORMAT_EAN_8,
                 Barcode.FORMAT_UPC_A,
                 Barcode.FORMAT_UPC_E,
                 Barcode.FORMAT_CODE_128,
                 Barcode.FORMAT_CODE_39,
-                Barcode.FORMAT_ITF,
-                Barcode.FORMAT_QR_CODE
-            )
-        } else {
-            builder.setBarcodeFormats(
-                Barcode.FORMAT_EAN_13,
-                Barcode.FORMAT_EAN_8,
-                Barcode.FORMAT_UPC_A,
-                Barcode.FORMAT_UPC_E,
-                Barcode.FORMAT_CODE_128,
-                Barcode.FORMAT_CODE_39,
+                Barcode.FORMAT_CODE_93,
+                Barcode.FORMAT_CODABAR,
                 Barcode.FORMAT_ITF
             )
-        }
-        if (zoomCallback != null) {
-            builder.setZoomSuggestionOptions(
-                ZoomSuggestionOptions.Builder(zoomCallback)
-                    .setMaxSupportedZoomRatio(maxZoomRatio.coerceAtLeast(1.0f))
-                    .build()
-            )
-        }
-        return builder.build()
-    }
+            .build()
 
     fun formatName(format: Int): String = when (format) {
         Barcode.FORMAT_EAN_13 -> "EAN-13"
@@ -247,188 +159,72 @@ object BarcodeScannerEngine {
         Barcode.FORMAT_UPC_E -> "UPC-E"
         Barcode.FORMAT_CODE_128 -> "Code 128"
         Barcode.FORMAT_CODE_39 -> "Code 39"
+        Barcode.FORMAT_CODE_93 -> "Code 93"
+        Barcode.FORMAT_CODABAR -> "Codabar"
         Barcode.FORMAT_ITF -> "ITF"
-        Barcode.FORMAT_QR_CODE -> "QR Code"
         else -> "Unknown ($format)"
     }
 
     /**
-     * Maps an upright normalized ROI rectangle back into raw camera sensor buffer coordinates,
-     * aligned to even pixel boundaries for YUV 4:2:0 chroma subsampling.
+     * Filters decoded barcode candidates so ONLY supported 1D formats with non-blank raw values
+     * are accepted. QR codes and all 2D formats are strictly ignored.
      */
-    fun computeSensorCropRect(
-        sensorWidth: Int,
-        sensorHeight: Int,
-        rotationDegrees: Int,
-        roi: NormalizedScanRect = DEFAULT_CENTERED_ROI
-    ): PixelCropRect {
-        if (sensorWidth <= 0 || sensorHeight <= 0) {
-            return PixelCropRect(0, 0, 0, 0)
-        }
-        val normalizedRot = ((rotationDegrees % 360) + 360) % 360
-        val (sLeftF, sTopF, sRightF, sBottomF) = when (normalizedRot) {
-            // Sensor rotated 90 deg CW to become upright: upright (u, v) -> sensor (x = v, y = 1 - u)
-            90 -> floatArrayOf(roi.top, 1f - roi.right, roi.bottom, 1f - roi.left)
-            // Sensor rotated 180 deg: upright (u, v) -> sensor (x = 1 - u, y = 1 - v)
-            180 -> floatArrayOf(1f - roi.right, 1f - roi.bottom, 1f - roi.left, 1f - roi.top)
-            // Sensor rotated 270 deg CW: upright (u, v) -> sensor (x = 1 - v, y = u)
-            270 -> floatArrayOf(1f - roi.bottom, roi.left, 1f - roi.top, roi.right)
-            else -> floatArrayOf(roi.left, roi.top, roi.right, roi.bottom)
-        }
-
-        val rawLeft = (sLeftF.coerceIn(0f, 1f) * sensorWidth).toInt()
-        val rawTop = (sTopF.coerceIn(0f, 1f) * sensorHeight).toInt()
-        val rawRight = (sRightF.coerceIn(0f, 1f) * sensorWidth).toInt()
-        val rawBottom = (sBottomF.coerceIn(0f, 1f) * sensorHeight).toInt()
-
-        // Align to even pixel coordinates for YUV_420_888 chroma planes
-        val left = (rawLeft and 1.inv()).coerceIn(0, (sensorWidth - 2).coerceAtLeast(0))
-        val top = (rawTop and 1.inv()).coerceIn(0, (sensorHeight - 2).coerceAtLeast(0))
-        val right = ((rawRight + 1) and 1.inv()).coerceIn(left + 2, sensorWidth)
-        val bottom = ((rawBottom + 1) and 1.inv()).coerceIn(top + 2, sensorHeight)
-
-        val width = ((right - left) and 1.inv()).coerceAtLeast(2)
-        val height = ((bottom - top) and 1.inv()).coerceAtLeast(2)
-        return PixelCropRect(left = left, top = top, width = width, height = height)
-    }
-
-    /**
-     * Checks whether a barcode bounding box center falls inside the upright centered ROI.
-     */
-    fun isBoundingBoxInsideRoi(
-        boxLeft: Int,
-        boxTop: Int,
-        boxRight: Int,
-        boxBottom: Int,
-        imageWidth: Int,
-        imageHeight: Int,
-        roi: NormalizedScanRect = DEFAULT_CENTERED_ROI
-    ): Boolean {
-        if (imageWidth <= 0 || imageHeight <= 0) return false
-        val centerX = (boxLeft + boxRight) * 0.5f / imageWidth.toFloat()
-        val centerY = (boxTop + boxBottom) * 0.5f / imageHeight.toFloat()
-        return centerX in roi.left..roi.right && centerY in roi.top..roi.bottom
-    }
-
-    /**
-     * Extracts a centered cropped NV21 frame directly from a CameraX YUV_420_888 [ImageProxy]
-     * so ML Kit processes ONLY pixels inside the visible scan frame.
-     */
-    fun extractCroppedNv21(
-        imageProxy: ImageProxy,
-        roi: NormalizedScanRect = ANALYSIS_CROP_ROI,
-        reuseBuffer: ByteArray? = null
-    ): CroppedNv21Frame? {
-        if (imageProxy.format != ImageFormat.YUV_420_888 || imageProxy.planes.size < 3) {
-            return null
-        }
-        val crop = computeSensorCropRect(
-            sensorWidth = imageProxy.width,
-            sensorHeight = imageProxy.height,
-            rotationDegrees = imageProxy.imageInfo.rotationDegrees,
-            roi = roi
-        )
-        if (crop.width < 16 || crop.height < 16) return null
-
-        val yPlane = imageProxy.planes[0]
-        val uPlane = imageProxy.planes[1]
-        val vPlane = imageProxy.planes[2]
-
-        val nv21 = extractCroppedNv21Bytes(
-            yBuffer = yPlane.buffer.duplicate(),
-            yRowStride = yPlane.rowStride,
-            yPixelStride = yPlane.pixelStride,
-            uBuffer = uPlane.buffer.duplicate(),
-            uRowStride = uPlane.rowStride,
-            uPixelStride = uPlane.pixelStride,
-            vBuffer = vPlane.buffer.duplicate(),
-            vRowStride = vPlane.rowStride,
-            vPixelStride = vPlane.pixelStride,
-            crop = crop,
-            reuseBuffer = reuseBuffer
-        ) ?: return null
-
-        return CroppedNv21Frame(
-            nv21 = nv21,
-            width = crop.width,
-            height = crop.height,
-            rotationDegrees = imageProxy.imageInfo.rotationDegrees
-        )
-    }
-
-    /**
-     * Pure JVM-testable YUV_420_888 -> cropped NV21 extractor.
-     */
-    fun extractCroppedNv21Bytes(
-        yBuffer: ByteBuffer,
-        yRowStride: Int,
-        yPixelStride: Int,
-        uBuffer: ByteBuffer,
-        uRowStride: Int,
-        uPixelStride: Int,
-        vBuffer: ByteBuffer,
-        vRowStride: Int,
-        vPixelStride: Int,
-        crop: PixelCropRect,
-        reuseBuffer: ByteArray? = null
-    ): ByteArray? {
-        val cropW = crop.width
-        val cropH = crop.height
-        if (cropW <= 0 || cropH <= 0 || cropW % 2 != 0 || cropH % 2 != 0) return null
-
-        val yLimit = yBuffer.limit()
-        val uLimit = uBuffer.limit()
-        val vLimit = vBuffer.limit()
-        val neededSize = cropW * cropH * 3 / 2
-        val out = if (reuseBuffer != null && reuseBuffer.size == neededSize) {
-            reuseBuffer
-        } else {
-            ByteArray(neededSize)
-        }
-
-        // Copy Y plane
-        var dstPos = 0
-        if (yPixelStride == 1) {
-            for (row in 0 until cropH) {
-                val srcStart = (crop.top + row) * yRowStride + crop.left
-                if (srcStart < 0 || srcStart + cropW > yLimit) return null
-                yBuffer.position(srcStart)
-                yBuffer.get(out, dstPos, cropW)
-                dstPos += cropW
-            }
-        } else {
-            for (row in 0 until cropH) {
-                val rowBase = (crop.top + row) * yRowStride
-                for (col in 0 until cropW) {
-                    val idx = rowBase + (crop.left + col) * yPixelStride
-                    if (idx < 0 || idx >= yLimit) return null
-                    out[dstPos++] = yBuffer.get(idx)
-                }
+    fun selectSupportedBarcode(
+        candidates: List<Pair<String?, Int>>,
+        decodeTimeMs: Long = 0L
+    ): DecodedBarcodeResult? {
+        for ((raw, format) in candidates) {
+            val trimmed = raw?.trim()
+            if (!trimmed.isNullOrBlank() && isSupportedFormat(format)) {
+                return DecodedBarcodeResult(
+                    rawValue = trimmed,
+                    format = format,
+                    formatName = formatName(format),
+                    decodeTimeMs = decodeTimeMs
+                )
             }
         }
-
-        // Copy interleaved VU plane (NV21 order: V then U)
-        val uvCropTop = crop.top / 2
-        val uvCropLeft = crop.left / 2
-        val uvHeight = cropH / 2
-        val uvWidth = cropW / 2
-
-        for (row in 0 until uvHeight) {
-            val vRowBase = (uvCropTop + row) * vRowStride
-            val uRowBase = (uvCropTop + row) * uRowStride
-            for (col in 0 until uvWidth) {
-                val vIdx = vRowBase + (uvCropLeft + col) * vPixelStride
-                val uIdx = uRowBase + (uvCropLeft + col) * uPixelStride
-                if (vIdx < 0 || vIdx >= vLimit || uIdx < 0 || uIdx >= uLimit) return null
-                out[dstPos++] = vBuffer.get(vIdx)
-                out[dstPos++] = uBuffer.get(uIdx)
-            }
-        }
-        return out
+        return null
     }
 
     /**
-     * Computes fast subsampled average luma (0..255) from a Y-plane or NV21 buffer.
+     * Produces a canonical duplicate-suppression key so equivalent encodings of the same physical
+     * barcode (specifically 12-digit UPC-A and its leading-zero 13-digit EAN-13 representation)
+     * cannot trigger a double scan across consecutive frames.
+     */
+    fun canonicalBarcodeKey(rawValue: String, format: Int): String {
+        val clean = rawValue.trim()
+        if (clean.isEmpty()) return ""
+        if (format == Barcode.FORMAT_EAN_13 &&
+            clean.length == 13 &&
+            clean[0] == '0' &&
+            clean.all { it.isDigit() }
+        ) {
+            return "UPC_EAN:${clean.substring(1)}"
+        }
+        if (format == Barcode.FORMAT_UPC_A &&
+            clean.length == 12 &&
+            clean.all { it.isDigit() }
+        ) {
+            return "UPC_EAN:$clean"
+        }
+        return clean
+    }
+
+    /**
+     * Normalizes CameraX `imageInfo.rotationDegrees` into a valid ML Kit rotation value
+     * (0, 90, 180, or 270).
+     */
+    fun normalizeRotationDegrees(rotationDegrees: Int): Int {
+        val normalized = ((rotationDegrees % 360) + 360) % 360
+        return when (normalized) {
+            0, 90, 180, 270 -> normalized
+            else -> (((normalized + 45) / 90) * 90) % 360
+        }
+    }
+
+    /**
+     * Computes fast subsampled average luma (0..255) from a Y-plane ByteArray.
      */
     fun computeAverageLuma(
         yBytes: ByteArray,
@@ -486,169 +282,6 @@ object BarcodeScannerEngine {
             y += safeStep
         }
         return if (count > 0L) sum.toDouble() / count.toDouble() else 128.0
-    }
-
-    /**
-     * Converts Camera2 `LENS_INFO_MINIMUM_FOCUS_DISTANCE` (in diopters, 1/m) into a practical
-     * minimum scanning distance in centimeters (with a small optical margin).
-     * Returns `null` for fixed-focus (`<= 0f`) or uncalibrated cameras.
-     */
-    fun resolveMinFocusDistanceCm(minFocusDiopters: Float?): Int? {
-        if (minFocusDiopters == null || !minFocusDiopters.isFinite() || minFocusDiopters <= 0f) {
-            return null
-        }
-        val physicalCm = ceil(100.0 / minFocusDiopters.toDouble()).toInt()
-        return (physicalCm + 3).coerceIn(8, 45)
-    }
-
-    /**
-     * Determines whether the camera hardware actually supports autofocus (vs fixed-focus lenses
-     * common on some front or budget tablet cameras).
-     */
-    fun isAutofocusCapable(
-        availableAfModes: IntArray?,
-        minFocusDiopters: Float?
-    ): Boolean {
-        if (minFocusDiopters != null && minFocusDiopters.isFinite() && minFocusDiopters == 0f) {
-            return false
-        }
-        if (availableAfModes == null || availableAfModes.isEmpty()) {
-            return true
-        }
-        return availableAfModes.any { mode ->
-            mode == AF_MODE_CONTINUOUS_PICTURE ||
-                mode == AF_MODE_CONTINUOUS_VIDEO ||
-                mode == AF_MODE_AUTO ||
-                mode == AF_MODE_MACRO
-        }
-    }
-
-    /**
-     * Picks the best continuous AF mode supported by hardware (prefers CONTINUOUS_PICTURE,
-     * falling back to CONTINUOUS_VIDEO). Never returns one-shot MACRO which stalls focus.
-     */
-    fun selectPreferredContinuousAfMode(availableAfModes: IntArray?): Int? {
-        if (availableAfModes == null || availableAfModes.isEmpty()) return null
-        return when {
-            availableAfModes.contains(AF_MODE_CONTINUOUS_PICTURE) -> AF_MODE_CONTINUOUS_PICTURE
-            availableAfModes.contains(AF_MODE_CONTINUOUS_VIDEO) -> AF_MODE_CONTINUOUS_VIDEO
-            else -> null
-        }
-    }
-
-    /**
-     * Computes the recommended close-up zoom ratio so small barcodes fill the scan box while
-     * the user holds the packet comfortably outside the camera's physical minimum focus distance.
-     */
-    fun computeCloseUpZoomRatio(
-        minZoomRatio: Float,
-        maxZoomRatio: Float,
-        minFocusDistanceCm: Int?
-    ): Float {
-        val safeMin = minZoomRatio.coerceAtLeast(1.0f)
-        val safeMax = maxZoomRatio.coerceAtLeast(safeMin)
-        val desired = if (minFocusDistanceCm != null && minFocusDistanceCm >= 16) {
-            LONG_MIN_FOCUS_CLOSE_UP_ZOOM_RATIO
-        } else {
-            DEFAULT_CLOSE_UP_ZOOM_RATIO
-        }
-        val cap = safeMax.coerceAtMost(MAX_CLOSE_UP_ZOOM_RATIO).coerceAtLeast(safeMin)
-        return desired.coerceIn(safeMin, cap)
-    }
-
-    /**
-     * Formats hardware-calibrated scanning distance guidance in English or Bengali.
-     */
-    fun formatRecommendedDistanceRange(
-        minFocusDistanceCm: Int?,
-        isCloseUpMode: Boolean,
-        isFixedFocus: Boolean,
-        isBn: Boolean
-    ): String {
-        val (lowCm, highCm) = when {
-            isFixedFocus -> 20 to 26
-            minFocusDistanceCm != null -> {
-                val low = minFocusDistanceCm.coerceAtLeast(10)
-                low to (low + 7)
-            }
-            isCloseUpMode -> 15 to 22
-            else -> 14 to 22
-        }
-        return if (isBn) "$lowCm–$highCm সেমি" else "$lowCm–$highCm cm"
-    }
-
-    /**
-     * Computes a fast subsampled mean gradient sharpness score inside the centered barcode ROI
-     * from a Y-plane ByteBuffer. Higher values indicate crisper edges (sharp focus); low values
-     * (< [BLUR_SHARPNESS_THRESHOLD]) indicate out-of-focus blur or blank background.
-     */
-    fun computeCenterSharpness(
-        yBuffer: ByteBuffer,
-        width: Int,
-        height: Int,
-        rowStride: Int,
-        pixelStride: Int,
-        rotationDegrees: Int = 0,
-        roi: NormalizedScanRect = DEFAULT_CENTERED_ROI,
-        step: Int = 6
-    ): Double {
-        if (width < 16 || height < 16 || rowStride <= 0 || pixelStride <= 0) return 0.0
-        val crop = computeSensorCropRect(width, height, rotationDegrees, roi)
-        val safeStep = step.coerceAtLeast(1)
-        val endX = (crop.right - safeStep).coerceAtMost(width - 1 - safeStep)
-        val endY = (crop.bottom - safeStep).coerceAtMost(height - 1 - safeStep)
-        if (endX <= crop.left || endY <= crop.top) return 0.0
-
-        val dup = yBuffer.duplicate()
-        val limit = dup.limit()
-        var gradientSum = 0L
-        var samples = 0L
-
-        var y = crop.top
-        while (y < endY) {
-            val rowBase = y * rowStride
-            val nextRowBase = (y + safeStep) * rowStride
-            var x = crop.left
-            while (x < endX) {
-                val idx = rowBase + x * pixelStride
-                val rightIdx = rowBase + (x + safeStep) * pixelStride
-                val downIdx = nextRowBase + x * pixelStride
-                if (idx >= 0 && rightIdx < limit && downIdx < limit) {
-                    val p = dup.get(idx).toInt() and 0xFF
-                    val pr = dup.get(rightIdx).toInt() and 0xFF
-                    val pd = dup.get(downIdx).toInt() and 0xFF
-                    gradientSum += abs(p - pr) + abs(p - pd)
-                    samples++
-                }
-                x += safeStep
-            }
-            y += safeStep
-        }
-        return if (samples > 0L) gradientSum.toDouble() / samples.toDouble() else 0.0
-    }
-
-    /**
-     * Pure ByteArray convenience overload for JVM unit testing of center-ROI sharpness.
-     */
-    fun computeCenterSharpness(
-        yBytes: ByteArray,
-        width: Int,
-        height: Int,
-        rotationDegrees: Int = 0,
-        roi: NormalizedScanRect = DEFAULT_CENTERED_ROI,
-        step: Int = 4
-    ): Double {
-        if (width <= 0 || height <= 0 || yBytes.size < width * height) return 0.0
-        return computeCenterSharpness(
-            yBuffer = ByteBuffer.wrap(yBytes),
-            width = width,
-            height = height,
-            rowStride = width,
-            pixelStride = 1,
-            rotationDegrees = rotationDegrees,
-            roi = roi,
-            step = step
-        )
     }
 
     /**
@@ -805,8 +438,308 @@ object BarcodeScannerEngine {
 }
 
 /**
+ * Full-frame ML Kit barcode analyzer matching the classic POS scanner:
+ * - Decodes FULL camera frame using `imageInfo.rotationDegrees` (no ROI cropping)
+ * - Accepts ONLY 1D formats (EAN-13, EAN-8, UPC-A, UPC-E, Code 128, Code 39, Code 93, Codabar, ITF)
+ * - Ignores the same barcode for 1500 ms
+ */
+class BarcodeAnalyzer(
+    private val scanner: BarcodeScanner? = null,
+    private val callbackExecutor: Executor,
+    private val debouncer: ScanDebouncer = ScanDebouncer(BarcodeScannerEngine.SAME_BARCODE_DEBOUNCE_MS),
+    private val wallClockMs: () -> Long = { System.currentTimeMillis() },
+    private val elapsedClockMs: () -> Long = { SystemClock.elapsedRealtime() },
+    private val isActive: () -> Boolean = { true },
+    private val onLowLightChanged: ((Boolean) -> Unit)? = null,
+    private val onInFlightStarted: (() -> Unit)? = null,
+    private val onInFlightFinished: (() -> Unit)? = null,
+    private val onTelemetry: ((ScannerTelemetry) -> Unit)? = null,
+    private val onBarcodeDecoded: (DecodedBarcodeResult) -> Unit
+) : ImageAnalysis.Analyzer {
+
+    private val activeScanner: BarcodeScanner by lazy {
+        scanner ?: BarcodeScanning.getClient(BarcodeScannerEngine.buildScannerOptions())
+    }
+
+    private val frameGuard = ContinuousFrameGuard(
+        sameCodeCooldownMs = BarcodeScannerEngine.SAME_BARCODE_DEBOUNCE_MS,
+        minAbsentGapMs = BarcodeScannerEngine.MIN_ABSENT_GAP_MS
+    )
+    private val isFrameInFlight = AtomicBoolean(false)
+    private val lowLightDetector = LowLightDetector()
+    private var lastLowLight: Boolean = false
+    private var lastLumaCheckMs: Long = 0L
+    private var fpsWindowStartMs: Long = 0L
+    private var fpsFrameCount: Int = 0
+    @Volatile private var currentFps: Float = 0f
+    @Volatile private var lastRawValue: String = ""
+    @Volatile private var lastFormatName: String = ""
+    @Volatile private var lastDecodeTimeMs: Long? = null
+
+    fun resetSessionState() {
+        isFrameInFlight.set(false)
+        debouncer.reset()
+        frameGuard.reset()
+        lowLightDetector.reset()
+        lastLowLight = false
+        lastLumaCheckMs = 0L
+        fpsWindowStartMs = 0L
+        fpsFrameCount = 0
+        currentFps = 0f
+        lastRawValue = ""
+        lastFormatName = ""
+        lastDecodeTimeMs = null
+    }
+
+    /**
+     * Pure-JVM helper to process decoded `(rawValue, format)` candidates through format filtering
+     * and 1500 ms duplicate suppression.
+     */
+    fun filterAndAcceptCandidates(
+        candidates: List<Pair<String?, Int>>,
+        decodeTimeMs: Long = 0L
+    ): DecodedBarcodeResult? {
+        val result = BarcodeScannerEngine.selectSupportedBarcode(
+            candidates = candidates,
+            decodeTimeMs = decodeTimeMs
+        ) ?: return null
+        if (!debouncer.shouldAccept(result.rawValue, wallClockMs())) {
+            return null
+        }
+        return result
+    }
+
+    @SuppressLint("UnsafeOptInUsageError")
+    override fun analyze(imageProxy: ImageProxy) {
+        val proxyClosed = AtomicBoolean(false)
+        fun closeProxyOnce() {
+            if (proxyClosed.compareAndSet(false, true)) {
+                try {
+                    imageProxy.close()
+                } catch (t: Throwable) {
+                    Log.e("ScannerClose", "Error closing ImageProxy", t)
+                }
+            }
+        }
+
+        if (!isActive()) {
+            closeProxyOnce()
+            return
+        }
+
+        if (!isFrameInFlight.compareAndSet(false, true)) {
+            closeProxyOnce()
+            return
+        }
+
+        fun releaseInFlightSlot() {
+            isFrameInFlight.set(false)
+            closeProxyOnce()
+        }
+
+        try {
+            val nowWall = wallClockMs()
+            val nowElapsed = elapsedClockMs()
+            val frameWidth = imageProxy.width
+            val frameHeight = imageProxy.height
+            val rotationDegrees = BarcodeScannerEngine.normalizeRotationDegrees(
+                imageProxy.imageInfo.rotationDegrees
+            )
+
+            // FPS measurement
+            if (fpsWindowStartMs == 0L) {
+                fpsWindowStartMs = nowElapsed
+            }
+            fpsFrameCount++
+            val fpsElapsed = nowElapsed - fpsWindowStartMs
+            if (fpsElapsed >= 500L) {
+                currentFps = (fpsFrameCount * 1000f) / fpsElapsed.toFloat()
+                fpsWindowStartMs = nowElapsed
+                fpsFrameCount = 0
+            }
+
+            // Optional low-light luma sampling for flashlight suggestion
+            if (onLowLightChanged != null && nowWall - lastLumaCheckMs >= 350L && imageProxy.planes.isNotEmpty()) {
+                lastLumaCheckMs = nowWall
+                val yPlane = imageProxy.planes[0]
+                val avgLuma = BarcodeScannerEngine.computeAverageLuma(
+                    yBuffer = yPlane.buffer,
+                    width = frameWidth,
+                    height = frameHeight,
+                    rowStride = yPlane.rowStride,
+                    pixelStride = yPlane.pixelStride
+                )
+                val dark = lowLightDetector.onSample(avgLuma)
+                if (dark != lastLowLight && isActive()) {
+                    lastLowLight = dark
+                    callbackExecutor.execute {
+                        if (isActive()) {
+                            onLowLightChanged.invoke(dark)
+                        }
+                    }
+                }
+            }
+
+            val mediaImage = imageProxy.image
+            if (mediaImage == null || !isActive()) {
+                releaseInFlightSlot()
+                return
+            }
+
+            // Full-frame InputImage with imageInfo.rotationDegrees (no cropping)
+            val inputImage = InputImage.fromMediaImage(mediaImage, rotationDegrees)
+            val decodeStartElapsed = elapsedClockMs()
+
+            onInFlightStarted?.invoke()
+            if (!isActive()) {
+                releaseInFlightSlot()
+                onInFlightFinished?.invoke()
+                return
+            }
+
+            activeScanner.process(inputImage)
+                .addOnSuccessListener(callbackExecutor) { barcodes ->
+                    if (!isActive()) return@addOnSuccessListener
+                    val completionElapsed = elapsedClockMs()
+                    val decodeElapsed = (completionElapsed - decodeStartElapsed).coerceAtLeast(0L)
+                    lastDecodeTimeMs = decodeElapsed
+                    val candidates = barcodes.map { it.rawValue to it.format }
+                    val accepted = frameGuard.processFrame(
+                        candidates = candidates,
+                        nowElapsedMs = completionElapsed,
+                        decodeTimeMs = decodeElapsed
+                    )
+                    if (accepted != null) {
+                        lastRawValue = accepted.rawValue
+                        lastFormatName = accepted.formatName
+                        onBarcodeDecoded(accepted)
+                    }
+                    onTelemetry?.invoke(
+                        ScannerTelemetry(
+                            analysisWidth = frameWidth,
+                            analysisHeight = frameHeight,
+                            fps = currentFps,
+                            decodeTimeMs = decodeElapsed,
+                            lastRawValue = lastRawValue,
+                            lastFormatName = lastFormatName,
+                            rotationDegrees = rotationDegrees
+                        )
+                    )
+                }
+                .addOnFailureListener(callbackExecutor) { e ->
+                    if (isActive()) {
+                        Log.e("BarcodeAnalyzer", "ML Kit barcode process failed", e)
+                    }
+                }
+                .addOnCompleteListener(callbackExecutor) {
+                    releaseInFlightSlot()
+                    onInFlightFinished?.invoke()
+                }
+        } catch (t: Throwable) {
+            Log.e("BarcodeAnalyzer", "Analyzer frame error", t)
+            releaseInFlightSlot()
+        }
+    }
+}
+
+/**
+ * Per-code continuous-frame anti-double-scan guard for live camera streams:
+ * 1) Filters strictly to supported 1D formats (ignores QR & all 2D formats).
+ * 2) Tracks cooldown & frame presence independently per canonical barcode key (`UPC-A` <-> `0`-prefixed
+ *    `EAN-13`), so spurious 1-frame noise or another barcode in view never resets an active cooldown.
+ * 3) Requires BOTH [sameCodeCooldownMs] (1500 ms) AND an absent gap >= [minAbsentGapMs] (450 ms)
+ *    before the exact same barcode can fire again, eliminating stationary double-scans while allowing
+ *    different barcodes to scan immediately with zero delay.
+ */
+class ContinuousFrameGuard(
+    private val sameCodeCooldownMs: Long = BarcodeScannerEngine.SAME_BARCODE_DEBOUNCE_MS,
+    private val minAbsentGapMs: Long = BarcodeScannerEngine.MIN_ABSENT_GAP_MS
+) {
+    private data class CodeTrackState(
+        var lastSeenAtMs: Long,
+        var lastAcceptedAtMs: Long,
+        var hasLeftFrameSinceAccept: Boolean
+    )
+
+    private val tracked = HashMap<String, CodeTrackState>()
+
+    @Synchronized
+    fun processFrame(
+        candidates: List<Pair<String?, Int>>,
+        nowElapsedMs: Long,
+        decodeTimeMs: Long = 0L
+    ): DecodedBarcodeResult? {
+        if (candidates.isEmpty()) return null
+
+        val validCandidates = ArrayList<Pair<String, DecodedBarcodeResult>>(candidates.size)
+        val seenKeysThisFrame = HashSet<String>(candidates.size)
+
+        for ((raw, format) in candidates) {
+            val trimmed = raw?.trim()
+            if (trimmed.isNullOrBlank() || !BarcodeScannerEngine.isSupportedFormat(format)) {
+                continue
+            }
+            val key = BarcodeScannerEngine.canonicalBarcodeKey(trimmed, format)
+            if (key.isEmpty()) continue
+
+            if (seenKeysThisFrame.add(key)) {
+                val existing = tracked[key]
+                if (existing != null) {
+                    if ((nowElapsedMs - existing.lastSeenAtMs) >= minAbsentGapMs) {
+                        existing.hasLeftFrameSinceAccept = true
+                    }
+                    existing.lastSeenAtMs = nowElapsedMs
+                }
+            }
+
+            validCandidates.add(
+                key to DecodedBarcodeResult(
+                    rawValue = trimmed,
+                    format = format,
+                    formatName = BarcodeScannerEngine.formatName(format),
+                    decodeTimeMs = decodeTimeMs
+                )
+            )
+        }
+
+        if (validCandidates.isEmpty()) return null
+
+        // Prune stale entries older than 30s if map grows
+        if (tracked.size > 64) {
+            val cutoff = nowElapsedMs - 30_000L
+            tracked.entries.removeAll { it.value.lastSeenAtMs < cutoff }
+        }
+
+        for ((key, result) in validCandidates) {
+            val existing = tracked[key]
+            if (existing == null) {
+                tracked[key] = CodeTrackState(
+                    lastSeenAtMs = nowElapsedMs,
+                    lastAcceptedAtMs = nowElapsedMs,
+                    hasLeftFrameSinceAccept = false
+                )
+                return result
+            }
+            val cooldownPassed = (nowElapsedMs - existing.lastAcceptedAtMs) >= sameCodeCooldownMs
+            if (cooldownPassed && existing.hasLeftFrameSinceAccept) {
+                existing.lastAcceptedAtMs = nowElapsedMs
+                existing.hasLeftFrameSinceAccept = false
+                return result
+            }
+        }
+
+        return null
+    }
+
+    @Synchronized
+    fun reset() {
+        tracked.clear()
+    }
+}
+
+/**
  * Debouncer for continuous POS scanning:
- * - Ignores the SAME barcode for [sameCodeCooldownMs] (1.5 seconds).
+ * - Ignores the SAME barcode for [sameCodeCooldownMs] (1500 ms).
  * - Accepts any DIFFERENT barcode immediately with zero artificial delay.
  */
 class ScanDebouncer(
@@ -815,6 +748,7 @@ class ScanDebouncer(
     private var lastCode: String = ""
     private var lastAcceptedAtMs: Long = 0L
 
+    @Synchronized
     fun shouldAccept(code: String, nowMs: Long): Boolean {
         val clean = code.trim()
         if (clean.isEmpty()) return false
@@ -826,6 +760,7 @@ class ScanDebouncer(
         return true
     }
 
+    @Synchronized
     fun reset() {
         lastCode = ""
         lastAcceptedAtMs = 0L
@@ -866,102 +801,6 @@ class LowLightDetector(
     fun reset() {
         consecutiveDarkFrames = 0
         isLowLight = false
-    }
-}
-
-/**
- * Smart blur / AF-stall watchdog for barcode scanning.
- *
- * Triggers a gentle center AF nudge ONLY when:
- * - Multiple consecutive samples inside the scan ROI measure low sharpness (blurry),
- * - No barcode was decoded recently (grace window),
- * - The user did not just manually tap to focus / change mode (grace window),
- * - The cooldown since the previous auto-nudge has elapsed, AND
- * - The camera isn't just sitting idle staring at an unchanged blank surface (capped retries
- *   until scene luminance shifts).
- */
-class FocusStallDetector(
-    private val blurSharpnessThreshold: Double = BarcodeScannerEngine.BLUR_SHARPNESS_THRESHOLD,
-    private val confirmBlurryFrames: Int = BarcodeScannerEngine.BLUR_CONFIRM_FRAMES,
-    private val nudgeCooldownMs: Long = BarcodeScannerEngine.AUTO_REFOCUS_COOLDOWN_MS,
-    private val postDecodeGraceMs: Long = 1800L,
-    private val manualInteractionGraceMs: Long = 2800L,
-    private val maxConsecutiveNudgesWithoutSceneChange: Int = 2,
-    private val sceneChangeLumaDelta: Double = 10.0
-) {
-    private var consecutiveBlurryFrames = 0
-    private var consecutiveNudges = 0
-    private var lastNudgeMs = 0L
-    private var lastDecodeMs = 0L
-    private var lastManualInteractionMs = 0L
-    private var lastNudgeSceneLuma: Double? = null
-
-    fun onSample(sharpness: Double, averageLuma: Double, nowMs: Long): Boolean {
-        // Detect if a new object entered the scene since the last stalled nudge
-        val refLuma = lastNudgeSceneLuma
-        if (refLuma != null && abs(averageLuma - refLuma) >= sceneChangeLumaDelta) {
-            consecutiveNudges = 0
-            lastNudgeSceneLuma = null
-        }
-
-        if (sharpness >= blurSharpnessThreshold) {
-            consecutiveBlurryFrames = 0
-            consecutiveNudges = 0
-            lastNudgeSceneLuma = null
-            return false
-        }
-
-        // Respect grace periods after successful decode, manual tap/mode toggle, or recent auto-nudge
-        if (lastDecodeMs > 0L && (nowMs - lastDecodeMs) < postDecodeGraceMs) {
-            consecutiveBlurryFrames = 0
-            return false
-        }
-        if (lastManualInteractionMs > 0L && (nowMs - lastManualInteractionMs) < manualInteractionGraceMs) {
-            consecutiveBlurryFrames = 0
-            return false
-        }
-        if (lastNudgeMs > 0L && (nowMs - lastNudgeMs) < nudgeCooldownMs) {
-            consecutiveBlurryFrames = 0
-            return false
-        }
-        if (consecutiveNudges >= maxConsecutiveNudgesWithoutSceneChange) {
-            consecutiveBlurryFrames = 0
-            return false
-        }
-
-        consecutiveBlurryFrames++
-        if (consecutiveBlurryFrames < confirmBlurryFrames) {
-            return false
-        }
-
-        consecutiveBlurryFrames = 0
-        consecutiveNudges++
-        lastNudgeMs = nowMs
-        lastNudgeSceneLuma = averageLuma
-        return true
-    }
-
-    fun onBarcodeDecoded(nowMs: Long) {
-        lastDecodeMs = nowMs
-        consecutiveBlurryFrames = 0
-        consecutiveNudges = 0
-        lastNudgeSceneLuma = null
-    }
-
-    fun onManualFocusOrModeChange(nowMs: Long) {
-        lastManualInteractionMs = nowMs
-        consecutiveBlurryFrames = 0
-        consecutiveNudges = 0
-        lastNudgeSceneLuma = null
-    }
-
-    fun reset() {
-        consecutiveBlurryFrames = 0
-        consecutiveNudges = 0
-        lastNudgeMs = 0L
-        lastDecodeMs = 0L
-        lastManualInteractionMs = 0L
-        lastNudgeSceneLuma = null
     }
 }
 

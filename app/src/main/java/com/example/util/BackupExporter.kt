@@ -235,9 +235,10 @@ object BackupExporter {
             }
         })
 
-        root.put("salesCount", bundle.sales.size)
+        val activeSales = bundle.sales.filter { !it.isDeleted }
+        root.put("salesCount", activeSales.size)
         root.put("sales", JSONArray().apply {
-            bundle.sales.forEach { s ->
+            activeSales.forEach { s ->
                 put(JSONObject().apply {
                     put("id", s.id)
                     put("datetime", s.datetime)
@@ -293,6 +294,8 @@ object BackupExporter {
                     put("customerId", r.customerId)
                     put("customerName", r.customerName)
                     put("totalRefundAmount", r.totalRefundAmount)
+                    put("returnedAmount", r.returnedAmount)
+                    put("exchangeAmount", r.exchangeAmount)
                     put("paymentMode", r.paymentMode)
                     put("type", r.type)
                     put("note", r.note)
@@ -605,7 +608,7 @@ object BackupExporter {
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
                     val id = o.optString("id").trim()
-                    if (id.isBlank()) continue
+                    if (id.isBlank() || o.optBoolean("isDeleted", false)) continue
                     sales.add(
                         Sale(
                             id = id,
@@ -627,6 +630,9 @@ object BackupExporter {
                             staffId = o.optString("staffId"),
                             staffName = o.optString("staffName"),
                             dueDate = o.optString("dueDate"),
+                            createdByDeviceId = o.optString("createdByDeviceId"),
+                            createdByDeviceName = o.optString("createdByDeviceName"),
+                            duplicateDismissed = o.optBoolean("duplicateDismissed", false),
                             needsSync = true
                         )
                     )
@@ -664,6 +670,8 @@ object BackupExporter {
                             customerId = o.optString("customerId"),
                             customerName = o.optString("customerName"),
                             totalRefundAmount = o.optDouble("totalRefundAmount", 0.0).let { if (it.isNaN()) 0.0 else it },
+                            returnedAmount = o.optDouble("returnedAmount", 0.0).let { if (it.isNaN()) 0.0 else it },
+                            exchangeAmount = o.optDouble("exchangeAmount", 0.0).let { if (it.isNaN()) 0.0 else it },
                             paymentMode = o.optString("paymentMode", "CASH").ifBlank { "CASH" },
                             type = o.optString("type", "RETURN").ifBlank { "RETURN" },
                             note = o.optString("note"),

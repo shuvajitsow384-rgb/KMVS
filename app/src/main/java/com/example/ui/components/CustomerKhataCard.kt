@@ -354,6 +354,16 @@ fun CustomerKhataCard(
                                 }
                             }
                         }
+
+                        if (customer.loyaltyPoints > 0.0 || customer.lifetimeLoyaltyPoints > 0.0) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            LoyaltyTierBadge(
+                                tier = com.example.util.LoyaltyCouponCalculator.resolveTier(customer),
+                                points = customer.loyaltyPoints,
+                                isBn = isBn,
+                                modifier = Modifier.testTag("khata_card_loyalty_badge_${customer.id}")
+                            )
+                        }
                     }
                 }
 

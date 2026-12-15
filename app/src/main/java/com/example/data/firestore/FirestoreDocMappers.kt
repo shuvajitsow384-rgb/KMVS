@@ -1,13 +1,17 @@
 package com.example.data.firestore
 
+import com.example.data.model.CashDrawerMovement
+import com.example.data.model.CashRegisterClosing
 import com.example.data.model.Customer
 import com.example.data.model.Expense
 import com.example.data.model.LedgerEntry
+import com.example.data.model.LoyaltyTransaction
 import com.example.data.model.Product
 import com.example.data.model.ProductBatch
 import com.example.data.model.Purchase
 import com.example.data.model.PurchaseItem
 import com.example.data.model.ReturnItem
+import com.example.data.model.RewardCoupon
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.model.SaleReturn
@@ -116,6 +120,8 @@ internal object FirestoreDocMappers {
             bulkUnitType = data["bulkUnitType"]?.toString() ?: "",
             bulkQuantity = asDouble(data["bulkQuantity"]) ?: 0.0,
             bulkPrice = asDouble(data["bulkPrice"]) ?: 0.0,
+            isDeleted = asBoolean(data["isDeleted"]) ?: false,
+            deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
             needsSync = true
         )
     }
@@ -179,6 +185,11 @@ internal object FirestoreDocMappers {
             interestExempt = asBoolean(data["interestExempt"]) ?: false,
             customInterestRate = asDouble(data["customInterestRate"]) ?: 0.0,
             customGracePeriodDays = asInt(data["customGracePeriodDays"]) ?: 0,
+            loyaltyPoints = asDouble(data["loyaltyPoints"]) ?: 0.0,
+            lifetimeLoyaltyPoints = asDouble(data["lifetimeLoyaltyPoints"]) ?: 0.0,
+            lastPurchaseAt = extractTimestampMillis(data["lastPurchaseAt"]) ?: 0L,
+            isDeleted = asBoolean(data["isDeleted"]) ?: false,
+            deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
             needsSync = true
         )
     }
@@ -304,8 +315,63 @@ internal object FirestoreDocMappers {
                 ?: data["discountApprovedBy"]?.toString()?.takeIf { it.isNotBlank() },
             publicBillToken = data["publicBillToken"]?.toString() ?: "",
             billLinkSharedAtMs = (data["billLinkSharedAtMs"] as? Number)?.toLong() ?: 0L,
+            heldByDeviceId = data["heldByDeviceId"]?.toString() ?: "",
+            heldByDeviceName = data["heldByDeviceName"]?.toString() ?: "",
+            createdByDeviceId = data["createdByDeviceId"]?.toString() ?: "",
+            createdByDeviceName = data["createdByDeviceName"]?.toString() ?: "",
+            duplicateDismissed = asBoolean(data["duplicateDismissed"]) ?: false,
+            loyaltyPointsEarned = asDouble(data["loyaltyPointsEarned"]) ?: 0.0,
+            loyaltyPointsRedeemed = asDouble(data["loyaltyPointsRedeemed"]) ?: 0.0,
+            loyaltyDiscountAmount = asDouble(data["loyaltyDiscountAmount"]) ?: 0.0,
+            appliedCouponCode = data["appliedCouponCode"]?.toString() ?: "",
+            couponDiscountAmount = asDouble(data["couponDiscountAmount"]) ?: 0.0,
+            isDeleted = asBoolean(data["isDeleted"]) ?: false,
+            deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
             needsSync = true
         )
+    }
+
+    fun docToHeldBillWithItems(doc: DocumentSnapshot): Pair<Sale, List<SaleItem>>? =
+        doc.data?.let { mapToHeldBillWithItems(doc.id, it) }
+
+    fun mapToHeldBillWithItems(rawId: String, data: Map<String, Any?>): Pair<Sale, List<SaleItem>>? {
+        val id = (data["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() }) ?: rawId.trim()
+        if (id.isBlank()) return null
+
+        val sale = Sale(
+            id = id,
+            datetime = extractTimestampMillis(data["datetime"])
+                ?: extractTimestampMillis(data["timestamp"])
+                ?: System.currentTimeMillis(),
+            totalAmount = asDouble(data["totalAmount"]) ?: 0.0,
+            discount = asDouble(data["discount"]) ?: 0.0,
+            discountType = data["discountType"]?.toString() ?: "",
+            discountValue = asDouble(data["discountValue"]) ?: 0.0,
+            finalAmount = asDouble(data["finalAmount"])
+                ?: asDouble(data["totalAmount"])
+                ?: 0.0,
+            paymentMode = "HOLD",
+            customerId = data["customerId"]?.toString() ?: "",
+            customerName = data["customerName"]?.toString() ?: "",
+            isHeld = true,
+            notes = data["notes"]?.toString() ?: "",
+            receivedAmount = 0.0,
+            dueAmount = 0.0,
+            previousBalance = asDouble(data["previousBalance"]) ?: 0.0,
+            khataDeposit = 0.0,
+            staffId = data["staffId"]?.toString() ?: "",
+            staffName = data["staffName"]?.toString() ?: "",
+            dueDate = "",
+            roundOffPaise = (data["roundOffPaise"] as? Number)?.toLong() ?: 0L,
+            discountPaise = (data["discountPaise"] as? Number)?.toLong()
+                ?: com.example.util.CompleteOrderCheckoutLogic.rupeesToPaise(asDouble(data["discount"]) ?: 0.0),
+            discountPercent = asDouble(data["discountPercent"]) ?: 0.0,
+            heldByDeviceId = data["heldByDeviceId"]?.toString() ?: "",
+            heldByDeviceName = data["heldByDeviceName"]?.toString() ?: "",
+            needsSync = false
+        )
+        val items = extractEmbeddedSaleItemsFromMap(data, id)
+        return sale to items
     }
 
     fun docToSaleItem(doc: DocumentSnapshot): SaleItem? {
@@ -385,10 +451,14 @@ internal object FirestoreDocMappers {
             id = (data["id"] as? String)?.ifBlank { id } ?: id,
             saleId = data["saleId"] as? String ?: "",
             voucherNumber = (data["voucherNumber"] as? String)?.ifBlank { id } ?: id,
-            datetime = extractTimestampMillis(data["datetime"]) ?: System.currentTimeMillis(),
+            datetime = extractTimestampMillis(data["datetime"])
+                ?: extractTimestampMillis(data["timestamp"])
+                ?: System.currentTimeMillis(),
             customerId = data["customerId"] as? String ?: "",
             customerName = data["customerName"] as? String ?: "Walk-in Customer",
             totalRefundAmount = asDouble(data["totalRefundAmount"]) ?: 0.0,
+            returnedAmount = asDouble(data["returnedAmount"]) ?: 0.0,
+            exchangeAmount = asDouble(data["exchangeAmount"]) ?: 0.0,
             paymentMode = data["paymentMode"] as? String ?: "CASH",
             type = data["type"] as? String ?: "RETURN",
             note = data["note"] as? String ?: "",
@@ -398,24 +468,63 @@ internal object FirestoreDocMappers {
         )
     }
 
-    fun docToReturnItem(doc: DocumentSnapshot): ReturnItem? =
-        doc.data?.let { mapToReturnItem(doc.id, it) }
+    fun docToReturnItem(doc: DocumentSnapshot): ReturnItem? {
+        val data = doc.data ?: return null
+        return mapToReturnItem(
+            fallbackId = doc.id,
+            fallbackReturnId = data["returnId"]?.toString() ?: "",
+            data = data
+        )
+    }
 
-    fun mapToReturnItem(rawId: String, data: Map<String, Any?>): ReturnItem? {
-        val id = rawId.trim()
+    fun extractEmbeddedReturnItems(doc: DocumentSnapshot, returnId: String): List<ReturnItem> =
+        extractEmbeddedReturnItemsFromMap(doc.data, returnId)
+
+    fun extractEmbeddedReturnItemsFromMap(data: Map<String, Any?>?, returnId: String): List<ReturnItem> {
+        val rawItems = (data?.get("items") as? List<*>)
+            ?: (data?.get("returnItems") as? List<*>)
+            ?: return emptyList()
+        return rawItems.mapIndexedNotNull { idx, raw ->
+            val rawMap = raw as? Map<*, *> ?: return@mapIndexedNotNull null
+            val typedMap = rawMap.entries.associate { (k, v) -> k.toString() to v }
+            mapToReturnItem(
+                fallbackId = "${returnId}_ri_$idx",
+                fallbackReturnId = returnId,
+                data = typedMap
+            )
+        }
+    }
+
+    fun mapToReturnItem(rawId: String, data: Map<String, Any?>): ReturnItem? =
+        mapToReturnItem(
+            fallbackId = rawId,
+            fallbackReturnId = data["returnId"]?.toString() ?: "",
+            data = data
+        )
+
+    fun mapToReturnItem(
+        fallbackId: String,
+        fallbackReturnId: String,
+        data: Map<String, Any?>
+    ): ReturnItem? {
+        val id = (data["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() }) ?: fallbackId.trim()
         if (id.isBlank()) return null
+        val resolvedReturnId = (data["returnId"]?.toString()?.trim()?.takeIf { it.isNotBlank() }) ?: fallbackReturnId.trim()
+        val qty = asDouble(data["quantity"]) ?: asDouble(data["qty"]) ?: 0.0
+        val unitPrice = asDouble(data["unitPrice"]) ?: asDouble(data["price"]) ?: 0.0
+        val rawSubtotal = asDouble(data["subtotal"]) ?: 0.0
 
         return ReturnItem(
-            id = (data["id"] as? String)?.ifBlank { id } ?: id,
-            returnId = data["returnId"] as? String ?: "",
-            productId = data["productId"] as? String ?: "",
-            productNameEn = data["productNameEn"] as? String ?: "",
-            productNameBn = data["productNameBn"] as? String ?: "",
-            unitType = data["unitType"] as? String ?: "piece",
-            quantity = asDouble(data["quantity"]) ?: 0.0,
-            unitPrice = asDouble(data["unitPrice"]) ?: 0.0,
-            subtotal = asDouble(data["subtotal"]) ?: 0.0,
-            action = data["action"] as? String ?: "refund"
+            id = id,
+            returnId = resolvedReturnId,
+            productId = data["productId"]?.toString() ?: "",
+            productNameEn = data["productNameEn"]?.toString() ?: data["nameEn"]?.toString() ?: "",
+            productNameBn = data["productNameBn"]?.toString() ?: data["nameBn"]?.toString() ?: "",
+            unitType = data["unitType"]?.toString()?.takeIf { it.isNotBlank() } ?: "piece",
+            quantity = qty,
+            unitPrice = unitPrice,
+            subtotal = if (rawSubtotal > 0.0 || qty <= 0.0) rawSubtotal else unitPrice * qty,
+            action = data["action"]?.toString()?.ifBlank { "refund" } ?: "refund"
         )
     }
 
@@ -503,7 +612,132 @@ internal object FirestoreDocMappers {
             note = data["note"]?.toString() ?: "",
             referenceId = data["referenceId"]?.toString() ?: "",
             dueDate = data["dueDate"]?.toString() ?: "",
+            isDeleted = asBoolean(data["isDeleted"]) ?: false,
+            deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
             needsSync = true
+        )
+    }
+
+    fun docToCashRegisterClosing(doc: DocumentSnapshot): CashRegisterClosing? =
+        doc.data?.let { mapToCashRegisterClosing(doc.id, it) }
+
+    fun mapToCashRegisterClosing(rawId: String, data: Map<String, Any?>): CashRegisterClosing? {
+        val id = rawId.trim()
+        if (id.isBlank()) return null
+        val now = System.currentTimeMillis()
+        val updatedAt = extractTimestampMillis(data["updatedAt"]) ?: now
+        return CashRegisterClosing(
+            id = (data["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() }) ?: id,
+            shiftDate = data["shiftDate"]?.toString() ?: "",
+            openedAt = extractTimestampMillis(data["openedAt"]) ?: 0L,
+            closedAt = extractTimestampMillis(data["closedAt"]) ?: now,
+            openingFloat = asDouble(data["openingFloat"]) ?: 0.0,
+            expectedCash = asDouble(data["expectedCash"]) ?: 0.0,
+            countedCash = asDouble(data["countedCash"]) ?: 0.0,
+            variance = asDouble(data["variance"]) ?: 0.0,
+            cashSalesTotal = asDouble(data["cashSalesTotal"]) ?: 0.0,
+            upiSalesTotal = asDouble(data["upiSalesTotal"]) ?: 0.0,
+            creditSalesTotal = asDouble(data["creditSalesTotal"]) ?: 0.0,
+            khataCashCollected = asDouble(data["khataCashCollected"]) ?: 0.0,
+            cashRefundsTotal = asDouble(data["cashRefundsTotal"]) ?: 0.0,
+            cashExpensesTotal = asDouble(data["cashExpensesTotal"]) ?: 0.0,
+            cashPurchasesTotal = asDouble(data["cashPurchasesTotal"]) ?: 0.0,
+            cashPayrollTotal = asDouble(data["cashPayrollTotal"]) ?: 0.0,
+            cashAddedTotal = asDouble(data["cashAddedTotal"]) ?: 0.0,
+            cashDroppedTotal = asDouble(data["cashDroppedTotal"]) ?: 0.0,
+            retainedFloatForNextDay = asDouble(data["retainedFloatForNextDay"]) ?: 0.0,
+            handedOverAmount = asDouble(data["handedOverAmount"]) ?: 0.0,
+            denominationsJson = data["denominationsJson"]?.toString() ?: "{}",
+            closedByStaffId = data["closedByStaffId"]?.toString() ?: "",
+            closedByStaffName = data["closedByStaffName"]?.toString() ?: "",
+            deviceId = data["deviceId"]?.toString() ?: "",
+            deviceName = data["deviceName"]?.toString() ?: "",
+            notes = data["notes"]?.toString() ?: "",
+            updatedAt = updatedAt,
+            isDeleted = asBoolean(data["isDeleted"]) ?: false,
+            deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
+            needsSync = false
+        )
+    }
+
+    fun docToCashDrawerMovement(doc: DocumentSnapshot): CashDrawerMovement? =
+        doc.data?.let { mapToCashDrawerMovement(doc.id, it) }
+
+    fun mapToCashDrawerMovement(rawId: String, data: Map<String, Any?>): CashDrawerMovement? {
+        val id = rawId.trim()
+        if (id.isBlank()) return null
+        val now = System.currentTimeMillis()
+        val updatedAt = extractTimestampMillis(data["updatedAt"]) ?: now
+        return CashDrawerMovement(
+            id = (data["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() }) ?: id,
+            datetime = extractTimestampMillis(data["datetime"]) ?: now,
+            type = data["type"]?.toString()?.ifBlank { "CASH_DROP" } ?: "CASH_DROP",
+            amount = asDouble(data["amount"]) ?: 0.0,
+            note = data["note"]?.toString() ?: "",
+            staffId = data["staffId"]?.toString() ?: "",
+            staffName = data["staffName"]?.toString() ?: "",
+            deviceId = data["deviceId"]?.toString() ?: "",
+            deviceName = data["deviceName"]?.toString() ?: "",
+            updatedAt = updatedAt,
+            isDeleted = asBoolean(data["isDeleted"]) ?: false,
+            deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
+            needsSync = false
+        )
+    }
+
+    fun docToRewardCoupon(doc: DocumentSnapshot): RewardCoupon? =
+        doc.data?.let { mapToRewardCoupon(doc.id, it) }
+
+    fun mapToRewardCoupon(rawId: String, data: Map<String, Any?>): RewardCoupon? {
+        val id = rawId.trim()
+        if (id.isBlank()) return null
+        val now = System.currentTimeMillis()
+        val updatedAt = extractTimestampMillis(data["updatedAt"]) ?: now
+        return RewardCoupon(
+            id = (data["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() }) ?: id,
+            code = data["code"]?.toString() ?: "",
+            titleEn = data["titleEn"]?.toString() ?: "",
+            titleBn = data["titleBn"]?.toString() ?: "",
+            discountType = data["discountType"]?.toString()?.ifBlank { "FLAT" } ?: "FLAT",
+            discountValue = asDouble(data["discountValue"]) ?: 0.0,
+            minBillAmount = asDouble(data["minBillAmount"]) ?: 0.0,
+            maxDiscountAmount = asDouble(data["maxDiscountAmount"]) ?: 0.0,
+            maxTotalUses = asInt(data["maxTotalUses"]) ?: 0,
+            usedCount = asInt(data["usedCount"]) ?: 0,
+            expiryTimestamp = extractTimestampMillis(data["expiryTimestamp"]) ?: 0L,
+            isActive = asBoolean(data["isActive"]) ?: true,
+            createdAt = extractTimestampMillis(data["createdAt"]) ?: now,
+            updatedAt = updatedAt,
+            isDeleted = asBoolean(data["isDeleted"]) ?: false,
+            deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
+            needsSync = false
+        )
+    }
+
+    fun docToLoyaltyTransaction(doc: DocumentSnapshot): LoyaltyTransaction? =
+        doc.data?.let { mapToLoyaltyTransaction(doc.id, it) }
+
+    fun mapToLoyaltyTransaction(rawId: String, data: Map<String, Any?>): LoyaltyTransaction? {
+        val id = rawId.trim()
+        if (id.isBlank()) return null
+        val now = System.currentTimeMillis()
+        val updatedAt = extractTimestampMillis(data["updatedAt"]) ?: now
+        return LoyaltyTransaction(
+            id = (data["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() }) ?: id,
+            customerId = data["customerId"]?.toString() ?: "",
+            customerName = data["customerName"]?.toString() ?: "",
+            saleId = data["saleId"]?.toString() ?: "",
+            type = data["type"]?.toString()?.ifBlank { "EARN" } ?: "EARN",
+            pointsDelta = asDouble(data["pointsDelta"]) ?: 0.0,
+            rupeeValue = asDouble(data["rupeeValue"]) ?: 0.0,
+            datetime = extractTimestampMillis(data["datetime"]) ?: now,
+            note = data["note"]?.toString() ?: "",
+            staffId = data["staffId"]?.toString() ?: "",
+            staffName = data["staffName"]?.toString() ?: "",
+            updatedAt = updatedAt,
+            isDeleted = asBoolean(data["isDeleted"]) ?: false,
+            deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
+            needsSync = false
         )
     }
 
@@ -553,6 +787,11 @@ internal object FirestoreDocMappers {
             }
         }
         else -> null
+    }
+
+    fun extractUpdatedAtMillis(doc: DocumentSnapshot): Long {
+        val raw = doc.data?.get("updatedAt") ?: doc.get("updatedAt")
+        return extractTimestampMillis(raw) ?: 0L
     }
 
     fun extractTimestampMillis(raw: Any?): Long? {

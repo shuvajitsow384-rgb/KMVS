@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -31,7 +32,29 @@ import com.example.ui.theme.appColors
 import com.example.data.ai.AiAdvisorUiState
 import com.example.data.auth.AuthUser
 import com.example.data.model.Product
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.PointOfSale
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 import com.example.ui.components.DailySalesSummaryDialog
+import com.example.ui.components.GallaRegisterDialog
 import com.example.ui.components.OfflineLocalModeDialog
 import com.example.ui.components.ReorderHubDialog
 import com.example.ui.components.SalesHistoryDialog
@@ -40,8 +63,9 @@ import com.example.ui.components.StockOutReportDialog
 import com.example.ui.i18n.AppLanguage
 import com.example.ui.i18n.LanguageState
 import com.example.ui.screens.expense.FullExpenseReportDialog
+import com.example.data.ai.AdvisorIntelligenceEngine
 import com.example.ui.screens.pnl.AiBusinessAdvisorCard
-import com.example.ui.screens.pnl.AiBusinessAdvisorDialog
+import com.example.ui.screens.pnl.UpgradedAiBusinessAdvisorDialog
 import com.example.ui.screens.pnl.BusinessIntelligenceCard
 import com.example.ui.screens.pnl.BusinessIntelligenceDialog
 import com.example.ui.screens.pnl.ChannelBreakdownCard
@@ -107,9 +131,14 @@ fun PnlScreen(
     val syncStatus by viewModel.syncStatus.collectAsState()
     val pendingSyncCount by viewModel.pendingSyncCount.collectAsState()
     val lastSyncTimestamp by viewModel.lastSyncTimestamp.collectAsState()
+    val isLoadingOlderSales by viewModel.isLoadingOlderSales.collectAsState()
+    val isPnlStatsLoaded by viewModel.isPnlStatsLoaded.collectAsState()
     val aiAdvisorState by viewModel.aiAdvisorState.collectAsState()
     val aiAdvisorPeriod by viewModel.aiAdvisorPeriod.collectAsState()
+    val advisorCooldownUntilMs by viewModel.advisorCooldownUntilMs.collectAsState()
     val savedAiAnalyses by viewModel.savedAiAnalyses.collectAsState()
+    val advisorChatMessages by viewModel.advisorChatMessages.collectAsState()
+    val isAdvisorChatBusy by viewModel.isAdvisorChatBusy.collectAsState()
 
     var selectedRangeKey by rememberSaveable { mutableStateOf(PnlTimeRange.TODAY.name) }
     val selectedRange = remember(selectedRangeKey) {
@@ -143,6 +172,7 @@ fun PnlScreen(
     var showRepaymentDetailsDialog by remember { mutableStateOf(false) }
     var showReorderHubDialog by remember { mutableStateOf(false) }
     var showDailyDiscountReportDialog by remember { mutableStateOf(false) }
+    var showGallaDialog by remember { mutableStateOf(false) }
     var stockInProduct by remember { mutableStateOf<Product?>(null) }
 
     val storeInfoState by com.example.data.store.StoreInfoManager.state.collectAsState()
@@ -276,15 +306,103 @@ fun PnlScreen(
     }
 
     val currentSavedAiAnalysis = savedAiAnalyses[selectedRange]
+    val isStatsLoading = !isPnlStatsLoaded ||
+        (syncStatus == com.example.data.sync.SyncStatus.SYNCING && sales.isEmpty() && products.isEmpty())
+
+    var advisorRefreshTick by remember { mutableStateOf(0) }
+    val advisorReport = remember(
+        advisorRefreshTick,
+        snapshot,
+        products,
+        sales,
+        allSaleItems,
+        saleReturns,
+        allReturnItems,
+        expenses,
+        stockOutEntries,
+        customers,
+        isBn
+    ) {
+        AdvisorIntelligenceEngine.buildReport(
+            snapshot = snapshot,
+            products = products,
+            sales = sales,
+            allSaleItems = allSaleItems,
+            saleReturns = saleReturns,
+            allReturnItems = allReturnItems,
+            expenses = expenses,
+            stockOutEntries = stockOutEntries,
+            customers = customers,
+            isBn = isBn
+        )
+    }
 
     if (showAiDialog) {
-        AiBusinessAdvisorDialog(
-            state = if (aiAdvisorPeriod == null || aiAdvisorPeriod == selectedRange) aiAdvisorState else AiAdvisorUiState.Idle,
-            savedAnalysis = currentSavedAiAnalysis,
+        UpgradedAiBusinessAdvisorDialog(
+            report = advisorReport,
             snapshot = snapshot,
+            aiState = if (aiAdvisorPeriod == null || aiAdvisorPeriod == selectedRange) aiAdvisorState else AiAdvisorUiState.Idle,
+            savedAnalysis = currentSavedAiAnalysis,
+            chatMessages = advisorChatMessages,
+            isChatBusy = isAdvisorChatBusy,
             isBn = isBn,
-            onRetry = {
-                viewModel.analyzeBusinessWithAi(snapshot = snapshot, period = selectedRange, isBn = isBn)
+            canEditPrice = isOwnerOrAdmin,
+            isStatsLoading = isStatsLoading,
+            cooldownUntilMs = advisorCooldownUntilMs,
+            onRunAiBoost = { forceRefresh ->
+                viewModel.analyzeBusinessWithAi(
+                    snapshot = snapshot,
+                    period = selectedRange,
+                    isBn = isBn,
+                    report = advisorReport,
+                    forceRefresh = forceRefresh
+                )
+            },
+            onSendChatMessage = { question ->
+                viewModel.sendAdvisorChatMessage(
+                    question = question,
+                    snapshot = snapshot,
+                    report = advisorReport,
+                    period = selectedRange,
+                    isBn = isBn
+                )
+            },
+            onClearChat = { viewModel.clearAdvisorChat() },
+            onRestockProduct = { prod ->
+                showAiDialog = false
+                stockInProduct = prod
+            },
+            onUpdateProductPrice = { updatedProd ->
+                if (isOwnerOrAdmin) {
+                    val label = if (isBn && updatedProd.nameBn.isNotBlank()) updatedProd.nameBn else updatedProd.nameEn
+                    viewModel.saveProduct(updatedProd) { res ->
+                        if (res.isSuccess) {
+                            advisorRefreshTick++
+                            val priceStr = if (updatedProd.sellingPrice % 1.0 == 0.0) {
+                                updatedProd.sellingPrice.toInt().toString()
+                            } else {
+                                String.format(java.util.Locale.US, "%.2f", updatedProd.sellingPrice)
+                            }
+                            Toast.makeText(
+                                context,
+                                if (isBn) "${label}-এর দাম ₹${priceStr} আপডেট হয়েছে"
+                                else "Updated $label to ₹$priceStr",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        } else {
+                            Toast.makeText(
+                                context,
+                                res.exceptionOrNull()?.message
+                                    ?: if (isBn) "দাম আপডেট ব্যর্থ হয়েছে" else "Failed to update price",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            },
+            onOpenReorderHub = {
+                showAiDialog = false
+                showReorderHubDialog = true
             },
             onDismiss = { showAiDialog = false }
         )
@@ -340,6 +458,14 @@ fun PnlScreen(
                     }
                 }
             },
+            onDismissDuplicate = { saleId ->
+                viewModel.dismissDuplicateWarning(saleId)
+                Toast.makeText(
+                    context,
+                    if (isBn) "ডুপ্লিকেট নয় হিসেবে চিহ্নিত হয়েছে" else "Marked as not a duplicate",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
             onDeleteReturn = { returnId ->
                 val doUndo = {
                     viewModel.deleteSaleReturn(returnId) {
@@ -366,7 +492,36 @@ fun PnlScreen(
                     callback(res.getOrNull()?.shareToken?.trim()?.takeIf { com.example.util.KhataLinkHelper.isValidShareToken(it) })
                 }
             },
+            isLoadingOlderHistory = isLoadingOlderSales,
+            onLoadOlderHistory = {
+                viewModel.loadOlderSalesHistory { res ->
+                    res.onSuccess { loaded ->
+                        val msg = if (isBn) {
+                            if (loaded > 0) "$loaded টি পুরনো বিল লোড হয়েছে" else "আর কোনো পুরনো বিল নেই"
+                        } else {
+                            if (loaded > 0) "Loaded $loaded older bills" else "No more older bills found"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "Failed to load older bills", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onOpenGallaRegister = {
+                showDailySalesDialog = false
+                showGallaDialog = true
+            },
             onDismissRequest = { showDailySalesDialog = false }
+        )
+    }
+
+    if (showGallaDialog) {
+        GallaRegisterDialog(
+            viewModel = viewModel,
+            staffId = pnlStaffId,
+            staffName = pnlStaffName,
+            isOwnerOrAdminOverride = isOwnerOrAdmin,
+            onDismissRequest = { showGallaDialog = false }
         )
     }
 
@@ -394,6 +549,14 @@ fun PnlScreen(
                     }
                 }
             },
+            onDismissDuplicate = { saleId ->
+                viewModel.dismissDuplicateWarning(saleId)
+                Toast.makeText(
+                    context,
+                    if (isBn) "ডুপ্লিকেট নয় হিসেবে চিহ্নিত হয়েছে" else "Marked as not a duplicate",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
             onDeleteReturn = { returnId ->
                 val doUndo = {
                     viewModel.deleteSaleReturn(returnId) {
@@ -418,6 +581,21 @@ fun PnlScreen(
             onEnsureShareToken = { customerId, callback ->
                 viewModel.ensureCustomerShareLink(customerId, regenerate = false) { res ->
                     callback(res.getOrNull()?.shareToken?.trim()?.takeIf { com.example.util.KhataLinkHelper.isValidShareToken(it) })
+                }
+            },
+            isLoadingOlderHistory = isLoadingOlderSales,
+            onLoadOlderHistory = {
+                viewModel.loadOlderSalesHistory { res ->
+                    res.onSuccess { loaded ->
+                        val msg = if (isBn) {
+                            if (loaded > 0) "$loaded টি পুরনো বিল লোড হয়েছে" else "আর কোনো পুরনো বিল নেই"
+                        } else {
+                            if (loaded > 0) "Loaded $loaded older bills" else "No more older bills found"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "Failed to load older bills", Toast.LENGTH_LONG).show()
+                    }
                 }
             },
             onDismissRequest = { showSalesHistoryDialog = false }
@@ -534,6 +712,67 @@ fun PnlScreen(
                 )
             }
 
+            // 2b. Daily Cash Register (Galla) & Day-End Reconciliation Card
+            item {
+                val appColors = MaterialTheme.appColors
+                Card(
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+                    border = BorderStroke(1.dp, appColors.warningAccent.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable { showGallaDialog = true }
+                        .testTag("pnl_open_galla_button")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = appColors.lightGoldTint,
+                                modifier = Modifier.size(40.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Default.PointOfSale,
+                                        contentDescription = null,
+                                        tint = appColors.warningAccent
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text(
+                                    text = if (isBn) "দৈনিক গাল্লা হিসাব ও মিলকরণ" else "Daily Galla Register & Cash Reconciliation",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 14.sp,
+                                    color = appColors.textPrimary
+                                )
+                                Text(
+                                    text = if (isBn) "নগদ টাকা গোনা, ড্রয়ার লেনদেন ও দিন-শেষ Z-রিপোর্ট" else "Count ₹ notes, log cash drops/float & print Z-Report",
+                                    fontSize = 11.5.sp,
+                                    color = appColors.textSecondary
+                                )
+                            }
+                        }
+                        Icon(
+                            imageVector = Icons.Default.ChevronRight,
+                            contentDescription = if (isBn) "খুলুন" else "Open",
+                            tint = appColors.warningAccent
+                        )
+                    }
+                }
+            }
+
             // 3 & 4. AI Business Advisor + Business Intelligence (2 columns on Expanded tablet)
             item {
                 AdaptiveTwoCardRow(
@@ -544,23 +783,23 @@ fun PnlScreen(
                             savedAnalysis = currentSavedAiAnalysis,
                             advisorState = aiAdvisorState,
                             activeAdvisorPeriod = aiAdvisorPeriod,
+                            liveTeaser = if (isStatsLoading) "" else advisorReport.liveTeaser,
+                            cooldownUntilMs = advisorCooldownUntilMs,
                             isBn = isBn,
                             onRefreshClick = {
-                                viewModel.analyzeBusinessWithAi(
-                                    snapshot = snapshot,
-                                    period = selectedRange,
-                                    isBn = isBn
-                                )
+                                advisorRefreshTick++
+                                Toast.makeText(
+                                    context,
+                                    if (isBn) "স্টোর বিশ্লেষণ রিফ্রেশ হয়েছে" else "Offline insights refreshed",
+                                    Toast.LENGTH_SHORT
+                                ).show()
                             },
                             onGenerateNewClick = {
+                                viewModel.onAdvisorSheetOpened()
                                 showAiDialog = true
-                                viewModel.analyzeBusinessWithAi(
-                                    snapshot = snapshot,
-                                    period = selectedRange,
-                                    isBn = isBn
-                                )
                             },
                             onOpenSavedDialog = {
+                                viewModel.onAdvisorSheetOpened()
                                 showAiDialog = true
                             }
                         )
@@ -728,6 +967,10 @@ fun shareFullBusinessReport(
             appendLine("💰 মোট বিক্রি (Revenue): ${PnlCalculations.formatInr(snapshot.totalRevenue)} (${snapshot.completedSalesCount} বিল)")
             appendLine("📦 বিক্রীত পণ্যের ক্রয়মূল্য (COGS): ${PnlCalculations.formatInr(snapshot.cogs)}")
             appendLine("📊 মোট মুনাফা (Gross Profit): ${PnlCalculations.formatInr(snapshot.grossProfit)}")
+            if (kotlin.math.abs(snapshot.roundOffAdjustment) >= 0.005) {
+                val sign = if (snapshot.roundOffAdjustment > 0) "+" else ""
+                appendLine("   ↳ রাউন্ড-অফ সমন্বয় (Round-Off Adj): $sign${PnlCalculations.formatInr(snapshot.roundOffAdjustment)} (রাউন্ড-অফ বাদে মুনাফা: ${PnlCalculations.formatInr(snapshot.productGrossProfitBeforeRoundOff)})")
+            }
             if (snapshot.deliveryIncome > 0.005) {
                 appendLine("🚚 ডেলিভারি আয় (Delivery Income): +${PnlCalculations.formatInr(snapshot.deliveryIncome)}")
             }
@@ -755,6 +998,10 @@ fun shareFullBusinessReport(
             appendLine("💰 Total Sales Revenue: ${PnlCalculations.formatInr(snapshot.totalRevenue)} (${snapshot.completedSalesCount} Bills)")
             appendLine("📦 Cost of Goods Sold (COGS): -${PnlCalculations.formatInr(snapshot.cogs)}")
             appendLine("📊 Gross Profit: ${PnlCalculations.formatInr(snapshot.grossProfit)}")
+            if (kotlin.math.abs(snapshot.roundOffAdjustment) >= 0.005) {
+                val sign = if (snapshot.roundOffAdjustment > 0) "+" else ""
+                appendLine("   ↳ Round-Off Adjustment: $sign${PnlCalculations.formatInr(snapshot.roundOffAdjustment)} (Product Profit Excl. Round-Off: ${PnlCalculations.formatInr(snapshot.productGrossProfitBeforeRoundOff)})")
+            }
             if (snapshot.deliveryIncome > 0.005) {
                 appendLine("🚚 Delivery Income (separate from product margin): +${PnlCalculations.formatInr(snapshot.deliveryIncome)}")
             }

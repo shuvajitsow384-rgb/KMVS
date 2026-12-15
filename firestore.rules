@@ -1,656 +1,347 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Global Safety Net: Deny all unmatched reads and writes by default
-    match /{document=**} {
-      allow read, write: if false;
-    }
-
-    // -------------------------------------------------------------------------
-    // Core Auth & Validation Helpers (Store Owners + Approved Staff)
-    // -------------------------------------------------------------------------
-    function isSignedIn() {
-      return request.auth != null;
-    }
-
-    function isGoogleSignIn() {
-      return 'firebase' in request.auth.token &&
-        request.auth.token.firebase is map &&
-        'sign_in_provider' in request.auth.token.firebase &&
-        request.auth.token.firebase.sign_in_provider == 'google.com';
-    }
-
-    function isVerifiedGoogleUser() {
-      return isSignedIn() &&
-        request.auth.token.email is string &&
-        (request.auth.token.email_verified == true || isGoogleSignIn());
-    }
-
-    function isVerifiedOwner() {
-      return isVerifiedGoogleUser() &&
-        (request.auth.token.email.lower() == 'shuvajitsow384@gmail.com' ||
-         request.auth.token.email.lower() == 'kalimthavaraitystores@gmail.com');
-    }
-
-    function isOwnEmail(emailId) {
-      return isVerifiedGoogleUser() &&
-        emailId is string &&
-        request.auth.token.email.lower() == emailId.lower();
-    }
-
-    function hasApprovedStaffDoc() {
-      return isVerifiedGoogleUser() &&
-        exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
-        get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.active != false &&
-        get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.disabled != true &&
-        get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.role in [
-          'owner', 'admin', 'ADMIN', 'OWNER',
-          'store_manager', 'STORE_MANAGER', 'manager', 'MANAGER',
-          'employee', 'EMPLOYEE', 'staff', 'STAFF', 'cashier', 'CASHIER'
-        ];
-    }
-
-    function hasPreassignedRoleDoc() {
-      return isVerifiedGoogleUser() &&
-        exists(/databases/$(database)/documents/preassigned_roles/$(request.auth.token.email.lower()));
-    }
-
-    function isAuthorizedStoreAccess() {
-      return isVerifiedOwner() || hasApprovedStaffDoc() || hasPreassignedRoleDoc();
-    }
-
-    function incoming() {
-      return request.resource.data;
-    }
-
-    function isValidDocId(id) {
-      return id is string &&
-        id.size() >= 1 &&
-        id.size() <= 256 &&
-        id.matches('^[a-zA-Z0-9_@.+:#\\- ]+$');
-    }
-
-    function isValidEmailDocId(id) {
-      return id is string &&
-        id.size() >= 1 &&
-        id.size() <= 254 &&
-        id.matches('^[a-zA-Z0-9_@.+\\-]+$');
-    }
-
-    function isOptionalString(data, key, maxLen) {
-      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
-    }
-
-    function isOptionalNumber(data, key) {
-      return !(key in data) || data[key] == null || data[key] is number;
-    }
-
-    function isOptionalBool(data, key) {
-      return !(key in data) || data[key] == null || data[key] is bool;
-    }
-
-    // -------------------------------------------------------------------------
-    // Entity Validation Blueprints (Schema, Type & Boundary Safety)
-    // -------------------------------------------------------------------------
-    function isValidUserProfile(data) {
-      return data is map &&
-        data.size() <= 40 &&
-        isOptionalString(data, 'uid', 128) &&
-        isOptionalString(data, 'email', 254) &&
-        isOptionalString(data, 'name', 200) &&
-        isOptionalString(data, 'role', 64) &&
-        isOptionalBool(data, 'active') &&
-        isOptionalBool(data, 'disabled') &&
-        isOptionalBool(data, 'isPermanentAdmin') &&
-        isOptionalNumber(data, 'createdAt') &&
-        isOptionalNumber(data, 'updatedAt') &&
-        isOptionalNumber(data, 'lastSignInAt');
-    }
-
-    function preassignedRoleData(emailId) {
-      return get(/databases/$(database)/documents/preassigned_roles/$(emailId.lower())).data;
-    }
-
-    // Only verified owners may set or change role, active, disabled, or isPermanentAdmin.
-    // On first sign-in, a preassigned non-owner staff member may activate their own doc
-    // only with the exact non-owner role preassigned by the owner (never owner/admin or isPermanentAdmin).
-    function isSafeStaffProfileCreate(userId, data) {
-      return isOwnEmail(userId) &&
-        hasPreassignedRoleDoc() &&
-        !('isPermanentAdmin' in data) &&
-        (!('active' in data) || data.active == true) &&
-        (!('disabled' in data) || data.disabled == false) &&
-        (!('role' in data) || (
-          'role' in preassignedRoleData(userId) &&
-          preassignedRoleData(userId).role is string &&
-          data.role is string &&
-          data.role.lower() == preassignedRoleData(userId).role.lower() &&
-          data.role.lower() in ['store_manager', 'manager', 'employee', 'staff', 'cashier']
-        ));
-    }
-
-    function isSafeStaffProfileUpdate(userId) {
-      return isOwnEmail(userId) &&
-        (hasApprovedStaffDoc() || hasPreassignedRoleDoc()) &&
-        !request.resource.data.diff(resource.data).affectedKeys()
-          .hasAny(['role', 'active', 'disabled', 'isPermanentAdmin']);
-    }
-
-    function isValidProduct(data) {
-      return data is map &&
-        data.size() <= 60 &&
-        isOptionalString(data, 'id', 160) &&
-        isOptionalString(data, 'nameEn', 300) &&
-        isOptionalString(data, 'nameBn', 300) &&
-        isOptionalString(data, 'category', 160) &&
-        isOptionalString(data, 'unitType', 64) &&
-        isOptionalNumber(data, 'costPrice') &&
-        isOptionalNumber(data, 'sellingPrice') &&
-        isOptionalNumber(data, 'currentStock') &&
-        isOptionalNumber(data, 'lowStockThreshold') &&
-        isOptionalNumber(data, 'mrp') &&
-        isOptionalString(data, 'barcode', 160) &&
-        isOptionalBool(data, 'isOnlineVisible');
-    }
-
-    function isValidProductFullImage(data) {
-      return data is map &&
-        data.size() <= 10 &&
-        isOptionalString(data, 'productId', 160) &&
-        isOptionalString(data, 'fullImageData', 850000) &&
-        isOptionalString(data, 'thumbHash', 128) &&
-        isOptionalNumber(data, 'width') &&
-        isOptionalNumber(data, 'height') &&
-        isOptionalNumber(data, 'updatedAt');
-    }
-
-    function isValidCustomer(data) {
-      return data is map &&
-        data.size() <= 40 &&
-        isOptionalString(data, 'id', 160) &&
-        isOptionalString(data, 'name', 200) &&
-        isOptionalString(data, 'phone', 40) &&
-        isOptionalNumber(data, 'balance') &&
-        isOptionalNumber(data, 'creditLimit') &&
-        isOptionalString(data, 'shareToken', 160) &&
-        isOptionalBool(data, 'interestExempt');
-    }
-
-    function isValidSupplier(data) {
-      return data is map &&
-        data.size() <= 40 &&
-        isOptionalString(data, 'id', 160) &&
-        isOptionalString(data, 'name', 200) &&
-        isOptionalString(data, 'phone', 40) &&
-        isOptionalNumber(data, 'balance') &&
-        isOptionalString(data, 'address', 500) &&
-        isOptionalString(data, 'gstin', 40) &&
-        isOptionalString(data, 'notes', 2000);
-    }
-
-    function isValidSale(data) {
-      return data is map &&
-        data.size() <= 50 &&
-        isOptionalString(data, 'id', 160) &&
-        isOptionalNumber(data, 'datetime') &&
-        isOptionalNumber(data, 'totalAmount') &&
-        isOptionalNumber(data, 'discount') &&
-        isOptionalNumber(data, 'finalAmount') &&
-        isOptionalNumber(data, 'receivedAmount') &&
-        isOptionalNumber(data, 'dueAmount') &&
-        isOptionalString(data, 'paymentMode', 64) &&
-        isOptionalString(data, 'customerId', 160) &&
-        isOptionalString(data, 'customerName', 200);
-    }
-
-    function isOptionalDueDate(data) {
-      return !('dueDate' in data) ||
-        data.dueDate == null ||
-        (data.dueDate is string && data.dueDate.size() <= 64) ||
-        data.dueDate is number;
-    }
-
-    function isValidKhataMirrorDetailFields(data) {
-      return (!('items' in data) || data.items == null || (data.items is list && data.items.size() <= 60)) &&
-        isOptionalNumber(data, 'subtotal') &&
-        isOptionalNumber(data, 'discount') &&
-        isOptionalNumber(data, 'total') &&
-        isOptionalNumber(data, 'paidNow') &&
-        isOptionalNumber(data, 'dueAdded') &&
-        isOptionalString(data, 'paymentMode', 80) &&
-        isOptionalString(data, 'billNo', 64);
-    }
-
-    function isValidLedgerEntry(data) {
-      return data is map &&
-        data.size() <= 45 &&
-        isOptionalString(data, 'id', 160) &&
-        isOptionalString(data, 'partyType', 40) &&
-        isOptionalString(data, 'partyId', 160) &&
-        isOptionalString(data, 'partyName', 200) &&
-        isOptionalString(data, 'type', 64) &&
-        isOptionalNumber(data, 'amount') &&
-        isOptionalNumber(data, 'datetime') &&
-        isOptionalString(data, 'note', 2000) &&
-        isOptionalString(data, 'referenceId', 160) &&
-        isOptionalDueDate(data) &&
-        isValidKhataMirrorDetailFields(data);
-    }
-
-    function isValidPaymentClaim(data) {
-      return data is map &&
-        data.size() <= 40 &&
-        isOptionalString(data, 'id', 160) &&
-        isOptionalString(data, 'customerId', 160) &&
-        isOptionalString(data, 'customerName', 200) &&
-        isOptionalNumber(data, 'claimedAmount') &&
-        isOptionalNumber(data, 'amount') &&
-        isOptionalString(data, 'status', 40) &&
-        isOptionalNumber(data, 'timestamp') &&
-        isOptionalString(data, 'note', 2000) &&
-        isOptionalString(data, 'screenshot', 500000);
-    }
-
-    function isValidStoreRecord(data) {
-      return data is map && data.size() <= 80;
-    }
-
-    function isValidCustomerAccountSelfCreate(data) {
-      return data is map &&
-        data.size() <= 12 &&
-        data.keys().hasOnly(['name', 'phone', 'address', 'email', 'updatedAt', 'createdAt']) &&
-        isOptionalString(data, 'name', 200) &&
-        isOptionalString(data, 'phone', 20) &&
-        isOptionalString(data, 'address', 500) &&
-        isOptionalString(data, 'email', 254);
-    }
-
-    function isValidCustomerAccountSelfUpdate() {
-      return request.resource.data.diff(resource.data).affectedKeys()
-          .hasOnly(['name', 'phone', 'address', 'email', 'updatedAt']) &&
-        isOptionalString(incoming(), 'name', 200) &&
-        isOptionalString(incoming(), 'phone', 20) &&
-        isOptionalString(incoming(), 'address', 500) &&
-        isOptionalString(incoming(), 'email', 254);
-    }
-
-    function isValidCustomerKhataRequestCreate(uid, data) {
-      return data is map &&
-        data.size() <= 10 &&
-        data.keys().hasOnly(['uid', 'name', 'phone', 'email', 'status', 'requestedAt']) &&
-        data.uid == uid &&
-        data.status == 'PENDING' &&
-        data.phone is string &&
-        data.phone.matches('^[6-9][0-9]{9}$') &&
-        isOptionalString(data, 'name', 200) &&
-        isOptionalString(data, 'email', 254);
-    }
-
-    function isValidKhataAccountSummary(data) {
-      return data is map &&
-        data.size() <= 20 &&
-        isOptionalString(data, 'customerId', 160) &&
-        isOptionalString(data, 'displayName', 200) &&
-        isOptionalNumber(data, 'balance') &&
-        isOptionalNumber(data, 'creditLimit') &&
-        isOptionalNumber(data, 'availableCredit');
-    }
-
-    function isValidKhataAccountEntry(data) {
-      return data is map &&
-        data.size() <= 40 &&
-        isOptionalString(data, 'id', 160) &&
-        isOptionalString(data, 'type', 64) &&
-        isOptionalNumber(data, 'amount') &&
-        isOptionalNumber(data, 'datetime') &&
-        isOptionalString(data, 'note', 2000) &&
-        isOptionalString(data, 'referenceId', 160) &&
-        isOptionalDueDate(data) &&
-        isValidKhataMirrorDetailFields(data);
-    }
-
-    function isValidCustomerOrderCreate(data) {
-      return isValidStoreRecord(data) &&
-        data.customerId == request.auth.uid &&
-        data.status == 'PENDING' &&
-        (!('paymentMode' in data) || data.paymentMode == 'COD') &&
-        (!('paymentStatus' in data) || data.paymentStatus == 'PENDING') &&
-        isOptionalString(data, 'paymentPreference', 32) &&
-        (!('paymentPreference' in data) || data.paymentPreference == '' || data.paymentPreference == 'KHATA');
-    }
-
-    // -------------------------------------------------------------------------
-    // Auth, Roles & Store Configuration Collections
-    // -------------------------------------------------------------------------
     match /users/{userId} {
-      allow get: if (isAuthorizedStoreAccess() || isOwnEmail(userId)) && isValidEmailDocId(userId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create: if (isVerifiedOwner() || isSafeStaffProfileCreate(userId, incoming())) &&
-        isValidEmailDocId(userId) &&
-        isValidUserProfile(incoming());
-      allow update: if (isVerifiedOwner() || isSafeStaffProfileUpdate(userId)) &&
-        isValidEmailDocId(userId) &&
-        isValidUserProfile(incoming());
-      allow delete: if isVerifiedOwner() && isValidEmailDocId(userId);
+      allow get: if userId.size() >= 1 && userId.size() <= 254 && request.auth != null && request.auth.token.email is string &&
+        (request.auth.token.email_verified == true || request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com') && (
+          request.auth.token.email.lower() == userId.lower() ||
+          request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'] ||
+          exists(/databases/$(database)/documents/preassigned_roles/$(request.auth.token.email.lower())) ||
+          (exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('active', true) != false &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('disabled', false) != true &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('role', '').lower() in ['owner', 'admin', 'store_manager', 'manager', 'employee', 'staff', 'cashier'])
+        );
+      allow list: if request.auth != null && request.auth.token.email is string &&
+        (request.auth.token.email_verified == true || request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com') && (
+          request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'] ||
+          exists(/databases/$(database)/documents/preassigned_roles/$(request.auth.token.email.lower())) ||
+          (exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('active', true) != false &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('disabled', false) != true &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('role', '').lower() in ['owner', 'admin', 'store_manager', 'manager', 'employee', 'staff', 'cashier'])
+        );
+      allow create: if userId.size() >= 1 && userId.size() <= 254 && request.resource.data is map && request.resource.data.size() <= 40 &&
+        request.auth != null && request.auth.token.email is string &&
+        (request.auth.token.email_verified == true || request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com') && (
+          request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'] || (
+            request.auth.token.email.lower() == userId.lower() &&
+            exists(/databases/$(database)/documents/preassigned_roles/$(userId.lower())) &&
+            !('isPermanentAdmin' in request.resource.data) &&
+            request.resource.data.get('active', true) == true &&
+            request.resource.data.get('disabled', false) == false &&
+            (!('role' in request.resource.data) || (
+              request.resource.data.role is string &&
+              request.resource.data.role.lower() in ['store_manager', 'manager', 'employee', 'staff', 'cashier'] &&
+              get(/databases/$(database)/documents/preassigned_roles/$(userId.lower())).data.get('role', '') is string &&
+              request.resource.data.role.lower() == get(/databases/$(database)/documents/preassigned_roles/$(userId.lower())).data.role.lower()
+            ))
+          )
+        );
+      allow update: if userId.size() >= 1 && userId.size() <= 254 && request.resource.data is map && request.resource.data.size() <= 40 &&
+        request.auth != null && request.auth.token.email is string &&
+        (request.auth.token.email_verified == true || request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com') && (
+          request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'] || (
+            request.auth.token.email.lower() == userId.lower() &&
+            !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'active', 'disabled', 'isPermanentAdmin']) &&
+            (exists(/databases/$(database)/documents/preassigned_roles/$(userId.lower())) ||
+              (exists(/databases/$(database)/documents/users/$(userId.lower())) &&
+                get(/databases/$(database)/documents/users/$(userId.lower())).data.get('active', true) != false &&
+                get(/databases/$(database)/documents/users/$(userId.lower())).data.get('disabled', false) != true &&
+                get(/databases/$(database)/documents/users/$(userId.lower())).data.get('role', '').lower() in ['owner', 'admin', 'store_manager', 'manager', 'employee', 'staff', 'cashier']))
+          )
+        );
+      allow delete: if request.auth != null && request.auth.token.email is string &&
+        (request.auth.token.email_verified == true || request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com') &&
+        request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'];
     }
 
-    match /preassigned_roles/{emailId} {
-      allow get: if (isAuthorizedStoreAccess() || isOwnEmail(emailId)) && isValidEmailDocId(emailId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isVerifiedOwner() && isValidEmailDocId(emailId) && isValidStoreRecord(incoming());
-      allow delete: if isVerifiedOwner() && isValidEmailDocId(emailId);
-    }
-
-    match /staff_access_requests/{emailId} {
-      allow get: if (isAuthorizedStoreAccess() || isOwnEmail(emailId)) && isValidEmailDocId(emailId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if (isVerifiedOwner() || isOwnEmail(emailId)) && isValidEmailDocId(emailId) && isValidStoreRecord(incoming());
-      allow delete: if isVerifiedOwner() && isValidEmailDocId(emailId);
-    }
-
-    match /roles_config/{configId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(configId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isVerifiedOwner() && isValidDocId(configId) && isValidStoreRecord(incoming());
-      allow delete: if isVerifiedOwner() && isValidDocId(configId);
-    }
-
-    match /store_settings/{settingId} {
-      allow get: if true;
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(settingId) && isValidStoreRecord(incoming());
-      allow delete: if isVerifiedOwner() && isValidDocId(settingId);
-    }
-
-    match /config/{configId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(configId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(configId) && isValidStoreRecord(incoming());
-      allow delete: if isVerifiedOwner() && isValidDocId(configId);
-    }
-
-    match /migration_status/{statusId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(statusId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(statusId) && isValidStoreRecord(incoming());
-      allow delete: if isVerifiedOwner() && isValidDocId(statusId);
-    }
-
-    // -------------------------------------------------------------------------
-    // Inventory & Catalog Collections (Owners & Approved Staff)
-    // -------------------------------------------------------------------------
-    match /products/{productId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(productId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(productId) && isValidProduct(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(productId);
-    }
-
-    match /public_catalog/{productId} {
-      allow get, list: if true;
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(productId) && isValidProduct(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(productId);
-    }
-
-    match /product_full_images/{productId} {
-      allow get: if true;
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(productId) && isValidProductFullImage(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(productId);
-    }
-
-    match /product_batches/{batchId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(batchId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(batchId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(batchId);
-    }
-
-    match /offers/{offerId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(offerId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(offerId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(offerId);
-    }
-
-    match /stock_out_entries/{entryId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(entryId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(entryId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(entryId);
-    }
-
-    // -------------------------------------------------------------------------
-    // Customers, Khata, Subcollections & Collection Groups (Owners & Approved Staff)
-    // -------------------------------------------------------------------------
     match /customers/{customerId} {
+      function isStaff() {
+        return request.auth != null && request.auth.token.email is string &&
+          (request.auth.token.email_verified == true || request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com') && (
+            request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'] ||
+            (exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('active', true) != false &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('disabled', false) != true &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('role', '').lower() in ['owner', 'admin', 'store_manager', 'manager', 'employee', 'staff', 'cashier']) ||
+            exists(/databases/$(database)/documents/preassigned_roles/$(request.auth.token.email.lower()))
+          );
+      }
       allow get: if true;
-      allow list: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == customerId);
-      allow create, update: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == customerId && isValidCustomer(incoming()));
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(customerId);
+      allow list, create, update, delete: if (request.method in ['list', 'create', 'update'] && request.auth != null && request.auth.uid == customerId &&
+          (request.method == 'list' || (request.resource.data is map && request.resource.data.size() <= 40))) ||
+        (isStaff() && (
+          request.method in ['list', 'delete'] ||
+          (request.resource.data is map && request.resource.data.size() <= 40 &&
+            (!('balance' in request.resource.data) || request.resource.data.balance == null || request.resource.data.balance is number) &&
+            (!('loyaltyPoints' in request.resource.data) || request.resource.data.loyaltyPoints == null || request.resource.data.loyaltyPoints is number) &&
+            (!('lifetimeLoyaltyPoints' in request.resource.data) || request.resource.data.lifetimeLoyaltyPoints == null || request.resource.data.lifetimeLoyaltyPoints is number) &&
+            (!('isDeleted' in request.resource.data) || request.resource.data.isDeleted is bool) &&
+            (!('deletedAt' in request.resource.data) || request.resource.data.deletedAt is number || request.resource.data.deletedAt is timestamp) &&
+            (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is number || request.resource.data.updatedAt is timestamp))
+        ));
 
       match /public_ledger/{entryId} {
-        allow get, list: if true;
-        allow create, update: if isAuthorizedStoreAccess() && isValidDocId(customerId) && isValidDocId(entryId) && isValidLedgerEntry(incoming());
-        allow delete: if isAuthorizedStoreAccess() && isValidDocId(customerId) && isValidDocId(entryId);
+        allow read: if true;
+        allow write: if isStaff() && (
+          request.method == 'delete' ||
+          (request.resource.data is map && request.resource.data.size() <= 45 &&
+            (!('items' in request.resource.data) || request.resource.data.items == null || (request.resource.data.items is list && request.resource.data.items.size() <= 60)))
+        );
       }
 
       match /payment_claims/{claimId} {
-        allow get, list: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == customerId);
-        allow create: if isValidDocId(customerId) && isValidDocId(claimId) && isValidPaymentClaim(incoming());
-        allow update, delete: if isAuthorizedStoreAccess() && isValidDocId(customerId) && isValidDocId(claimId);
+        allow read: if (request.auth != null && request.auth.uid == customerId) || isStaff();
+        allow create: if request.resource.data is map && request.resource.data.size() <= 40 &&
+          (!('screenshot' in request.resource.data) || request.resource.data.screenshot == null || (request.resource.data.screenshot is string && request.resource.data.screenshot.size() <= 500000));
+        allow update, delete: if isStaff();
       }
     }
 
-    // Recursive collectionGroup rule required for collectionGroup("payment_claims")
     match /{path=**}/payment_claims/{claimId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(claimId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(claimId) && isValidPaymentClaim(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(claimId);
-    }
-
-    match /shareLinks/{tokenId} {
-      allow get: if true;
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(tokenId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(tokenId);
-    }
-
-    // Public read-only customer bill links: get-only by 48-char random token, never listable,
-    // writable only by signed-in authorized store staff.
-    match /public_bills/{tokenId} {
-      allow get: if true;
-      allow list: if false;
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(tokenId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(tokenId);
-    }
-
-    match /pending_links/{linkId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(linkId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(linkId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(linkId);
-    }
-
-    match /customer_accounts/{accountId} {
-      allow get: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == accountId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create: if (isAuthorizedStoreAccess() && isValidDocId(accountId) && isValidStoreRecord(incoming())) ||
-        (isSignedIn() && request.auth.uid == accountId && isValidDocId(accountId) && isValidCustomerAccountSelfCreate(incoming()));
-      allow update: if (isAuthorizedStoreAccess() && isValidDocId(accountId) && isValidStoreRecord(incoming())) ||
-        (isSignedIn() && request.auth.uid == accountId && isValidDocId(accountId) && isValidCustomerAccountSelfUpdate());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(accountId);
-    }
-
-    match /khata_requests/{uid} {
-      allow get: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == uid);
-      allow list: if isAuthorizedStoreAccess();
-      allow create: if (isAuthorizedStoreAccess() && isValidDocId(uid) && isValidStoreRecord(incoming())) ||
-        (isSignedIn() && request.auth.uid == uid && isValidDocId(uid) && isValidCustomerKhataRequestCreate(uid, incoming()));
-      allow update: if isAuthorizedStoreAccess() && isValidDocId(uid) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(uid);
+      allow read, write: if request.auth != null && request.auth.token.email is string &&
+        (request.auth.token.email_verified == true || request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com') && (
+          request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'] ||
+          (exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('active', true) != false &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('disabled', false) != true &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('role', '').lower() in ['owner', 'admin', 'store_manager', 'manager', 'employee', 'staff', 'cashier']) ||
+          exists(/databases/$(database)/documents/preassigned_roles/$(request.auth.token.email.lower()))
+        ) && (request.method in ['get', 'list', 'delete'] || (request.resource.data is map && request.resource.data.size() <= 40));
     }
 
     match /khata_accounts/{uid} {
-      allow get: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == uid);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(uid) && isValidKhataAccountSummary(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(uid);
+      function isStaff() {
+        return request.auth != null && request.auth.token.email is string &&
+          (request.auth.token.email_verified == true || request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com') && (
+            request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'] ||
+            (exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('active', true) != false &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('disabled', false) != true &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('role', '').lower() in ['owner', 'admin', 'store_manager', 'manager', 'employee', 'staff', 'cashier']) ||
+            exists(/databases/$(database)/documents/preassigned_roles/$(request.auth.token.email.lower()))
+          );
+      }
+      allow read, write: if (request.method == 'get' && request.auth != null && request.auth.uid == uid) ||
+        (isStaff() && (request.method in ['get', 'list', 'delete'] || (request.resource.data is map && request.resource.data.size() <= 20)));
 
       match /entries/{entryId} {
-        allow get, list: if isAuthorizedStoreAccess() || (isSignedIn() && request.auth.uid == uid);
-        allow create, update: if isAuthorizedStoreAccess() && isValidDocId(uid) && isValidDocId(entryId) && isValidKhataAccountEntry(incoming());
-        allow delete: if isAuthorizedStoreAccess() && isValidDocId(uid) && isValidDocId(entryId);
+        allow read, write: if (request.method in ['get', 'list'] && request.auth != null && request.auth.uid == uid) ||
+          (isStaff() && (
+            request.method in ['get', 'list', 'delete'] ||
+            (request.resource.data is map && request.resource.data.size() <= 40 &&
+              (!('items' in request.resource.data) || request.resource.data.items == null || (request.resource.data.items is list && request.resource.data.items.size() <= 60)))
+          ));
       }
     }
 
-    match /ledger_entries/{entryId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(entryId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(entryId) && isValidLedgerEntry(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(entryId);
-    }
-
-    // -------------------------------------------------------------------------
-    // Sales, Returns & Orders Collections (Owners & Approved Staff)
-    // -------------------------------------------------------------------------
-    match /sales/{saleId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(saleId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(saleId) && isValidSale(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(saleId);
-    }
-
-    match /sale_items/{itemId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(itemId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(itemId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(itemId);
-    }
-
-    match /sales_returns/{returnId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(returnId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(returnId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(returnId);
-    }
-
-    match /return_items/{itemId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(itemId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(itemId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(itemId);
-    }
-
     match /orders/{orderId} {
-      allow get: if isAuthorizedStoreAccess() || (isSignedIn() && resource.data.customerId == request.auth.uid);
-      allow list: if isAuthorizedStoreAccess() || (isSignedIn() && resource.data.customerId == request.auth.uid);
-      allow create: if (isAuthorizedStoreAccess() && isValidDocId(orderId) && isValidStoreRecord(incoming())) ||
-        (isSignedIn() && isValidDocId(orderId) && isValidCustomerOrderCreate(incoming()));
-      allow update: if isAuthorizedStoreAccess() && isValidDocId(orderId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(orderId);
+      allow read, write: if (request.method in ['get', 'list'] && request.auth != null && resource.data.customerId == request.auth.uid) ||
+        (request.method == 'create' && request.auth != null && request.resource.data is map && request.resource.data.size() <= 80 &&
+          request.resource.data.customerId == request.auth.uid &&
+          request.resource.data.status == 'PENDING' &&
+          request.resource.data.get('paymentMode', 'COD') == 'COD' &&
+          request.resource.data.get('paymentStatus', 'PENDING') == 'PENDING' &&
+          request.resource.data.get('paymentPreference', '') in ['', 'KHATA']) ||
+        (request.auth != null && request.auth.token.email is string &&
+          (request.auth.token.email_verified == true || request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com') && (
+            request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'] ||
+            (exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('active', true) != false &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('disabled', false) != true &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('role', '').lower() in ['owner', 'admin', 'store_manager', 'manager', 'employee', 'staff', 'cashier']) ||
+            exists(/databases/$(database)/documents/preassigned_roles/$(request.auth.token.email.lower()))
+          ) && (request.method in ['get', 'list', 'delete'] || (request.resource.data is map && request.resource.data.size() <= 80)));
     }
 
-    match /order_refs/{orderRefId} {
-      allow get: if true;
-      allow list: if isAuthorizedStoreAccess();
-      allow create: if (isAuthorizedStoreAccess() || isSignedIn()) && isValidDocId(orderRefId) && isValidStoreRecord(incoming());
-      allow update: if isAuthorizedStoreAccess() && isValidDocId(orderRefId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(orderRefId);
+    match /private_ai_config/{configId} {
+      function isVerifiedAuth() {
+        return request.auth != null &&
+          request.auth.token.email is string &&
+          (request.auth.token.email_verified == true ||
+            request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com');
+      }
+      function isAdminOrOwner() {
+        return isVerifiedAuth() && (
+          request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'] ||
+          (exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('active', true) != false &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('disabled', false) != true &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('role', '').lower() in ['owner', 'admin'])
+        );
+      }
+      function isStaff() {
+        return isVerifiedAuth() && (
+          request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'] ||
+          (exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('active', true) != false &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('disabled', false) != true &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('role', '').lower() in ['owner', 'admin', 'store_manager', 'manager', 'employee', 'staff', 'cashier']) ||
+          exists(/databases/$(database)/documents/preassigned_roles/$(request.auth.token.email.lower()))
+        );
+      }
+      function isValidPrivateAiConfig(data) {
+        return data is map &&
+          data.keys().hasAll(['geminiApiKey', 'updatedAt']) &&
+          data.keys().hasOnly(['geminiApiKey', 'updatedAt', 'updatedByEmail', 'updatedByName']) &&
+          data.geminiApiKey is string &&
+          data.geminiApiKey.size() >= 12 &&
+          data.geminiApiKey.size() <= 256 &&
+          data.updatedAt is timestamp &&
+          data.updatedAt <= request.time &&
+          (!('updatedByEmail' in data) || (data.updatedByEmail is string && data.updatedByEmail.size() <= 254 && data.updatedByEmail.lower() == request.auth.token.email.lower())) &&
+          (!('updatedByName' in data) || (data.updatedByName is string && data.updatedByName.size() <= 120));
+      }
+
+      allow get: if configId == 'gemini' && isStaff();
+      allow list: if false;
+      allow create: if configId == 'gemini' && isVerifiedAuth() && isValidPrivateAiConfig(request.resource.data) && isAdminOrOwner();
+      allow update: if configId == 'gemini' && isVerifiedAuth() && isValidPrivateAiConfig(request.resource.data) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['geminiApiKey', 'updatedAt', 'updatedByEmail', 'updatedByName']) &&
+        isAdminOrOwner();
+      allow delete: if configId == 'gemini' && isAdminOrOwner();
     }
 
-    // -------------------------------------------------------------------------
-    // Suppliers, Purchases & Expenses Collections (Owners & Approved Staff)
-    // -------------------------------------------------------------------------
-    match /suppliers/{supplierId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(supplierId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(supplierId) && isValidSupplier(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(supplierId);
+    match /voice_aliases/{aliasId} {
+      function isVerifiedAuth() {
+        return request.auth != null &&
+          request.auth.token.email is string &&
+          (request.auth.token.email_verified == true ||
+            request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com');
+      }
+      function isStaff() {
+        return isVerifiedAuth() && (
+          request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'] ||
+          (exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('active', true) != false &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('disabled', false) != true &&
+            get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('role', '').lower() in ['owner', 'admin', 'store_manager', 'manager', 'employee', 'staff', 'cashier']) ||
+          exists(/databases/$(database)/documents/preassigned_roles/$(request.auth.token.email.lower()))
+        );
+      }
+      function isValidAliasId(id) {
+        return id is string && id.size() >= 1 && id.size() <= 96 && id.matches('^[a-zA-Z0-9_-]+$');
+      }
+      function isValidVoiceAlias(data) {
+        return data is map &&
+          data.keys().hasAll(['phraseNormalized', 'displayPhrase', 'productId', 'productName', 'updatedAt']) &&
+          data.keys().hasOnly(['phraseNormalized', 'displayPhrase', 'productId', 'productName', 'useCount', 'updatedAt']) &&
+          data.phraseNormalized is string &&
+          data.phraseNormalized.size() >= 2 &&
+          data.phraseNormalized.size() <= 80 &&
+          data.displayPhrase is string &&
+          data.displayPhrase.size() >= 2 &&
+          data.displayPhrase.size() <= 80 &&
+          data.productId is string &&
+          data.productId.size() >= 1 &&
+          data.productId.size() <= 128 &&
+          data.productName is string &&
+          data.productName.size() >= 1 &&
+          data.productName.size() <= 160 &&
+          (!('useCount' in data) || (data.useCount is int && data.useCount >= 1 && data.useCount <= 100000)) &&
+          data.updatedAt is timestamp &&
+          data.updatedAt <= request.time;
+      }
+
+      allow get, list: if isStaff();
+      allow create, update: if isValidAliasId(aliasId) && isVerifiedAuth() && isValidVoiceAlias(request.resource.data) && isStaff();
+      allow delete: if isValidAliasId(aliasId) && isStaff();
     }
 
-    match /purchases/{purchaseId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(purchaseId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(purchaseId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(purchaseId);
-    }
+    match /{col}/{docId} {
+      function isStaff() {
+        return request.auth != null && request.auth.token.email is string &&
+          (request.auth.token.email_verified == true || request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com') && (
+            request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'] ||
+            (exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('active', true) != false &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('disabled', false) != true &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('role', '').lower() in ['owner', 'admin', 'store_manager', 'manager', 'employee', 'staff', 'cashier']) ||
+            exists(/databases/$(database)/documents/preassigned_roles/$(request.auth.token.email.lower()))
+          );
+      }
 
-    match /purchase_items/{itemId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(itemId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(itemId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(itemId);
-    }
-
-    match /expenses/{expenseId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(expenseId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(expenseId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(expenseId);
-    }
-
-    // -------------------------------------------------------------------------
-    // Employees & Payroll Collections (Owners & Approved Staff)
-    // -------------------------------------------------------------------------
-    match /employees/{employeeId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(employeeId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(employeeId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(employeeId);
-    }
-
-    match /employee_attendance/{attendanceId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(attendanceId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(attendanceId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(attendanceId);
-    }
-
-    match /employee_salary_dues/{dueId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(dueId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(dueId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(dueId);
-    }
-
-    match /employee_salary_payments/{paymentId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(paymentId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(paymentId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(paymentId);
-    }
-
-    match /employee_advances/{advanceId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(advanceId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(advanceId) && isValidStoreRecord(incoming());
-      allow delete: if isAuthorizedStoreAccess() && isValidDocId(advanceId);
-    }
-
-    // -------------------------------------------------------------------------
-    // Cloud Backups & Financial Reports Collections (Owners & Approved Staff)
-    // -------------------------------------------------------------------------
-    match /cloud_backups/{backupId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(backupId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(backupId) && isValidStoreRecord(incoming());
-      allow delete: if isVerifiedOwner() && isValidDocId(backupId);
-    }
-
-    match /cloud_backup_snapshots/{snapshotId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(snapshotId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(snapshotId) && isValidStoreRecord(incoming());
-      allow delete: if isVerifiedOwner() && isValidDocId(snapshotId);
-    }
-
-    match /financial_reports/{reportId} {
-      allow get: if isAuthorizedStoreAccess() && isValidDocId(reportId);
-      allow list: if isAuthorizedStoreAccess();
-      allow create, update: if isAuthorizedStoreAccess() && isValidDocId(reportId) && isValidStoreRecord(incoming());
-      allow delete: if isVerifiedOwner() && isValidDocId(reportId);
+      allow get: if col in ['store_settings', 'product_full_images', 'shareLinks', 'public_bills', 'public_catalog', 'order_refs'] ||
+        (col in ['preassigned_roles', 'staff_access_requests'] && request.auth != null && request.auth.token.email is string &&
+          (request.auth.token.email_verified == true || request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com') &&
+          request.auth.token.email.lower() == docId.lower()) ||
+        (col in ['customer_accounts', 'khata_requests'] && request.auth != null && request.auth.uid == docId);
+      allow list: if col == 'public_catalog';
+      allow create, update: if (
+        (request.method == 'create' && col == 'order_refs' && request.auth != null && request.resource.data is map && request.resource.data.size() <= 80) ||
+        (col == 'customer_accounts' && request.auth != null && request.auth.uid == docId && (
+          (request.method == 'create' && request.resource.data is map && request.resource.data.size() <= 12 &&
+            request.resource.data.keys().hasOnly(['name', 'phone', 'address', 'email', 'updatedAt', 'createdAt'])) ||
+          (request.method == 'update' && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone', 'address', 'email', 'updatedAt']))
+        )) ||
+        (request.method == 'create' && col == 'khata_requests' && request.auth != null && request.auth.uid == docId &&
+          request.resource.data is map && request.resource.data.size() <= 10 &&
+          request.resource.data.keys().hasOnly(['uid', 'name', 'phone', 'email', 'status', 'requestedAt']) &&
+          request.resource.data.uid == docId &&
+          request.resource.data.status == 'PENDING' &&
+          request.resource.data.phone is string &&
+          request.resource.data.phone.matches('^[6-9][0-9]{9}$')) ||
+        (col == 'staff_access_requests' && request.auth != null && request.auth.token.email is string &&
+          (request.auth.token.email_verified == true || request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com') &&
+          request.auth.token.email.lower() == docId.lower() && docId.size() <= 254 && request.resource.data is map && request.resource.data.size() <= 80)
+      );
+      allow read, write: if isStaff() && (
+        (col in ['preassigned_roles', 'staff_access_requests', 'roles_config'] && (
+          request.method in ['get', 'list'] ||
+          (request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'] &&
+            (request.method == 'delete' || (docId.size() <= 254 && request.resource.data is map && request.resource.data.size() <= 80)))
+        )) ||
+        (col in [
+          'store_settings', 'product_full_images', 'shareLinks', 'public_bills', 'public_catalog',
+          'order_refs', 'customer_accounts', 'khata_requests', 'products',
+          'config', 'migration_status', 'product_batches', 'offers', 'stock_out_entries',
+          'pending_links', 'ledger_entries', 'sales', 'sale_items', 'held_bills', 'sales_returns', 'return_items',
+          'suppliers', 'purchases', 'purchase_items', 'expenses', 'employees', 'employee_attendance',
+          'employee_salary_dues', 'employee_salary_payments', 'employee_advances',
+          'cloud_backups', 'cloud_backup_snapshots', 'financial_reports',
+          'cash_register_closings', 'cash_drawer_movements', 'reward_coupons', 'loyalty_transactions'
+        ] && (
+          (request.method == 'list' && col != 'public_bills') ||
+          request.method == 'get' ||
+          (request.method == 'delete' && (!(col in ['store_settings', 'config', 'migration_status', 'cloud_backups', 'cloud_backup_snapshots', 'financial_reports']) ||
+            request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'])) ||
+          (request.method in ['create', 'update'] && request.resource.data is map && request.resource.data.size() <= 80 && (
+            (col == 'product_full_images' && request.resource.data.size() <= 10 &&
+              (!('fullImageData' in request.resource.data) || request.resource.data.fullImageData == null || (request.resource.data.fullImageData is string && request.resource.data.fullImageData.size() <= 850000))) ||
+            (col in ['public_catalog', 'products'] && request.resource.data.size() <= 60 &&
+              (!('isDeleted' in request.resource.data) || request.resource.data.isDeleted is bool) &&
+              (!('deletedAt' in request.resource.data) || request.resource.data.deletedAt is number || request.resource.data.deletedAt is timestamp) &&
+              (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is number || request.resource.data.updatedAt is timestamp)) ||
+            (col == 'ledger_entries' &&
+              (!('items' in request.resource.data) || request.resource.data.items == null || (request.resource.data.items is list && request.resource.data.items.size() <= 60)) &&
+              (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is number || request.resource.data.updatedAt is timestamp)) ||
+            (col == 'held_bills' &&
+              (!('finalAmount' in request.resource.data) || request.resource.data.finalAmount is number) &&
+              (!('items' in request.resource.data) || request.resource.data.items == null || (request.resource.data.items is list && request.resource.data.items.size() <= 200))) ||
+            (col == 'sales' &&
+              (!('createdByDeviceId' in request.resource.data) || request.resource.data.createdByDeviceId is string) &&
+              (!('duplicateDismissed' in request.resource.data) || request.resource.data.duplicateDismissed is bool) &&
+              (!('couponDiscountAmount' in request.resource.data) || request.resource.data.couponDiscountAmount is number) &&
+              (!('isDeleted' in request.resource.data) || request.resource.data.isDeleted is bool) &&
+              (!('deletedAt' in request.resource.data) || request.resource.data.deletedAt is number || request.resource.data.deletedAt is timestamp) &&
+              (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is number || request.resource.data.updatedAt is timestamp)) ||
+            (col == 'cash_register_closings' &&
+              (!('countedCash' in request.resource.data) || request.resource.data.countedCash is number) &&
+              (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is number || request.resource.data.updatedAt is timestamp)) ||
+            (col == 'cash_drawer_movements' &&
+              (!('type' in request.resource.data) || request.resource.data.type in ['FLOAT_IN', 'CASH_DROP', 'OWNER_DRAWING']) &&
+              (!('amount' in request.resource.data) || (request.resource.data.amount is number && request.resource.data.amount >= 0))) ||
+            (col == 'reward_coupons' &&
+              (!('discountType' in request.resource.data) || request.resource.data.discountType in ['FLAT', 'PERCENT']) &&
+              (!('discountValue' in request.resource.data) || (request.resource.data.discountValue is number && request.resource.data.discountValue >= 0))) ||
+            (col == 'loyalty_transactions' &&
+              (!('type' in request.resource.data) || request.resource.data.type in ['EARN', 'REDEEM', 'REVERSE', 'BONUS']) &&
+              (!('pointsDelta' in request.resource.data) || request.resource.data.pointsDelta is number)) ||
+            !(col in ['product_full_images', 'public_catalog', 'products', 'ledger_entries', 'held_bills', 'sales', 'cash_register_closings', 'cash_drawer_movements', 'reward_coupons', 'loyalty_transactions'])
+          ))
+        ))
+      );
     }
   }
 }

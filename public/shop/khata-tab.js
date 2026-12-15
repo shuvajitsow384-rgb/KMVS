@@ -1,8 +1,9 @@
 import {
-  collection, doc, onSnapshot, orderBy, query, serverTimestamp, setDoc
+  collection, doc, orderBy, query, serverTimestamp, setDoc
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { db } from "/shop/firebase-config.js";
-import { formatErrorDetail, roundMoney, toBnDigits } from "/shop/cart.js";
+import { trackedGetDoc, trackedGetDocs } from "/shop/firestore-reads.js";
+import { formatErrorDetail, roundMoney, toBnDigits, withTimeout } from "/shop/cart.js";
 import {
   buildKhataWhatsAppSummary,
   deleteSavedAddress,
@@ -18,6 +19,7 @@ const VPA_REGEX = /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z]{2,64}$/;
 const PLACEHOLDER_VPAS = new Set([
   "kalimatastore@upi", "store@upi", "example@upi", "test@upi", "yourupi@upi"
 ]);
+const KHATA_LOAD_TIMEOUT_MS = 10000;
 
 const KSTR = {
   tabShop: ["Shop", "দোকান"],
@@ -142,7 +144,11 @@ const KSTR = {
   addrDefaultCheck: ["Set as default delivery address", "ডিফল্ট ডেলিভারি ঠিকানা হিসেবে সেট করুন"],
   addrSaveBtn: ["Save Address", "ঠিকানা সংরক্ষণ"],
   addrCancelBtn: ["Cancel", "বাতিল"],
-  addrMinErr: ["Please enter an address (at least 6 characters).", "অনুগ্রহ করে সঠিক ঠিকানা লিখুন (কমপক্ষে ৬ অক্ষর)।"]
+  addrMinErr: ["Please enter an address (at least 6 characters).", "অনুগ্রহ করে সঠিক ঠিকানা লিখুন (কমপক্ষে ৬ অক্ষর)।"],
+  loadingLabel: ["Loading Khata…", "খাতা লোড হচ্ছে…"],
+  loadErr: ["Could not load your Khata right now.", "এই মুহূর্তে আপনার খাতা লোড করা যায়নি।"],
+  retryBtn: ["Retry", "আবার চেষ্টা করুন"],
+  refreshBtn: ["Refresh", "রিফ্রেশ"]
 };
 
 export function normalizeIndianMobile(raw) {
@@ -246,7 +252,11 @@ export function createKhataTabController({
   let accountLoaded = false;
   let requestDoc = null;
   let khataSummary = null;
+  let khataSummaryLoaded = false;
   let khataEntries = [];
+  let khataEntriesLoaded = false;
+  let loading = false;
+  let loadError = null;
   let periodFilter = "ALL"; // "ALL" | "MONTH" | "7D"
   let searchQuery = "";
   const expandedEntryIds = new Set();
@@ -259,25 +269,20 @@ export function createKhataTabController({
   let editingAddressId = "";
   let editingAddressLabel = "Home";
 
-  let unsubAccount = null;
-  let unsubRequest = null;
-  let unsubKhataSummary = null;
-  let unsubKhataEntries = null;
-
-  function stopKhataMirrorListeners() {
-    if (unsubKhataSummary) { unsubKhataSummary(); unsubKhataSummary = null; }
-    if (unsubKhataEntries) { unsubKhataEntries(); unsubKhataEntries = null; }
+  function clearKhataMirrorData() {
     khataSummary = null;
+    khataSummaryLoaded = false;
     khataEntries = [];
+    khataEntriesLoaded = false;
   }
 
-  function stopAllListeners() {
-    if (unsubAccount) { unsubAccount(); unsubAccount = null; }
-    if (unsubRequest) { unsubRequest(); unsubRequest = null; }
-    stopKhataMirrorListeners();
+  function resetAccountState() {
+    clearKhataMirrorData();
     accountDoc = null;
     accountLoaded = false;
     requestDoc = null;
+    loading = false;
+    loadError = null;
   }
 
   function computeEffectiveStatus() {
@@ -315,46 +320,101 @@ export function createKhataTabController({
     }
   }
 
-  function syncKhataMirrorListeners() {
-    const status = computeEffectiveStatus();
-    if (!currentUser || status !== "APPROVED") {
-      stopKhataMirrorListeners();
-      return;
+  async function ensureAccountLoaded(force = false) {
+    const user = currentUser;
+    if (!user) return null;
+    if (accountLoaded && !force) return accountDoc;
+
+    const uid = user.uid;
+    const [acctSnap, reqSnap] = await Promise.all([
+      withTimeout(trackedGetDoc(doc(db, "customer_accounts", uid), "customer_accounts"), KHATA_LOAD_TIMEOUT_MS, "Customer account"),
+      withTimeout(trackedGetDoc(doc(db, "khata_requests", uid), "khata_requests"), KHATA_LOAD_TIMEOUT_MS, "Khata request")
+    ]);
+    if (!currentUser || currentUser.uid !== uid) return null;
+
+    accountDoc = acctSnap.exists() ? (acctSnap.data() || {}) : {};
+    requestDoc = reqSnap.exists() ? (reqSnap.data() || null) : null;
+    accountLoaded = true;
+    notifyKhataState();
+    return accountDoc;
+  }
+
+  async function loadKhataTabData(force = false) {
+    const user = currentUser;
+    if (!user) return;
+    if (loading && !force) return;
+    const uid = user.uid;
+    const alreadyReady = accountLoaded
+      && !force
+      && (computeEffectiveStatus() !== "APPROVED" || (khataSummaryLoaded && khataEntriesLoaded));
+    if (alreadyReady) return;
+
+    loading = true;
+    loadError = null;
+    renderKhataView();
+
+    try {
+      await ensureAccountLoaded(force);
+      if (!currentUser || currentUser.uid !== uid) return;
+
+      const validPhone = normalizeIndianMobile(accountDoc?.phone);
+      if (!validPhone) {
+        openPhoneRequiredModal();
+      } else if (!$("phoneReqBackdrop")?.classList.contains("hidden")) {
+        closePhoneRequiredModal();
+      }
+
+      if (computeEffectiveStatus() === "APPROVED") {
+        const entriesQ = query(
+          collection(db, "khata_accounts", uid, "entries"),
+          orderBy("datetime", "desc")
+        );
+        const [summarySnap, entriesSnap] = await Promise.all([
+          withTimeout(trackedGetDoc(doc(db, "khata_accounts", uid), "khata_accounts"), KHATA_LOAD_TIMEOUT_MS, "Khata account"),
+          withTimeout(trackedGetDocs(entriesQ, "khata_accounts/entries"), KHATA_LOAD_TIMEOUT_MS, "Khata entries")
+        ]);
+        if (!currentUser || currentUser.uid !== uid) return;
+        khataSummary = summarySnap.exists() ? (summarySnap.data() || null) : null;
+        khataSummaryLoaded = true;
+        khataEntries = entriesSnap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }));
+        khataEntriesLoaded = true;
+      } else {
+        clearKhataMirrorData();
+      }
+
+      loadError = null;
+      notifyKhataState();
+    } catch (err) {
+      if (!currentUser || currentUser.uid !== uid) return;
+      loadError = err;
+    } finally {
+      if (currentUser && currentUser.uid === uid) {
+        loading = false;
+        renderKhataView();
+        notifyKhataState();
+      }
     }
-    const uid = currentUser.uid;
-    if (!unsubKhataSummary) {
-      unsubKhataSummary = onSnapshot(
-        doc(db, "khata_accounts", uid),
-        { includeMetadataChanges: false },
-        (snap) => {
-          khataSummary = snap.exists() ? (snap.data() || null) : null;
-          renderKhataView();
-          notifyKhataState();
-        },
-        () => {
-          khataSummary = null;
-          renderKhataView();
+  }
+
+  async function syncStatusForCheckout(uid) {
+    if (!uid || !currentUser || currentUser.uid !== uid) return null;
+    try {
+      await ensureAccountLoaded(false);
+      if (computeEffectiveStatus() === "APPROVED" && !khataSummaryLoaded) {
+        const summarySnap = await withTimeout(
+          trackedGetDoc(doc(db, "khata_accounts", uid), "khata_accounts"),
+          KHATA_LOAD_TIMEOUT_MS,
+          "Khata credit summary"
+        );
+        if (currentUser && currentUser.uid === uid) {
+          khataSummary = summarySnap.exists() ? (summarySnap.data() || null) : null;
+          khataSummaryLoaded = true;
           notifyKhataState();
         }
-      );
-    }
-    if (!unsubKhataEntries) {
-      const q = query(
-        collection(db, "khata_accounts", uid, "entries"),
-        orderBy("datetime", "desc")
-      );
-      unsubKhataEntries = onSnapshot(
-        q,
-        { includeMetadataChanges: false },
-        (snap) => {
-          khataEntries = snap.docs.map((d) => ({ id: d.id, ...(d.data() || {}) }));
-          renderKhataView();
-        },
-        () => {
-          khataEntries = [];
-          renderKhataView();
-        }
-      );
+      }
+      return accountDoc;
+    } catch {
+      return accountDoc;
     }
   }
 
@@ -384,6 +444,13 @@ export function createKhataTabController({
     if (isKhata) {
       $("stickyCartBar")?.classList.add("hidden");
       renderKhataView();
+      if (currentUser && !loading && !loadError) {
+        const needsFetch = !accountLoaded
+          || (computeEffectiveStatus() === "APPROVED" && (!khataSummaryLoaded || !khataEntriesLoaded));
+        if (needsFetch) {
+          void loadKhataTabData(false);
+        }
+      }
       window.scrollTo({ top: 0, behavior: "smooth" });
     } else if (isOrders) {
       window.dispatchEvent(new CustomEvent("kmvs:view-shop-restored"));
@@ -512,7 +579,15 @@ export function createKhataTabController({
     renderProfileAddressesList();
   }
 
-  function openProfileModal() {
+  async function openProfileModal() {
+    if (!currentUser) return;
+    if (!accountLoaded) {
+      try {
+        await ensureAccountLoaded(false);
+      } catch {
+        /* show modal with auth profile defaults if offline */
+      }
+    }
     if (!currentUser) return;
     $("profileTitle").textContent = tr("profileTitle");
     $("profileSub").textContent = tr("profileSub");
@@ -558,13 +633,18 @@ export function createKhataTabController({
     $("phoneReqSaveBtn").disabled = true;
     $("phoneReqSaveBtn").textContent = tr("phoneSaving");
     try {
-      await setDoc(doc(db, "customer_accounts", currentUser.uid), {
+      const nextFields = {
         name: String(accountDoc?.name || currentUser.displayName || "").trim().slice(0, 80),
         phone: normalized,
         email: String(currentUser.email || "").trim(),
         updatedAt: Date.now()
-      }, { merge: true });
+      };
+      await setDoc(doc(db, "customer_accounts", currentUser.uid), nextFields, { merge: true });
+      accountDoc = { ...(accountDoc || {}), ...nextFields };
+      accountLoaded = true;
       closePhoneRequiredModal();
+      notifyKhataState();
+      renderKhataView();
       onToast(tr("phoneSavedToast"));
     } catch (err) {
       $("phoneReqError").textContent = `${tr("genericErr")} ${formatErrorDetail(err)}`.trim();
@@ -596,14 +676,19 @@ export function createKhataTabController({
     $("profileError").classList.add("hidden");
     $("profileSaveBtn").disabled = true;
     try {
-      await setDoc(doc(db, "customer_accounts", currentUser.uid), {
+      const nextFields = {
         name: name || String(currentUser.displayName || "").trim().slice(0, 80),
         phone: normalized,
         address,
         email: String(currentUser.email || "").trim(),
         updatedAt: Date.now()
-      }, { merge: true });
+      };
+      await setDoc(doc(db, "customer_accounts", currentUser.uid), nextFields, { merge: true });
+      accountDoc = { ...(accountDoc || {}), ...nextFields };
+      accountLoaded = true;
       closeProfileModal();
+      notifyKhataState();
+      renderKhataView();
       onToast(tr("profileSavedToast"));
     } catch (err) {
       $("profileError").textContent = `${tr("genericErr")} ${formatErrorDetail(err)}`.trim();
@@ -625,14 +710,17 @@ export function createKhataTabController({
     sendingRequest = true;
     renderKhataView();
     try {
-      await setDoc(doc(db, "khata_requests", currentUser.uid), {
+      const reqPayload = {
         uid: currentUser.uid,
         name: String(accountDoc?.name || currentUser.displayName || "Customer").trim().slice(0, 80),
         phone,
         email: String(currentUser.email || "").trim(),
         status: "PENDING",
         requestedAt: serverTimestamp()
-      });
+      };
+      await setDoc(doc(db, "khata_requests", currentUser.uid), reqPayload);
+      requestDoc = { ...reqPayload, requestedAt: Date.now() };
+      notifyKhataState();
       onToast(tr("reqSentToast"));
     } catch (err) {
       onToast(`${tr("genericErr")} (${err?.code || "error"})`);
@@ -1211,7 +1299,50 @@ export function createKhataTabController({
       return;
     }
 
+    if (loading && !accountLoaded) {
+      const card = makeEl("section", "khata-status-card");
+      const spinner = makeEl("div", "mini-spinner");
+      spinner.style.margin = "0 auto 10px";
+      spinner.setAttribute("aria-hidden", "true");
+      card.append(spinner, makeEl("h2", "khata-status-title", tr("loadingLabel")));
+      root.appendChild(card);
+      return;
+    }
+
+    if (loadError) {
+      const errCard = makeEl("section", "khata-status-card");
+      errCard.append(
+        makeEl("div", "khata-status-icon", "!"),
+        makeEl("h2", "khata-status-title", tr("loadErr")),
+        makeEl("p", "khata-status-desc", formatErrorDetail(loadError))
+      );
+      const retryBtn = makeEl("button", "m3-btn m3-btn-filled", tr("retryBtn"));
+      retryBtn.type = "button";
+      retryBtn.addEventListener("click", () => { void loadKhataTabData(true); });
+      errCard.appendChild(retryBtn);
+      root.appendChild(errCard);
+      return;
+    }
+
     if (status === "APPROVED") {
+      if (loading && !khataSummaryLoaded) {
+        const card = makeEl("section", "khata-status-card");
+        const spinner = makeEl("div", "mini-spinner");
+        spinner.style.margin = "0 auto 10px";
+        spinner.setAttribute("aria-hidden", "true");
+        card.append(spinner, makeEl("h2", "khata-status-title", tr("loadingLabel")));
+        root.appendChild(card);
+        return;
+      }
+      const refreshBar = makeEl("div", "orders-tab-header");
+      refreshBar.style.marginBottom = "10px";
+      refreshBar.appendChild(makeEl("div"));
+      const refreshBtn = makeEl("button", "results-refresh-btn", `↻ ${tr("refreshBtn")}`);
+      refreshBtn.type = "button";
+      refreshBtn.disabled = loading;
+      refreshBtn.addEventListener("click", () => { void loadKhataTabData(true); });
+      refreshBar.appendChild(refreshBtn);
+      root.appendChild(refreshBar);
       renderApprovedDashboard(root);
       return;
     }
@@ -1228,6 +1359,11 @@ export function createKhataTabController({
         card.appendChild(makeEl("div", "khata-phone-chip", `${tr("reqPhoneNote")} +91 ${fmtDigits(phoneVal)}`));
       }
       card.appendChild(buildStoreContactButtons());
+      const refreshBtn = makeEl("button", "m3-btn m3-btn-outlined btn-compact", `↻ ${tr("refreshBtn")}`);
+      refreshBtn.type = "button";
+      refreshBtn.style.marginTop = "10px";
+      refreshBtn.addEventListener("click", () => { void loadKhataTabData(true); });
+      card.appendChild(refreshBtn);
       root.appendChild(card);
       return;
     }
@@ -1259,7 +1395,7 @@ export function createKhataTabController({
       phoneRow.append(makeEl("span", "", `${tr("reqPhoneNote")} +91 ${fmtDigits(savedPhone)}`));
       const editBtn = makeEl("button", "text-link-btn", tr("reqEditPhone"));
       editBtn.type = "button";
-      editBtn.addEventListener("click", openProfileModal);
+      editBtn.addEventListener("click", () => { void openProfileModal(); });
       phoneRow.appendChild(editBtn);
       card.appendChild(phoneRow);
     }
@@ -1275,61 +1411,15 @@ export function createKhataTabController({
   function handleAuthChanged(user) {
     const prevUid = currentUser?.uid || "";
     const nextUid = user?.uid || "";
-    if (prevUid === nextUid && (prevUid !== "" || !accountLoaded)) {
-      currentUser = user;
-      renderKhataView();
-      return;
+    currentUser = user || null;
+    if (prevUid !== nextUid) {
+      resetAccountState();
+      closePhoneRequiredModal();
+      closeProfileModal();
+      closeClaimModal();
     }
-
-    stopAllListeners();
-    closePhoneRequiredModal();
-    closeProfileModal();
-    closeClaimModal();
-    currentUser = user;
     notifyKhataState();
-
-    if (!user) {
-      renderKhataView();
-      return;
-    }
-
-    // Live listeners ONLY while signed in, MetadataChanges.EXCLUDE (includeMetadataChanges: false)
-    unsubAccount = onSnapshot(
-      doc(db, "customer_accounts", user.uid),
-      { includeMetadataChanges: false },
-      (snap) => {
-        accountLoaded = true;
-        accountDoc = snap.exists() ? (snap.data() || {}) : {};
-        const validPhone = normalizeIndianMobile(accountDoc.phone);
-        if (!validPhone) {
-          openPhoneRequiredModal();
-        } else if (!$("phoneReqBackdrop")?.classList.contains("hidden")) {
-          closePhoneRequiredModal();
-        }
-        syncKhataMirrorListeners();
-        renderKhataView();
-        notifyKhataState();
-      },
-      () => {
-        accountLoaded = true;
-        renderKhataView();
-      }
-    );
-
-    unsubRequest = onSnapshot(
-      doc(db, "khata_requests", user.uid),
-      { includeMetadataChanges: false },
-      (snap) => {
-        requestDoc = snap.exists() ? (snap.data() || null) : null;
-        syncKhataMirrorListeners();
-        renderKhataView();
-        notifyKhataState();
-      },
-      () => {
-        requestDoc = null;
-        renderKhataView();
-      }
-    );
+    renderKhataView();
   }
 
   // Bind static DOM events once
@@ -1342,7 +1432,7 @@ export function createKhataTabController({
   });
   $("menuProfileBtn")?.addEventListener("click", () => {
     $("accountMenu")?.classList.add("hidden");
-    openProfileModal();
+    void openProfileModal();
   });
   $("profileAddAddrBtn")?.addEventListener("click", () => openAddressEditor(null));
   $("profileAddrCancelBtn")?.addEventListener("click", closeAddressEditor);
@@ -1392,7 +1482,8 @@ export function createKhataTabController({
     getActiveView: () => activeView,
     setActiveView,
     openProfileModal,
+    syncStatusForCheckout,
     refreshI18n: () => renderKhataView(),
-    destroy: stopAllListeners
+    destroy: resetAccountState
   };
 }

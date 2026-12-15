@@ -41,6 +41,7 @@ import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sms
+import androidx.compose.material.icons.filled.Stars
 import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -78,6 +79,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.model.Customer
 import com.example.data.model.LedgerEntry
+import com.example.data.model.LoyaltyTransaction
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.ui.i18n.LanguageManager
@@ -93,6 +95,8 @@ import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
 import com.example.util.KhataStatementPartyType
 import com.example.util.KhataUtils
+import com.example.util.LoyaltyConfig
+import com.example.util.LoyaltyCouponCalculator
 import com.example.utils.LedgerCalculator
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -115,7 +119,10 @@ fun CustomerLedgerDialog(
     onSendSmsReminder: ((Customer) -> Unit)? = null,
     onSendWhatsAppReminder: ((Customer) -> Unit)? = null,
     onSendBillNotification: ((Customer, Sale, List<SaleItem>, Boolean) -> Unit)? = null,
-    onEnsureShareToken: ((String, (String?) -> Unit) -> Unit)? = null
+    onEnsureShareToken: ((String, (String?) -> Unit) -> Unit)? = null,
+    loyaltyTransactions: List<LoyaltyTransaction> = emptyList(),
+    loyaltyConfig: LoyaltyConfig = LoyaltyConfig(),
+    onAdjustLoyaltyPoints: ((Double, String, (Result<Customer>) -> Unit) -> Unit)? = null
 ) {
     val isTablet = isTabletWidth()
     Dialog(
@@ -156,7 +163,10 @@ fun CustomerLedgerDialog(
                     onSendSmsReminder = onSendSmsReminder,
                     onSendWhatsAppReminder = onSendWhatsAppReminder,
                     onSendBillNotification = onSendBillNotification,
-                    onEnsureShareToken = onEnsureShareToken
+                    onEnsureShareToken = onEnsureShareToken,
+                    loyaltyTransactions = loyaltyTransactions,
+                    loyaltyConfig = loyaltyConfig,
+                    onAdjustLoyaltyPoints = onAdjustLoyaltyPoints
                 )
             }
         }
@@ -180,7 +190,10 @@ fun CustomerLedgerPaneContent(
     onSendSmsReminder: ((Customer) -> Unit)? = null,
     onSendWhatsAppReminder: ((Customer) -> Unit)? = null,
     onSendBillNotification: ((Customer, Sale, List<SaleItem>, Boolean) -> Unit)? = null,
-    onEnsureShareToken: ((String, (String?) -> Unit) -> Unit)? = null
+    onEnsureShareToken: ((String, (String?) -> Unit) -> Unit)? = null,
+    loyaltyTransactions: List<LoyaltyTransaction> = emptyList(),
+    loyaltyConfig: LoyaltyConfig = LoyaltyConfig(),
+    onAdjustLoyaltyPoints: ((Double, String, (Result<Customer>) -> Unit) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val isBn = LanguageManager.isBengali
@@ -193,6 +206,7 @@ fun CustomerLedgerPaneContent(
     var selectedDateFilter by remember { mutableStateOf("All Time") }
     var showPaymentDialog by remember { mutableStateOf(false) }
     var showPrintStatementDialog by remember(customer.id) { mutableStateOf(false) }
+    var showLoyaltyDialog by remember(customer.id) { mutableStateOf(false) }
     var selectedSaleForReceipt by remember { mutableStateOf<Triple<Sale, List<SaleItem>, Double?>?>(null) }
     var selectedSaleForThermalPrint by remember { mutableStateOf<Triple<Sale, List<SaleItem>, Double?>?>(null) }
 
@@ -323,6 +337,16 @@ fun CustomerLedgerPaneContent(
                                         fontSize = 17.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = appColors.textPrimary
+                                    )
+                                }
+
+                                if (loyaltyConfig.enabled || customer.loyaltyPoints > 0.0 || customer.lifetimeLoyaltyPoints > 0.0) {
+                                    Spacer(modifier = Modifier.height(3.dp))
+                                    LoyaltyTierBadge(
+                                        tier = LoyaltyCouponCalculator.resolveTier(customer),
+                                        points = customer.loyaltyPoints,
+                                        isBn = isBn,
+                                        modifier = Modifier.testTag("customer_ledger_loyalty_badge")
                                     )
                                 }
 
@@ -1096,6 +1120,26 @@ fun CustomerLedgerPaneContent(
                                         val summaryPhone = com.example.util.CustomerNotificationService.formatDisplayPhone(customer.phone)
                                         Text("Phone: ${summaryPhone.ifBlank { "N/A" }}", fontSize = 12.sp, color = appColors.textSecondary)
 
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        val summaryTier = LoyaltyCouponCalculator.resolveTier(customer)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = if (isBn) "লয়ালটি পয়েন্ট (${summaryTier.label(true)}):" else "Loyalty (${summaryTier.label(false)}):",
+                                                fontSize = 12.sp,
+                                                color = appColors.textSecondary
+                                            )
+                                            Text(
+                                                text = "${LoyaltyCouponCalculator.formatPoints(customer.loyaltyPoints, isBn)} ${if (isBn) "পয়েন্ট" else "pts"} (${if (isBn) "মোট" else "Life"}: ${LoyaltyCouponCalculator.formatPoints(customer.lifetimeLoyaltyPoints, isBn)})",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = appColors.warningAccent
+                                            )
+                                        }
+
                                         Spacer(modifier = Modifier.height(14.dp))
 
                                         Text("Purchase & Order Lifetime Summary", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = appColors.textPrimary)
@@ -1276,6 +1320,31 @@ fun CustomerLedgerPaneContent(
                                 Spacer(modifier = Modifier.width(4.dp))
                                 Text(if (isBn) "প্রিন্ট" else "Print", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = appColors.textPrimary)
                             }
+
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable {
+                                        showLoyaltyDialog = true
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    .testTag("customer_ledger_loyalty_btn"),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    Icons.Default.Stars,
+                                    contentDescription = if (isBn) "লয়ালটি পয়েন্ট" else "Loyalty Points",
+                                    tint = appColors.warningAccent,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    if (isBn) "পয়েন্ট" else "Points",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = appColors.warningAccent
+                                )
+                            }
                         }
 
                         Spacer(modifier = Modifier.height(10.dp))
@@ -1389,6 +1458,20 @@ fun CustomerLedgerPaneContent(
                     runningBalancesByEntryId = runningBalancesByEntryId,
                     liveBalance = liveCustomerBalance,
                     onDismiss = { showPrintStatementDialog = false }
+                )
+            }
+
+            if (showLoyaltyDialog) {
+                CustomerLoyaltyDialog(
+                    customer = customer,
+                    transactions = loyaltyTransactions,
+                    loyaltyConfig = loyaltyConfig,
+                    isBn = isBn,
+                    onAdjustPoints = { delta, note, cb ->
+                        onAdjustLoyaltyPoints?.invoke(delta, note, cb)
+                            ?: cb(Result.failure(IllegalStateException("Loyalty adjustment not configured")))
+                    },
+                    onDismissRequest = { showLoyaltyDialog = false }
                 )
             }
         }

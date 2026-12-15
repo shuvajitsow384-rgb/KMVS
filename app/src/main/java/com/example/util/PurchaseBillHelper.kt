@@ -49,6 +49,7 @@ data class PurchaseBillTotals(
 
 data class SupplierPurchaseBillDraftState(
     val isActive: Boolean = false,
+    val billId: String = java.util.UUID.randomUUID().toString(),
     val selectedSupplierId: String? = null,
     val selectedSupplierFallback: com.example.data.model.Supplier? = null,
     val billLines: List<PurchaseBillLineDraft> = emptyList(),

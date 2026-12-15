@@ -634,12 +634,421 @@ html, body {
   text-align: center;
 }
 
+/* =========================================================
+   Warm Modern Indian Grocery Passbook Redesign & Dark Mode
+   ========================================================= */
+.top-header {
+  background: var(--kmvs-header-grad, linear-gradient(135deg, #0f5233 0%, #146c43 52%, #c96a1b 100%));
+}
+
+.due-card.due-owing {
+  background: var(--kmvs-due-owing-grad, linear-gradient(160deg, #fff5f2 0%, #ffffff 70%));
+  border-color: var(--kmvs-due-owing-border, #f3c4bc);
+}
+.due-card.due-clear {
+  background: var(--kmvs-due-clear-grad, linear-gradient(160deg, #edf9f2 0%, #ffffff 70%));
+  border-color: var(--kmvs-due-clear-border, #bce2cc);
+}
+.due-top-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.refresh-chip-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--md-outline);
+  background: var(--md-surface);
+  color: var(--md-text-muted);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.refresh-chip-btn:hover {
+  border-color: var(--md-primary);
+  color: var(--md-primary);
+}
+
+/* Visual Paid Ratio Health Meter */
+.khata-health-wrap {
+  margin: 2px 0 14px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--md-surface-variant);
+  border: 1px solid var(--md-outline);
+}
+.khata-health-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--md-text-muted);
+  margin-bottom: 6px;
+}
+.khata-health-head strong {
+  color: var(--md-text);
+  font-variant-numeric: tabular-nums;
+}
+.khata-health-track {
+  width: 100%;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--md-outline);
+  overflow: hidden;
+}
+.khata-health-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--kmvs-saffron, #e07a22), var(--kmvs-emerald, #146c43));
+  transition: width 0.3s ease;
+}
+.khata-health-fill.is-full {
+  background: var(--kmvs-emerald, #146c43);
+}
+
+.due-summary-row {
+  background: var(--md-surface);
+}
+
+/* Quick Passbook Action Pills */
+.hero-quick-actions {
+  margin-top: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.hero-qa-btn {
+  flex: 1 1 auto;
+  min-height: 40px;
+  padding: 8px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--md-outline);
+  background: var(--md-surface);
+  color: var(--md-text);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 800;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: transform 0.08s ease, border-color 0.15s ease;
+}
+.hero-qa-btn:active { transform: scale(0.98); }
+.hero-qa-btn:hover { border-color: var(--md-primary); }
+.hero-qa-primary {
+  background: var(--md-primary);
+  border-color: var(--md-primary);
+  color: var(--md-on-primary);
+}
+.hero-qa-wa {
+  background: var(--kmvs-emerald-soft, #e7f5ee);
+  border-color: var(--kmvs-emerald, #146c43);
+  color: var(--kmvs-emerald-ink, #0a3c24);
+}
+
+/* Payment Claim Status Tracker Card */
+.compact-head { margin-bottom: 10px; }
+.claim-tracker-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.claim-tracker-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--md-surface-variant);
+  border: 1px solid var(--md-outline);
+}
+.claim-tracker-left {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.claim-tracker-amt {
+  font-size: 14.5px;
+  font-weight: 800;
+  color: var(--md-text);
+  font-variant-numeric: tabular-nums;
+}
+.claim-tracker-meta {
+  font-size: 11.5px;
+  color: var(--md-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.claim-status-pill {
+  flex-shrink: 0;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  font-weight: 800;
+}
+.claim-status-pill.is-pending {
+  background: var(--kmvs-saffron-soft, #fff2e4);
+  color: var(--kmvs-saffron-ink, #7a3806);
+}
+.claim-status-pill.is-confirmed {
+  background: var(--md-success-container);
+  color: var(--md-on-primary-container);
+}
+
+/* UPI Quick Amount Chips & Direct UPI Launch */
+.upi-amount-chips {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 7px;
+}
+.upi-amt-chip {
+  min-height: 36px;
+  padding: 6px 13px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--md-outline);
+  background: var(--md-surface-variant);
+  color: var(--md-text);
+  font-family: inherit;
+  font-size: 12.5px;
+  font-weight: 800;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+.upi-amt-chip.active {
+  background: var(--kmvs-saffron, #e07a22);
+  border-color: var(--kmvs-saffron, #e07a22);
+  color: #ffffff;
+}
+.upi-custom-amt-wrap {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.upi-custom-label {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--md-text-muted);
+  white-space: nowrap;
+}
+.upi-custom-input {
+  min-height: 42px;
+  padding: 8px 12px;
+}
+.m3-btn-saffron {
+  background: linear-gradient(135deg, var(--kmvs-saffron, #e07a22), #ea9033);
+  color: #ffffff;
+  border-color: transparent;
+}
+.m3-btn-saffron:hover:not(:disabled) {
+  filter: brightness(1.04);
+}
+
+/* Ledger Header Actions & Monthly Filter Bar */
+.ledger-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.print-btn-wa {
+  background: var(--kmvs-emerald-soft, #e7f5ee);
+  border-color: var(--kmvs-emerald, #146c43);
+  color: var(--kmvs-emerald-ink, #0a3c24);
+}
+.tx-month-bar {
+  display: flex;
+  gap: 7px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  margin-bottom: 8px;
+}
+.tx-month-bar::-webkit-scrollbar { display: none; }
+.tx-month-chip {
+  flex-shrink: 0;
+  border: 1px solid var(--md-outline);
+  background: var(--md-surface-bg);
+  color: var(--md-text-muted);
+  border-radius: var(--radius-pill);
+  padding: 5px 11px;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.tx-month-chip.active {
+  background: var(--kmvs-saffron, #e07a22);
+  border-color: var(--kmvs-saffron, #e07a22);
+  color: #ffffff;
+}
+
+.tx-item {
+  background: var(--md-surface-bg);
+  transition: border-color 0.15s ease, transform 0.1s ease;
+}
+.tx-item:hover {
+  border-color: var(--kmvs-saffron, #e07a22);
+}
+.tx-details-toggle {
+  background: var(--md-surface);
+  color: var(--md-primary);
+}
+.tx-item-line {
+  background: var(--md-surface);
+}
+
+.store-cta-card {
+  background: var(--kmvs-cta-grad, linear-gradient(160deg, #fff6ea 0%, #ffffff 75%));
+  border-color: var(--kmvs-cta-border, #efd5b6);
+}
+
+/* Itemized Bill Drawer / Sheet */
+.bill-drawer-sheet {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.bill-drawer-sub {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--md-text-muted);
+  font-weight: 600;
+}
+.bill-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.bill-drawer-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+/* Dark Mode Specific Refinements for Khata */
+:root[data-theme="dark"] .tx-item {
+  background: var(--kmvs-surface-tinted);
+}
+:root[data-theme="dark"] .tx-details-toggle {
+  background: var(--kmvs-surface);
+  color: var(--kmvs-emerald);
+}
+:root[data-theme="dark"] .tx-filter-chip.active {
+  background: var(--kmvs-emerald);
+  border-color: var(--kmvs-emerald);
+  color: #072214;
+}
+:root[data-theme="dark"] .tx-filter-chip.active .tx-filter-count {
+  background: rgba(0, 0, 0, 0.2);
+  color: #072214;
+}
+:root[data-theme="dark"] .tx-month-chip.active,
+:root[data-theme="dark"] .upi-amt-chip.active {
+  background: var(--kmvs-saffron);
+  border-color: var(--kmvs-saffron);
+  color: #241200;
+}
+:root[data-theme="dark"] .m3-btn-filled {
+  background: var(--kmvs-emerald);
+  color: #072214;
+}
+:root[data-theme="dark"] .qr-frame {
+  background: #ffffff;
+}
+:root[data-theme="dark"] .upi-missing-box {
+  background: var(--kmvs-warn-soft);
+  border-color: #6b491c;
+  color: var(--kmvs-warn);
+}
+:root[data-theme="dark"] .pipeline-box {
+  border-color: #266041;
+}
+:root[data-theme="dark"] .step-pill {
+  background: rgba(255, 255, 255, 0.12);
+}
+:root[data-theme="dark"] .error-banner {
+  border-color: #7c3530;
+}
+:root[data-theme="dark"] .tech-details pre {
+  background: rgba(0, 0, 0, 0.35);
+}
+
+/* Print / Save PDF Layout (Always Clean White Paper) */
 @media print {
-  .header-right-actions, .pay-card, .compact-action-card, .store-cta-card, .tx-filter-bar, .print-btn, .toast, .modal-backdrop {
+  .header-right-actions,
+  .hero-quick-actions,
+  .refresh-chip-btn,
+  .pay-card,
+  .compact-action-card,
+  .claim-tracker-card,
+  .store-cta-card,
+  .tx-month-bar,
+  .tx-filter-bar,
+  .tx-search-wrap,
+  .ledger-head-actions,
+  .tx-details-toggle,
+  .toast,
+  .modal-backdrop:not(.print-active-bill) {
     display: none !important;
   }
-  body { background: #ffffff; }
+  body {
+    background: #ffffff !important;
+    color: #111111 !important;
+  }
   .app-shell { max-width: 100%; }
-  .top-header { color: #132016; background: #ffffff; box-shadow: none; border-bottom: 2px solid #0c831f; border-radius: 0; }
-  .m3-card { box-shadow: none; border-color: #d5ddd6; break-inside: avoid; }
+  .top-header {
+    color: #111111 !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+    border-bottom: 2px solid #146c43;
+    border-radius: 0;
+    padding: 12px 0;
+  }
+  .m3-card {
+    background: #ffffff !important;
+    box-shadow: none !important;
+    border-color: #d8d2c9 !important;
+    break-inside: avoid;
+  }
+  .due-card.due-owing,
+  .due-card.due-clear {
+    background: #ffffff !important;
+  }
+
+  /* Single Bill Print Mode when printing from the Itemized Bill Drawer */
+  body.print-single-bill .app-shell {
+    display: none !important;
+  }
+  body.print-single-bill #billDrawerBackdrop {
+    display: block !important;
+    position: static !important;
+    background: #ffffff !important;
+    padding: 0 !important;
+  }
+  body.print-single-bill .bill-drawer-sheet {
+    max-width: 100% !important;
+    max-height: none !important;
+    box-shadow: none !important;
+    border: 1px solid #d8d2c9 !important;
+    border-radius: 0 !important;
+  }
+  body.print-single-bill .bill-drawer-actions,
+  body.print-single-bill #closeBillDrawerBtn {
+    display: none !important;
+  }
 }

@@ -106,6 +106,7 @@ object PaymentModeRegistry {
     const val ID_CASH = "CASH"
     const val ID_UPI = "UPI"
     const val ID_CREDIT = "CREDIT"
+    const val ID_SPLIT = "SPLIT"
 
     val BUILT_IN_MODES: List<PaymentModeOption> = listOf(
         PaymentModeOption(
@@ -137,7 +138,7 @@ object PaymentModeRegistry {
         )
     )
 
-    private val RESERVED_BUILTIN_KEYS = setOf("cash", "upi", "credit", "khata", "credit (khata)", "hold")
+    private val RESERVED_BUILTIN_KEYS = setOf("cash", "upi", "credit", "khata", "credit (khata)", "split", "cash + upi", "hold")
 
     fun createCustomMode(
         nameEn: String,
@@ -167,7 +168,7 @@ object PaymentModeRegistry {
 
     fun isBuiltInKey(rawMode: String?): Boolean {
         return when (rawMode?.trim()?.uppercase(Locale.ROOT)) {
-            ID_CASH, ID_UPI, ID_CREDIT -> true
+            ID_CASH, ID_UPI, ID_CREDIT, ID_SPLIT -> true
             else -> false
         }
     }
@@ -253,6 +254,7 @@ object PaymentModeRegistry {
             ID_CASH -> ID_CASH
             ID_UPI, "ONLINE" -> ID_UPI
             ID_CREDIT, "KHATA" -> ID_CREDIT
+            ID_SPLIT -> ID_SPLIT
             "HOLD" -> "HOLD"
             else -> {
                 val matched = configuredModes.firstOrNull {
@@ -326,6 +328,7 @@ object PaymentModeRegistry {
             ID_CASH -> if (isBn) "নগদ" else "Cash"
             ID_UPI, "ONLINE" -> if (isBn) "ইউপিআই" else "UPI"
             ID_CREDIT, "KHATA" -> if (isBn) "বাকি (খাতা)" else "Credit (Khata)"
+            ID_SPLIT -> if (isBn) "নগদ + UPI" else "Split (Cash + UPI)"
             "HOLD" -> if (isBn) "হোল্ড" else "Hold"
             else -> trimmed
         }
@@ -353,6 +356,11 @@ object PaymentModeRegistry {
                 isBn && dualLanguage -> "বাকি খাতা (CREDIT)"
                 isBn -> "বাকি (খাতা)"
                 else -> if (dualLanguage) "CREDIT (KHATA)" else "CREDIT"
+            }
+            ID_SPLIT -> when {
+                isBn && dualLanguage -> "নগদ + UPI (SPLIT)"
+                isBn -> "নগদ + UPI"
+                else -> "SPLIT (Cash + UPI)"
             }
             "HOLD" -> when {
                 isBn && dualLanguage -> "হোল্ড (HOLD)"
@@ -472,7 +480,32 @@ object PaymentModeRegistry {
             val canonicalMode = canonicalStorageKey(sale.paymentMode, configuredModes)
             val behavior = resolveBehavior(canonicalMode, configuredModes, behaviorHistory)
 
-            if (behavior == PaymentModeBehavior.CREDIT) {
+            if (canonicalMode == ID_SPLIT) {
+                val duePart = if (sale.dueAmount > 0.005) sale.dueAmount.coerceIn(0.0, rev) else 0.0
+                val paidPart = (rev - duePart).coerceAtLeast(0.0)
+                val splitAlloc = com.example.util.SplitPaymentLogic.resolveSaleSplitAllocation(sale, paidPart)
+                if (splitAlloc != null) {
+                    if (splitAlloc.cashAmount > 0.005) {
+                        val cashAcc = getOrCreateAccum(ID_CASH)
+                        cashAcc.amount += splitAlloc.cashAmount
+                        cashAcc.billCount += 1
+                    }
+                    if (splitAlloc.upiAmount > 0.005) {
+                        val upiAcc = getOrCreateAccum(ID_UPI)
+                        upiAcc.amount += splitAlloc.upiAmount
+                        if (splitAlloc.cashAmount <= 0.005) upiAcc.billCount += 1
+                    }
+                } else if (paidPart > 0.005) {
+                    val cashAcc = getOrCreateAccum(ID_CASH)
+                    cashAcc.amount += paidPart
+                    cashAcc.billCount += 1
+                }
+                if (duePart > 0.005) {
+                    val creditAcc = getOrCreateAccum(ID_CREDIT)
+                    creditAcc.amount += duePart
+                    if (paidPart <= 0.005) creditAcc.billCount += 1
+                }
+            } else if (behavior == PaymentModeBehavior.CREDIT) {
                 val duePart = when {
                     sale.dueAmount > 0.005 -> sale.dueAmount.coerceIn(0.0, rev)
                     sale.receivedAmount > 0.005 -> (rev - sale.receivedAmount).coerceAtLeast(0.0)

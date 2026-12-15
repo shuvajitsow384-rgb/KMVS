@@ -23,15 +23,19 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -40,6 +44,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.ui.i18n.LanguageManager
+import com.example.ui.screens.StorePreferences
 import com.example.ui.theme.AdaptiveDialogContainer
 import com.example.ui.theme.TABLET_MIN_TOUCH_TARGET
 import com.example.ui.theme.adaptiveBodySize
@@ -54,10 +59,13 @@ import java.util.Locale
 fun HeldBillsDialog(
     heldSales: List<Sale>,
     allSaleItems: List<SaleItem>,
+    resumingBillId: String? = null,
     onResumeBill: (Sale, List<SaleItem>) -> Unit,
     onDeleteHeldBill: (String) -> Unit,
     onDismissRequest: () -> Unit
 ) {
+    val context = LocalContext.current
+    val localDeviceId = remember { StorePreferences.getOrCreateDeviceId(context) }
     val isBn = LanguageManager.isBengali
     val dateFormat = SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault())
     val appColors = MaterialTheme.appColors
@@ -174,6 +182,28 @@ fun HeldBillsDialog(
                                                 fontSize = 12.sp,
                                                 color = appColors.textSecondary
                                             )
+                                            val deviceBadgeText = when {
+                                                sale.heldByDeviceId.isNotBlank() && sale.heldByDeviceId == localDeviceId ->
+                                                    if (isBn) "হোল্ড: এই ডিভাইস" else "Held on This device"
+                                                sale.heldByDeviceName.isNotBlank() ->
+                                                    if (isBn) "হোল্ড: ${sale.heldByDeviceName}" else "Held on ${sale.heldByDeviceName}"
+                                                else -> null
+                                            }
+                                            if (deviceBadgeText != null) {
+                                                Spacer(modifier = Modifier.height(4.dp))
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                                                ) {
+                                                    Text(
+                                                        text = deviceBadgeText,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Medium,
+                                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
                                         }
 
                                         Surface(
@@ -203,6 +233,8 @@ fun HeldBillsDialog(
 
                                     Spacer(modifier = Modifier.height(10.dp))
 
+                                    val isResumingThis = resumingBillId == sale.id
+                                    val anyResuming = resumingBillId != null
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.End,
@@ -210,27 +242,47 @@ fun HeldBillsDialog(
                                     ) {
                                         Button(
                                             onClick = { onResumeBill(sale, itemsForThisSale) },
+                                            enabled = !anyResuming,
                                             shape = RoundedCornerShape(8.dp),
                                             colors = ButtonDefaults.buttonColors(
                                                 containerColor = Color(0xFF15803D),
                                                 contentColor = Color.White
                                             ),
-                                            modifier = Modifier.height(if (tabletWidth) TABLET_MIN_TOUCH_TARGET else 36.dp)
+                                            modifier = Modifier
+                                                .heightIn(min = if (tabletWidth) TABLET_MIN_TOUCH_TARGET else 40.dp)
+                                                .testTag("held_bill_resume_button_${sale.id}")
                                         ) {
-                                            Icon(imageVector = Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text(if (isBn) "চালু করুন" else "Resume Bill", fontSize = adaptiveBodySize(12.sp), fontWeight = FontWeight.Bold)
+                                            if (isResumingThis) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(15.dp),
+                                                    strokeWidth = 2.dp,
+                                                    color = Color.White
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    if (isBn) "খোলা হচ্ছে..." else "Resuming...",
+                                                    fontSize = adaptiveBodySize(12.sp),
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            } else {
+                                                Icon(imageVector = Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text(if (isBn) "চালু করুন" else "Resume Bill", fontSize = adaptiveBodySize(12.sp), fontWeight = FontWeight.Bold)
+                                            }
                                         }
 
                                         Spacer(modifier = Modifier.width(8.dp))
 
                                         IconButton(
                                             onClick = { onDeleteHeldBill(sale.id) },
-                                            modifier = Modifier.size(if (tabletWidth) TABLET_MIN_TOUCH_TARGET else 36.dp)
+                                            enabled = !anyResuming,
+                                            modifier = Modifier
+                                                .size(if (tabletWidth) TABLET_MIN_TOUCH_TARGET else 48.dp)
+                                                .testTag("held_bill_delete_button_${sale.id}")
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Default.Delete,
-                                                contentDescription = "Delete",
+                                                contentDescription = if (isBn) "হোল্ড বিল মুছুন" else "Delete held bill",
                                                 tint = appColors.dangerAccent,
                                                 modifier = Modifier.size(20.dp)
                                             )

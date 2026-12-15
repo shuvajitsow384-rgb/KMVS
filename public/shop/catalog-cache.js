@@ -1,166 +1,126 @@
 /**
- * Lightweight IndexedDB cache for `public_catalog` so returning visitors see
- * the full catalog instantly with minimal Firestore reads (delta sync via `updatedAt`).
- * Strictly avoids async Promise executors — every IndexedDB request resolves via
- * onsuccess/onerror callbacks inside synchronous Promise executors.
+ * 10-minute localStorage cache for `public_catalog`.
+ * Reused across page navigations and reloads while fresh; refreshed on demand via the Refresh button.
  */
 
-const DB_NAME = "kmvs_shop_catalog_cache_v1";
-const DB_VERSION = 1;
-const STORE_PRODUCTS = "products";
-const STORE_META = "meta";
-const META_KEY = "catalog_sync_meta";
-const CACHE_SCHEMA_VERSION = 2;
+export const CATALOG_CACHE_TTL_MS = 10 * 60 * 1000;
+const CACHE_KEY_PREFIX = "kmvs_shop_catalog_cache_v3_";
+const CACHE_SCHEMA_VERSION = 3;
+const LEGACY_KEYS = ["kmvs_shop_catalog_cache_v2", "kmvs_shop_catalog_v1"];
 
-let dbOpenPromise = null;
-
-function isIndexedDbAvailable() {
+function resolveStorage(customStorage) {
+  if (customStorage) return customStorage;
   try {
-    return typeof window !== "undefined" && "indexedDB" in window && Boolean(window.indexedDB);
+    return typeof window !== "undefined" ? window.localStorage : null;
   } catch {
-    return false;
-  }
-}
-
-function openCatalogDb() {
-  if (!isIndexedDbAvailable()) return Promise.resolve(null);
-  if (dbOpenPromise) return dbOpenPromise;
-
-  dbOpenPromise = new Promise((resolve) => {
-    try {
-      const req = window.indexedDB.open(DB_NAME, DB_VERSION);
-      req.onupgradeneeded = (event) => {
-        const db = event.target.result;
-        if (!db.objectStoreNames.contains(STORE_PRODUCTS)) {
-          db.createObjectStore(STORE_PRODUCTS, { keyPath: "id" });
-        }
-        if (!db.objectStoreNames.contains(STORE_META)) {
-          db.createObjectStore(STORE_META, { keyPath: "key" });
-        }
-      };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => {
-        dbOpenPromise = null;
-        resolve(null);
-      };
-      req.onblocked = () => {
-        dbOpenPromise = null;
-        resolve(null);
-      };
-    } catch {
-      dbOpenPromise = null;
-      resolve(null);
-    }
-  });
-  return dbOpenPromise;
-}
-
-function readAllFromStore(db, storeName) {
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(storeName, "readonly");
-      const req = tx.objectStore(storeName).getAll();
-      req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
-      req.onerror = () => resolve([]);
-    } catch {
-      resolve([]);
-    }
-  });
-}
-
-function readMetaRecord(db) {
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction(STORE_META, "readonly");
-      const req = tx.objectStore(STORE_META).get(META_KEY);
-      req.onsuccess = () => resolve(req.result || null);
-      req.onerror = () => resolve(null);
-    } catch {
-      resolve(null);
-    }
-  });
-}
-
-export async function loadCachedCatalog(namespaceKey) {
-  const db = await openCatalogDb();
-  if (!db) return null;
-  const meta = await readMetaRecord(db);
-  if (
-    !meta ||
-    meta.schemaVersion !== CACHE_SCHEMA_VERSION ||
-    meta.namespaceKey !== namespaceKey ||
-    !meta.fullSyncComplete ||
-    !(Number(meta.lastSyncedMs) > 0)
-  ) {
     return null;
   }
-  const products = await readAllFromStore(db, STORE_PRODUCTS);
-  if (!products.length) return null;
-  return {
-    products,
-    lastSyncedMs: Number(meta.lastSyncedMs) || 0,
-    totalCount: Number(meta.totalCount) || products.length
-  };
 }
 
-export async function replaceCachedCatalog(namespaceKey, products, lastSyncedMs) {
-  const db = await openCatalogDb();
-  if (!db) return false;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction([STORE_PRODUCTS, STORE_META], "readwrite");
-      const prodStore = tx.objectStore(STORE_PRODUCTS);
-      const metaStore = tx.objectStore(STORE_META);
-      prodStore.clear();
-      for (const item of products) {
-        if (item && item.id) prodStore.put(item);
-      }
-      metaStore.put({
-        key: META_KEY,
-        schemaVersion: CACHE_SCHEMA_VERSION,
-        namespaceKey,
-        fullSyncComplete: true,
-        lastSyncedMs: Number(lastSyncedMs) || Date.now(),
-        totalCount: products.length,
-        savedAtMs: Date.now()
-      });
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
-      tx.onabort = () => resolve(false);
-    } catch {
-      resolve(false);
+export function getCatalogCacheKey(namespaceKey) {
+  return `${CACHE_KEY_PREFIX}${String(namespaceKey || "default")}`;
+}
+
+export function clearLocalCatalogCache(namespaceKey, customStorage = null) {
+  const storage = resolveStorage(customStorage);
+  if (!storage) return;
+  try {
+    storage.removeItem(getCatalogCacheKey(namespaceKey));
+  } catch { /* ignore storage restrictions */ }
+}
+
+export function loadLocalCatalogCache(namespaceKey, nowMs = Date.now(), customStorage = null) {
+  const storage = resolveStorage(customStorage);
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(getCatalogCacheKey(namespaceKey));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (
+      !parsed ||
+      parsed.schemaVersion !== CACHE_SCHEMA_VERSION ||
+      parsed.namespaceKey !== namespaceKey ||
+      !Array.isArray(parsed.products) ||
+      !Number.isFinite(Number(parsed.savedAtMs))
+    ) {
+      return null;
     }
+    const ageMs = nowMs - Number(parsed.savedAtMs);
+    if (ageMs < 0 || ageMs >= CATALOG_CACHE_TTL_MS) {
+      return null;
+    }
+    return {
+      products: parsed.products,
+      savedAtMs: Number(parsed.savedAtMs)
+    };
+  } catch {
+    return null;
+  }
+}
+
+function buildCompactProductsFallback(products) {
+  return (Array.isArray(products) ? products : []).map((p) => {
+    if (!p || typeof p !== "object") return p;
+    const img = String(p.imageUrl || "");
+    if (img.startsWith("data:") && img.length > 512) {
+      return { ...p, imageUrl: "" };
+    }
+    return p;
   });
 }
 
-export async function applyCatalogDeltaToCache(namespaceKey, upserts, removeIds, lastSyncedMs, totalCount) {
-  const db = await openCatalogDb();
-  if (!db) return false;
-  return new Promise((resolve) => {
-    try {
-      const tx = db.transaction([STORE_PRODUCTS, STORE_META], "readwrite");
-      const prodStore = tx.objectStore(STORE_PRODUCTS);
-      const metaStore = tx.objectStore(STORE_META);
-      for (const item of upserts) {
-        if (item && item.id) prodStore.put(item);
-      }
-      for (const id of removeIds) {
-        if (id) prodStore.delete(id);
-      }
-      metaStore.put({
-        key: META_KEY,
+export function saveLocalCatalogCache(namespaceKey, products, nowMs = Date.now(), customStorage = null) {
+  const storage = resolveStorage(customStorage);
+  if (!storage || !Array.isArray(products)) return false;
+  const key = getCatalogCacheKey(namespaceKey);
+  const cleanSavedAt = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+
+  for (const k of LEGACY_KEYS) {
+    try { storage.removeItem(k); } catch { /* ignore */ }
+  }
+
+  try {
+    storage.setItem(
+      key,
+      JSON.stringify({
         schemaVersion: CACHE_SCHEMA_VERSION,
         namespaceKey,
-        fullSyncComplete: true,
-        lastSyncedMs: Number(lastSyncedMs) || Date.now(),
-        totalCount: Number(totalCount) || 0,
-        savedAtMs: Date.now()
-      });
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
-      tx.onabort = () => resolve(false);
+        savedAtMs: cleanSavedAt,
+        products
+      })
+    );
+    return true;
+  } catch {
+    try {
+      storage.setItem(
+        key,
+        JSON.stringify({
+          schemaVersion: CACHE_SCHEMA_VERSION,
+          namespaceKey,
+          savedAtMs: cleanSavedAt,
+          products: buildCompactProductsFallback(products)
+        })
+      );
+      return true;
     } catch {
-      resolve(false);
+      return false;
     }
-  });
+  }
+}
+
+export function patchLocalCatalogCache(namespaceKey, upserts = [], removeIds = [], nowMs = Date.now(), customStorage = null) {
+  const existing = loadLocalCatalogCache(namespaceKey, nowMs, customStorage);
+  if (!existing) return false;
+  const byId = new Map();
+  for (const item of existing.products) {
+    if (item && item.id) byId.set(item.id, item);
+  }
+  for (const id of Array.isArray(removeIds) ? removeIds : []) {
+    if (id) byId.delete(id);
+  }
+  for (const item of Array.isArray(upserts) ? upserts : []) {
+    if (item && item.id && item.visible === true) byId.set(item.id, item);
+    else if (item && item.id) byId.delete(item.id);
+  }
+  return saveLocalCatalogCache(namespaceKey, [...byId.values()], existing.savedAtMs, customStorage);
 }

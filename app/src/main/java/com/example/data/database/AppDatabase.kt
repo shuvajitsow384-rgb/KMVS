@@ -6,12 +6,15 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.example.data.dao.CashDrawerMovementDao
+import com.example.data.dao.CashRegisterClosingDao
 import com.example.data.dao.CustomerDao
 import com.example.data.dao.EmployeeAttendanceDao
 import com.example.data.dao.EmployeeDao
 import com.example.data.dao.EmployeeSalaryDao
 import com.example.data.dao.ExpenseDao
 import com.example.data.dao.LedgerDao
+import com.example.data.dao.LoyaltyTransactionDao
 import com.example.data.dao.OfferDao
 import com.example.data.dao.PaymentClaimDao
 import com.example.data.dao.ProductBatchDao
@@ -19,11 +22,14 @@ import com.example.data.dao.ProductDao
 import com.example.data.dao.PurchaseDao
 import com.example.data.dao.PurchaseItemDao
 import com.example.data.dao.ReturnItemDao
+import com.example.data.dao.RewardCouponDao
 import com.example.data.dao.SaleDao
 import com.example.data.dao.SaleItemDao
 import com.example.data.dao.SaleReturnDao
 import com.example.data.dao.StockOutDao
 import com.example.data.dao.SupplierDao
+import com.example.data.model.CashDrawerMovement
+import com.example.data.model.CashRegisterClosing
 import com.example.data.model.Customer
 import com.example.data.model.Employee
 import com.example.data.model.EmployeeAdvance
@@ -32,6 +38,7 @@ import com.example.data.model.EmployeeSalaryDue
 import com.example.data.model.EmployeeSalaryPayment
 import com.example.data.model.Expense
 import com.example.data.model.LedgerEntry
+import com.example.data.model.LoyaltyTransaction
 import com.example.data.model.Offer
 import com.example.data.model.PaymentClaim
 import com.example.data.model.Product
@@ -39,6 +46,7 @@ import com.example.data.model.ProductBatch
 import com.example.data.model.Purchase
 import com.example.data.model.PurchaseItem
 import com.example.data.model.ReturnItem
+import com.example.data.model.RewardCoupon
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.model.SaleReturn
@@ -66,9 +74,13 @@ import com.example.data.model.Supplier
         EmployeeSalaryPayment::class,
         EmployeeAdvance::class,
         Offer::class,
-        PaymentClaim::class
+        PaymentClaim::class,
+        CashRegisterClosing::class,
+        CashDrawerMovement::class,
+        RewardCoupon::class,
+        LoyaltyTransaction::class
     ],
-    version = 10,
+    version = 16,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -90,6 +102,10 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun employeeSalaryDao(): EmployeeSalaryDao
     abstract fun offerDao(): OfferDao
     abstract fun paymentClaimDao(): PaymentClaimDao
+    abstract fun cashRegisterClosingDao(): CashRegisterClosingDao
+    abstract fun cashDrawerMovementDao(): CashDrawerMovementDao
+    abstract fun rewardCouponDao(): RewardCouponDao
+    abstract fun loyaltyTransactionDao(): LoyaltyTransactionDao
 
     companion object {
         @Volatile
@@ -173,6 +189,162 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sale_returns ADD COLUMN returnedAmount REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE sale_returns ADD COLUMN exchangeAmount REAL NOT NULL DEFAULT 0.0")
+            }
+        }
+
+        private val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sales ADD COLUMN heldByDeviceId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE sales ADD COLUMN heldByDeviceName TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
+        private val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sales ADD COLUMN createdByDeviceId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE sales ADD COLUMN createdByDeviceName TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE sales ADD COLUMN duplicateDismissed INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        private val MIGRATION_13_14 = object : Migration(13, 14) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sales ADD COLUMN isDeleted INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE sales ADD COLUMN deletedAt INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        private val MIGRATION_14_15 = object : Migration(14, 15) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE products ADD COLUMN isDeleted INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE products ADD COLUMN deletedAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE customers ADD COLUMN isDeleted INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE customers ADD COLUMN deletedAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE ledger_entries ADD COLUMN isDeleted INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE ledger_entries ADD COLUMN deletedAt INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        private val MIGRATION_15_16 = object : Migration(15, 16) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE customers ADD COLUMN loyaltyPoints REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE customers ADD COLUMN lifetimeLoyaltyPoints REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE customers ADD COLUMN lastPurchaseAt INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE sales ADD COLUMN loyaltyPointsEarned REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE sales ADD COLUMN loyaltyPointsRedeemed REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE sales ADD COLUMN loyaltyDiscountAmount REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE sales ADD COLUMN appliedCouponCode TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE sales ADD COLUMN couponDiscountAmount REAL NOT NULL DEFAULT 0.0")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `cash_register_closings` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `shiftDate` TEXT NOT NULL,
+                        `openedAt` INTEGER NOT NULL,
+                        `closedAt` INTEGER NOT NULL,
+                        `openingFloat` REAL NOT NULL,
+                        `expectedCash` REAL NOT NULL,
+                        `countedCash` REAL NOT NULL,
+                        `variance` REAL NOT NULL,
+                        `cashSalesTotal` REAL NOT NULL,
+                        `upiSalesTotal` REAL NOT NULL,
+                        `creditSalesTotal` REAL NOT NULL,
+                        `khataCashCollected` REAL NOT NULL,
+                        `cashRefundsTotal` REAL NOT NULL,
+                        `cashExpensesTotal` REAL NOT NULL,
+                        `cashPurchasesTotal` REAL NOT NULL,
+                        `cashPayrollTotal` REAL NOT NULL,
+                        `cashAddedTotal` REAL NOT NULL,
+                        `cashDroppedTotal` REAL NOT NULL,
+                        `retainedFloatForNextDay` REAL NOT NULL,
+                        `handedOverAmount` REAL NOT NULL,
+                        `denominationsJson` TEXT NOT NULL,
+                        `closedByStaffId` TEXT NOT NULL,
+                        `closedByStaffName` TEXT NOT NULL,
+                        `deviceId` TEXT NOT NULL,
+                        `deviceName` TEXT NOT NULL,
+                        `notes` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `isDeleted` INTEGER NOT NULL,
+                        `deletedAt` INTEGER NOT NULL,
+                        `needsSync` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `cash_drawer_movements` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `datetime` INTEGER NOT NULL,
+                        `type` TEXT NOT NULL,
+                        `amount` REAL NOT NULL,
+                        `note` TEXT NOT NULL,
+                        `staffId` TEXT NOT NULL,
+                        `staffName` TEXT NOT NULL,
+                        `deviceId` TEXT NOT NULL,
+                        `deviceName` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `isDeleted` INTEGER NOT NULL,
+                        `deletedAt` INTEGER NOT NULL,
+                        `needsSync` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `reward_coupons` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `code` TEXT NOT NULL,
+                        `titleEn` TEXT NOT NULL,
+                        `titleBn` TEXT NOT NULL,
+                        `discountType` TEXT NOT NULL,
+                        `discountValue` REAL NOT NULL,
+                        `minBillAmount` REAL NOT NULL,
+                        `maxDiscountAmount` REAL NOT NULL,
+                        `maxTotalUses` INTEGER NOT NULL,
+                        `usedCount` INTEGER NOT NULL,
+                        `expiryTimestamp` INTEGER NOT NULL,
+                        `isActive` INTEGER NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `isDeleted` INTEGER NOT NULL,
+                        `deletedAt` INTEGER NOT NULL,
+                        `needsSync` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `loyalty_transactions` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `customerId` TEXT NOT NULL,
+                        `customerName` TEXT NOT NULL,
+                        `saleId` TEXT NOT NULL,
+                        `type` TEXT NOT NULL,
+                        `pointsDelta` REAL NOT NULL,
+                        `rupeeValue` REAL NOT NULL,
+                        `datetime` INTEGER NOT NULL,
+                        `note` TEXT NOT NULL,
+                        `staffId` TEXT NOT NULL,
+                        `staffName` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `isDeleted` INTEGER NOT NULL,
+                        `deletedAt` INTEGER NOT NULL,
+                        `needsSync` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -189,7 +361,13 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_6_7,
                         MIGRATION_7_8,
                         MIGRATION_8_9,
-                        MIGRATION_9_10
+                        MIGRATION_9_10,
+                        MIGRATION_10_11,
+                        MIGRATION_11_12,
+                        MIGRATION_12_13,
+                        MIGRATION_13_14,
+                        MIGRATION_14_15,
+                        MIGRATION_15_16
                     )
                     .fallbackToDestructiveMigration()
                     .build()

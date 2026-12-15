@@ -22,6 +22,7 @@ class StoreWipePolicyTest {
             "product_batches",
             "sales",
             "sale_items",
+            "held_bills",
             "sales_returns",
             "return_items",
             "stock_out_entries",

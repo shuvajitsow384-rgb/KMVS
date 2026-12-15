@@ -46,7 +46,9 @@ import com.example.ui.viewmodel.AuthViewModel
 import com.example.notifications.AppNotificationHelper
 import com.example.notifications.LowStockSummaryWorker
 import com.example.notifications.NotificationDestination
+import com.example.util.FirestoreReadTelemetry
 import com.example.util.HardwareScannerManager
+import com.example.util.ListenerRestartReason
 import com.example.util.configureAppCheck
 import com.example.widget.AmarDukanWidgetProvider
 
@@ -83,6 +85,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         configureAppCheck(this, intent)
+        com.example.data.ai.AiServiceConfig.init(this)
+        com.example.data.ai.VoiceAliasStore.init(this)
+        FirestoreReadTelemetry.init(this)
         HardwareScannerManager.init(this)
         ThemeState.init(this)
         if (savedInstanceState == null) {
@@ -106,12 +111,14 @@ class MainActivity : ComponentActivity() {
                     var showDiagnosticsModal by remember { mutableStateOf(false) }
 
                     // Gate ALL Firestore sync & background workers strictly behind signed-in AND authorized staff state.
+                    // App-wide SingletonListenerGuard inside StoreRepository & AuthManager guarantees listeners
+                    // are attached once per (uid, db) session and NEVER restarted on Activity rotation or recomposition.
                     LaunchedEffect(isInitialDone, authState) {
-                        if (isInitialDone &&
-                            authState is AuthUiState.Authenticated &&
-                            authManager.isAuthorizedStaff()
-                        ) {
-                            StoreRepository.getInstance(this@MainActivity).startAuthorizedSync()
+                        if (!isInitialDone) return@LaunchedEffect
+                        if (authState is AuthUiState.Authenticated && authManager.isAuthorizedStaff()) {
+                            StoreRepository.getInstance(this@MainActivity)
+                                .startAuthorizedSync(ListenerRestartReason.APP_START)
+                            authManager.startAccessRequestListenerIfAuthorized(ListenerRestartReason.APP_START)
                             SyncWorker.schedulePeriodicSync(this@MainActivity)
                             if (authManager.isOwnerOrAdminDevice()) {
                                 LowStockSummaryWorker.scheduleDaily(this@MainActivity)
@@ -119,7 +126,8 @@ class MainActivity : ComponentActivity() {
                                 LowStockSummaryWorker.cancelDaily(this@MainActivity)
                             }
                         } else {
-                            StoreRepository.stopSyncIfInitialized()
+                            StoreRepository.stopSyncIfInitialized(stoppedForAuthChange = true)
+                            authManager.stopAccessRequestListener()
                             SyncWorker.cancelPeriodicSync(this@MainActivity)
                             LowStockSummaryWorker.cancelDaily(this@MainActivity)
                         }

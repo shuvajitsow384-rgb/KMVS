@@ -1,6 +1,12 @@
 package com.example.ui.screens.pnl
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
+import android.widget.Toast
+import com.example.BuildConfig
+import com.example.util.readLocalAppCheckDebugToken
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -49,6 +55,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -58,11 +65,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -85,42 +98,225 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+sealed class AdvisorNode {
+    data class Heading(val text: String) : AdvisorNode()
+    data class Bullet(val titlePart: String, val bodyPart: String) : AdvisorNode()
+    data class Paragraph(val text: String) : AdvisorNode()
+}
+
+fun parseAdvisorMarkdown(raw: String): List<AdvisorNode> {
+    val lines = raw.lines()
+    val nodes = mutableListOf<AdvisorNode>()
+    for (line in lines) {
+        val trimmed = line.trim()
+        if (trimmed.isBlank()) continue
+        when {
+            trimmed.startsWith("###") -> {
+                val headingText = trimmed.removePrefix("###").trim().replace(Regex("[#*]+"), "").trim()
+                if (headingText.isNotBlank()) {
+                    nodes.add(AdvisorNode.Heading(headingText))
+                }
+            }
+            trimmed.startsWith("*") || trimmed.startsWith("-") -> {
+                val bulletText = trimmed.removePrefix("*").removePrefix("-").trim().replace("**", "").replace("*", "")
+                val colonIdx = bulletText.indexOf(':')
+                if (colonIdx > 0 && colonIdx < 50) {
+                    val title = bulletText.substring(0, colonIdx + 1).trim()
+                    val body = bulletText.substring(colonIdx + 1).trim()
+                    nodes.add(AdvisorNode.Bullet(title, body))
+                } else {
+                    nodes.add(AdvisorNode.Bullet("", bulletText))
+                }
+            }
+            else -> {
+                val cleaned = trimmed.replace("**", "").replace("*", "").replace("#", "")
+                if (cleaned.isNotBlank()) {
+                    nodes.add(AdvisorNode.Paragraph(cleaned))
+                }
+            }
+        }
+    }
+    return nodes
+}
+
+@Composable
+fun AiAdvisorMarkdownContent(text: String) {
+    val nodes = remember(text) { parseAdvisorMarkdown(text) }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        nodes.forEach { node ->
+            when (node) {
+                is AdvisorNode.Heading -> {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = node.text,
+                        fontSize = 14.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF6D28D9)
+                    )
+                }
+                is AdvisorNode.Bullet -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(start = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(text = "•", fontWeight = FontWeight.Bold, color = Color(0xFF6D28D9))
+                        Text(
+                            text = androidx.compose.ui.text.buildAnnotatedString {
+                                if (node.titlePart.isNotEmpty()) {
+                                    withStyle(androidx.compose.ui.text.SpanStyle(fontWeight = FontWeight.Bold, color = PnlDarkInk)) {
+                                        append(node.titlePart)
+                                        append(" ")
+                                    }
+                                }
+                                val outOfStockToken = "OUT OF STOCK"
+                                val oosIdx = node.bodyPart.indexOf(outOfStockToken)
+                                if (oosIdx >= 0) {
+                                    append(node.bodyPart.substring(0, oosIdx))
+                                    withStyle(androidx.compose.ui.text.SpanStyle(fontWeight = FontWeight.Bold, color = PnlBrightRed)) {
+                                        append(outOfStockToken)
+                                    }
+                                    append(node.bodyPart.substring(oosIdx + outOfStockToken.length))
+                                } else {
+                                    append(node.bodyPart)
+                                }
+                            },
+                            fontSize = 13.sp,
+                            lineHeight = 19.sp,
+                            color = PnlDarkInk,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                is AdvisorNode.Paragraph -> {
+                    Text(
+                        text = node.text,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                        color = PnlDarkInk
+                    )
+                }
+            }
+        }
+    }
+}
+
+fun hasRevenueDivergedOver5Percent(
+    saved: com.example.ui.screens.SavedAiAnalysis,
+    currentRevenue: Double
+): Boolean {
+    if (!saved.hasSnapshot) return true
+    val diff = kotlin.math.abs(currentRevenue - saved.snapshotRevenue)
+    if (diff < 0.01) return false
+    val base = maxOf(kotlin.math.abs(currentRevenue), kotlin.math.abs(saved.snapshotRevenue))
+    if (base <= 0.0) return false
+    return (diff / base) > 0.05
+}
+
 @Composable
 fun AiBusinessAdvisorDialog(
     state: AiAdvisorUiState,
     savedAnalysis: com.example.ui.screens.SavedAiAnalysis? = null,
+    offlineSummaryText: String = "",
     snapshot: PnlSnapshot,
     isBn: Boolean,
+    isStatsLoading: Boolean = false,
+    cooldownUntilMs: Long = 0L,
     onRetry: () -> Unit,
+    onLowStockClick: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val currentText = when (state) {
-        is AiAdvisorUiState.Streaming -> state.partialText
-        is AiAdvisorUiState.Success -> state.adviceText
-        is AiAdvisorUiState.Idle,
-        is AiAdvisorUiState.Error -> savedAnalysis?.adviceText.orEmpty()
+    val showOfflineSummary = state is AiAdvisorUiState.Error &&
+        offlineSummaryText.isNotBlank() &&
+        com.example.data.ai.LocalBusinessAdvisorGenerator.shouldUseOfflineSmartSummary(state)
+
+    val currentText = when {
+        showOfflineSummary -> offlineSummaryText
+        state is AiAdvisorUiState.Streaming -> state.partialText
+        state is AiAdvisorUiState.Success -> state.adviceText
+        state is AiAdvisorUiState.Idle || state is AiAdvisorUiState.Error -> savedAnalysis?.adviceText.orEmpty()
         else -> ""
     }
 
-    val errorState = state as? AiAdvisorUiState.Error
-    var remainingCooldownSec by remember(errorState?.failedAtMillis, errorState?.retryAfterSeconds) {
-        mutableIntStateOf(errorState?.remainingCooldownSeconds() ?: 0)
-    }
-    LaunchedEffect(errorState?.failedAtMillis, errorState?.retryAfterSeconds) {
-        if (errorState != null && errorState.retryAfterSeconds > 0) {
-            while (true) {
-                val rem = errorState.remainingCooldownSeconds()
-                remainingCooldownSec = rem
-                if (rem <= 0) break
-                delay(1_000L)
+    val cleanShareText = remember(currentText) {
+        parseAdvisorMarkdown(currentText).joinToString("\n\n") { node ->
+            when (node) {
+                is AdvisorNode.Heading -> node.text
+                is AdvisorNode.Bullet -> if (node.titlePart.isNotEmpty()) "${node.titlePart} ${node.bodyPart}" else node.bodyPart
+                is AdvisorNode.Paragraph -> node.text
             }
-        } else {
-            remainingCooldownSec = 0
         }
     }
 
-    val isBusy = state is AiAdvisorUiState.Loading || state is AiAdvisorUiState.Streaming
+    val shortSavedDate = remember(savedAnalysis?.generatedAtMillis) {
+        savedAnalysis?.generatedAtMillis?.let { StorePreferences.formatShortTimestamp(it) }.orEmpty()
+    }
+
+    val isStaleSnapshot = savedAnalysis != null && (
+        !savedAnalysis.hasSnapshot ||
+            kotlin.math.abs(snapshot.totalRevenue - savedAnalysis.snapshotRevenue) >= 0.01 ||
+            kotlin.math.abs(snapshot.netProfit - savedAnalysis.snapshotProfit) >= 0.01 ||
+            snapshot.completedSalesCount != savedAnalysis.snapshotBillCount
+        )
+
+    val isRevenueDivergedOver5Pct = savedAnalysis != null &&
+        hasRevenueDivergedOver5Percent(savedAnalysis, snapshot.totalRevenue)
+
+    var showOldAdviceAnyway by remember(savedAnalysis?.generatedAtMillis, snapshot.period) {
+        mutableStateOf(false)
+    }
+
+    var autoTriggeredForPeriod by remember(snapshot.period) {
+        mutableStateOf(false)
+    }
+
+    LaunchedEffect(isStatsLoading, snapshot.period, savedAnalysis, state) {
+        if (!isStatsLoading && savedAnalysis == null && state is AiAdvisorUiState.Idle && !autoTriggeredForPeriod) {
+            autoTriggeredForPeriod = true
+            onRetry()
+        }
+    }
+
+    val isAutoStarting = !isStatsLoading && savedAnalysis == null && state is AiAdvisorUiState.Idle && !autoTriggeredForPeriod
+
+    val headerSubtitle = when {
+        showOfflineSummary -> if (isBn) {
+            "স্মার্ট সারাংশ (অফলাইন) • ${snapshot.period.bnLabel}"
+        } else {
+            "Smart summary (offline) • ${snapshot.period.enLabel}"
+        }
+        savedAnalysis != null && (state is AiAdvisorUiState.Idle || state is AiAdvisorUiState.Error) -> {
+            if (shortSavedDate.isNotBlank()) {
+                if (isBn) "সংরক্ষিত পরামর্শ • $shortSavedDate" else "Saved advice • $shortSavedDate"
+            } else {
+                if (isBn) "সংরক্ষিত পরামর্শ" else "Saved advice"
+            }
+        }
+        else -> {
+            val modelLabel = com.example.data.ai.AiServiceConfig.PRIMARY_MODEL_DISPLAY_NAME
+            if (isBn) "$modelLabel • ${snapshot.period.bnLabel}" else "$modelLabel • ${snapshot.period.enLabel}"
+        }
+    }
+
+    fun computeRemainingSeconds(): Int {
+        val remMs = cooldownUntilMs - System.currentTimeMillis()
+        if (remMs <= 0L) return 0
+        return kotlin.math.ceil(remMs / 1000.0).toInt().coerceAtLeast(0)
+    }
+
+    var remainingCooldownSec by remember(cooldownUntilMs) {
+        mutableIntStateOf(computeRemainingSeconds())
+    }
+    LaunchedEffect(cooldownUntilMs) {
+        while (true) {
+            val rem = computeRemainingSeconds()
+            remainingCooldownSec = rem
+            if (rem <= 0) break
+            delay(1_000L)
+        }
+    }
+
+    val isBusy = isStatsLoading || isAutoStarting || state is AiAdvisorUiState.Loading || state is AiAdvisorUiState.Streaming
     val canRetryNow = !isBusy && remainingCooldownSec <= 0
 
     Dialog(
@@ -176,16 +372,16 @@ fun AiBusinessAdvisorDialog(
                                     text = if (isBn) "AI বিজনেস অ্যাডভাইজার" else "AI Business Advisor",
                                     color = Color.White,
                                     fontWeight = FontWeight.Bold,
-                                    fontSize = 17.sp
+                                    fontSize = 17.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = if (isBn) {
-                                        "Gemini 3.5 Flash-Lite • ${snapshot.period.bnLabel}"
-                                    } else {
-                                        "Gemini 3.5 Flash-Lite • ${snapshot.period.enLabel}"
-                                    },
+                                    text = headerSubtitle,
                                     color = Color.White.copy(alpha = 0.85f),
-                                    fontSize = 12.sp
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -214,7 +410,13 @@ fun AiBusinessAdvisorDialog(
                         if (snapshot.netProfit >= 0) PnlGreen else PnlBrightRed
                     )
                     MiniTelemetryStat("Margin", "${String.format(Locale.US, "%.1f", snapshot.netMarginPct)}%", PnlPurpleInk)
-                    MiniTelemetryStat("Low Stock", "${snapshot.lowStockTotalCount}", PnlBrightRed)
+                    MiniTelemetryStat(
+                        label = "Low Stock",
+                        value = "${snapshot.lowStockTotalCount}",
+                        valueColor = PnlBrightRed,
+                        onClick = onLowStockClick,
+                        modifier = Modifier.testTag("ai_advisor_low_stock_stat")
+                    )
                 }
 
                 // Content Body
@@ -224,47 +426,8 @@ fun AiBusinessAdvisorDialog(
                         .fillMaxWidth()
                         .padding(16.dp)
                 ) {
-                    when (state) {
-                        is AiAdvisorUiState.Idle -> {
-                            if (savedAnalysis != null) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .verticalScroll(rememberScrollState())
-                                ) {
-                                    Surface(
-                                        shape = RoundedCornerShape(16.dp),
-                                        color = PnlSubtleSurface,
-                                        border = BorderStroke(1.dp, PnlPurpleBorder),
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Text(
-                                            text = currentText.replace("**", ""),
-                                            fontSize = 13.5.sp,
-                                            lineHeight = 21.sp,
-                                            color = PnlDarkInk,
-                                            modifier = Modifier.padding(16.dp)
-                                        )
-                                    }
-                                }
-                            } else {
-                                Column(
-                                    modifier = Modifier.align(Alignment.Center),
-                                    horizontalAlignment = Alignment.CenterHorizontally
-                                ) {
-                                    CircularProgressIndicator(color = PnlPurpleInk)
-                                    Spacer(modifier = Modifier.height(14.dp))
-                                    Text(
-                                        text = if (isBn) "আপনার দোকানের লাভ-ক্ষতি ও স্টক বিশ্লেষণ করা হচ্ছে..."
-                                        else "Analyzing your sales, margins, and inventory velocities...",
-                                        color = PnlSlate,
-                                        fontSize = 13.sp
-                                    )
-                                }
-                            }
-                        }
-
-                        is AiAdvisorUiState.Loading -> {
+                    when {
+                        isStatsLoading -> {
                             Column(
                                 modifier = Modifier.align(Alignment.Center),
                                 horizontalAlignment = Alignment.CenterHorizontally
@@ -272,141 +435,269 @@ fun AiBusinessAdvisorDialog(
                                 CircularProgressIndicator(color = PnlPurpleInk)
                                 Spacer(modifier = Modifier.height(14.dp))
                                 Text(
-                                    text = if (isBn) "আপনার দোকানের লাভ-ক্ষতি ও স্টক বিশ্লেষণ করা হচ্ছে..."
-                                    else "Analyzing your sales, margins, and inventory velocities...",
+                                    text = if (isBn) "দোকানের হিসাব লোড হচ্ছে..." else "Loading store stats...",
                                     color = PnlSlate,
-                                    fontSize = 13.sp
+                                    fontSize = 13.sp,
+                                    textAlign = TextAlign.Center
                                 )
                             }
                         }
 
-                        is AiAdvisorUiState.Error -> {
-                            val isWarningKind = state.kind == AiAdvisorErrorKind.RATE_LIMIT ||
-                                state.kind == AiAdvisorErrorKind.HIGH_DEMAND
-                            val bannerBg = if (isWarningKind) {
-                                MaterialTheme.appColors.lightGoldTint
-                            } else {
-                                MaterialTheme.appColors.lightRedTint
+                        state is AiAdvisorUiState.Loading || isAutoStarting -> {
+                            Column(
+                                modifier = Modifier.align(Alignment.Center),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                CircularProgressIndicator(color = PnlPurpleInk)
+                                Spacer(modifier = Modifier.height(14.dp))
+                                Text(
+                                    text = if (isBn) "আপনার দোকানের তথ্য বিশ্লেষণ করা হচ্ছে..."
+                                    else "Analysing your store data...",
+                                    color = PnlSlate,
+                                    fontSize = 13.sp,
+                                    textAlign = TextAlign.Center
+                                )
                             }
-                            val bannerAccent = if (isWarningKind) {
-                                MaterialTheme.appColors.warningAccent
-                            } else {
-                                PnlBrightRed
-                            }
-                            val retryButtonLabel = if (remainingCooldownSec > 0) {
-                                if (isBn) "${remainingCooldownSec} সেকেন্ড পর আবার চেষ্টা করুন" else "Retry in ${remainingCooldownSec}s"
-                            } else {
-                                if (isBn) "আবার চেষ্টা করুন" else "Retry Analysis"
-                            }
+                        }
 
-                            if (savedAnalysis != null && currentText.isNotBlank()) {
-                                // Keep saved analysis visible underneath a compact error + countdown banner
+                        state is AiAdvisorUiState.Idle -> {
+                            if (savedAnalysis != null) {
                                 Column(
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .verticalScroll(rememberScrollState()),
-                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
-                                    Card(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("ai_advisor_error_banner"),
-                                        shape = RoundedCornerShape(14.dp),
-                                        colors = CardDefaults.cardColors(containerColor = bannerBg),
-                                        border = BorderStroke(1.dp, bannerAccent.copy(alpha = 0.45f))
-                                    ) {
-                                        Column(
-                                            modifier = Modifier.padding(14.dp),
-                                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.ErrorOutline,
-                                                    contentDescription = null,
-                                                    tint = bannerAccent,
-                                                    modifier = Modifier.size(22.dp)
-                                                )
-                                                Text(
-                                                    text = state.message,
-                                                    color = PnlDarkInk,
-                                                    fontSize = 12.5.sp,
-                                                    fontWeight = FontWeight.Medium,
-                                                    modifier = Modifier.weight(1f)
-                                                )
-                                            }
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Text(
-                                                    text = if (isBn) {
-                                                        "সর্বশেষ সংরক্ষিত বিশ্লেষণ নিচে দেখানো হচ্ছে"
-                                                    } else {
-                                                        "Showing your last saved analysis below"
-                                                    },
-                                                    fontSize = 11.sp,
-                                                    color = PnlSlate
-                                                )
-                                                Button(
-                                                    onClick = onRetry,
-                                                    enabled = canRetryNow,
-                                                    colors = ButtonDefaults.buttonColors(
-                                                        containerColor = Color(0xFF6D28D9),
-                                                        contentColor = Color.White
-                                                    ),
-                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                                    modifier = Modifier
-                                                        .defaultMinSize(minHeight = 36.dp)
-                                                        .testTag("ai_advisor_retry_button")
-                                                ) {
-                                                    Icon(
-                                                        Icons.Default.Refresh,
-                                                        contentDescription = null,
-                                                        modifier = Modifier.size(14.dp)
-                                                    )
-                                                    Spacer(modifier = Modifier.width(6.dp))
-                                                    Text(retryButtonLabel, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    if (isStaleSnapshot) {
+                                        AdvisorMergedWarningBanner(
+                                            text = if (shortSavedDate.isNotBlank()) {
+                                                if (isBn) {
+                                                    "$shortSavedDate-এর পুরোনো পরামর্শ দেখানো হচ্ছে। আজকের সংখ্যার সাথে নাও মিলতে পারে।"
+                                                } else {
+                                                    "Showing old advice from $shortSavedDate. Numbers may not match today."
                                                 }
+                                            } else {
+                                                if (isBn) {
+                                                    "পুরোনো পরামর্শ দেখানো হচ্ছে। আজকের সংখ্যার সাথে নাও মিলতে পারে।"
+                                                } else {
+                                                    "Showing old advice. Numbers may not match today."
+                                                }
+                                            }
+                                        )
+                                    }
+
+                                    if (isRevenueDivergedOver5Pct && !showOldAdviceAnyway) {
+                                        CollapsedOldAdviceCard(
+                                            isBn = isBn,
+                                            onExpand = { showOldAdviceAnyway = true }
+                                        )
+                                    } else {
+                                        Surface(
+                                            shape = RoundedCornerShape(16.dp),
+                                            color = PnlSubtleSurface,
+                                            border = BorderStroke(1.dp, PnlPurpleBorder),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.padding(16.dp)) {
+                                                AiAdvisorMarkdownContent(currentText)
                                             }
                                         }
                                     }
+                                }
+                            } else {
+                                Column(
+                                    modifier = Modifier
+                                        .align(Alignment.Center)
+                                        .padding(horizontal = 16.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.AutoAwesome,
+                                        contentDescription = null,
+                                        tint = PnlPurpleInk,
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                    Text(
+                                        text = if (isBn) {
+                                            "নতুন AI ব্যবসা পরামর্শ পেতে নিচের রিফ্রেশ বাটনে ট্যাপ করুন।"
+                                        } else {
+                                            "Tap Refresh below to generate AI business advice for this period."
+                                        },
+                                        color = PnlSlate,
+                                        fontSize = 13.sp,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            }
+                        }
 
+                        state is AiAdvisorUiState.Error -> {
+                            val hasSaved = savedAnalysis != null && savedAnalysis.adviceText.isNotBlank()
+                            val bannerBg = MaterialTheme.appColors.lightGoldTint
+                            val bannerAccent = MaterialTheme.appColors.warningAccent
+                            val displayErrorMessage = if (state.kind == AiAdvisorErrorKind.RATE_LIMIT) {
+                                if (remainingCooldownSec > 0) {
+                                    if (isBn) {
+                                        "অনেক বেশি অনুরোধ পাঠানো হয়েছে। ${remainingCooldownSec} সেকেন্ড পর আবার চেষ্টা করুন।"
+                                    } else {
+                                        "Too many requests. Try again in ${remainingCooldownSec}s."
+                                    }
+                                } else {
+                                    if (isBn) {
+                                        "অনেক বেশি অনুরোধ পাঠানো হয়েছিল। আবার চেষ্টা করতে নিচের রিফ্রেশে ট্যাপ করুন।"
+                                    } else {
+                                        "Too many requests. Tap Refresh below to try again."
+                                    }
+                                }
+                            } else {
+                                state.message
+                            }
+
+                            if (showOfflineSummary) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
                                     Surface(
                                         shape = RoundedCornerShape(16.dp),
                                         color = PnlSubtleSurface,
                                         border = BorderStroke(1.dp, PnlPurpleBorder),
-                                        modifier = Modifier.fillMaxWidth()
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("ai_advisor_offline_summary_card")
                                     ) {
                                         Column(modifier = Modifier.padding(16.dp)) {
-                                            if (savedAnalysis.generatedAtMillis > 0L) {
-                                                Surface(
-                                                    shape = RoundedCornerShape(6.dp),
-                                                    color = PnlPurpleChipBg
+                                            AiAdvisorMarkdownContent(currentText)
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        if (BuildConfig.DEBUG && state.kind == AiAdvisorErrorKind.APP_CHECK) {
+                                            val localDebugToken = remember { readLocalAppCheckDebugToken(context) }
+                                            if (!localDebugToken.isNullOrBlank()) {
+                                                TextButton(
+                                                    onClick = {
+                                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                        clipboard.setPrimaryClip(ClipData.newPlainText("App Check Debug Token", localDebugToken))
+                                                        Toast.makeText(
+                                                            context,
+                                                            if (isBn) "App Check ডিবাগ টোকেন কপি করা হয়েছে" else "App Check debug token copied",
+                                                            Toast.LENGTH_SHORT
+                                                        ).show()
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                                    modifier = Modifier.testTag("ai_advisor_copy_debug_token_button")
                                                 ) {
+                                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(13.dp))
+                                                    Spacer(modifier = Modifier.width(4.dp))
                                                     Text(
-                                                        text = if (isBn) {
-                                                            "সংরক্ষিত • ${StorePreferences.formatTimestamp(savedAnalysis.generatedAtMillis)}"
-                                                        } else {
-                                                            "Saved • ${StorePreferences.formatTimestamp(savedAnalysis.generatedAtMillis)}"
-                                                        },
-                                                        fontSize = 10.5.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = PnlPurpleInk,
-                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                        text = if (isBn) "ডিবাগ টোকেন" else "Copy Debug Token",
+                                                        fontSize = 11.5.sp
                                                     )
                                                 }
-                                                Spacer(modifier = Modifier.height(10.dp))
+                                                Spacer(modifier = Modifier.weight(1f))
                                             }
+                                        }
+                                        TextButton(
+                                            onClick = onRetry,
+                                            enabled = canRetryNow,
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                            modifier = Modifier.testTag("ai_advisor_try_ai_again_button")
+                                        ) {
                                             Text(
-                                                text = currentText.replace("**", ""),
-                                                fontSize = 13.5.sp,
-                                                lineHeight = 21.sp,
-                                                color = PnlDarkInk
+                                                text = if (remainingCooldownSec > 0) {
+                                                    if (isBn) "আবার AI চেষ্টা (${remainingCooldownSec}s)" else "Try AI again (${remainingCooldownSec}s)"
+                                                } else {
+                                                    if (isBn) "আবার AI চেষ্টা করুন" else "Try AI again"
+                                                },
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (canRetryNow) Color(0xFF6D28D9) else PnlSlate
                                             )
+                                        }
+                                    }
+                                }
+                            } else if (hasSaved && savedAnalysis != null) {
+                                val mergedBannerText = if (isStaleSnapshot) {
+                                    if (shortSavedDate.isNotBlank()) {
+                                        if (isBn) {
+                                            "$displayErrorMessage $shortSavedDate-এর পুরোনো পরামর্শ দেখানো হচ্ছে।"
+                                        } else {
+                                            "$displayErrorMessage Showing old advice from $shortSavedDate."
+                                        }
+                                    } else {
+                                        if (isBn) {
+                                            "$displayErrorMessage পুরোনো পরামর্শ দেখানো হচ্ছে।"
+                                        } else {
+                                            "$displayErrorMessage Showing old advice."
+                                        }
+                                    }
+                                } else {
+                                    if (isBn) {
+                                        "$displayErrorMessage আগের সংরক্ষিত পরামর্শ দেখানো হচ্ছে।"
+                                    } else {
+                                        "$displayErrorMessage Showing last saved advice."
+                                    }
+                                }
+
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    AdvisorMergedWarningBanner(text = mergedBannerText)
+
+                                    if (BuildConfig.DEBUG && state.kind == AiAdvisorErrorKind.APP_CHECK) {
+                                        val localDebugToken = remember { readLocalAppCheckDebugToken(context) }
+                                        if (!localDebugToken.isNullOrBlank()) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                    clipboard.setPrimaryClip(ClipData.newPlainText("App Check Debug Token", localDebugToken))
+                                                    Toast.makeText(
+                                                        context,
+                                                        if (isBn) "App Check ডিবাগ টোকেন কপি করা হয়েছে" else "App Check debug token copied",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                                modifier = Modifier
+                                                    .defaultMinSize(minHeight = 36.dp)
+                                                    .testTag("ai_advisor_copy_debug_token_button")
+                                            ) {
+                                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text(
+                                                    text = if (isBn) "ডিবাগ টোকেন কপি করুন" else "Copy Debug Token",
+                                                    fontSize = 11.5.sp
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    if (isRevenueDivergedOver5Pct && !showOldAdviceAnyway) {
+                                        CollapsedOldAdviceCard(
+                                            isBn = isBn,
+                                            onExpand = { showOldAdviceAnyway = true }
+                                        )
+                                    } else {
+                                        Surface(
+                                            shape = RoundedCornerShape(16.dp),
+                                            color = PnlSubtleSurface,
+                                            border = BorderStroke(1.dp, PnlPurpleBorder),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Column(modifier = Modifier.padding(16.dp)) {
+                                                AiAdvisorMarkdownContent(currentText)
+                                            }
                                         }
                                     }
                                 }
@@ -421,7 +712,9 @@ fun AiBusinessAdvisorDialog(
                                     border = BorderStroke(1.dp, bannerAccent.copy(alpha = 0.5f))
                                 ) {
                                     Column(
-                                        modifier = Modifier.padding(18.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(18.dp),
                                         horizontalAlignment = Alignment.CenterHorizontally
                                     ) {
                                         Icon(
@@ -432,34 +725,44 @@ fun AiBusinessAdvisorDialog(
                                         )
                                         Spacer(modifier = Modifier.height(10.dp))
                                         Text(
-                                            text = state.message,
+                                            text = displayErrorMessage,
                                             color = PnlDarkInk,
                                             fontSize = 13.sp,
-                                            fontWeight = FontWeight.Medium
+                                            fontWeight = FontWeight.Medium,
+                                            textAlign = TextAlign.Center
                                         )
-                                        Spacer(modifier = Modifier.height(14.dp))
-                                        Button(
-                                            onClick = onRetry,
-                                            enabled = canRetryNow,
-                                            colors = ButtonDefaults.buttonColors(
-                                                containerColor = Color(0xFF6D28D9),
-                                                contentColor = Color.White
-                                            ),
-                                            modifier = Modifier
-                                                .defaultMinSize(minHeight = 48.dp)
-                                                .testTag("ai_advisor_retry_button")
-                                        ) {
-                                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                            Text(retryButtonLabel, fontWeight = FontWeight.SemiBold)
+                                        if (BuildConfig.DEBUG && state.kind == AiAdvisorErrorKind.APP_CHECK) {
+                                            val localDebugToken = remember { readLocalAppCheckDebugToken(context) }
+                                            if (!localDebugToken.isNullOrBlank()) {
+                                                Spacer(modifier = Modifier.height(10.dp))
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                                        clipboard.setPrimaryClip(ClipData.newPlainText("App Check Debug Token", localDebugToken))
+                                                        Toast.makeText(
+                                                            context,
+                                                            if (isBn) "App Check ডিবাগ টোকেন কপি করা হয়েছে" else "App Check debug token copied",
+                                                            Toast.LENGTH_SHORT
+                                                        ).show()
+                                                    },
+                                                    modifier = Modifier.testTag("ai_advisor_copy_debug_token_button")
+                                                ) {
+                                                    Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                                                    Spacer(modifier = Modifier.width(6.dp))
+                                                    Text(
+                                                        text = if (isBn) "ডিবাগ টোকেন কপি করুন" else "Copy Debug Token",
+                                                        fontSize = 12.sp
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
 
-                        is AiAdvisorUiState.Streaming,
-                        is AiAdvisorUiState.Success -> {
+                        state is AiAdvisorUiState.Streaming ||
+                        state is AiAdvisorUiState.Success -> {
                             Column(
                                 modifier = Modifier
                                     .fillMaxSize()
@@ -491,13 +794,9 @@ fun AiBusinessAdvisorDialog(
                                     border = BorderStroke(1.dp, PnlPurpleBorder),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text(
-                                        text = currentText.replace("**", ""),
-                                        fontSize = 13.5.sp,
-                                        lineHeight = 21.sp,
-                                        color = PnlDarkInk,
-                                        modifier = Modifier.padding(16.dp)
-                                    )
+                                    Column(modifier = Modifier.padding(16.dp)) {
+                                        AiAdvisorMarkdownContent(currentText)
+                                    }
                                 }
                             }
                         }
@@ -524,6 +823,7 @@ fun AiBusinessAdvisorDialog(
                         modifier = Modifier
                             .weight(1f)
                             .defaultMinSize(minHeight = 48.dp)
+                            .testTag("ai_advisor_footer_refresh_button")
                     ) {
                         Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
@@ -535,7 +835,7 @@ fun AiBusinessAdvisorDialog(
                             onClick = {
                                 val intent = Intent(Intent.ACTION_SEND).apply {
                                     type = "text/plain"
-                                    putExtra(Intent.EXTRA_TEXT, currentText)
+                                    putExtra(Intent.EXTRA_TEXT, cleanShareText)
                                 }
                                 context.startActivity(Intent.createChooser(intent, "Share AI Advice"))
                             },
@@ -569,10 +869,113 @@ fun AiBusinessAdvisorDialog(
 }
 
 @Composable
-private fun MiniTelemetryStat(label: String, value: String, valueColor: Color) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(text = label, fontSize = 10.sp, color = PnlSlate)
-        Text(text = value, fontSize = 13.sp, fontWeight = FontWeight.Bold, color = valueColor)
+private fun AdvisorMergedWarningBanner(text: String) {
+    val bannerBg = MaterialTheme.appColors.lightGoldTint
+    val bannerAccent = MaterialTheme.appColors.warningAccent
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("ai_advisor_error_banner"),
+        shape = RoundedCornerShape(10.dp),
+        colors = CardDefaults.cardColors(containerColor = bannerBg),
+        border = BorderStroke(1.dp, bannerAccent.copy(alpha = 0.4f))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.ErrorOutline,
+                contentDescription = null,
+                tint = bannerAccent,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = text,
+                color = PnlDarkInk,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun CollapsedOldAdviceCard(
+    isBn: Boolean,
+    onExpand: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = PnlSubtleSurface,
+        border = BorderStroke(1.dp, PnlPurpleBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 14.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            TextButton(
+                onClick = onExpand,
+                modifier = Modifier
+                    .defaultMinSize(minHeight = 48.dp)
+                    .testTag("ai_advisor_show_old_advice_button")
+            ) {
+                Text(
+                    text = if (isBn) "তবুও পুরোনো পরামর্শ দেখুন" else "Show old advice anyway",
+                    color = Color(0xFF6D28D9),
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 13.5.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MiniTelemetryStat(
+    label: String,
+    value: String,
+    valueColor: Color,
+    onClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = modifier
+            .then(
+                if (onClick != null) {
+                    Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onClick)
+                        .padding(horizontal = 4.dp)
+                } else {
+                    Modifier
+                }
+            )
+    ) {
+        Text(
+            text = label,
+            fontSize = 10.sp,
+            color = PnlSlate,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = value,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = valueColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

@@ -26,29 +26,39 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ConfirmationNumber
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Stars
 import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -66,9 +76,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.model.RewardCoupon
 import com.example.ui.components.UnifiedOffersHubDialog
 import com.example.ui.screens.StorePreferences
 import com.example.ui.theme.AdaptiveTwoCardRow
@@ -76,7 +88,9 @@ import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.adaptiveCenteredPage
 import com.example.ui.theme.isTabletWidth
 import com.example.util.KhataUtils
+import com.example.util.LoyaltyConfig
 import com.example.util.ThermalPrintingService
+import com.example.util.VoiceLocaleOption
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -98,7 +112,24 @@ fun BillingHardwareTab(
     onSavePaymentModes: (List<com.example.data.model.PaymentModeOption>) -> Unit = {},
     khataItemsBackfillProgress: com.example.util.KhataItemsBackfillProgress = com.example.util.KhataItemsBackfillProgress(),
     onRunKhataItemsBackfill: () -> Unit = {},
-    onDeliveryChargeSettingsChanged: (enabled: Boolean, chargePaise: Long, freeAbovePaise: Long) -> Unit = { _, _, _ -> }
+    onDeliveryChargeSettingsChanged: (enabled: Boolean, chargePaise: Long, freeAbovePaise: Long) -> Unit = { _, _, _ -> },
+    loyaltyConfig: LoyaltyConfig = LoyaltyConfig(),
+    onSaveLoyaltyConfig: (LoyaltyConfig) -> Unit = {},
+    voiceLocaleOption: VoiceLocaleOption = VoiceLocaleOption.AUTO,
+    onVoiceLocaleChange: (VoiceLocaleOption) -> Unit = {},
+    voiceAutoAddSingleMatch: Boolean = false,
+    onVoiceAutoAddChange: (Boolean) -> Unit = {},
+    voiceContinuousMode: Boolean = false,
+    onVoiceContinuousModeChange: (Boolean) -> Unit = {},
+    voiceSoundFeedbackEnabled: Boolean = true,
+    onVoiceSoundFeedbackChange: (Boolean) -> Unit = {},
+    voiceSpokenConfirmEnabled: Boolean = true,
+    onVoiceSpokenConfirmChange: (Boolean) -> Unit = {},
+    voiceAiBoostEnabled: Boolean = true,
+    onVoiceAiBoostChange: (Boolean) -> Unit = {},
+    rewardCoupons: List<RewardCoupon> = emptyList(),
+    onSaveCoupon: (RewardCoupon) -> Unit = {},
+    onDeleteCoupon: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -896,6 +927,29 @@ fun BillingHardwareTab(
             )
         }
 
+        // 9: Customer Loyalty Points & Voice Search Configuration
+        item {
+            LoyaltyAndVoiceSettingsCard(
+                isBn = isBn,
+                loyaltyConfig = loyaltyConfig,
+                onSaveLoyaltyConfig = onSaveLoyaltyConfig,
+                voiceLocaleOption = voiceLocaleOption,
+                onVoiceLocaleChange = onVoiceLocaleChange,
+                voiceAutoAddSingleMatch = voiceAutoAddSingleMatch,
+                onVoiceAutoAddChange = onVoiceAutoAddChange,
+                voiceContinuousMode = voiceContinuousMode,
+                onVoiceContinuousModeChange = onVoiceContinuousModeChange,
+                voiceSoundFeedbackEnabled = voiceSoundFeedbackEnabled,
+                onVoiceSoundFeedbackChange = onVoiceSoundFeedbackChange,
+                voiceSpokenConfirmEnabled = voiceSpokenConfirmEnabled,
+                onVoiceSpokenConfirmChange = onVoiceSpokenConfirmChange,
+                voiceAiBoostEnabled = voiceAiBoostEnabled,
+                onVoiceAiBoostChange = onVoiceAiBoostChange,
+                activeCouponCount = rewardCoupons.count { !it.isDeleted && it.isActive },
+                onOpenCouponsHub = { showOffersHubDialog = true }
+            )
+        }
+
         item { Spacer(modifier = Modifier.height(24.dp)) }
         }
     }
@@ -934,6 +988,9 @@ fun BillingHardwareTab(
 
     if (showOffersHubDialog) {
         UnifiedOffersHubDialog(
+            rewardCoupons = rewardCoupons,
+            onSaveCoupon = onSaveCoupon,
+            onDeleteCoupon = onDeleteCoupon,
             onDismissRequest = { showOffersHubDialog = false }
         )
     }
@@ -953,6 +1010,401 @@ fun BillingHardwareTab(
                 onSavePaymentModes(updatedModes)
             },
             onDismiss = { showPaymentModesDialog = false }
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun LoyaltyAndVoiceSettingsCard(
+    isBn: Boolean,
+    loyaltyConfig: LoyaltyConfig,
+    onSaveLoyaltyConfig: (LoyaltyConfig) -> Unit,
+    voiceLocaleOption: VoiceLocaleOption,
+    onVoiceLocaleChange: (VoiceLocaleOption) -> Unit,
+    voiceAutoAddSingleMatch: Boolean,
+    onVoiceAutoAddChange: (Boolean) -> Unit,
+    voiceContinuousMode: Boolean,
+    onVoiceContinuousModeChange: (Boolean) -> Unit,
+    voiceSoundFeedbackEnabled: Boolean,
+    onVoiceSoundFeedbackChange: (Boolean) -> Unit,
+    voiceSpokenConfirmEnabled: Boolean,
+    onVoiceSpokenConfirmChange: (Boolean) -> Unit,
+    voiceAiBoostEnabled: Boolean,
+    onVoiceAiBoostChange: (Boolean) -> Unit,
+    activeCouponCount: Int,
+    onOpenCouponsHub: () -> Unit
+) {
+    val context = LocalContext.current
+    var enabled by remember(loyaltyConfig) { mutableStateOf(loyaltyConfig.enabled) }
+    var rupeesPerPointText by remember(loyaltyConfig) { mutableStateOf(loyaltyConfig.rupeesPerPoint.toInt().toString()) }
+    var rupeeValuePerPointText by remember(loyaltyConfig) { mutableStateOf(loyaltyConfig.rupeeValuePerPoint.toString()) }
+    var maxRedeemPctText by remember(loyaltyConfig) { mutableStateOf(loyaltyConfig.maxRedeemPercentOfBill.toInt().toString()) }
+    var minBillText by remember(loyaltyConfig) { mutableStateOf(loyaltyConfig.minBillToEarn.toInt().toString()) }
+    var allowEarnOnCredit by remember(loyaltyConfig) { mutableStateOf(loyaltyConfig.allowEarnOnCredit) }
+
+    SettingsCardContainer(modifier = Modifier.testTag("loyalty_and_voice_settings_card")) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SettingsLeadingBadge(
+                icon = Icons.Default.Stars,
+                bgColor = SettingsPalette.AmberSoftBg,
+                iconTint = SettingsPalette.AmberText
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (isBn) "ক্রেতা লয়ালটি পয়েন্ট ও পুরস্কার কুপন" else "Customer Loyalty Points & Reward Coupons",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = SettingsPalette.TextPrimary
+                )
+                Text(
+                    text = if (isBn) {
+                        "প্রতি বিলে পয়েন্ট অর্জন, রিডিম সীমা এবং কুপন পরিচালনা করুন"
+                    } else {
+                        "Configure points earning, redemption caps, and promo coupons"
+                    },
+                    fontSize = 12.sp,
+                    color = SettingsPalette.TextSecondary
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = { next ->
+                    enabled = next
+                    onSaveLoyaltyConfig(loyaltyConfig.copy(enabled = next))
+                },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = SettingsPalette.Navy,
+                    uncheckedThumbColor = Color.White,
+                    uncheckedTrackColor = SettingsPalette.CardBorder,
+                    uncheckedBorderColor = Color.Transparent
+                ),
+                modifier = Modifier.testTag("settings_loyalty_enabled_switch")
+            )
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            OutlinedTextField(
+                value = rupeesPerPointText,
+                onValueChange = { rupeesPerPointText = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                label = { Text(if (isBn) "₹ প্রতি ১ পয়েন্ট" else "₹ / 1 Point", fontSize = 11.sp) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("settings_loyalty_rupees_per_pt")
+            )
+            OutlinedTextField(
+                value = rupeeValuePerPointText,
+                onValueChange = { rupeeValuePerPointText = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                label = { Text(if (isBn) "১ পয়েন্টের মূল্য (₹)" else "1 Pt Value (₹)", fontSize = 11.sp) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("settings_loyalty_value_per_pt")
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            OutlinedTextField(
+                value = maxRedeemPctText,
+                onValueChange = { maxRedeemPctText = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                label = { Text(if (isBn) "সর্বোচ্চ রিডিম (%)" else "Max Redeem (%)", fontSize = 11.sp) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("settings_loyalty_max_pct")
+            )
+            OutlinedTextField(
+                value = minBillText,
+                onValueChange = { minBillText = it.filter { ch -> ch.isDigit() || ch == '.' } },
+                label = { Text(if (isBn) "সর্বনিম্ন বিল (₹)" else "Min Bill (₹)", fontSize = 11.sp) },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                modifier = Modifier
+                    .weight(1f)
+                    .testTag("settings_loyalty_min_bill")
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (isBn) "বাকি (খাতা) বিলেও পয়েন্ট দিন" else "Earn Points on Credit / Khata Bills",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SettingsPalette.TextPrimary
+                )
+                Text(
+                    text = if (isBn) "বন্ধ থাকলে শুধু নগদ/UPI পরিশোধে পয়েন্ট যোগ হবে" else "When off, only cash/UPI paid amount earns points",
+                    fontSize = 11.sp,
+                    color = SettingsPalette.TextSecondary
+                )
+            }
+            Switch(
+                checked = allowEarnOnCredit,
+                onCheckedChange = { allowEarnOnCredit = it },
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = SettingsPalette.Navy,
+                    uncheckedThumbColor = Color.White,
+                    uncheckedTrackColor = SettingsPalette.CardBorder,
+                    uncheckedBorderColor = Color.Transparent
+                ),
+                modifier = Modifier.testTag("settings_loyalty_credit_earn_switch")
+            )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Button(
+                onClick = {
+                    val rupeesPerPt = rupeesPerPointText.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 100.0
+                    val valuePerPt = rupeeValuePerPointText.toDoubleOrNull()?.takeIf { it > 0.0 } ?: 1.0
+                    val maxPct = maxRedeemPctText.toDoubleOrNull()?.coerceIn(1.0, 100.0) ?: 50.0
+                    val minBill = minBillText.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 20.0
+                    onSaveLoyaltyConfig(
+                        LoyaltyConfig(
+                            enabled = enabled,
+                            rupeesPerPoint = rupeesPerPt,
+                            rupeeValuePerPoint = valuePerPt,
+                            maxRedeemPercentOfBill = maxPct,
+                            minBillToEarn = minBill,
+                            allowEarnOnCredit = allowEarnOnCredit
+                        )
+                    )
+                    Toast.makeText(
+                        context,
+                        if (isBn) "লয়ালটি নিয়ম সংরক্ষিত হয়েছে" else "Loyalty rules saved",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = SettingsPalette.Navy),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("settings_loyalty_save_btn")
+            ) {
+                Text(if (isBn) "নিয়ম সংরক্ষণ করুন" else "Save Loyalty Rules", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+
+            OutlinedButton(
+                onClick = onOpenCouponsHub,
+                border = BorderStroke(1.dp, SettingsPalette.CardBorder),
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .testTag("settings_open_coupons_hub_btn")
+            ) {
+                Icon(Icons.Default.ConfirmationNumber, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (isBn) "কুপন ($activeCouponCount)" else "Coupons ($activeCouponCount)",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = SettingsPalette.TextPrimary
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(14.dp))
+        HorizontalDivider(color = SettingsPalette.CardBorder)
+        Spacer(modifier = Modifier.height(12.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SettingsLeadingBadge(
+                icon = Icons.Default.Mic,
+                bgColor = SettingsPalette.BlueSoftBg,
+                iconTint = SettingsPalette.Blue
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (isBn) "ভয়েস আইটেম সার্চ সেটিংস" else "POS Voice Search Preferences",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = SettingsPalette.TextPrimary
+                )
+                Text(
+                    text = if (isBn) {
+                        "কাউন্টারে বাংলা বা ইংরেজিতে বলে দ্রুত পণ্য খুঁজুন ও যোগ করুন"
+                    } else {
+                        "Default recognition language and 1-match fast add behavior"
+                    },
+                    fontSize = 11.5.sp,
+                    color = SettingsPalette.TextSecondary
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            VoiceLocaleOption.entries.forEach { option ->
+                val selected = voiceLocaleOption == option
+                FilterChip(
+                    selected = selected,
+                    onClick = { onVoiceLocaleChange(option) },
+                    label = {
+                        Text(
+                            text = if (isBn) option.labelBn else option.labelEn,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = SettingsPalette.BlueSoftBg,
+                        selectedLabelColor = SettingsPalette.Blue
+                    ),
+                    modifier = Modifier.testTag("settings_voice_locale_${option.key.lowercase()}")
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (isBn) "একটি নিশ্চিত মিল পেলে স্বয়ংক্রিয় যোগ" else "Auto-Add When Single High-Confidence Match",
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SettingsPalette.TextPrimary
+                )
+                Text(
+                    text = if (isBn) "ভয়েস ফলাফলে স্পষ্ট ১টি পণ্য মিললে সরাসরি কার্টে যোগ হবে" else "Automatically add the top item when voice query matches cleanly",
+                    fontSize = 11.sp,
+                    color = SettingsPalette.TextSecondary
+                )
+            }
+            Switch(
+                checked = voiceAutoAddSingleMatch,
+                onCheckedChange = onVoiceAutoAddChange,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = Color.White,
+                    checkedTrackColor = SettingsPalette.Navy,
+                    uncheckedThumbColor = Color.White,
+                    uncheckedTrackColor = SettingsPalette.CardBorder,
+                    uncheckedBorderColor = Color.Transparent
+                ),
+                modifier = Modifier.testTag("settings_voice_autoadd_switch")
+            )
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        VoicePreferenceSwitchRow(
+            title = if (isBn) "হ্যান্ডস-ফ্রি একটানা শোনা" else "Continuous Hands-Free Listening",
+            subtitle = if (isBn) "পণ্য যোগ হওয়ার পর স্বয়ংক্রিয়ভাবে পরবর্তী আইটেমের জন্য শুনবে" else "Automatically re-arm mic after adding an item for rapid rush-hour billing",
+            checked = voiceContinuousMode,
+            onCheckedChange = onVoiceContinuousModeChange,
+            testTag = "settings_voice_continuous_switch"
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        VoicePreferenceSwitchRow(
+            title = if (isBn) "সাউন্ড ফিডব্যাক (বিপ শব্দ)" else "Audio Chime Feedback",
+            subtitle = if (isBn) "ভয়েসে পণ্য যোগ বা বাতিল করলে ছোট নিশ্চিতকরণ শব্দ হবে" else "Play crisp confirmation beep on voice add and undo",
+            checked = voiceSoundFeedbackEnabled,
+            onCheckedChange = onVoiceSoundFeedbackChange,
+            testTag = "settings_voice_sound_switch"
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        VoicePreferenceSwitchRow(
+            title = if (isBn) "ভয়েস নিশ্চিতকরণ (কথা বলে জানাবে)" else "Spoken Confirmation Readback",
+            subtitle = if (isBn) "পণ্য যোগ হলে বাংলা বা ইংরেজিতে সংক্ষেপে পড়ে শোনাবে" else "Speak brief Bengali/English cart confirmation after adding items",
+            checked = voiceSpokenConfirmEnabled,
+            onCheckedChange = onVoiceSpokenConfirmChange,
+            testTag = "settings_voice_spoken_switch"
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        VoicePreferenceSwitchRow(
+            title = if (isBn) "স্মার্ট AI বুস্ট (মিশ্র বাংলা-ইংরেজি)" else "Optional Smart AI Boost",
+            subtitle = if (isBn) "অফলাইনে না মিললে জটিল বা মিশ্র কথা AI দিয়ে মিলিয়ে দেখাবে" else "Automatically assist unmatched or mixed Banglish multi-item orders with Gemini AI",
+            checked = voiceAiBoostEnabled,
+            onCheckedChange = onVoiceAiBoostChange,
+            testTag = "settings_voice_aiboost_switch"
+        )
+    }
+}
+
+@Composable
+private fun VoicePreferenceSwitchRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    testTag: String
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SettingsPalette.TextPrimary
+            )
+            Text(
+                text = subtitle,
+                fontSize = 11.sp,
+                color = SettingsPalette.TextSecondary
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = SettingsPalette.Navy,
+                uncheckedThumbColor = Color.White,
+                uncheckedTrackColor = SettingsPalette.CardBorder,
+                uncheckedBorderColor = Color.Transparent
+            ),
+            modifier = Modifier.testTag(testTag)
         )
     }
 }

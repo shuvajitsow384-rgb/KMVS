@@ -15,6 +15,7 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.os.Build
 import androidx.core.app.ActivityCompat
+import com.example.data.model.CashRegisterClosing
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import kotlinx.coroutines.Dispatchers
@@ -407,10 +408,21 @@ object ThermalPrintingService {
 
         val isDuePayment = totals.isCreditOrDue || totals.due > 0.005
         val normalizedMode = sale.paymentMode.trim().uppercase(Locale.US)
-        val isUpiPayment = normalizedMode == "UPI" || normalizedMode == "ONLINE"
+        val isSplitMode = normalizedMode == SplitPaymentLogic.PAYMENT_MODE_SPLIT
+        val splitUpiLeg = if (isSplitMode) {
+            SplitPaymentLogic.parseSplitAmounts(sale.notes)?.upiAmount ?: 0.0
+        } else {
+            0.0
+        }
+        val isUpiPayment = normalizedMode == "UPI" || normalizedMode == "ONLINE" ||
+            (isSplitMode && splitUpiLeg > 0.005)
         if (!isUpiPayment && !isDuePayment) return null
 
-        val targetAmount = if (isDuePayment) totals.totalDue else totals.netTotal
+        val targetAmount = when {
+            isDuePayment -> totals.totalDue
+            isSplitMode -> splitUpiLeg
+            else -> totals.netTotal
+        }
         if (targetAmount <= 0.005) return null
 
         val upiUrl = UpiQrUrlBuilder.buildBillCheckoutUpiPayUrl(
@@ -498,6 +510,22 @@ object ThermalPrintingService {
                     value = BengaliReceiptTranslator.formatDiscount(totals.discount, isBengali)
                 )
             )
+            if (totals.couponDiscount > 0.005) {
+                add(
+                    ThermalTotalRow(
+                        label = BengaliReceiptTranslator.thermalCouponDiscountLabel(totals.couponCode, isBengali),
+                        value = BengaliReceiptTranslator.formatDiscount(totals.couponDiscount, isBengali)
+                    )
+                )
+            }
+            if (totals.loyaltyDiscount > 0.005) {
+                add(
+                    ThermalTotalRow(
+                        label = BengaliReceiptTranslator.thermalLoyaltyDiscountLabel(totals.loyaltyPointsRedeemed, isBengali),
+                        value = BengaliReceiptTranslator.formatDiscount(totals.loyaltyDiscount, isBengali)
+                    )
+                )
+            }
             if (totals.deliveryCharge > 0.005) {
                 add(
                     ThermalTotalRow(
@@ -525,7 +553,7 @@ object ThermalPrintingService {
                 add(
                     ThermalTotalRow(
                         label = BengaliReceiptTranslator.thermalPaymentModeLabel(isBengali),
-                        value = BengaliReceiptTranslator.thermalPaymentModeValue(sale.paymentMode, isBengali)
+                        value = BengaliReceiptTranslator.thermalSalePaymentModeValue(sale, isBengali)
                     )
                 )
                 BengaliReceiptTranslator.buildKhataReceiptRows(
@@ -557,7 +585,16 @@ object ThermalPrintingService {
                 add(
                     ThermalTotalRow(
                         label = BengaliReceiptTranslator.thermalPaymentModeLabel(isBengali),
-                        value = BengaliReceiptTranslator.thermalPaymentModeValue(sale.paymentMode, isBengali)
+                        value = BengaliReceiptTranslator.thermalSalePaymentModeValue(sale, isBengali)
+                    )
+                )
+            }
+            if (totals.loyaltyPointsEarned > 0.0) {
+                add(
+                    ThermalTotalRow(
+                        label = if (isBengali) "★ অর্জিত পয়েন্ট" else "★ Points Earned",
+                        value = "+${LoyaltyCouponCalculator.formatPoints(totals.loyaltyPointsEarned, isBengali)}",
+                        isBold = true
                     )
                 )
             }
@@ -1713,6 +1750,178 @@ object ThermalPrintingService {
             speedMode = tuning.speedMode,
             recycleInputBitmap = true
         ).map { upiUrl }
+    }
+
+    /**
+     * Renders a crisp 1-bit Z-Report bitmap for a closed Galla cash register shift.
+     */
+    fun createZReportBitmap(
+        closing: CashRegisterClosing,
+        storeProfile: ReceiptStoreProfile,
+        width: PaperWidth,
+        isBengali: Boolean,
+        darkness: PrintDarkness = PrintDarkness.MEDIUM
+    ): Bitmap {
+        val spec = typographyFor(width)
+        val pageWidth = spec.pageWidth
+        val margin = spec.marginPx
+        val rightEdge = pageWidth - margin
+        val centerX = pageWidth / 2f
+
+        val regularTf = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        val boldTf = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        fun makePaint(sizePx: Float, bold: Boolean = false, align: Paint.Align = Paint.Align.LEFT): Paint =
+            Paint().apply {
+                color = Color.BLACK
+                isAntiAlias = true
+                textSize = sizePx
+                typeface = if (bold) boldTf else regularTf
+                textAlign = align
+            }
+
+        val shopPaint = makePaint(spec.shopNamePx, bold = true, align = Paint.Align.CENTER)
+        val boldCenterPaint = makePaint(spec.bodyPx, bold = true, align = Paint.Align.CENTER)
+        val leftPaint = makePaint(spec.bodyPx, bold = false, align = Paint.Align.LEFT)
+        val boldLeftPaint = makePaint(spec.bodyPx, bold = true, align = Paint.Align.LEFT)
+        val rightPaint = makePaint(spec.bodyPx, bold = false, align = Paint.Align.RIGHT)
+        val boldRightPaint = makePaint(spec.bodyPx, bold = true, align = Paint.Align.RIGHT)
+        val linePaint = Paint().apply {
+            color = Color.BLACK
+            strokeWidth = 2f
+        }
+
+        fun fmt(amt: Double) = BengaliReceiptTranslator.formatCurrency(amt, isBengali)
+        fun fmtSigned(amt: Double) = BengaliReceiptTranslator.formatSignedCurrency(amt, isBengali)
+        val shopName = BengaliReceiptTranslator.resolveStoreName(storeProfile, isBengali)
+        val title = if (isBengali) "দৈনিক গাল্লা Z-রিপোর্ট" else "DAILY GALLA Z-REPORT"
+        val timeLine = "${closing.shiftDate}  ${BengaliReceiptTranslator.formatDateTime(closing.closedAt, isBengali)}"
+        val varianceLabel = when (GallaRegisterCalculator.classifyVariance(closing.variance)) {
+            GallaVarianceStatus.MATCHED -> if (isBengali) "পার্থক্য (সঠিক)" else "Variance (Matched)"
+            GallaVarianceStatus.EXCESS -> if (isBengali) "পার্থক্য (বেশি)" else "Variance (Excess)"
+            GallaVarianceStatus.SHORTAGE -> if (isBengali) "পার্থক্য (ঘাটতি)" else "Variance (Shortage)"
+        }
+
+        val rows = buildList {
+            add(Triple(if (isBengali) "ওপেনিং ব্যালেন্স" else "Opening Float", fmt(closing.openingFloat), false))
+            add(Triple(if (isBengali) "(+) নগদ বিক্রি" else "(+) Cash Sales", fmt(closing.cashSalesTotal), false))
+            if (closing.khataCashCollected > 0.005) {
+                add(Triple(if (isBengali) "(+) খাতা নগদ আদায়" else "(+) Khata Cash In", fmt(closing.khataCashCollected), false))
+            }
+            if (closing.cashAddedTotal > 0.005) {
+                add(Triple(if (isBengali) "(+) ড্রয়ারে জমা" else "(+) Float Added", fmt(closing.cashAddedTotal), false))
+            }
+            if (closing.cashRefundsTotal > 0.005) {
+                add(Triple(if (isBengali) "(-) নগদ রিফান্ড" else "(-) Cash Refunds", fmt(closing.cashRefundsTotal), false))
+            }
+            if (closing.cashExpensesTotal > 0.005) {
+                add(Triple(if (isBengali) "(-) নগদ খরচ" else "(-) Cash Expenses", fmt(closing.cashExpensesTotal), false))
+            }
+            if (closing.cashPurchasesTotal > 0.005) {
+                add(Triple(if (isBengali) "(-) সাপ্লায়ার ক্যাশ" else "(-) Cash Purchases", fmt(closing.cashPurchasesTotal), false))
+            }
+            if (closing.cashPayrollTotal > 0.005) {
+                add(Triple(if (isBengali) "(-) বেতন (নগদ)" else "(-) Cash Payroll", fmt(closing.cashPayrollTotal), false))
+            }
+            if (closing.cashDroppedTotal > 0.005) {
+                add(Triple(if (isBengali) "(-) ড্রপ / উত্তোলন" else "(-) Drops/Drawings", fmt(closing.cashDroppedTotal), false))
+            }
+            add(Triple("DIVIDER", "", false))
+            add(Triple(if (isBengali) "হিসাব অনুযায়ী নগদ" else "Expected Cash", fmt(closing.expectedCash), true))
+            add(Triple(if (isBengali) "গোনা নগদ টাকা" else "Counted Cash", fmt(closing.countedCash), true))
+            add(Triple(varianceLabel, fmtSigned(closing.variance), true))
+            add(Triple("DIVIDER", "", false))
+            add(Triple(if (isBengali) "গাল্লায় রাখা (কাল)" else "Retained Next Day", fmt(closing.retainedFloatForNextDay), false))
+            add(Triple(if (isBengali) "হ্যান্ডওভার / ব্যাংক" else "Handed Over", fmt(closing.handedOverAmount), true))
+            add(Triple(if (isBengali) "UPI বিক্রি" else "UPI Sales", fmt(closing.upiSalesTotal), false))
+            add(Triple(if (isBengali) "বাকি বিক্রি" else "Credit Sales", fmt(closing.creditSalesTotal), false))
+        }
+
+        fun lh(p: Paint, extra: Float = 6f): Float {
+            val fm = p.fontMetrics
+            return ceil((fm.descent - fm.ascent + extra).toDouble()).toFloat()
+        }
+
+        var headerBottomY = 0
+        fun drawZReport(canvas: Canvas?): Float {
+            var y = 10f
+            fun drawCenter(txt: String, p: Paint, extra: Float = 6f) {
+                val fm = p.fontMetrics
+                canvas?.drawText(txt, centerX, y - fm.ascent, p)
+                y += lh(p, extra)
+            }
+            drawCenter(shopName, shopPaint, 6f)
+            headerBottomY = ceil(y.toDouble()).toInt()
+            drawCenter(title, boldCenterPaint, 4f)
+            drawCenter(timeLine, makePaint(spec.bodyPx * 0.9f, bold = false, align = Paint.Align.CENTER), 6f)
+            if (closing.closedByStaffName.isNotBlank()) {
+                drawCenter(
+                    "${if (isBengali) "কর্মী:" else "Staff:"} ${closing.closedByStaffName}",
+                    makePaint(spec.bodyPx * 0.9f, bold = false, align = Paint.Align.CENTER),
+                    6f
+                )
+            }
+            y += 4f
+            canvas?.drawLine(margin, y, rightEdge, y, linePaint)
+            y += 10f
+
+            rows.forEach { (lbl, value, isBold) ->
+                if (lbl == "DIVIDER") {
+                    y += 4f
+                    canvas?.drawLine(margin, y, rightEdge, y, linePaint)
+                    y += 10f
+                } else {
+                    val lp = if (isBold) boldLeftPaint else leftPaint
+                    val rp = if (isBold) boldRightPaint else rightPaint
+                    val fm = lp.fontMetrics
+                    canvas?.drawText(lbl, margin, y - fm.ascent, lp)
+                    canvas?.drawText(value, rightEdge, y - fm.ascent, rp)
+                    y += lh(lp, 6f)
+                }
+            }
+            y += 12f
+            return y
+        }
+
+        val totalHeight = ceil(drawZReport(null).toDouble()).toInt().coerceAtLeast(160)
+        val raw = Bitmap.createBitmap(pageWidth, totalHeight, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(raw)
+        canvas.drawColor(Color.WHITE)
+        drawZReport(canvas)
+        val mono = applyHardThreshold(
+            source = raw,
+            darkness = darkness,
+            noThickenRowRanges = listOf(0 until headerBottomY)
+        )
+        if (mono !== raw) raw.recycle()
+        return mono
+    }
+
+    @SuppressLint("MissingPermission")
+    suspend fun printZReportOverBluetooth(
+        device: BluetoothDevice,
+        closing: CashRegisterClosing,
+        storeProfile: ReceiptStoreProfile,
+        tuning: PrintTuningConfig
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val bitmap = try {
+            createZReportBitmap(
+                closing = closing,
+                storeProfile = storeProfile,
+                width = tuning.paperWidth,
+                isBengali = tuning.isBengali,
+                darkness = tuning.darkness
+            )
+        } catch (e: Exception) {
+            return@withContext Result.failure(e)
+        }
+        streamBitmapOverBluetooth(
+            device = device,
+            bitmap = bitmap,
+            feedMm = tuning.feedMm,
+            feedCommandMode = tuning.feedCommandMode,
+            speedMode = tuning.speedMode,
+            recycleInputBitmap = true
+        )
     }
 
     fun chunkParamsForSpeed(speedMode: String): Pair<Int, Long> = when (speedMode.uppercase(Locale.ROOT)) {

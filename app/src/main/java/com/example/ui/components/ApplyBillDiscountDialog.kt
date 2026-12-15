@@ -67,6 +67,8 @@ import com.example.util.BillDiscountCalculator
 import com.example.util.BillDiscountType
 import com.example.util.EvaluatedDiscountPreset
 import com.example.util.ProfitStatus
+import com.example.util.RoundOffCalculator
+import com.example.util.RoundOffMode
 import kotlin.math.abs
 
 private val ProfitAmberBorder = Color(0xFFD97706)
@@ -82,6 +84,7 @@ fun ApplyBillDiscountDialog(
     initialDiscount: String,
     initialIsPercent: Boolean,
     hasAppliedDiscount: Boolean = (initialDiscount.toDoubleOrNull() ?: 0.0) > 0.0,
+    roundOffMode: RoundOffMode = RoundOffMode.OFF,
     isBn: Boolean,
     onDismissRequest: () -> Unit,
     onRemoveDiscount: () -> Unit = {},
@@ -99,13 +102,14 @@ fun ApplyBillDiscountDialog(
     var capNotice by remember { mutableStateOf<String?>(null) }
     var lossConfirmArmed by remember { mutableStateOf(false) }
 
-    val evaluation = remember(rawSubtotal, totalCost, discountText, selectedMode, isBn) {
+    val evaluation = remember(rawSubtotal, totalCost, discountText, selectedMode, isBn, roundOffMode) {
         BillDiscountCalculator.evaluate(
             rawSubtotal = rawSubtotal,
             rawTotalCost = totalCost,
             inputText = discountText,
             mode = selectedMode,
-            isBn = isBn
+            isBn = isBn,
+            roundOffMode = roundOffMode
         )
     }
 
@@ -282,6 +286,39 @@ fun ApplyBillDiscountDialog(
                             }
 
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+
+                            if (roundOffMode != RoundOffMode.OFF) {
+                                val deltaText = RoundOffCalculator.formatSignedDelta(evaluation.roundOffDelta, isBn)
+                                val deltaColor = when {
+                                    evaluation.roundOffDelta > 0.005 -> appColors.successGreen
+                                    evaluation.roundOffDelta < -0.005 -> appColors.warningAccent
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("discount_round_off_adjustment_row"),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = if (isBn) {
+                                            "রাউন্ড-অফ প্রভাব (${roundOffMode.label(true)}):"
+                                        } else {
+                                            "Round-Off impact (${roundOffMode.label(false)}):"
+                                        },
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    Text(
+                                        text = "$deltaText → ₹${BillDiscountCalculator.format2(evaluation.finalTotalAfterRoundOff)}",
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = deltaColor
+                                    )
+                                }
+                            }
 
                             Row(
                                 modifier = Modifier
@@ -463,11 +500,18 @@ fun ApplyBillDiscountDialog(
                                 .fillMaxWidth()
                                 .testTag("discount_live_preview")
                         ) {
+                            val roundSuffix = if (roundOffMode != RoundOffMode.OFF && abs(evaluation.roundOffDelta) >= 0.005) {
+                                val deltaText = RoundOffCalculator.formatSignedDelta(evaluation.roundOffDelta, isBn)
+                                if (isBn) " (রাউন্ড $deltaText → ₹${BillDiscountCalculator.format2(evaluation.finalTotalAfterRoundOff)})"
+                                else " (Round $deltaText → ₹${BillDiscountCalculator.format2(evaluation.finalTotalAfterRoundOff)})"
+                            } else {
+                                ""
+                            }
                             Text(
                                 text = if (isBn) {
-                                    "ছাড়: ₹${BillDiscountCalculator.format2(evaluation.discountAmount)} -> নতুন মোট: ₹${BillDiscountCalculator.format2(evaluation.newTotal)}"
+                                    "ছাড়: ₹${BillDiscountCalculator.format2(evaluation.discountAmount)} -> নতুন মোট: ₹${BillDiscountCalculator.format2(evaluation.newTotal)}$roundSuffix"
                                 } else {
-                                    "Discount: ₹${BillDiscountCalculator.format2(evaluation.discountAmount)} -> New total: ₹${BillDiscountCalculator.format2(evaluation.newTotal)}"
+                                    "Discount: ₹${BillDiscountCalculator.format2(evaluation.discountAmount)} -> New total: ₹${BillDiscountCalculator.format2(evaluation.newTotal)}$roundSuffix"
                                 },
                                 fontSize = 13.sp,
                                 fontWeight = FontWeight.SemiBold,

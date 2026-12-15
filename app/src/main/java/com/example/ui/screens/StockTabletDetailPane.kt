@@ -231,8 +231,9 @@ private fun ProductDetailBody(
     onManageVariants: (() -> Unit)? = null
 ) {
     val isLowStock = product.currentStock <= product.lowStockThreshold
-    val profitAmount = (product.sellingPrice - product.costPrice).coerceAtLeast(0.0)
-    val profitPercent = if (product.costPrice > 0) Math.round((profitAmount / product.costPrice) * 100) else 0
+    val productMargin = com.example.util.ProductMarginCalculator.calculateProductMargin(product)
+    val profitAmount = productMargin?.profitPerBaseUnit ?: 0.0
+    val marginPercent = productMargin?.marginPercent
     val expiryBadge = remember(product.expiryDate, productBatches) {
         ExpiryUtils.getProductExpiryBadge(product, productBatches, thresholdDays = 30)
     }
@@ -421,7 +422,17 @@ private fun ProductDetailBody(
                 if (product.mrp > 0) {
                     DetailMetricRow("MRP", "₹${"%.2f".format(product.mrp)}", appColors.textPrimary)
                 }
-                DetailMetricRow("Estimated Profit", "₹${"%.2f".format(profitAmount)} ($profitPercent%)", appColors.successGreen)
+                val profitValueText = if (marginPercent != null) {
+                    "₹${"%.2f".format(profitAmount)} (${"%.1f".format(marginPercent)}%)"
+                } else {
+                    if (isBn) "কেনা দাম নেই" else "No cost price"
+                }
+                val profitColor = when {
+                    marginPercent == null -> appColors.textSecondary
+                    marginPercent < 0.0 -> MaterialTheme.colorScheme.error
+                    else -> appColors.successGreen
+                }
+                DetailMetricRow("Estimated Profit", profitValueText, profitColor)
                 DetailMetricRow("Low Stock Threshold", "${product.lowStockThreshold} ${product.unitType}", appColors.textSecondary)
                 if (product.wholesalePrice > 0) {
                     DetailMetricRow(

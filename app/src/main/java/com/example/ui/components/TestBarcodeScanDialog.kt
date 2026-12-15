@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -69,7 +70,6 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import java.util.concurrent.atomic.AtomicBoolean
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -78,20 +78,25 @@ import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
 import com.example.util.BarcodeScannerEngine
 import com.example.util.HardwareScannerManager
-import com.example.util.ScanDebouncer
 import com.example.util.ScannerSettings
+import com.example.util.ScannerTelemetry
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 
 private data class TestScanEntry(
     val value: String,
     val formatName: String,
-    val source: String
+    val source: String,
+    val decodeTimeMs: Long? = null
 )
 
 /**
- * Settings -> Scanner Settings -> Test Scan screen.
- * Tests both the CameraX + ML Kit scanner and Bluetooth/USB external scanners,
- * displaying the exact decoded value and barcode format.
+ * Settings -> Scanner Settings -> Scanner Test screen.
+ * Displays live analysis resolution, FPS, decode time, last raw value, and barcode format
+ * for both CameraX + ML Kit and USB/Bluetooth external scanners.
  */
 @Composable
 fun TestBarcodeScanDialog(
@@ -129,7 +134,7 @@ fun TestBarcodeScanDialog(
         }
     }
 
-    // Activate global HID scanner capture while Test Scan screen is open
+    // Activate global HID scanner capture while Scanner Test screen is open
     DisposableEffect(lifecycleOwner) {
         HardwareScannerManager.setCaptureScreenActive("TEST_SCAN", true)
         val observer = LifecycleEventObserver { _, event ->
@@ -156,6 +161,7 @@ fun TestBarcodeScanDialog(
     var isTorchOn by rememberSaveable { mutableStateOf(settings.defaultTorchEnabled) }
     var flashState by remember { mutableStateOf(ViewfinderFlashState.NONE) }
     var lastScanAt by remember { mutableLongStateOf(0L) }
+    var telemetry by remember { mutableStateOf(ScannerTelemetry()) }
 
     val isScannerActive = remember { AtomicBoolean(true) }
     var isClosing by remember { mutableStateOf(false) }
@@ -171,9 +177,16 @@ fun TestBarcodeScanDialog(
     }
 
     val history = remember { mutableStateListOf<TestScanEntry>() }
-    val debouncer = remember { ScanDebouncer(BarcodeScannerEngine.SAME_BARCODE_DEBOUNCE_MS) }
-    val toneGenerator = remember {
-        runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, 100) }.getOrNull()
+    var toneGenerator by remember { mutableStateOf<ToneGenerator?>(null) }
+    LaunchedEffect(Unit) {
+        val created = withContext(Dispatchers.IO) {
+            runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, 100) }.getOrNull()
+        }
+        if (isScannerActive.get()) {
+            toneGenerator = created
+        } else {
+            runCatching { created?.release() }
+        }
     }
 
     DisposableEffect(Unit) {
@@ -181,15 +194,16 @@ fun TestBarcodeScanDialog(
             isScannerActive.set(false)
             try {
                 toneGenerator?.release()
+                toneGenerator = null
             } catch (t: Throwable) {
                 Log.e("ScannerClose", "Error releasing TestBarcodeScanDialog ToneGenerator", t)
             }
         }
     }
 
-    fun recordTestScan(value: String, formatName: String, source: String) {
+    fun recordTestScan(value: String, formatName: String, source: String, decodeTimeMs: Long? = null) {
         if (!isScannerActive.get()) return
-        history.add(0, TestScanEntry(value = value, formatName = formatName, source = source))
+        history.add(0, TestScanEntry(value = value, formatName = formatName, source = source, decodeTimeMs = decodeTimeMs))
         if (history.size > 15) history.removeAt(history.lastIndex)
         flashState = ViewfinderFlashState.SUCCESS
         lastScanAt = System.currentTimeMillis()
@@ -278,15 +292,21 @@ fun TestBarcodeScanDialog(
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Column {
                                     Text(
-                                        text = if (isBn) "টেস্ট স্ক্যান" else "Test Scan",
+                                        text = if (isBn) "স্ক্যানার টেস্ট" else "Scanner Test",
                                         fontSize = 16.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = appColors.textPrimary
                                     )
                                     Text(
-                                        text = if (isBn) "ডিকোড মান ও ফরম্যাট দেখুন" else "Shows decoded value & format",
+                                        text = if (isBn) {
+                                            "রেজোলিউশন, FPS, ডিকোড সময়, মান ও ফরম্যাট"
+                                        } else {
+                                            "Resolution, FPS, decode time, raw value & format"
+                                        },
                                         fontSize = 11.5.sp,
-                                        color = appColors.textSecondary
+                                        color = appColors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                             }
@@ -306,11 +326,12 @@ fun TestBarcodeScanDialog(
                                                     CameraSelector.LENS_FACING_BACK
                                                 }
                                             }
+                                            .testTag("test_scan_switch_camera_button")
                                     ) {
                                         Box(contentAlignment = Alignment.Center) {
                                             Icon(
                                                 imageVector = Icons.Default.Cameraswitch,
-                                                contentDescription = "Switch Camera",
+                                                contentDescription = if (isBn) "ক্যামেরা পরিবর্তন" else "Switch Camera",
                                                 tint = appColors.textPrimary,
                                                 modifier = Modifier.size(20.dp)
                                             )
@@ -327,11 +348,12 @@ fun TestBarcodeScanDialog(
                                     modifier = Modifier
                                         .size(48.dp)
                                         .clickable(enabled = hasFlashUnit) { isTorchOn = !isTorchOn }
+                                        .testTag("test_scan_torch_button")
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Icon(
                                             imageVector = if (isTorchOn && hasFlashUnit) Icons.Default.FlashOn else Icons.Default.FlashOff,
-                                            contentDescription = "Flashlight",
+                                            contentDescription = if (isBn) "ফ্ল্যাশলাইট" else "Flashlight",
                                             tint = when {
                                                 !hasFlashUnit -> appColors.textMuted
                                                 isTorchOn -> appColors.warningAccent
@@ -343,11 +365,13 @@ fun TestBarcodeScanDialog(
                                 }
                                 IconButton(
                                     onClick = { closeSafely() },
-                                    modifier = Modifier.size(48.dp)
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .testTag("test_scan_header_close_button")
                                 ) {
                                     Icon(
                                         Icons.Default.Close,
-                                        contentDescription = "Close",
+                                        contentDescription = if (isBn) "বন্ধ করুন" else "Close",
                                         tint = appColors.textPrimary
                                     )
                                 }
@@ -369,9 +393,19 @@ fun TestBarcodeScanDialog(
                                     flashState = flashState,
                                     isBn = isBn,
                                     isClosing = isClosing,
+                                    onTelemetryUpdate = { updated ->
+                                        if (isScannerActive.get()) {
+                                            telemetry = updated
+                                        }
+                                    },
                                     onBarcodeDecoded = { decoded ->
-                                        if (isScannerActive.get() && debouncer.shouldAccept(decoded.rawValue, System.currentTimeMillis())) {
-                                            recordTestScan(decoded.rawValue, decoded.formatName, "Camera")
+                                        if (isScannerActive.get()) {
+                                            recordTestScan(
+                                                value = decoded.rawValue,
+                                                formatName = decoded.formatName,
+                                                source = "Camera",
+                                                decodeTimeMs = decoded.decodeTimeMs
+                                            )
                                         }
                                     },
                                     modifier = mod
@@ -379,11 +413,65 @@ fun TestBarcodeScanDialog(
                             }
 
                             val resultsPane: @Composable (Modifier) -> Unit = { mod ->
+                                val latest = history.firstOrNull()
+                                val resolutionText = if (telemetry.analysisWidth > 0 && telemetry.analysisHeight > 0) {
+                                    "${telemetry.analysisWidth} × ${telemetry.analysisHeight}"
+                                } else {
+                                    "--"
+                                }
+                                val fpsText = if (telemetry.fps > 0f) {
+                                    String.format(Locale.US, "%.1f fps", telemetry.fps)
+                                } else {
+                                    "--"
+                                }
+                                val decodeTimeText = (latest?.decodeTimeMs ?: telemetry.decodeTimeMs)?.let {
+                                    "$it ms"
+                                } ?: "--"
+                                val lastRawValue = latest?.value ?: telemetry.lastRawValue.ifBlank { "--" }
+                                val lastFormat = latest?.formatName ?: telemetry.lastFormatName.ifBlank { "--" }
+
                                 Column(
                                     modifier = mod,
                                     verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    val latest = history.firstOrNull()
+                                    // Live Telemetry Metrics Card (Resolution, FPS, Decode Time)
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = appColors.cardSurface,
+                                        border = BorderStroke(1.dp, appColors.cardBorder),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("test_scan_telemetry_card")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            TelemetryMetricColumn(
+                                                label = if (isBn) "রেজোলিউশন" else "Resolution",
+                                                value = resolutionText,
+                                                valueTag = "test_scan_resolution_value",
+                                                modifier = Modifier.weight(1.2f)
+                                            )
+                                            TelemetryMetricColumn(
+                                                label = "FPS",
+                                                value = fpsText,
+                                                valueTag = "test_scan_fps_value",
+                                                modifier = Modifier.weight(0.9f)
+                                            )
+                                            TelemetryMetricColumn(
+                                                label = if (isBn) "ডিকোড" else "Decode Time",
+                                                value = decodeTimeText,
+                                                valueTag = "test_scan_decode_time_value",
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                    }
+
+                                    // Last Raw Value & Format Card
                                     Surface(
                                         shape = RoundedCornerShape(14.dp),
                                         color = appColors.cardSurface,
@@ -402,40 +490,58 @@ fun TestBarcodeScanDialog(
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
                                                 Text(
-                                                    text = if (isBn) "সর্বশেষ ডিকোড ফলাফল" else "Latest Decoded Result",
+                                                    text = if (isBn) "সর্বশেষ রা ভ্যালু" else "Last Raw Value",
                                                     fontSize = 11.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     color = appColors.textSecondary
                                                 )
-                                                if (latest != null) {
-                                                    Surface(
-                                                        shape = RoundedCornerShape(6.dp),
-                                                        color = appColors.lightGreenTint
-                                                    ) {
-                                                        Text(
-                                                            text = "${latest.formatName} • ${latest.source}",
-                                                            fontSize = 11.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            color = appColors.successGreen,
-                                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                                                        )
-                                                    }
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = if (latest != null) appColors.lightGreenTint else appColors.bottomBarSelectedPill
+                                                ) {
+                                                    Text(
+                                                        text = if (latest != null) {
+                                                            "$lastFormat • ${latest.source}"
+                                                        } else {
+                                                            lastFormat
+                                                        },
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = if (latest != null) appColors.successGreen else appColors.textSecondary,
+                                                        modifier = Modifier
+                                                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                                                            .testTag("test_scan_format_value")
+                                                    )
                                                 }
                                             }
                                             Spacer(modifier = Modifier.height(6.dp))
                                             Text(
-                                                text = latest?.value ?: if (isBn) {
-                                                    "যেকোনো বারকোড স্ক্যান করুন (ক্যামেরা বা USB/BT স্ক্যানার)"
+                                                text = if (latest != null || telemetry.lastRawValue.isNotBlank()) {
+                                                    lastRawValue
+                                                } else if (isBn) {
+                                                    "যেকোনো 1D বারকোড স্ক্যান করুন (ক্যামেরা বা USB/BT)"
                                                 } else {
-                                                    "Scan any barcode (camera or USB/BT scanner)"
+                                                    "Point at any 1D barcode (camera or USB/BT)"
                                                 },
                                                 fontSize = if (latest != null) 16.sp else 12.5.sp,
                                                 fontWeight = if (latest != null) FontWeight.ExtraBold else FontWeight.Normal,
                                                 fontFamily = if (latest != null) FontFamily.Monospace else FontFamily.Default,
                                                 color = if (latest != null) appColors.textPrimary else appColors.textSecondary,
                                                 maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.testTag("test_scan_raw_value")
                                             )
+                                            if (latest != null) {
+                                                Spacer(modifier = Modifier.height(6.dp))
+                                                HorizontalDivider(color = appColors.cardBorder)
+                                                Spacer(modifier = Modifier.height(4.dp))
+                                                Text(
+                                                    text = if (isBn) "ফরম্যাট: $lastFormat" else "Format: $lastFormat",
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = appColors.navyPrimary
+                                                )
+                                            }
                                         }
                                     }
 
@@ -498,7 +604,7 @@ fun TestBarcodeScanDialog(
                                     }
 
                                     Button(
-                                        onClick = onDismissRequest,
+                                        onClick = { closeSafely() },
                                         shape = RoundedCornerShape(12.dp),
                                         colors = ButtonDefaults.buttonColors(
                                             containerColor = appColors.primaryButtonBg,
@@ -540,5 +646,36 @@ fun TestBarcodeScanDialog(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TelemetryMetricColumn(
+    label: String,
+    value: String,
+    valueTag: String,
+    modifier: Modifier = Modifier
+) {
+    val appColors = MaterialTheme.appColors
+    Column(modifier = modifier) {
+        Text(
+            text = label,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = appColors.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = value,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            color = appColors.textPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.testTag(valueTag)
+        )
     }
 }

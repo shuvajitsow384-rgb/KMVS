@@ -37,6 +37,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material.icons.filled.CheckCircleOutline
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Person
@@ -53,6 +54,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
@@ -111,7 +113,8 @@ internal fun SalesHistoryDetailPane(
     onWhatsAppShare: () -> Unit,
     onShareGeneric: () -> Unit,
     onReturnRequest: () -> Unit,
-    onDeleteRequest: () -> Unit
+    onDeleteRequest: () -> Unit,
+    onDismissDuplicate: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val billRevenue = PnlCalculations.resolveSaleRevenue(sale)
@@ -396,24 +399,25 @@ internal fun SalesHistoryDetailPane(
                     .padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // Optional Duplicate Warning Banner
+                // Optional Duplicate Warning Banner (no Delete button here; Delete stays in bottom action dock)
                 if (isSuspectedDuplicate) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = appColors.lightGoldTint,
                         border = BorderStroke(1.dp, appColors.warningAccent),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("sales_history_duplicate_banner")
                     ) {
-                        Row(
+                        Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.fillMaxWidth()
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.WarningAmber,
@@ -422,7 +426,7 @@ internal fun SalesHistoryDetailPane(
                                     modifier = Modifier.size(22.dp)
                                 )
                                 Spacer(modifier = Modifier.width(10.dp))
-                                Column {
+                                Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = if (isBn) "সম্ভাব্য ডুপ্লিকেট বিল" else "Possible Duplicate Bill",
                                         fontWeight = FontWeight.Bold,
@@ -431,29 +435,42 @@ internal fun SalesHistoryDetailPane(
                                     )
                                     Text(
                                         text = if (isBn) {
-                                            "একই সময়ে একই পরিমাণ ও পণ্যের আরেকটি বিল পাওয়া গেছে।"
+                                            "একই ডিভাইস ও কর্মীর ৫ সেকেন্ডের মধ্যে হুবহু একই পণ্য, মোট টাকা ও পেমেন্টের আরেকটি বিল পাওয়া গেছে। মুছতে চাইলে নিচের Delete বাটন ব্যবহার করুন।"
                                         } else {
-                                            "Another identical bill with the same items and amount exists nearby."
+                                            "Another identical bill from the same device, staff, customer, payment & items was saved within 5 seconds. Use Delete below if needed."
                                         },
                                         fontSize = 11.5.sp,
                                         color = appColors.textSecondary
                                     )
                                 }
                             }
-                            if (canDeleteSales) {
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Button(
-                                    onClick = onDeleteRequest,
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End
+                            ) {
+                                OutlinedButton(
+                                    onClick = onDismissDuplicate,
                                     shape = RoundedCornerShape(10.dp),
-                                    modifier = Modifier.testTag("sales_history_delete_duplicate_button")
+                                    border = BorderStroke(1.dp, appColors.warningAccent),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = appColors.cardSurface,
+                                        contentColor = appColors.navyPrimary
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("sales_history_not_duplicate_button")
                                 ) {
+                                    Icon(
+                                        imageVector = Icons.Default.CheckCircleOutline,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
                                     Text(
-                                        text = if (isBn) "মুছুন" else "Delete",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color.White
+                                        text = if (isBn) "ডুপ্লিকেট নয়" else "Not a duplicate",
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold
                                     )
                                 }
                             }

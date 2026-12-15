@@ -456,4 +456,136 @@ class PnlCalculationsTest {
         assertEquals(50.0, currentMonth.stockLoss, 0.01)
         assertEquals(80.0, currentMonth.netProfit, 0.01)
     }
+
+    @Test
+    fun crossScreenParity_categoryNettingAndSummaryAndSnapshotAgreeAfterReturnAndExchange() {
+        val now = System.currentTimeMillis()
+        val dishwash = Product(
+            id = "p_dish",
+            nameEn = "Tao Lime Dishwash",
+            category = "Cleaning",
+            unitType = "piece",
+            costPrice = 44.17,
+            sellingPrice = 50.0,
+            currentStock = 10.0
+        )
+        val soap = Product(
+            id = "p_soap",
+            nameEn = "Small Soap",
+            category = "Personal Care",
+            unitType = "piece",
+            costPrice = 3.65,
+            sellingPrice = 5.0,
+            currentStock = 20.0
+        )
+        val snack = Product(
+            id = "p_snack",
+            nameEn = "Chips",
+            category = "Snacks",
+            unitType = "piece",
+            costPrice = 15.0,
+            sellingPrice = 20.0,
+            currentStock = 15.0
+        )
+
+        val sale1 = Sale(id = "50695D", datetime = now, totalAmount = 50.0, finalAmount = 50.0, paymentMode = "CASH", receivedAmount = 50.0)
+        val sale2 = Sale(id = "FA2F53", datetime = now, totalAmount = 20.0, finalAmount = 20.0, paymentMode = "CASH", receivedAmount = 20.0)
+        val saleItems = listOf(
+            SaleItem(id = "si1", saleId = sale1.id, productId = dishwash.id, quantity = 1.0, unitPrice = 50.0, costPrice = 44.17, subtotal = 50.0, totalCost = 44.17),
+            SaleItem(id = "si2", saleId = sale2.id, productId = snack.id, quantity = 1.0, unitPrice = 20.0, costPrice = 15.0, subtotal = 20.0, totalCost = 15.0)
+        )
+        val exchange = SaleReturn(
+            id = "ret_ex_1",
+            saleId = sale1.id,
+            type = "REPLACE",
+            totalRefundAmount = 45.0,
+            returnedAmount = 50.0,
+            exchangeAmount = 5.0,
+            paymentMode = "CASH",
+            datetime = now
+        )
+        val returnItems = listOf(
+            ReturnItem(id = "ri1", returnId = exchange.id, productId = dishwash.id, quantity = 1.0, unitPrice = 50.0, subtotal = 50.0, action = "refund"),
+            ReturnItem(id = "ri2", returnId = exchange.id, productId = soap.id, quantity = 1.0, unitPrice = 5.0, subtotal = 5.0, action = "replace")
+        )
+        val products = listOf(dishwash, soap, snack)
+
+        val summary = PnlCalculations.calculatePeriodSalesSummary(
+            period = PnlTimeRange.TODAY,
+            sales = listOf(sale1, sale2),
+            allSaleItems = saleItems,
+            products = products,
+            saleReturns = listOf(exchange),
+            allReturnItems = returnItems,
+            nowMillis = now
+        )
+        val snapshot = PnlCalculations.buildSnapshot(
+            period = PnlTimeRange.TODAY,
+            sales = listOf(sale1, sale2),
+            allSaleItems = saleItems,
+            products = products,
+            expenses = emptyList(),
+            stockOutEntries = emptyList(),
+            customers = emptyList(),
+            suppliers = emptyList(),
+            ledgerEntries = emptyList(),
+            employees = emptyList(),
+            salaryDues = emptyList(),
+            salaryPayments = emptyList(),
+            employeeAdvances = emptyList(),
+            saleReturns = listOf(exchange),
+            allReturnItems = returnItems,
+            nowMillis = now
+        )
+        val categoryStats = PnlCalculations.computeCategoryMarginStats(
+            filteredSales = listOf(sale1, sale2),
+            allSaleItems = saleItems,
+            filteredReturns = listOf(exchange),
+            allReturnItems = returnItems,
+            products = products,
+            isBn = false,
+            allSalesById = mapOf(sale1.id to sale1, sale2.id to sale2)
+        )
+        val billAdjs = com.example.util.ReturnExchangeCalculator.computeBillReturnAdjustments(
+            sales = listOf(sale1, sale2),
+            allSaleItems = saleItems,
+            allReturns = listOf(exchange),
+            allReturnItems = returnItems,
+            productMap = products.associateBy { it.id }
+        )
+
+        // Net revenue = 70 - 50 + 5 = 25.00; Gross profit = (50 - 44.17 - (50 - 44.17)) + (5 - 3.65) + (20 - 15) = 6.35
+        assertEquals(25.0, summary.totalBilledRevenue, 0.01)
+        assertEquals(6.35, summary.grossBilledProfit, 0.01)
+        assertEquals(summary.totalBilledRevenue, snapshot.totalRevenue, 0.01)
+        assertEquals(summary.grossBilledProfit, snapshot.grossProfit, 0.01)
+
+        val billSumProfit = billAdjs[sale1.id]!!.effectiveProfit + PnlCalculations.calculateBillProfit(sale2, listOf(saleItems[1]), products.associateBy { it.id })
+        assertEquals(6.35, billSumProfit, 0.01)
+
+        // Category Cleaning fully returned & netted to 0; Personal Care (5.0 sales, 1.35 profit, 20% share); Snacks (20.0 sales, 5.0 profit, 80% share)
+        assertTrue(categoryStats.none { it.name == "Cleaning" })
+        val totalCatSales = categoryStats.sumOf { it.sales }
+        val totalCatProfit = categoryStats.sumOf { it.profit }
+        val totalCatShare = categoryStats.sumOf { it.salesSharePct }
+        assertEquals(25.0, totalCatSales, 0.01)
+        assertEquals(6.35, totalCatProfit, 0.01)
+        assertEquals(100.0, totalCatShare, 0.01)
+        assertEquals(20.0, categoryStats.first { it.name == "Personal Care" }.salesSharePct, 0.01)
+        assertEquals(80.0, categoryStats.first { it.name == "Snacks" }.salesSharePct, 0.01)
+
+        val widgetSnap = com.example.ui.screens.settings.computeTodayWidgetSnapshot(
+            sales = listOf(sale1, sale2),
+            saleItems = saleItems,
+            products = products,
+            lowStockProducts = emptyList(),
+            dailyGoal = 1000,
+            nowMillis = now,
+            saleReturns = listOf(exchange),
+            allReturnItems = returnItems
+        )
+        assertEquals(25.0, widgetSnap.todaySalesTotal, 0.01)
+        assertEquals(6.35, widgetSnap.profitAmount, 0.01)
+        assertEquals(25.0, widgetSnap.cashTotal, 0.01)
+    }
 }

@@ -15,6 +15,7 @@ import com.example.data.model.SaleReturn
 import com.example.data.model.StockOutEntry
 import com.example.data.model.Supplier
 import com.example.util.CategoryPolicy
+import com.example.util.FirestoreReadTelemetry
 import com.example.util.FullStoreTransferBundle
 import com.example.util.ProductRecoveryEngine
 import com.example.util.TransferScopeSelection
@@ -383,9 +384,28 @@ object FirestoreServiceAccountReader {
             .get()
             .build()
         return client.newCall(request).execute().use { response ->
-            if (response.code == 404) return@use null
+            if (response.code == 404) {
+                FirestoreReadTelemetry.recordGetDocumentLookupIfInitialized(
+                    targetLabel = "sa:$documentPath",
+                    billedReads = 1,
+                    isFromCache = false
+                )
+                return@use null
+            }
             val rawBody = response.body?.string().orEmpty()
-            if (!response.isSuccessful) return@use null
+            if (!response.isSuccessful) {
+                FirestoreReadTelemetry.recordGetDocumentLookupIfInitialized(
+                    targetLabel = "sa:$documentPath",
+                    billedReads = 0,
+                    isFromCache = false
+                )
+                return@use null
+            }
+            FirestoreReadTelemetry.recordGetDocumentLookupIfInitialized(
+                targetLabel = "sa:$documentPath",
+                billedReads = 1,
+                isFromCache = false
+            )
             val docObj = JSONObject(rawBody)
             decodeRestDocumentFields(docObj.optJSONObject("fields"))
         }
@@ -435,6 +455,11 @@ object FirestoreServiceAccountReader {
 
                 val root = JSONObject(rawBody)
                 val docs = root.optJSONArray("documents")
+                FirestoreReadTelemetry.recordQueryGetIfInitialized(
+                    targetLabel = "sa:$collectionPath",
+                    billedReads = (docs?.length() ?: 0).coerceAtLeast(1),
+                    isFromCache = false
+                )
                 if (docs != null) {
                     for (i in 0 until docs.length()) {
                         val docObj = docs.optJSONObject(i) ?: continue

@@ -117,6 +117,8 @@ fun SettingsScreen(
     val suppliers by viewModel.suppliers.collectAsState()
     val sales by viewModel.sales.collectAsState()
     val allSaleItems by viewModel.allSaleItems.collectAsState()
+    val saleReturns by viewModel.saleReturns.collectAsState()
+    val allReturnItems by viewModel.allReturnItems.collectAsState()
     val expenses by viewModel.expenses.collectAsState()
     val onlineOrders by viewModel.onlineOrders.collectAsState()
     val isWipingStoreData by viewModel.isWipingStoreData.collectAsState()
@@ -164,9 +166,8 @@ fun SettingsScreen(
     val ownerTempUnlocked by viewModel.ownerTempUnlocked.collectAsState()
     val activityLogs by viewModel.staffActivityLogs.collectAsState()
 
-    val pendingRequests by remember(authManager) {
-        authManager?.observePendingAccessRequests() ?: kotlinx.coroutines.flow.emptyFlow()
-    }.collectAsState(initial = emptyList())
+    val emptyPendingRequestsFlow = remember { kotlinx.coroutines.flow.MutableStateFlow<List<com.example.data.auth.StaffAccessRequest>>(emptyList()) }
+    val pendingRequests by (authManager?.pendingAccessRequests ?: emptyPendingRequestsFlow).collectAsState()
 
     val isOwnerProfile = activeStaffId == com.example.util.StaffAccessEngine.OWNER_PROFILE_ID
     val activeEmployeesCount = remember(employees) { employees.count { it.isActive } }
@@ -450,6 +451,14 @@ fun SettingsScreen(
 
                 SettingsSubTab.BILLING_HARDWARE -> {
                     val khataItemsBackfillProgress by viewModel.khataItemsBackfillProgress.collectAsState()
+                    val loyaltyConfig by viewModel.loyaltyConfig.collectAsState()
+                    val voiceLocaleOption by viewModel.voiceLocaleOption.collectAsState()
+                    val voiceAutoAddSingleMatch by viewModel.voiceAutoAddSingleMatch.collectAsState()
+                    val voiceContinuousMode by viewModel.voiceContinuousMode.collectAsState()
+                    val voiceSoundFeedbackEnabled by viewModel.voiceSoundFeedbackEnabled.collectAsState()
+                    val voiceSpokenConfirmEnabled by viewModel.voiceSpokenConfirmEnabled.collectAsState()
+                    val voiceAiBoostEnabled by viewModel.voiceAiBoostEnabled.collectAsState()
+                    val rewardCoupons by viewModel.rewardCoupons.collectAsState()
                     LaunchedEffect(Unit) {
                         viewModel.refreshKhataItemsBackfillProgress()
                     }
@@ -525,6 +534,53 @@ fun SettingsScreen(
                                     ).show()
                                 }
                             }
+                        },
+                        loyaltyConfig = loyaltyConfig,
+                        onSaveLoyaltyConfig = { updatedConfig ->
+                            viewModel.updateLoyaltyConfig(updatedConfig)
+                            recordLog("Updated loyalty rules: enabled=${updatedConfig.enabled}, Rs/${updatedConfig.rupeesPerPoint}", category = "SETTINGS")
+                        },
+                        voiceLocaleOption = voiceLocaleOption,
+                        onVoiceLocaleChange = { option ->
+                            viewModel.setVoiceLocaleOption(option)
+                            recordLog("Updated voice search locale: ${option.key}", category = "SETTINGS")
+                        },
+                        voiceAutoAddSingleMatch = voiceAutoAddSingleMatch,
+                        onVoiceAutoAddChange = { enabled ->
+                            viewModel.setVoiceAutoAddSingleMatch(enabled)
+                        },
+                        voiceContinuousMode = voiceContinuousMode,
+                        onVoiceContinuousModeChange = { enabled ->
+                            viewModel.setVoiceContinuousMode(enabled)
+                        },
+                        voiceSoundFeedbackEnabled = voiceSoundFeedbackEnabled,
+                        onVoiceSoundFeedbackChange = { enabled ->
+                            viewModel.setVoiceSoundFeedbackEnabled(enabled)
+                        },
+                        voiceSpokenConfirmEnabled = voiceSpokenConfirmEnabled,
+                        onVoiceSpokenConfirmChange = { enabled ->
+                            viewModel.setVoiceSpokenConfirmEnabled(enabled)
+                        },
+                        voiceAiBoostEnabled = voiceAiBoostEnabled,
+                        onVoiceAiBoostChange = { enabled ->
+                            viewModel.setVoiceAiBoostEnabled(enabled)
+                        },
+                        rewardCoupons = rewardCoupons,
+                        onSaveCoupon = { coupon ->
+                            viewModel.saveRewardCoupon(coupon) { res ->
+                                res.onSuccess {
+                                    Toast.makeText(
+                                        context,
+                                        if (isBn) "কুপন '${coupon.code}' সংরক্ষিত" else "Coupon '${coupon.code}' saved",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }.onFailure { err ->
+                                    Toast.makeText(context, err.message ?: "Failed to save coupon", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        },
+                        onDeleteCoupon = { couponId ->
+                            viewModel.deleteRewardCoupon(couponId)
                         }
                     )
                 }
@@ -548,6 +604,7 @@ fun SettingsScreen(
                         expenses = expenses,
                         employees = employees,
                         onSyncNow = { viewModel.triggerManualSync() },
+                        onRetryAfterQuotaError = { viewModel.retrySyncAfterQuotaPause() },
                         onOpenSyncDetails = { showOfflineSyncDetailsDialog = true },
                         onClearSyncError = { viewModel.clearSyncError() },
                         onBackfillPublicKhata = { viewModel.backfillPublicKhataHistory() },
@@ -634,7 +691,9 @@ fun SettingsScreen(
                         lowStockProducts = lowStockProducts,
                         currentUser = currentUser,
                         authManager = authManager,
-                        onNavigateToTab = onNavigateToTab
+                        onNavigateToTab = onNavigateToTab,
+                        saleReturns = saleReturns,
+                        allReturnItems = allReturnItems
                     )
                 }
             }

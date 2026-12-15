@@ -16,7 +16,12 @@ data class StaffActivityLog(
 
 data class SavedAiAnalysis(
     val adviceText: String,
-    val generatedAtMillis: Long
+    val generatedAtMillis: Long,
+    val snapshotRevenue: Double = 0.0,
+    val snapshotProfit: Double = 0.0,
+    val snapshotMargin: Double = 0.0,
+    val snapshotBillCount: Int = 0,
+    val hasSnapshot: Boolean = false
 )
 
 object StorePreferences {
@@ -97,8 +102,13 @@ object StorePreferences {
     private const val KEY_DISPATCHED_SMS_ENTRIES_JSON = "dispatched_sms_entry_ids_json"
     private const val KEY_COST_PRICE_PROFIT_PROTECTION = "cost_price_profit_protection"
     private const val KEY_DELETED_SALE_IDS = "deleted_sale_ids_json"
+    private const val KEY_PENDING_SALE_DELETE_IDS = "pending_sale_delete_ids_json"
     private const val KEY_DELETED_RETURN_IDS = "deleted_return_ids_json"
     private const val KEY_DELETED_PRODUCT_IDS = "deleted_product_ids_json"
+    private const val KEY_DELETED_HELD_SALE_IDS = "deleted_held_sale_ids_json"
+    private const val KEY_PENDING_HELD_DELETE_IDS = "pending_held_delete_ids_json"
+    private const val KEY_HELD_BILLS_MIGRATED_V1 = "held_bills_migrated_v1"
+    private const val KEY_DEVICE_ID = "pos_device_unique_id"
 
     // Cloud & Google Drive Backup Settings
     private const val KEY_BACKUP_ACCOUNT_EMAIL = "backup_account_email"
@@ -119,9 +129,11 @@ object StorePreferences {
     private const val KEY_WIDGET_SHOW_GOAL_BAR = "widget_show_goal_bar"
     private const val KEY_WIDGET_PRIVACY_HIDDEN = "widget_privacy_hidden"
 
-    // AI Business Advisor saved analysis per P&L period
+    // AI Business Advisor saved analysis per P&L period + latest overall fallback
     private const val KEY_AI_ADVISOR_TEXT_PREFIX = "ai_advisor_text_"
     private const val KEY_AI_ADVISOR_TS_PREFIX = "ai_advisor_ts_"
+    private const val KEY_AI_ADVISOR_LAST_TEXT = "ai_advisor_last_text"
+    private const val KEY_AI_ADVISOR_LAST_TS = "ai_advisor_last_ts"
 
     // Managed product categories
     private const val KEY_PRODUCT_CATEGORIES_JSON = "product_categories_json"
@@ -133,6 +145,24 @@ object StorePreferences {
     private const val KEY_KHATA_ITEMS_BACKFILL_LAST_RUN_TS = "khata_items_backfill_last_run_ts_v1"
     private const val KEY_KHATA_ITEMS_BACKFILL_LAST_WRITES = "khata_items_backfill_last_writes_v1"
     private const val KEY_KHATA_ITEMS_BACKFILL_LAST_ENTRIES = "khata_items_backfill_last_entries_v1"
+
+    // Galla register, Rush-hour POS pins, Voice search & Loyalty settings
+    private const val KEY_LAST_GALLA_RETAINED_FLOAT = "last_galla_retained_float_v1"
+    private const val KEY_PINNED_QUICK_PRODUCT_IDS_JSON = "pinned_quick_product_ids_json_v1"
+    private const val KEY_VOICE_AUTO_ADD_SINGLE_MATCH = "voice_auto_add_single_match_v1"
+    private const val KEY_VOICE_LOCALE_OPTION = "voice_locale_option_v1"
+    private const val KEY_VOICE_CONTINUOUS_MODE = "voice_continuous_mode_v1"
+    private const val KEY_VOICE_SOUND_FEEDBACK = "voice_sound_feedback_v1"
+    private const val KEY_VOICE_SPOKEN_CONFIRM = "voice_spoken_confirm_v1"
+    private const val KEY_VOICE_AI_BOOST_ENABLED = "voice_ai_boost_enabled_v1"
+    private const val KEY_LOYALTY_ENABLED = "loyalty_enabled_v1"
+    private const val KEY_LOYALTY_RUPEES_PER_POINT = "loyalty_rupees_per_point_v1"
+    private const val KEY_LOYALTY_RUPEE_VALUE_PER_POINT = "loyalty_rupee_value_per_point_v1"
+    private const val KEY_LOYALTY_MAX_REDEEM_PCT = "loyalty_max_redeem_pct_v1"
+    private const val KEY_LOYALTY_MIN_BILL = "loyalty_min_bill_v1"
+    private const val KEY_LOYALTY_EARN_ON_CREDIT = "loyalty_earn_on_credit_v1"
+    private const val KEY_RECEIPT_TEAR_OFF_COUPON_ID = "receipt_tear_off_coupon_id_v1"
+    private const val KEY_RECEIPT_TEAR_OFF_ENABLED = "receipt_tear_off_enabled_v1"
 
     fun isExternalScannerEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -1095,24 +1125,138 @@ object StorePreferences {
             .apply()
     }
 
+    private const val KEY_AI_ADVISOR_REV_PREFIX = "ai_advisor_rev_"
+    private const val KEY_AI_ADVISOR_PROFIT_PREFIX = "ai_advisor_profit_"
+    private const val KEY_AI_ADVISOR_MARGIN_PREFIX = "ai_advisor_margin_"
+    private const val KEY_AI_ADVISOR_BILLS_PREFIX = "ai_advisor_bills_"
+    private const val KEY_AI_ADVISOR_LAST_REV = "ai_advisor_last_rev"
+    private const val KEY_AI_ADVISOR_LAST_PROFIT = "ai_advisor_last_profit"
+    private const val KEY_AI_ADVISOR_LAST_MARGIN = "ai_advisor_last_margin"
+    private const val KEY_AI_ADVISOR_LAST_BILLS = "ai_advisor_last_bills"
+    private const val KEY_AI_ADVISOR_ZERO_REV_CLEANUP_DONE_V1 = "ai_advisor_zero_rev_cleanup_done_v1"
+
+    /**
+     * One-time cleanup: removes any saved AI advice whose stats snapshot is missing
+     * or has zero revenue so stale/empty advice generated while stats were loading
+     * is never shown again.
+     */
+    fun cleanupInvalidZeroRevenueAiAnalysesOnce(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getBoolean(KEY_AI_ADVISOR_ZERO_REV_CLEANUP_DONE_V1, false)) return
+
+        val editor = prefs.edit()
+        val periodKeys = prefs.all.keys
+            .filter { it.startsWith(KEY_AI_ADVISOR_TEXT_PREFIX) }
+            .map { it.removePrefix(KEY_AI_ADVISOR_TEXT_PREFIX) }
+
+        for (periodKey in periodKeys) {
+            val revKey = "$KEY_AI_ADVISOR_REV_PREFIX$periodKey"
+            val hasSnap = prefs.contains(revKey)
+            val savedRev = if (hasSnap) prefs.getFloat(revKey, 0f).toDouble() else 0.0
+            if (!hasSnap || savedRev <= 0.0) {
+                editor.remove("$KEY_AI_ADVISOR_TEXT_PREFIX$periodKey")
+                editor.remove("$KEY_AI_ADVISOR_TS_PREFIX$periodKey")
+                editor.remove(revKey)
+                editor.remove("$KEY_AI_ADVISOR_PROFIT_PREFIX$periodKey")
+                editor.remove("$KEY_AI_ADVISOR_MARGIN_PREFIX$periodKey")
+                editor.remove("$KEY_AI_ADVISOR_BILLS_PREFIX$periodKey")
+            }
+        }
+
+        val hasLastSnap = prefs.contains(KEY_AI_ADVISOR_LAST_REV)
+        val lastRev = if (hasLastSnap) prefs.getFloat(KEY_AI_ADVISOR_LAST_REV, 0f).toDouble() else 0.0
+        if (!hasLastSnap || lastRev <= 0.0) {
+            editor.remove(KEY_AI_ADVISOR_LAST_TEXT)
+            editor.remove(KEY_AI_ADVISOR_LAST_TS)
+            editor.remove(KEY_AI_ADVISOR_LAST_REV)
+            editor.remove(KEY_AI_ADVISOR_LAST_PROFIT)
+            editor.remove(KEY_AI_ADVISOR_LAST_MARGIN)
+            editor.remove(KEY_AI_ADVISOR_LAST_BILLS)
+        }
+
+        editor.putBoolean(KEY_AI_ADVISOR_ZERO_REV_CLEANUP_DONE_V1, true)
+        editor.apply()
+    }
+
     fun getSavedAiAnalysis(context: Context, periodKey: String): SavedAiAnalysis? {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val text = prefs.getString("$KEY_AI_ADVISOR_TEXT_PREFIX$periodKey", null)
         val ts = prefs.getLong("$KEY_AI_ADVISOR_TS_PREFIX$periodKey", 0L)
         if (text.isNullOrBlank()) return null
-        return SavedAiAnalysis(adviceText = text, generatedAtMillis = ts)
+        val revKey = "$KEY_AI_ADVISOR_REV_PREFIX$periodKey"
+        val hasSnap = prefs.contains(revKey)
+        return SavedAiAnalysis(
+            adviceText = text,
+            generatedAtMillis = ts,
+            snapshotRevenue = if (hasSnap) prefs.getFloat(revKey, 0f).toDouble() else 0.0,
+            snapshotProfit = if (hasSnap) prefs.getFloat("$KEY_AI_ADVISOR_PROFIT_PREFIX$periodKey", 0f).toDouble() else 0.0,
+            snapshotMargin = if (hasSnap) prefs.getFloat("$KEY_AI_ADVISOR_MARGIN_PREFIX$periodKey", 0f).toDouble() else 0.0,
+            snapshotBillCount = if (hasSnap) prefs.getInt("$KEY_AI_ADVISOR_BILLS_PREFIX$periodKey", 0) else 0,
+            hasSnapshot = hasSnap
+        )
+    }
+
+    fun getLastSavedAiAnalysis(context: Context): SavedAiAnalysis? {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val text = prefs.getString(KEY_AI_ADVISOR_LAST_TEXT, null)
+        val ts = prefs.getLong(KEY_AI_ADVISOR_LAST_TS, 0L)
+        if (!text.isNullOrBlank()) {
+            val hasSnap = prefs.contains(KEY_AI_ADVISOR_LAST_REV)
+            return SavedAiAnalysis(
+                adviceText = text,
+                generatedAtMillis = ts,
+                snapshotRevenue = if (hasSnap) prefs.getFloat(KEY_AI_ADVISOR_LAST_REV, 0f).toDouble() else 0.0,
+                snapshotProfit = if (hasSnap) prefs.getFloat(KEY_AI_ADVISOR_LAST_PROFIT, 0f).toDouble() else 0.0,
+                snapshotMargin = if (hasSnap) prefs.getFloat(KEY_AI_ADVISOR_LAST_MARGIN, 0f).toDouble() else 0.0,
+                snapshotBillCount = if (hasSnap) prefs.getInt(KEY_AI_ADVISOR_LAST_BILLS, 0) else 0,
+                hasSnapshot = hasSnap
+            )
+        }
+        // Fallback: scan existing per-period keys for any previously saved advice
+        val best = prefs.all.entries
+            .filter { it.key.startsWith(KEY_AI_ADVISOR_TEXT_PREFIX) && it.value is String && (it.value as String).isNotBlank() }
+            .map { entry ->
+                val periodKey = entry.key.removePrefix(KEY_AI_ADVISOR_TEXT_PREFIX)
+                val revKey = "$KEY_AI_ADVISOR_REV_PREFIX$periodKey"
+                val hasSnap = prefs.contains(revKey)
+                SavedAiAnalysis(
+                    adviceText = entry.value as String,
+                    generatedAtMillis = prefs.getLong("$KEY_AI_ADVISOR_TS_PREFIX$periodKey", 0L),
+                    snapshotRevenue = if (hasSnap) prefs.getFloat(revKey, 0f).toDouble() else 0.0,
+                    snapshotProfit = if (hasSnap) prefs.getFloat("$KEY_AI_ADVISOR_PROFIT_PREFIX$periodKey", 0f).toDouble() else 0.0,
+                    snapshotMargin = if (hasSnap) prefs.getFloat("$KEY_AI_ADVISOR_MARGIN_PREFIX$periodKey", 0f).toDouble() else 0.0,
+                    snapshotBillCount = if (hasSnap) prefs.getInt("$KEY_AI_ADVISOR_BILLS_PREFIX$periodKey", 0) else 0,
+                    hasSnapshot = hasSnap
+                )
+            }
+            .maxByOrNull { it.generatedAtMillis }
+        return best
     }
 
     fun saveAiAnalysis(
         context: Context,
         periodKey: String,
         adviceText: String,
-        generatedAtMillis: Long
+        generatedAtMillis: Long,
+        snapshotRevenue: Double = 0.0,
+        snapshotProfit: Double = 0.0,
+        snapshotMargin: Double = 0.0,
+        snapshotBillCount: Int = 0
     ) {
         if (adviceText.isBlank()) return
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString("$KEY_AI_ADVISOR_TEXT_PREFIX$periodKey", adviceText)
             .putLong("$KEY_AI_ADVISOR_TS_PREFIX$periodKey", generatedAtMillis)
+            .putFloat("$KEY_AI_ADVISOR_REV_PREFIX$periodKey", snapshotRevenue.toFloat())
+            .putFloat("$KEY_AI_ADVISOR_PROFIT_PREFIX$periodKey", snapshotProfit.toFloat())
+            .putFloat("$KEY_AI_ADVISOR_MARGIN_PREFIX$periodKey", snapshotMargin.toFloat())
+            .putInt("$KEY_AI_ADVISOR_BILLS_PREFIX$periodKey", snapshotBillCount)
+            .putString(KEY_AI_ADVISOR_LAST_TEXT, adviceText)
+            .putLong(KEY_AI_ADVISOR_LAST_TS, generatedAtMillis)
+            .putFloat(KEY_AI_ADVISOR_LAST_REV, snapshotRevenue.toFloat())
+            .putFloat(KEY_AI_ADVISOR_LAST_PROFIT, snapshotProfit.toFloat())
+            .putFloat(KEY_AI_ADVISOR_LAST_MARGIN, snapshotMargin.toFloat())
+            .putInt(KEY_AI_ADVISOR_LAST_BILLS, snapshotBillCount)
             .apply()
     }
 
@@ -1222,6 +1366,114 @@ object StorePreferences {
             .apply()
     }
 
+    fun getOrCreateDeviceId(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val existing = prefs.getString(KEY_DEVICE_ID, null)?.trim()
+        if (!existing.isNullOrBlank()) return existing
+        val generated = java.util.UUID.randomUUID().toString()
+        prefs.edit().putString(KEY_DEVICE_ID, generated).apply()
+        return generated
+    }
+
+    fun getDeviceDisplayName(): String {
+        val manufacturer = android.os.Build.MANUFACTURER.orEmpty().trim()
+        val model = android.os.Build.MODEL.orEmpty().trim()
+        val raw = when {
+            model.isBlank() && manufacturer.isBlank() -> "Android Device"
+            model.startsWith(manufacturer, ignoreCase = true) -> model
+            manufacturer.isBlank() -> model
+            else -> "$manufacturer $model"
+        }
+        return raw.replace(Regex("\\s+"), " ")
+            .trim()
+            .replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() }
+            .take(80)
+            .ifBlank { "Android Device" }
+    }
+
+    fun getDeletedHeldSaleIds(context: Context): Set<String> =
+        readStringSetPref(context, KEY_DELETED_HELD_SALE_IDS)
+
+    fun addDeletedHeldSaleId(context: Context, saleId: String) {
+        addToStringSetPref(context, KEY_DELETED_HELD_SALE_IDS, saleId, maxEntries = 250)
+    }
+
+    fun removeDeletedHeldSaleId(context: Context, saleId: String) {
+        removeFromStringSetPref(context, KEY_DELETED_HELD_SALE_IDS, saleId)
+    }
+
+    fun getPendingHeldDeleteIds(context: Context): Set<String> =
+        readStringSetPref(context, KEY_PENDING_HELD_DELETE_IDS)
+
+    fun addPendingHeldDeleteId(context: Context, saleId: String) {
+        addToStringSetPref(context, KEY_PENDING_HELD_DELETE_IDS, saleId, maxEntries = 250)
+    }
+
+    fun removePendingHeldDeleteId(context: Context, saleId: String) {
+        removeFromStringSetPref(context, KEY_PENDING_HELD_DELETE_IDS, saleId)
+    }
+
+    fun getPendingSaleDeleteIds(context: Context): Set<String> =
+        readStringSetPref(context, KEY_PENDING_SALE_DELETE_IDS)
+
+    fun addPendingSaleDeleteId(context: Context, saleId: String) {
+        addToStringSetPref(context, KEY_PENDING_SALE_DELETE_IDS, saleId, maxEntries = 250)
+    }
+
+    fun removePendingSaleDeleteId(context: Context, saleId: String) {
+        removeFromStringSetPref(context, KEY_PENDING_SALE_DELETE_IDS, saleId)
+    }
+
+    fun isHeldBillsMigrationDone(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_HELD_BILLS_MIGRATED_V1, false)
+
+    fun setHeldBillsMigrationDone(context: Context, done: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_HELD_BILLS_MIGRATED_V1, done)
+            .apply()
+    }
+
+    private fun readStringSetPref(context: Context, key: String): Set<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(key, null) ?: return emptySet()
+        return try {
+            val arr = JSONArray(raw)
+            buildSet {
+                for (i in 0 until arr.length()) {
+                    val id = arr.optString(i, "").trim()
+                    if (id.isNotBlank()) add(id)
+                }
+            }
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    private fun addToStringSetPref(context: Context, key: String, itemId: String, maxEntries: Int) {
+        val clean = itemId.trim()
+        if (clean.isBlank()) return
+        val existing = readStringSetPref(context, key).toMutableList()
+        existing.remove(clean)
+        existing.add(0, clean)
+        val trimmed = existing.take(maxEntries)
+        val arr = JSONArray().apply { trimmed.forEach { put(it) } }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(key, arr.toString())
+            .apply()
+    }
+
+    private fun removeFromStringSetPref(context: Context, key: String, itemId: String) {
+        val clean = itemId.trim()
+        if (clean.isBlank()) return
+        val existing = readStringSetPref(context, key).toMutableList()
+        if (!existing.remove(clean)) return
+        val arr = JSONArray().apply { existing.forEach { put(it) } }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(key, arr.toString())
+            .apply()
+    }
+
     /**
      * Clears transient business/sync caches (tombstones, last publish/reconcile timestamps,
      * last scanned barcode, and cached AI advisor reports) during a full store data wipe,
@@ -1232,8 +1484,12 @@ object StorePreferences {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val editor = prefs.edit()
         editor.remove(KEY_DELETED_SALE_IDS)
+        editor.remove(KEY_PENDING_SALE_DELETE_IDS)
         editor.remove(KEY_DELETED_RETURN_IDS)
         editor.remove(KEY_DELETED_PRODUCT_IDS)
+        editor.remove(KEY_DELETED_HELD_SALE_IDS)
+        editor.remove(KEY_PENDING_HELD_DELETE_IDS)
+        editor.remove(KEY_HELD_BILLS_MIGRATED_V1)
         editor.remove(KEY_LAST_CATALOG_PUBLISHED_TS)
         editor.remove(KEY_LAST_FULL_RECONCILIATION_TS)
         editor.remove(KEY_LAST_SCANNED_BARCODE)
@@ -1241,8 +1497,22 @@ object StorePreferences {
         editor.remove(KEY_KHATA_ITEMS_BACKFILL_LAST_RUN_TS)
         editor.remove(KEY_KHATA_ITEMS_BACKFILL_LAST_WRITES)
         editor.remove(KEY_KHATA_ITEMS_BACKFILL_LAST_ENTRIES)
+        editor.remove(KEY_LAST_GALLA_RETAINED_FLOAT)
         prefs.all.keys
-            .filter { it.startsWith(KEY_AI_ADVISOR_TEXT_PREFIX) || it.startsWith(KEY_AI_ADVISOR_TS_PREFIX) }
+            .filter {
+                it.startsWith(KEY_AI_ADVISOR_TEXT_PREFIX) ||
+                    it.startsWith(KEY_AI_ADVISOR_TS_PREFIX) ||
+                    it.startsWith(KEY_AI_ADVISOR_REV_PREFIX) ||
+                    it.startsWith(KEY_AI_ADVISOR_PROFIT_PREFIX) ||
+                    it.startsWith(KEY_AI_ADVISOR_MARGIN_PREFIX) ||
+                    it.startsWith(KEY_AI_ADVISOR_BILLS_PREFIX) ||
+                    it == KEY_AI_ADVISOR_LAST_TEXT ||
+                    it == KEY_AI_ADVISOR_LAST_TS ||
+                    it == KEY_AI_ADVISOR_LAST_REV ||
+                    it == KEY_AI_ADVISOR_LAST_PROFIT ||
+                    it == KEY_AI_ADVISOR_LAST_MARGIN ||
+                    it == KEY_AI_ADVISOR_LAST_BILLS
+            }
             .forEach { editor.remove(it) }
         editor.apply()
     }
@@ -1334,6 +1604,18 @@ object StorePreferences {
             .replace("PM", "pm")
     }
 
+    fun formatShortTimestamp(ts: Long): String {
+        if (ts <= 0L) return ""
+        return SimpleDateFormat("d MMM, h:mm a", Locale.ENGLISH).format(Date(ts))
+            .replace("AM", "am")
+            .replace("PM", "pm")
+    }
+
+    fun formatTimeHHmm(ts: Long): String {
+        if (ts <= 0L) return ""
+        return SimpleDateFormat("HH:mm", Locale.ENGLISH).format(Date(ts))
+    }
+
     fun getBackfilledKhataItemEntryIds(context: Context): Set<String> {
         val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_KHATA_ITEMS_BACKFILL_DONE_IDS, "[]") ?: "[]"
@@ -1390,10 +1672,171 @@ object StorePreferences {
             .apply()
     }
 
+    fun getDefaultPosRoundOffMode(context: Context): com.example.util.RoundOffMode {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString("default_pos_round_off_mode", com.example.util.RoundOffMode.OFF.key)
+        return com.example.util.RoundOffMode.fromKey(raw)
+    }
+
+    fun setDefaultPosRoundOffMode(context: Context, mode: com.example.util.RoundOffMode) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString("default_pos_round_off_mode", mode.key)
+            .apply()
+    }
+
     fun formatReconciliationTimestamp(ts: Long): String {
         if (ts <= 0L) return "Not reconciled yet"
         return SimpleDateFormat("hh:mm:ss a, dd MMM yyyy", Locale.ENGLISH).format(Date(ts))
             .replace("AM", "am")
             .replace("PM", "pm")
+    }
+
+    fun getLastGallaRetainedFloat(context: Context): Double {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getFloat(KEY_LAST_GALLA_RETAINED_FLOAT, 0f)
+        return raw.toDouble().coerceAtLeast(0.0)
+    }
+
+    fun setLastGallaRetainedFloat(context: Context, amount: Double) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putFloat(KEY_LAST_GALLA_RETAINED_FLOAT, amount.coerceAtLeast(0.0).toFloat())
+            .apply()
+    }
+
+    fun getPinnedQuickProductIds(context: Context): List<String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_PINNED_QUICK_PRODUCT_IDS_JSON, "[]") ?: "[]"
+        return try {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val id = arr.optString(i, "").trim()
+                    if (id.isNotBlank() && !contains(id)) add(id)
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun setPinnedQuickProductIds(context: Context, ids: List<String>) {
+        val clean = ids.map { it.trim() }.filter { it.isNotBlank() }.distinct().take(24)
+        val arr = JSONArray().apply { clean.forEach { put(it) } }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_PINNED_QUICK_PRODUCT_IDS_JSON, arr.toString())
+            .apply()
+    }
+
+    fun togglePinnedQuickProductId(context: Context, productId: String): List<String> {
+        val clean = productId.trim()
+        if (clean.isBlank()) return getPinnedQuickProductIds(context)
+        val list = getPinnedQuickProductIds(context).toMutableList()
+        if (list.contains(clean)) {
+            list.remove(clean)
+        } else {
+            list.add(0, clean)
+        }
+        setPinnedQuickProductIds(context, list)
+        return getPinnedQuickProductIds(context)
+    }
+
+    fun isVoiceAutoAddSingleMatch(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_VOICE_AUTO_ADD_SINGLE_MATCH, false)
+
+    fun setVoiceAutoAddSingleMatch(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_VOICE_AUTO_ADD_SINGLE_MATCH, enabled)
+            .apply()
+    }
+
+    fun getVoiceLocaleOption(context: Context): com.example.util.VoiceLocaleOption {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_VOICE_LOCALE_OPTION, com.example.util.VoiceLocaleOption.AUTO.key)
+        return com.example.util.VoiceLocaleOption.fromKey(raw)
+    }
+
+    fun setVoiceLocaleOption(context: Context, option: com.example.util.VoiceLocaleOption) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_VOICE_LOCALE_OPTION, option.key)
+            .apply()
+    }
+
+    fun isVoiceContinuousMode(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_VOICE_CONTINUOUS_MODE, false)
+
+    fun setVoiceContinuousMode(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_VOICE_CONTINUOUS_MODE, enabled)
+            .apply()
+    }
+
+    fun isVoiceSoundFeedbackEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_VOICE_SOUND_FEEDBACK, true)
+
+    fun setVoiceSoundFeedbackEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_VOICE_SOUND_FEEDBACK, enabled)
+            .apply()
+    }
+
+    fun isVoiceSpokenConfirmEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_VOICE_SPOKEN_CONFIRM, true)
+
+    fun setVoiceSpokenConfirmEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_VOICE_SPOKEN_CONFIRM, enabled)
+            .apply()
+    }
+
+    fun getReceiptTearOffCouponId(context: Context): String =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_RECEIPT_TEAR_OFF_COUPON_ID, "") ?: ""
+
+    fun isReceiptTearOffEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_RECEIPT_TEAR_OFF_ENABLED, false)
+
+    fun setReceiptTearOffCoupon(context: Context, couponId: String, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_RECEIPT_TEAR_OFF_COUPON_ID, couponId)
+            .putBoolean(KEY_RECEIPT_TEAR_OFF_ENABLED, enabled)
+            .apply()
+    }
+
+    fun isVoiceAiBoostEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_VOICE_AI_BOOST_ENABLED, true)
+
+    fun setVoiceAiBoostEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_VOICE_AI_BOOST_ENABLED, enabled)
+            .apply()
+    }
+
+    fun getLoyaltyConfig(context: Context): com.example.util.LoyaltyConfig {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return com.example.util.LoyaltyConfig(
+            enabled = prefs.getBoolean(KEY_LOYALTY_ENABLED, true),
+            rupeesPerPoint = prefs.getFloat(KEY_LOYALTY_RUPEES_PER_POINT, 100f).toDouble().coerceAtLeast(1.0),
+            rupeeValuePerPoint = prefs.getFloat(KEY_LOYALTY_RUPEE_VALUE_PER_POINT, 1f).toDouble().coerceAtLeast(0.1),
+            maxRedeemPercentOfBill = prefs.getFloat(KEY_LOYALTY_MAX_REDEEM_PCT, 50f).toDouble().coerceIn(5.0, 100.0),
+            minBillToEarn = prefs.getFloat(KEY_LOYALTY_MIN_BILL, 20f).toDouble().coerceAtLeast(0.0),
+            allowEarnOnCredit = prefs.getBoolean(KEY_LOYALTY_EARN_ON_CREDIT, true)
+        )
+    }
+
+    fun saveLoyaltyConfig(context: Context, config: com.example.util.LoyaltyConfig) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_LOYALTY_ENABLED, config.enabled)
+            .putFloat(KEY_LOYALTY_RUPEES_PER_POINT, config.rupeesPerPoint.coerceAtLeast(1.0).toFloat())
+            .putFloat(KEY_LOYALTY_RUPEE_VALUE_PER_POINT, config.rupeeValuePerPoint.coerceAtLeast(0.1).toFloat())
+            .putFloat(KEY_LOYALTY_MAX_REDEEM_PCT, config.maxRedeemPercentOfBill.coerceIn(5.0, 100.0).toFloat())
+            .putFloat(KEY_LOYALTY_MIN_BILL, config.minBillToEarn.coerceAtLeast(0.0).toFloat())
+            .putBoolean(KEY_LOYALTY_EARN_ON_CREDIT, config.allowEarnOnCredit)
+            .apply()
     }
 }

@@ -536,6 +536,26 @@ html, body {
   padding: 4px 6px;
 }
 .results-clear-btn:hover { text-decoration: underline; }
+.results-refresh-btn {
+  border: 1px solid var(--md-outline-strong);
+  background: var(--md-surface);
+  color: var(--md-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  border-radius: var(--radius-pill);
+  padding: 4px 10px;
+  min-height: 28px;
+  cursor: pointer;
+}
+.results-refresh-btn:hover:not(:disabled) {
+  border-color: var(--md-primary);
+  color: var(--md-primary);
+}
+.results-refresh-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
 
 .product-grid {
   display: grid;
@@ -3466,6 +3486,266 @@ html, body {
   .order-step-label { font-size: 10px; }
   .live-order-top { flex-direction: column; align-items: stretch; }
   .live-order-actions { justify-content: flex-end; }
+}
+
+/* =========================================================
+   Warm Modern Indian Grocery Redesign + Dark Mode Polish
+   ========================================================= */
+.top-header {
+  background: var(--kmvs-header-grad, linear-gradient(135deg, #0f5233 0%, #146c43 52%, #c96a1b 100%));
+  box-shadow: var(--shadow-sm);
+}
+
+.hero-card {
+  background: linear-gradient(135deg, var(--kmvs-surface, #ffffff) 0%, var(--kmvs-saffron-soft, #fff2e4) 100%);
+  border: 1px solid var(--kmvs-outline, #e6dccf);
+  box-shadow: var(--shadow-sm);
+}
+.hero-highlights {
+  border-top-color: var(--kmvs-outline, #e6dccf);
+}
+.hero-btn-gold {
+  background: linear-gradient(135deg, var(--kmvs-saffron, #e07a22), var(--kmvs-gold, #f6c445));
+  color: #2b1700;
+  border-color: transparent;
+}
+.hero-btn-gold:hover { filter: brightness(1.04); }
+
+.product-card {
+  border-radius: 18px;
+  border-color: var(--kmvs-outline, #e6dccf);
+  transition: transform 0.16s ease, box-shadow 0.16s ease, border-color 0.16s ease;
+}
+.product-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-md);
+  border-color: var(--kmvs-saffron, #e07a22);
+}
+.save-badge {
+  background: linear-gradient(135deg, #d95d16, #e88424);
+  color: #ffffff;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+}
+.cat-chip.active {
+  background: var(--kmvs-emerald, #146c43);
+  border-color: var(--kmvs-emerald, #146c43);
+  color: var(--md-on-primary, #ffffff);
+}
+.filter-toggle-pill.offers-active {
+  background: var(--kmvs-saffron-soft, #fff2e4);
+  border-color: var(--kmvs-saffron, #e07a22);
+  color: var(--kmvs-saffron-ink, #7a3806);
+}
+
+/* Free Delivery Progress Bar */
+.free-delivery-progress-wrap {
+  margin-bottom: 6px;
+}
+.free-delivery-progress-track {
+  width: 100%;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--md-surface-variant);
+  overflow: hidden;
+}
+.free-delivery-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--kmvs-saffron, #e07a22), var(--kmvs-emerald, #146c43));
+  transition: width 0.25s ease;
+}
+.free-delivery-progress-fill.is-complete {
+  background: var(--kmvs-emerald, #146c43);
+}
+
+/* Cart & Checkout WhatsApp Share CTAs */
+.cart-cta-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.m3-btn-wa {
+  background: #25d366;
+  color: #053316;
+  border-color: transparent;
+}
+.m3-btn-wa:hover:not(:disabled) {
+  background: #1ec35c;
+}
+.m3-btn-wa-outline {
+  background: var(--kmvs-emerald-soft, #e7f5ee);
+  color: var(--kmvs-emerald-ink, #0a3c24);
+  border: 1.5px solid var(--kmvs-emerald, #146c43);
+}
+.m3-btn-wa-outline:hover:not(:disabled) {
+  filter: brightness(0.97);
+}
+.co-share-wa-btn {
+  margin-bottom: 10px;
+}
+
+/* Product Detail Share Button & Related Items Strip */
+.icon-share-btn {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  border: 1px solid var(--md-outline);
+  background: var(--md-surface-variant);
+  color: var(--md-text);
+  font-size: 16px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: transform 0.1s ease, background 0.15s ease;
+}
+.icon-share-btn:hover {
+  background: var(--kmvs-emerald-soft, #e7f5ee);
+  border-color: var(--kmvs-emerald, #146c43);
+}
+.icon-share-btn:active { transform: scale(0.95); }
+
+.related-products-wrap {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--md-outline);
+}
+.related-products-title {
+  margin: 0 0 8px;
+  font-size: 12.5px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--md-text-muted);
+}
+.related-products-list {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-bottom: 2px;
+}
+.related-products-list::-webkit-scrollbar { display: none; }
+.related-prod-chip {
+  flex: 0 0 auto;
+  max-width: 170px;
+  padding: 8px 11px;
+  border-radius: 12px;
+  border: 1px solid var(--md-outline);
+  background: var(--md-surface-variant);
+  color: var(--md-text);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  transition: border-color 0.15s ease, transform 0.1s ease;
+}
+.related-prod-chip:hover {
+  border-color: var(--kmvs-saffron, #e07a22);
+  transform: translateY(-1px);
+}
+.related-prod-name {
+  font-size: 12.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.related-prod-price {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: var(--md-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Comprehensive Dark Mode Overrides for Shop & In-Shop Tabs */
+:root[data-theme="dark"] .shop-view-tabs,
+:root[data-theme="dark"] .controls-bar,
+:root[data-theme="dark"] .cart-drawer,
+:root[data-theme="dark"] .drawer-header,
+:root[data-theme="dark"] .drawer-footer,
+:root[data-theme="dark"] .modal-sheet,
+:root[data-theme="dark"] .photo-modal-sheet,
+:root[data-theme="dark"] .account-dropdown,
+:root[data-theme="dark"] .product-card,
+:root[data-theme="dark"] .state-card,
+:root[data-theme="dark"] .support-bar,
+:root[data-theme="dark"] .khata-card,
+:root[data-theme="dark"] .order-card,
+:root[data-theme="dark"] .live-order-banner {
+  background: var(--kmvs-surface);
+  border-color: var(--kmvs-outline);
+  color: var(--kmvs-text);
+}
+:root[data-theme="dark"] .card-media,
+:root[data-theme="dark"] .photo-modal-stage,
+:root[data-theme="dark"] .summary-box,
+:root[data-theme="dark"] .cart-item,
+:root[data-theme="dark"] .khata-ledger-item,
+:root[data-theme="dark"] .khata-detail-item-line,
+:root[data-theme="dark"] .order-num-card {
+  background: var(--kmvs-surface-tinted);
+  border-color: var(--kmvs-outline);
+}
+:root[data-theme="dark"] .hero-card {
+  background: linear-gradient(135deg, #241d18 0%, #332113 100%);
+  border-color: var(--kmvs-outline);
+}
+:root[data-theme="dark"] .cat-chip,
+:root[data-theme="dark"] .filter-toggle-pill,
+:root[data-theme="dark"] .pack-chip,
+:root[data-theme="dark"] .preset-chip,
+:root[data-theme="dark"] .seg-btn,
+:root[data-theme="dark"] .khata-stmt-btn,
+:root[data-theme="dark"] .khata-details-toggle,
+:root[data-theme="dark"] .order-filter-chip {
+  background: var(--kmvs-surface-tinted);
+  border-color: var(--kmvs-outline);
+  color: var(--kmvs-text);
+}
+:root[data-theme="dark"] .cat-chip.active,
+:root[data-theme="dark"] .filter-toggle-pill.active,
+:root[data-theme="dark"] .pack-chip.active,
+:root[data-theme="dark"] .preset-chip.active,
+:root[data-theme="dark"] .seg-btn.active,
+:root[data-theme="dark"] .order-filter-chip.active {
+  background: var(--kmvs-emerald);
+  border-color: var(--kmvs-emerald);
+  color: #072214;
+}
+:root[data-theme="dark"] .m3-btn-add,
+:root[data-theme="dark"] .m3-btn-outlined {
+  background: var(--kmvs-surface-tinted);
+  color: var(--kmvs-emerald);
+  border-color: var(--kmvs-emerald);
+}
+:root[data-theme="dark"] .m3-btn-filled {
+  background: var(--kmvs-emerald);
+  color: #072214;
+}
+:root[data-theme="dark"] .sticky-cart-inner {
+  background: linear-gradient(135deg, #175d3b, #1d7a4c);
+  color: #ffffff;
+}
+:root[data-theme="dark"] .qr-frame {
+  background: #ffffff;
+}
+:root[data-theme="dark"] .khata-stmt-btn.is-wa {
+  background: #143624;
+  border-color: #2c7a4b;
+  color: #9ef0be;
+}
+:root[data-theme="dark"] .skeleton-card {
+  background: var(--kmvs-surface);
+  border-color: var(--kmvs-outline);
+}
+:root[data-theme="dark"] .skel-img,
+:root[data-theme="dark"] .skel-line,
+:root[data-theme="dark"] .skel-btn {
+  background: linear-gradient(90deg, #2a231e 25%, #372e27 50%, #2a231e 75%);
+  background-size: 200% 100%;
 }
 
 

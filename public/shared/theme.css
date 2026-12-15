@@ -1,0 +1,231 @@
+/* Shared Warm Modern Indian Grocery Design System (Light + Dark) */
+:root {
+  color-scheme: light;
+
+  /* Brand & Grocery Palette — Warm Light Mode */
+  --kmvs-emerald: #146c43;
+  --kmvs-emerald-dark: #0e5132;
+  --kmvs-emerald-light: #1f8a58;
+  --kmvs-emerald-soft: #e7f5ee;
+  --kmvs-emerald-ink: #0a3c24;
+
+  --kmvs-saffron: #e07a22;
+  --kmvs-saffron-dark: #b85d10;
+  --kmvs-saffron-soft: #fff2e4;
+  --kmvs-saffron-ink: #7a3806;
+
+  --kmvs-gold: #f6c445;
+  --kmvs-gold-dark: #4f3600;
+  --kmvs-gold-soft: #fff8df;
+
+  /* Surfaces & Ink — Warm Parchment + Ivory */
+  --kmvs-bg: #faf6f0;
+  --kmvs-surface: #ffffff;
+  --kmvs-surface-tinted: #f3ece2;
+  --kmvs-surface-elevated: #fffdf9;
+  --kmvs-outline: #e6dccf;
+  --kmvs-outline-strong: #d3c5b4;
+  --kmvs-text: #1e1915;
+  --kmvs-text-muted: #6a6056;
+
+  /* Semantic Status */
+  --kmvs-error: #c83228;
+  --kmvs-error-soft: #fdeeed;
+  --kmvs-error-ink: #841c15;
+  --kmvs-warn: #9e4f08;
+  --kmvs-warn-soft: #fff2e1;
+
+  /* Warm Header Gradient */
+  --kmvs-header-grad: linear-gradient(135deg, #0f5233 0%, #146c43 52%, #c96a1b 100%);
+  --kmvs-due-owing-grad: linear-gradient(160deg, #fff5f2 0%, #ffffff 70%);
+  --kmvs-due-owing-border: #f3c4bc;
+  --kmvs-due-clear-grad: linear-gradient(160deg, #edf9f2 0%, #ffffff 70%);
+  --kmvs-due-clear-border: #bce2cc;
+  --kmvs-cta-grad: linear-gradient(160deg, #fff6ea 0%, #ffffff 75%);
+  --kmvs-cta-border: #efd5b6;
+
+  /* Map seamlessly onto existing --md-* tokens */
+  --md-primary: var(--kmvs-emerald);
+  --md-primary-dark: var(--kmvs-emerald-dark);
+  --md-primary-light: var(--kmvs-emerald-light);
+  --md-primary-container: var(--kmvs-emerald-soft);
+  --md-on-primary: #ffffff;
+  --md-on-primary-container: var(--kmvs-emerald-ink);
+  --md-accent: var(--kmvs-gold);
+  --md-accent-dark: var(--kmvs-gold-dark);
+  --md-accent-soft: var(--kmvs-gold-soft);
+  --md-surface: var(--kmvs-surface);
+  --md-surface-bg: var(--kmvs-bg);
+  --md-surface-variant: var(--kmvs-surface-tinted);
+  --md-outline: var(--kmvs-outline);
+  --md-outline-strong: var(--kmvs-outline-strong);
+  --md-text: var(--kmvs-text);
+  --md-text-muted: var(--kmvs-text-muted);
+  --md-error: var(--kmvs-error);
+  --md-error-container: var(--kmvs-error-soft);
+  --md-on-error-container: var(--kmvs-error-ink);
+  --md-success: var(--kmvs-emerald);
+  --md-success-container: var(--kmvs-emerald-soft);
+  --md-warn: var(--kmvs-warn);
+  --md-warn-bg: var(--kmvs-warn-soft);
+
+  --shadow-xs: 0 1px 3px rgba(30, 25, 21, 0.05);
+  --shadow-sm: 0 4px 14px rgba(30, 25, 21, 0.07);
+  --shadow-md: 0 14px 34px rgba(30, 25, 21, 0.14);
+  --shadow-float: 0 10px 26px rgba(20, 108, 67, 0.32);
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --kmvs-emerald: #34c77b;
+  --kmvs-emerald-dark: #25a564;
+  --kmvs-emerald-light: #4dd890;
+  --kmvs-emerald-soft: #133524;
+  --kmvs-emerald-ink: #b9f3d3;
+
+  --kmvs-saffron: #f49d4a;
+  --kmvs-saffron-dark: #e0812d;
+  --kmvs-saffron-soft: #372312;
+  --kmvs-saffron-ink: #ffd7ad;
+
+  --kmvs-gold: #f2c96b;
+  --kmvs-gold-dark: #2b1d02;
+  --kmvs-gold-soft: #312714;
+
+  --kmvs-bg: #14110f;
+  --kmvs-surface: #1f1a17;
+  --kmvs-surface-tinted: #2a231e;
+  --kmvs-surface-elevated: #251f1b;
+  --kmvs-outline: #382f28;
+  --kmvs-outline-strong: #4e4238;
+  --kmvs-text: #f7f1e8;
+  --kmvs-text-muted: #aea295;
+
+  --kmvs-error: #f26b63;
+  --kmvs-error-soft: #3b1c1a;
+  --kmvs-error-ink: #ffc9c5;
+  --kmvs-warn: #f6b365;
+  --kmvs-warn-soft: #352412;
+
+  --kmvs-header-grad: linear-gradient(135deg, #103b27 0%, #174f35 54%, #6a3812 100%);
+  --kmvs-due-owing-grad: linear-gradient(160deg, #2d1917 0%, #1f1a17 72%);
+  --kmvs-due-owing-border: #61302b;
+  --kmvs-due-clear-grad: linear-gradient(160deg, #132c1f 0%, #1f1a17 72%);
+  --kmvs-due-clear-border: #255a3e;
+  --kmvs-cta-grad: linear-gradient(160deg, #2b2117 0%, #1f1a17 75%);
+  --kmvs-cta-border: #4d3927;
+
+  --md-on-primary: #092416;
+  --shadow-xs: 0 1px 3px rgba(0, 0, 0, 0.28);
+  --shadow-sm: 0 4px 16px rgba(0, 0, 0, 0.34);
+  --shadow-md: 0 16px 38px rgba(0, 0, 0, 0.52);
+  --shadow-float: 0 10px 28px rgba(0, 0, 0, 0.55);
+}
+
+/* Smooth theme transition without flickering on initial load */
+html.theme-ready body,
+html.theme-ready .top-header,
+html.theme-ready .m3-card,
+html.theme-ready .product-card,
+html.theme-ready .modal-sheet,
+html.theme-ready .drawer-panel {
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.18s ease;
+}
+
+/* Header Dark-Mode Toggle Pill */
+.theme-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 38px;
+  min-height: 38px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.3);
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, transform 0.08s ease;
+}
+.theme-toggle-btn:hover {
+  background: rgba(255, 255, 255, 0.26);
+}
+.theme-toggle-btn:active {
+  transform: scale(0.96);
+}
+.theme-toggle-icon {
+  font-size: 15px;
+  line-height: 1;
+}
+.theme-toggle-label {
+  font-size: 11.5px;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+}
+@media (max-width: 460px) {
+  .theme-toggle-label {
+    display: none;
+  }
+}
+
+/* Shared Dark Mode Overrides for Hardcoded White Inputs/Surfaces */
+:root[data-theme="dark"] .m3-input,
+:root[data-theme="dark"] .tx-search-input,
+:root[data-theme="dark"] .search-input,
+:root[data-theme="dark"] .sort-select,
+:root[data-theme="dark"] .khata-search-input {
+  background: var(--kmvs-surface-tinted);
+  color: var(--kmvs-text);
+  border-color: var(--kmvs-outline);
+}
+:root[data-theme="dark"] .m3-input:focus,
+:root[data-theme="dark"] .tx-search-input:focus,
+:root[data-theme="dark"] .search-input:focus {
+  background: var(--kmvs-surface-elevated);
+  border-color: var(--kmvs-emerald);
+  box-shadow: 0 0 0 3px rgba(52, 199, 123, 0.2);
+}
+:root[data-theme="dark"] .m3-input::placeholder,
+:root[data-theme="dark"] .tx-search-input::placeholder,
+:root[data-theme="dark"] .search-input::placeholder {
+  color: var(--kmvs-text-muted);
+}
+
+:root[data-theme="dark"] .lang-btn.active {
+  background: var(--kmvs-gold);
+  color: var(--kmvs-gold-dark);
+}
+
+:root[data-theme="dark"] .toast {
+  background: #f7f1e8;
+  color: #14110f;
+}
+
+/* Force crisp white print output even when user has Dark Mode enabled */
+@media print {
+  :root,
+  :root[data-theme="dark"] {
+    color-scheme: light !important;
+    --md-surface: #ffffff !important;
+    --md-surface-bg: #ffffff !important;
+    --md-surface-variant: #f6f4f0 !important;
+    --md-outline: #d8d2c9 !important;
+    --md-text: #111111 !important;
+    --md-text-muted: #555555 !important;
+    --md-primary: #146c43 !important;
+    --md-primary-dark: #0e5132 !important;
+    --md-primary-container: #edf7f1 !important;
+    --md-on-primary-container: #0a3c24 !important;
+    --md-error: #b91c1c !important;
+    --md-error-container: #fef2f2 !important;
+    --md-on-error-container: #7f1d1d !important;
+    --md-success: #146c43 !important;
+    --md-success-container: #edf7f1 !important;
+  }
+}

@@ -309,6 +309,18 @@ object ReceiptPrinter {
                 BengaliReceiptTranslator.formatDiscount(totals.discount, isBengali)
             )
         }
+        if (totals.couponDiscount > 0.005) {
+            drawSummaryRow(
+                BengaliReceiptTranslator.couponDiscountLabel(totals.couponCode, isBengali),
+                BengaliReceiptTranslator.formatDiscount(totals.couponDiscount, isBengali)
+            )
+        }
+        if (totals.loyaltyDiscount > 0.005) {
+            drawSummaryRow(
+                BengaliReceiptTranslator.loyaltyDiscountLabel(totals.loyaltyPointsRedeemed, isBengali),
+                BengaliReceiptTranslator.formatDiscount(totals.loyaltyDiscount, isBengali)
+            )
+        }
         if (totals.deliveryCharge > 0.005) {
             drawSummaryRow(
                 BengaliReceiptTranslator.deliveryChargeLabel(isBengali),
@@ -330,7 +342,7 @@ object ReceiptPrinter {
         if (totals.showKhataBlock) {
             drawSummaryRow(
                 BengaliReceiptTranslator.paymentModeLabel(isBengali),
-                BengaliReceiptTranslator.translatePaymentMode(sale.paymentMode, isBengali)
+                BengaliReceiptTranslator.translateSalePaymentMode(sale, isBengali)
             )
             BengaliReceiptTranslator.buildKhataReceiptRows(
                 totals = totals,
@@ -352,7 +364,7 @@ object ReceiptPrinter {
             }
             drawSummaryRow(
                 BengaliReceiptTranslator.paymentModeLabel(isBengali),
-                BengaliReceiptTranslator.translatePaymentMode(sale.paymentMode, isBengali)
+                BengaliReceiptTranslator.translateSalePaymentMode(sale, isBengali)
             )
         }
 
@@ -397,7 +409,19 @@ object ReceiptPrinter {
             y += 20f
         }
 
-        // 7. Thank-you line
+        // 7. Loyalty earned & Thank-you line
+        if (totals.loyaltyPointsEarned > 0.0) {
+            paint.textAlign = Paint.Align.CENTER
+            paint.textSize = 11.5f
+            paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            canvas.drawText(
+                "★ ${BengaliReceiptTranslator.loyaltyEarnedLine(totals.loyaltyPointsEarned, isBengali)}",
+                pageWidth / 2f,
+                y,
+                paint
+            )
+            y += 18f
+        }
         paint.textAlign = Paint.Align.CENTER
         paint.textSize = 12f
         paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.ITALIC)

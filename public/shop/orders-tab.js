@@ -1,8 +1,9 @@
 import {
-  collection, limit, onSnapshot, orderBy, query, where
+  collection, limit, orderBy, query, where
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { db } from "./firebase-config.js";
-import { formatErrorDetail, formatLooseQtyLabel, isLooseUnit, roundClean, toBnDigits } from "./cart.js";
+import { trackedGetDocs } from "./firestore-reads.js";
+import { formatErrorDetail, formatLooseQtyLabel, isLooseUnit, roundClean, toBnDigits, withTimeout } from "./cart.js";
 import {
   countOrdersForTab,
   filterOrdersForTab,
@@ -11,6 +12,8 @@ import {
   normalizeCustomerOrderDoc,
   pickPrimaryActiveOrder
 } from "./shop-features.js";
+
+const ORDERS_LOAD_TIMEOUT_MS = 10000;
 
 const OSTR = {
   tabOrders: ["Orders", "অর্ডার"],
@@ -36,6 +39,8 @@ const OSTR = {
   emptyFilterDesc: ["Try switching to All orders to see your complete history.", "সব অর্ডার দেখতে 'সব' ফিল্টার বেছে নিন।"],
   startShopping: ["Start Shopping", "কেনাকাটা শুরু করুন"],
   showAllOrders: ["Show all orders", "সব অর্ডার দেখুন"],
+  refreshBtn: ["Refresh", "রিফ্রেশ"],
+  refreshingBtn: ["Refreshing…", "রিফ্রেশ হচ্ছে…"],
   loadErr: ["Could not load your orders right now.", "এই মুহূর্তে আপনার অর্ডার লোড করা যায়নি।"],
   retryBtn: ["Retry", "আবার চেষ্টা করুন"],
   deliveryBadge: ["Home Delivery", "হোম ডেলিভারি"],
@@ -105,12 +110,12 @@ export function createOrdersTabController({
 
   let currentUser = null;
   let orders = [];
+  let ordersLoaded = false;
   let loading = false;
   let loadError = null;
   let activeFilter = "ALL";
   let isTabVisible = false;
   let highlightedOrderId = "";
-  let unsubOrders = null;
   let activeBillOrder = null;
   const expandedOrderIds = new Set();
 
@@ -149,52 +154,79 @@ export function createOrdersTabController({
     return `${fmtDigits(roundClean(item.quantity))} ${item.unitType}`;
   }
 
-  function stopListener() {
-    if (unsubOrders) {
-      unsubOrders();
-      unsubOrders = null;
-    }
+  function clearOrdersState() {
+    orders = [];
+    ordersLoaded = false;
+    loading = false;
+    loadError = null;
+    expandedOrderIds.clear();
   }
 
-  function startOrdersListener(uid, useFallbackQuery = false) {
-    stopListener();
+  async function loadOrders(uid, force = false) {
     if (!uid) return;
+    if (loading && !force) return;
+    if (ordersLoaded && !force) return;
+
     loading = true;
     loadError = null;
     renderOrdersTab();
 
-    const q = useFallbackQuery
-      ? query(collection(db, "orders"), where("customerId", "==", uid), limit(50))
-      : query(collection(db, "orders"), where("customerId", "==", uid), orderBy("createdAt", "desc"), limit(30));
-
-    unsubOrders = onSnapshot(
-      q,
-      { includeMetadataChanges: false },
-      (snap) => {
-        loading = false;
-        loadError = null;
-        orders = snap.docs
-          .map((d) => normalizeCustomerOrderDoc(d, d.id))
-          .sort((a, b) => (b.createdMs || 0) - (a.createdMs || 0))
-          .slice(0, 30);
-        renderTabBadge();
-        renderLiveActiveBanner();
-        renderOrdersTab();
-      },
-      (err) => {
-        const code = String(err?.code || "").toLowerCase();
-        const msg = String(err?.message || "").toLowerCase();
-        if (!useFallbackQuery && (code.includes("failed-precondition") || msg.includes("index"))) {
-          startOrdersListener(uid, true);
-          return;
+    try {
+      let snap;
+      const primaryQuery = query(
+        collection(db, "orders"),
+        where("customerId", "==", uid),
+        orderBy("createdAt", "desc"),
+        limit(30)
+      );
+      try {
+        snap = await withTimeout(trackedGetDocs(primaryQuery, "orders"), ORDERS_LOAD_TIMEOUT_MS, "Orders query");
+      } catch (qErr) {
+        const code = String(qErr?.code || "").toLowerCase();
+        const msg = String(qErr?.message || "").toLowerCase();
+        if (code.includes("failed-precondition") || msg.includes("index")) {
+          const fallbackQuery = query(collection(db, "orders"), where("customerId", "==", uid), limit(50));
+          snap = await withTimeout(trackedGetDocs(fallbackQuery, "orders"), ORDERS_LOAD_TIMEOUT_MS, "Orders fallback query");
+        } else {
+          throw qErr;
         }
+      }
+
+      if (!currentUser || currentUser.uid !== uid) return;
+      orders = snap.docs
+        .map((d) => normalizeCustomerOrderDoc(d, d.id))
+        .sort((a, b) => (b.createdMs || 0) - (a.createdMs || 0))
+        .slice(0, 30);
+      ordersLoaded = true;
+      loadError = null;
+    } catch (err) {
+      if (!currentUser || currentUser.uid !== uid) return;
+      ordersLoaded = false;
+      loadError = err;
+    } finally {
+      if (currentUser && currentUser.uid === uid) {
         loading = false;
-        loadError = err;
         renderTabBadge();
         renderLiveActiveBanner();
         renderOrdersTab();
       }
+    }
+  }
+
+  function addPlacedOrder(rawOrder) {
+    if (!rawOrder || !currentUser) return;
+    const normalized = normalizeCustomerOrderDoc(
+      { data: () => rawOrder },
+      String(rawOrder.id || rawOrder.orderNumber || "")
     );
+    orders = [normalized, ...orders.filter((o) => o.id !== normalized.id && o.orderNumber !== normalized.orderNumber)]
+      .sort((a, b) => (b.createdMs || 0) - (a.createdMs || 0))
+      .slice(0, 30);
+    ordersLoaded = true;
+    loadError = null;
+    renderTabBadge();
+    renderLiveActiveBanner();
+    renderOrdersTab();
   }
 
   function renderTabBadge() {
@@ -620,12 +652,16 @@ export function createOrdersTabController({
       makeEl("p", "orders-tab-sub", tr("ordersSub"))
     );
     head.appendChild(headCopy);
-    if (currentUser && !loading && !loadError) {
-      const liveChip = makeEl("span", "orders-live-chip");
-      const dot = makeEl("span", "live-pulse-dot");
-      dot.setAttribute("aria-hidden", "true");
-      liveChip.append(dot, document.createTextNode(tr("livePill")));
-      head.appendChild(liveChip);
+    if (currentUser && !loadError) {
+      const refreshBtn = makeEl(
+        "button",
+        "results-refresh-btn",
+        loading ? tr("refreshingBtn") : `↻ ${tr("refreshBtn")}`
+      );
+      refreshBtn.type = "button";
+      refreshBtn.disabled = loading;
+      refreshBtn.addEventListener("click", () => { void loadOrders(currentUser.uid, true); });
+      head.appendChild(refreshBtn);
     }
     root.appendChild(head);
 
@@ -687,7 +723,7 @@ export function createOrdersTabController({
       );
       const retryBtn = makeEl("button", "m3-btn m3-btn-filled", tr("retryBtn"));
       retryBtn.type = "button";
-      retryBtn.addEventListener("click", () => startOrdersListener(currentUser.uid, false));
+      retryBtn.addEventListener("click", () => { void loadOrders(currentUser.uid, true); });
       errCard.appendChild(retryBtn);
       root.appendChild(errCard);
       return;
@@ -771,29 +807,21 @@ export function createOrdersTabController({
     const prevUid = currentUser?.uid || "";
     const nextUid = user?.uid || "";
     currentUser = user || null;
-    if (prevUid === nextUid && (prevUid !== "" || !unsubOrders)) {
-      renderTabBadge();
-      renderLiveActiveBanner();
-      renderOrdersTab();
-      return;
+    if (prevUid !== nextUid) {
+      clearOrdersState();
     }
-    stopListener();
-    orders = [];
-    loadError = null;
-    expandedOrderIds.clear();
-    if (user) {
-      startOrdersListener(user.uid, false);
-    } else {
-      loading = false;
-      renderTabBadge();
-      renderLiveActiveBanner();
-      renderOrdersTab();
-    }
+    renderTabBadge();
+    renderLiveActiveBanner();
+    renderOrdersTab();
   }
 
   function setVisible(visible) {
     isTabVisible = Boolean(visible);
-    if (isTabVisible) renderOrdersTab();
+    if (!isTabVisible) return;
+    renderOrdersTab();
+    if (currentUser && !ordersLoaded && !loading && !loadError) {
+      void loadOrders(currentUser.uid, false);
+    }
   }
 
   // Bind bill modal controls once
@@ -812,6 +840,8 @@ export function createOrdersTabController({
   return {
     handleAuthChanged,
     setVisible,
+    addPlacedOrder,
+    refreshOrders: () => (currentUser ? loadOrders(currentUser.uid, true) : Promise.resolve()),
     refreshI18n: () => {
       renderTabBadge();
       renderLiveActiveBanner();
@@ -819,6 +849,6 @@ export function createOrdersTabController({
       if (activeBillOrder) renderBillModal();
     },
     getOrders: () => orders.slice(),
-    destroy: stopListener
+    destroy: clearOrdersState
   };
 }

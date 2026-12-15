@@ -17,6 +17,7 @@ object StoreWipePolicy {
         "product_batches",
         "sales",
         "sale_items",
+        "held_bills",
         "sales_returns",
         "return_items",
         "stock_out_entries",
@@ -28,7 +29,11 @@ object StoreWipePolicy {
         "ledger_entries",
         "expenses",
         "orders",
-        "order_refs"
+        "order_refs",
+        "cash_register_closings",
+        "cash_drawer_movements",
+        "reward_coupons",
+        "loyalty_transactions"
     )
 
     /**

@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Share
@@ -97,6 +98,7 @@ import com.example.ui.theme.adaptiveCenteredPage
 import com.example.ui.theme.isTabletWidth
 import com.example.ui.viewmodel.StoreMigrationUiState
 import com.example.util.BackupExporter
+import com.example.util.FirestoreReadTelemetry
 import com.example.util.FirestoreSyncErrorHelper
 import com.example.util.MergeConflictPolicy
 import com.example.util.QuotaCircuitBreaker
@@ -126,6 +128,7 @@ fun CloudBackupTab(
     expenses: List<Expense>,
     employees: List<Employee>,
     onSyncNow: () -> Unit,
+    onRetryAfterQuotaError: () -> Unit = onSyncNow,
     onOpenSyncDetails: () -> Unit,
     onClearSyncError: () -> Unit,
     onBackfillPublicKhata: suspend () -> Result<BackfillResult>,
@@ -437,6 +440,7 @@ fun CloudBackupTab(
                             Spacer(modifier = Modifier.height(10.dp))
 
                             val quotaState by QuotaCircuitBreaker.state.collectAsState()
+                            val telemetryState by FirestoreReadTelemetry.state.collectAsState()
                             val activeProjectId = remember { FirestoreProvider.getConnectedProjectId() }
 
                             Surface(
@@ -477,6 +481,208 @@ fun CloudBackupTab(
                                             fontWeight = FontWeight.SemiBold,
                                             color = SettingsPalette.TextPrimary
                                         )
+                                    }
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = if (isBn) "সেশন রিডস:" else "Session Reads:",
+                                            fontSize = 12.sp,
+                                            color = SettingsPalette.TextSecondary
+                                        )
+                                        Text(
+                                            text = "${telemetryState.totalReadsSession} (L:${telemetryState.listenerReadsSession} • G:${telemetryState.getDocumentReadsSession} • Q:${telemetryState.queryGetReadsSession})",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = SettingsPalette.TextPrimary,
+                                            modifier = Modifier.testTag("settings_reads_session_text")
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = if (isBn) "আজকের রিডস:" else "Reads Today:",
+                                            fontSize = 12.sp,
+                                            color = SettingsPalette.TextSecondary
+                                        )
+                                        Text(
+                                            text = "${telemetryState.totalReadsToday} (L:${telemetryState.listenerReadsToday} • G:${telemetryState.getDocumentReadsToday} • Q:${telemetryState.queryGetReadsToday})",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = SettingsPalette.TextPrimary,
+                                            modifier = Modifier.testTag("settings_reads_today_text")
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "getDocument() Lookups:",
+                                            fontSize = 12.sp,
+                                            color = SettingsPalette.TextSecondary
+                                        )
+                                        Text(
+                                            text = "${telemetryState.getDocumentLookupsToday}",
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = SettingsPalette.TextPrimary,
+                                            modifier = Modifier.testTag("settings_get_doc_lookups_text")
+                                        )
+                                    }
+                                }
+                            }
+
+                            if (telemetryState.isHighReadWarning) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = SettingsPalette.MaroonSoftBg,
+                                    border = BorderStroke(1.dp, SettingsPalette.Maroon.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("settings_high_read_warning_banner")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(10.dp),
+                                        verticalAlignment = Alignment.Top
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.ErrorOutline,
+                                            contentDescription = if (isBn) "অতিরিক্ত রিড সতর্কতা" else "High Firestore read warning",
+                                            tint = SettingsPalette.Maroon,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = if (isBn) {
+                                                "সতর্কতা: ৩০,০০০ রিড সীমা অতিক্রম করেছে (${telemetryState.totalReadsSession} সেশন • ${telemetryState.totalReadsToday} আজ)। লিসেনার রিস্টার্ট যাচাই করুন।"
+                                            } else {
+                                                "High Read Warning: Exceeded 30,000 reads (${telemetryState.totalReadsSession} session • ${telemetryState.totalReadsToday} today). Inspect listener restarts below."
+                                            },
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = SettingsPalette.Maroon,
+                                            lineHeight = 16.sp
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            val restartTimeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = SettingsPalette.SubtleSurface,
+                                border = BorderStroke(1.dp, SettingsPalette.CardBorder),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("telemetry_summary_card")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = if (isBn) "লিসেনার প্রতি রিডস (সেশন ও আজ)" else "Reads per Listener (Session & Today)",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SettingsPalette.TextPrimary
+                                    )
+                                    val sessionListeners = telemetryState.topListenersSession
+                                    val displayListeners = if (sessionListeners.isNotEmpty()) {
+                                        sessionListeners
+                                    } else {
+                                        telemetryState.topListenersToday
+                                    }
+                                    if (displayListeners.isEmpty()) {
+                                        Text(
+                                            text = if (isBn) "কোনো লিসেনার রিড রেকর্ড হয়নি" else "No listener server reads recorded yet.",
+                                            fontSize = 11.5.sp,
+                                            color = SettingsPalette.TextSecondary
+                                        )
+                                    } else {
+                                        displayListeners.forEachIndexed { idx, stat ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("top_listener_row_${idx + 1}"),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "${idx + 1}. ${stat.listenerName}",
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = SettingsPalette.TextPrimary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Text(
+                                                    text = "S:${stat.readsSession} (${stat.startsSession}x) • T:${stat.readsToday}",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = SettingsPalette.Navy
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = if (isBn) "সাম্প্রতিক লিসেনার রিস্টার্ট কারণ" else "Recent Listener (Re)Starts",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = SettingsPalette.TextPrimary
+                                    )
+                                    val recentRestarts = telemetryState.recentRestarts.take(6)
+                                    if (recentRestarts.isEmpty()) {
+                                        Text(
+                                            text = if (isBn) "এখনো কোনো লিসেনার চালু হয়নি" else "No listener (re)starts logged yet.",
+                                            fontSize = 11.5.sp,
+                                            color = SettingsPalette.TextSecondary
+                                        )
+                                    } else {
+                                        recentRestarts.forEachIndexed { idx, evt ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .testTag("listener_restart_row_$idx"),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = "${evt.listenerName} • ${restartTimeFmt.format(Date(evt.timestampMillis))}",
+                                                    fontSize = 11.sp,
+                                                    color = SettingsPalette.TextSecondary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Surface(
+                                                    shape = RoundedCornerShape(6.dp),
+                                                    color = SettingsPalette.BlueSoftBg
+                                                ) {
+                                                    Text(
+                                                        text = evt.reason.label,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = SettingsPalette.Blue,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -567,10 +773,12 @@ fun CloudBackupTab(
                             Button(
                                 onClick = {
                                     if (quotaState.isQuotaPaused) {
-                                        QuotaCircuitBreaker.clearQuotaPause(context)
+                                        onRetryAfterQuotaError()
+                                        onRecordActivity("Retried cloud sync after quota pause")
+                                    } else {
+                                        onSyncNow()
+                                        onRecordActivity("Triggered manual cloud sync")
                                     }
-                                    onSyncNow()
-                                    onRecordActivity("Triggered manual cloud sync")
                                 },
                                 enabled = syncStatus != SyncStatus.SYNCING && !isRefreshingFromCloud && !isDirectionalSyncBusy,
                                 colors = ButtonDefaults.buttonColors(containerColor = SettingsPalette.Navy),

@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.mandatorySystemGestures
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
@@ -30,16 +31,19 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.WarningAmber
@@ -48,6 +52,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -55,6 +60,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
@@ -132,9 +138,12 @@ fun SalesHistoryDialog(
     canDeleteSales: Boolean = true,
     canDeleteReturns: Boolean = canDeleteSales,
     onDeleteSale: (String) -> Unit = {},
+    onDismissDuplicate: (String) -> Unit = {},
     onDeleteReturn: ((String) -> Unit)? = null,
     onProcessReturn: ((SaleReturn, List<ReturnItem>) -> Unit)? = null,
     onEnsureShareToken: ((String, (String?) -> Unit) -> Unit)? = null,
+    isLoadingOlderHistory: Boolean = false,
+    onLoadOlderHistory: (() -> Unit)? = null,
     onDismissRequest: () -> Unit
 ) {
     val overlayHost = LocalFullScreenOverlayHost.current
@@ -155,9 +164,12 @@ fun SalesHistoryDialog(
         val latestCanDeleteSales by rememberUpdatedState(canDeleteSales)
         val latestCanDeleteReturns by rememberUpdatedState(canDeleteReturns)
         val latestOnDeleteSale by rememberUpdatedState(onDeleteSale)
+        val latestOnDismissDuplicate by rememberUpdatedState(onDismissDuplicate)
         val latestOnDeleteReturn by rememberUpdatedState(onDeleteReturn)
         val latestOnProcessReturn by rememberUpdatedState(onProcessReturn)
         val latestOnEnsureShareToken by rememberUpdatedState(onEnsureShareToken)
+        val latestIsLoadingOlderHistory by rememberUpdatedState(isLoadingOlderHistory)
+        val latestOnLoadOlderHistory by rememberUpdatedState(onLoadOlderHistory)
         val latestOnDismiss by rememberUpdatedState(onDismissRequest)
 
         DisposableEffect(overlayHost, overlayToken) {
@@ -175,9 +187,12 @@ fun SalesHistoryDialog(
                     canDeleteSales = latestCanDeleteSales,
                     canDeleteReturns = latestCanDeleteReturns,
                     onDeleteSale = { latestOnDeleteSale(it) },
+                    onDismissDuplicate = { latestOnDismissDuplicate(it) },
                     onDeleteReturn = latestOnDeleteReturn,
                     onProcessReturn = latestOnProcessReturn,
                     onEnsureShareToken = latestOnEnsureShareToken,
+                    isLoadingOlderHistory = latestIsLoadingOlderHistory,
+                    onLoadOlderHistory = latestOnLoadOlderHistory,
                     onDismissRequest = { latestOnDismiss() },
                     isActivityOverlay = true
                 )
@@ -224,9 +239,12 @@ fun SalesHistoryDialog(
                 canDeleteSales = canDeleteSales,
                 canDeleteReturns = canDeleteReturns,
                 onDeleteSale = onDeleteSale,
+                onDismissDuplicate = onDismissDuplicate,
                 onDeleteReturn = onDeleteReturn,
                 onProcessReturn = onProcessReturn,
                 onEnsureShareToken = onEnsureShareToken,
+                isLoadingOlderHistory = isLoadingOlderHistory,
+                onLoadOlderHistory = onLoadOlderHistory,
                 onDismissRequest = onDismissRequest,
                 isActivityOverlay = false
             )
@@ -249,9 +267,12 @@ private fun SalesHistoryScreenContent(
     canDeleteSales: Boolean,
     canDeleteReturns: Boolean,
     onDeleteSale: (String) -> Unit,
+    onDismissDuplicate: (String) -> Unit,
     onDeleteReturn: ((String) -> Unit)?,
     onProcessReturn: ((SaleReturn, List<ReturnItem>) -> Unit)?,
     onEnsureShareToken: ((String, (String?) -> Unit) -> Unit)?,
+    isLoadingOlderHistory: Boolean,
+    onLoadOlderHistory: (() -> Unit)?,
     onDismissRequest: () -> Unit,
     isActivityOverlay: Boolean
 ) {
@@ -493,80 +514,252 @@ private fun SalesHistoryScreenContent(
     if (salePendingDelete != null) {
         val target = salePendingDelete!!
         val targetItems = itemsBySaleId[target.id].orEmpty()
-        AlertDialog(
-            onDismissRequest = { salePendingDelete = null },
-            modifier = Modifier.testTag("sales_history_delete_confirm_dialog"),
-            icon = {
-                Icon(
-                    imageVector = Icons.Default.WarningAmber,
-                    contentDescription = null,
-                    tint = MaterialTheme.appColors.dangerAccent,
-                    modifier = Modifier.size(30.dp)
-                )
-            },
-            title = {
-                Text(
-                    text = if (isBn) "ভুল বা ডুপ্লিকেট বিল মুছবেন?" else "Delete Mistaken Bill?",
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        text = if (isBn) {
-                            "বিল ${BengaliReceiptTranslator.formatBillNumber(target.id)} (${PnlCalculations.formatInr(target.finalAmount)}, ${targetItems.size} আইটেম) মুছে ফেলা হবে।"
-                        } else {
-                            "Bill ${BengaliReceiptTranslator.formatBillNumber(target.id)} (${PnlCalculations.formatInr(target.finalAmount)}, ${targetItems.size} items) will be permanently deleted."
-                        },
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.appColors.textPrimary
-                    )
-                    Text(
-                        text = if (isBn) {
-                            "• বিক্রীত পণ্যের স্টক স্বয়ংক্রিয়ভাবে ফেরত যুক্ত হবে।\n• বাকি (Khata) বিল হলে গ্রাহকের বকেয়া হিসাব সংশোধন করা হবে।"
-                        } else {
-                            "• Product stock deducted by this bill will be restored automatically.\n• If this was a Credit (Khata) bill, customer balance will be updated."
-                        },
-                        fontSize = 12.5.sp,
-                        color = MaterialTheme.appColors.textSecondary
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { salePendingDelete = null },
-                    modifier = Modifier.testTag("sales_history_delete_cancel")
+        val duplicateCounterpart = remember(target, completedSales, itemsBySaleId) {
+            SalesHistoryHelper.findCounterpartDuplicateSale(target, completedSales, itemsBySaleId)
+        }
+        val targetProfit = remember(target, targetItems, productMap) {
+            PnlCalculations.calculateBillProfit(target, targetItems, productMap)
+        }
+        val paymentLabel = com.example.data.model.PaymentModeRegistry.resolveDisplayLabel(
+            rawMode = target.paymentMode,
+            isBn = isBn,
+            configuredModes = storeInfoState.paymentModes
+        )
+        val confirmDeleteAction = {
+            val deleteId = target.id
+            salePendingDelete = null
+            if (selectedSaleId == deleteId) {
+                selectedSaleId = null
+            }
+            onDeleteSale(deleteId)
+            Toast.makeText(
+                context,
+                if (isBn) "বিল মুছে ফেলা হয়েছে এবং স্টক ও হিসাব আপডেট করা হয়েছে" else "Bill deleted; stock, profit & totals reversed",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        if (duplicateCounterpart != null) {
+            val counterpartItems = itemsBySaleId[duplicateCounterpart.id].orEmpty()
+            val counterpartProfit = remember(duplicateCounterpart, counterpartItems, productMap) {
+                PnlCalculations.calculateBillProfit(duplicateCounterpart, counterpartItems, productMap)
+            }
+            Dialog(
+                onDismissRequest = { salePendingDelete = null },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.appColors.cardSurface,
+                    border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 16.dp)
+                        .widthIn(max = 640.dp)
+                        .testTag("sales_history_delete_confirm_dialog")
                 ) {
-                    Text(if (isBn) "বাতিল" else "Cancel", fontWeight = FontWeight.Bold)
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        val deleteId = target.id
-                        salePendingDelete = null
-                        if (selectedSaleId == deleteId) {
-                            selectedSaleId = null
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.appColors.dangerAccent,
+                                modifier = Modifier.size(28.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = if (isBn) "দুটি বিল পাশাপাশি মিলিয়ে দেখে মুছুন" else "Compare Both Bills Before Deleting",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 16.sp,
+                                    color = MaterialTheme.appColors.textPrimary
+                                )
+                                Text(
+                                    text = if (isBn) {
+                                        "বাম দিকের বিলটি মুছে যাবে এবং ডান দিকের বিলটি থেকে যাবে।"
+                                    } else {
+                                        "Side-by-side check: only the left bill will be deleted; the right bill stays."
+                                    },
+                                    fontSize = 12.sp,
+                                    color = MaterialTheme.appColors.textSecondary
+                                )
+                            }
                         }
-                        onDeleteSale(deleteId)
-                        Toast.makeText(
-                            context,
-                            if (isBn) "বিল মুছে ফেলা হয়েছে এবং স্টক আপডেট করা হয়েছে" else "Bill deleted & stock restored",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
-                    modifier = Modifier.testTag("sales_history_delete_confirm")
-                ) {
-                    Text(
-                        text = if (isBn) "মুছে ফেলুন" else "Delete Bill",
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White
-                    )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            DuplicateComparisonBillCard(
+                                title = if (isBn) "মুছে যাবে" else "Delete This Bill",
+                                sale = target,
+                                items = targetItems,
+                                profit = targetProfit,
+                                productMap = productMap,
+                                dateFormat = detailDateFormat,
+                                accentColor = MaterialTheme.appColors.dangerAccent,
+                                tintColor = MaterialTheme.appColors.lightRedTint,
+                                isBn = isBn,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("sales_history_compare_delete_card")
+                            )
+                            DuplicateComparisonBillCard(
+                                title = if (isBn) "থেকে যাবে" else "Keep This Bill",
+                                sale = duplicateCounterpart,
+                                items = counterpartItems,
+                                profit = counterpartProfit,
+                                productMap = productMap,
+                                dateFormat = detailDateFormat,
+                                accentColor = MaterialTheme.appColors.successGreen,
+                                tintColor = MaterialTheme.appColors.lightGreenTint,
+                                isBn = isBn,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("sales_history_compare_keep_card")
+                            )
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.appColors.elevatedSurface,
+                            border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = if (isBn) {
+                                    "মুছে ফেললে যা হবে:\n" +
+                                        "• বিক্রীত পণ্যের স্টক স্বয়ংক্রিয়ভাবে ফেরত যুক্ত হবে\n" +
+                                        "• এই বিলের লাভ (${PnlCalculations.formatInr(targetProfit)}) বাতিল হবে\n" +
+                                        "• $paymentLabel মোট টাকা (${PnlCalculations.formatInr(target.finalAmount)}) বাদ যাবে\n" +
+                                        "• খাতা / বাকি বা জমার এন্ট্রি থাকলে গ্রাহকের ব্যালেন্স সংশোধন হবে"
+                                } else {
+                                    "Deleting this bill will reverse:\n" +
+                                        "• Stock deducted by the bill will be restored\n" +
+                                        "• Bill profit (${PnlCalculations.formatInr(targetProfit)}) will be reversed\n" +
+                                        "• $paymentLabel collection (${PnlCalculations.formatInr(target.finalAmount)}) will be reversed\n" +
+                                        "• Any linked Khata credit/deposit entry & customer due balance will be reversed"
+                                },
+                                fontSize = 12.sp,
+                                color = MaterialTheme.appColors.textSecondary,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { salePendingDelete = null },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("sales_history_delete_cancel")
+                            ) {
+                                Text(
+                                    text = if (isBn) "বাতিল" else "Cancel",
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Button(
+                                onClick = confirmDeleteAction,
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("sales_history_delete_confirm")
+                            ) {
+                                Text(
+                                    text = if (isBn) "বিল মুছুন" else "Delete Bill",
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                            }
+                        }
+                    }
                 }
             }
-        )
+        } else {
+            AlertDialog(
+                onDismissRequest = { salePendingDelete = null },
+                modifier = Modifier.testTag("sales_history_delete_confirm_dialog"),
+                icon = {
+                    Icon(
+                        imageVector = Icons.Default.WarningAmber,
+                        contentDescription = null,
+                        tint = MaterialTheme.appColors.dangerAccent,
+                        modifier = Modifier.size(30.dp)
+                    )
+                },
+                title = {
+                    Text(
+                        text = if (isBn) "ভুল বা ডুপ্লিকেট বিল মুছবেন?" else "Delete Mistaken Bill?",
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = if (isBn) {
+                                "বিল ${BengaliReceiptTranslator.formatBillNumber(target.id)} (${PnlCalculations.formatInr(target.finalAmount)}, ${targetItems.size} আইটেম) স্থায়ীভাবে মুছে ফেলা হবে।"
+                            } else {
+                                "Bill ${BengaliReceiptTranslator.formatBillNumber(target.id)} (${PnlCalculations.formatInr(target.finalAmount)}, ${targetItems.size} items) will be permanently deleted."
+                            },
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.appColors.textPrimary
+                        )
+                        Text(
+                            text = if (isBn) {
+                                "• বিক্রীত পণ্যের স্টক স্বয়ংক্রিয়ভাবে ফেরত যুক্ত হবে।\n" +
+                                    "• বিলের লাভ (${PnlCalculations.formatInr(targetProfit)}) ও $paymentLabel হিসাব থেকে বাদ যাবে।\n" +
+                                    "• খাতা (বাকি / জমা) এন্ট্রি থাকলে গ্রাহকের বকেয়া সংশোধন হবে।"
+                            } else {
+                                "• Stock deducted by this bill will be restored automatically.\n" +
+                                    "• Bill profit (${PnlCalculations.formatInr(targetProfit)}) and $paymentLabel total will be reversed.\n" +
+                                    "• Any linked Khata entry & customer balance will be reversed."
+                            },
+                            fontSize = 12.5.sp,
+                            color = MaterialTheme.appColors.textSecondary
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { salePendingDelete = null },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("sales_history_delete_cancel")
+                    ) {
+                        Text(if (isBn) "বাতিল" else "Cancel", fontWeight = FontWeight.Bold)
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = confirmDeleteAction,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("sales_history_delete_confirm")
+                    ) {
+                        Text(
+                            text = if (isBn) "মুছে ফেলুন" else "Delete Bill",
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                    }
+                }
+            )
+        }
     }
 
     if (isActivityOverlay) {
@@ -750,7 +943,9 @@ private fun SalesHistoryScreenContent(
                                     },
                                     onToggleDuplicatesOnly = { duplicatesOnly = !duplicatesOnly },
                                     onSearchQueryChange = { searchQuery = it },
-                                    onSelectSale = { selectedSaleId = it.id }
+                                    onSelectSale = { selectedSaleId = it.id },
+                                    isLoadingOlderHistory = isLoadingOlderHistory,
+                                    onLoadOlderHistory = onLoadOlderHistory
                                 )
                             }
 
@@ -846,7 +1041,8 @@ private fun SalesHistoryScreenContent(
                                         onReturnRequest = {
                                             if (saleItems.isNotEmpty()) saleForReturn = selectedSale to saleItems
                                         },
-                                        onDeleteRequest = { salePendingDelete = selectedSale }
+                                        onDeleteRequest = { salePendingDelete = selectedSale },
+                                        onDismissDuplicate = { onDismissDuplicate(selectedSale.id) }
                                     )
                                 } else {
                                     EmptyDetailPlaceholder(isBn = isBn)
@@ -939,7 +1135,8 @@ private fun SalesHistoryScreenContent(
                                 onReturnRequest = {
                                     if (saleItems.isNotEmpty()) saleForReturn = selectedSale to saleItems
                                 },
-                                onDeleteRequest = { salePendingDelete = selectedSale }
+                                onDeleteRequest = { salePendingDelete = selectedSale },
+                                onDismissDuplicate = { onDismissDuplicate(selectedSale.id) }
                             )
                         } else {
                             SalesHistoryListPane(
@@ -979,7 +1176,9 @@ private fun SalesHistoryScreenContent(
                                 },
                                 onToggleDuplicatesOnly = { duplicatesOnly = !duplicatesOnly },
                                 onSearchQueryChange = { searchQuery = it },
-                                onSelectSale = { selectedSaleId = it.id }
+                                onSelectSale = { selectedSaleId = it.id },
+                                isLoadingOlderHistory = isLoadingOlderHistory,
+                                onLoadOlderHistory = onLoadOlderHistory
                             )
                         }
                     }
@@ -1012,7 +1211,9 @@ private fun SalesHistoryListPane(
     onSelectCustomModeFilter: (String?) -> Unit,
     onToggleDuplicatesOnly: () -> Unit,
     onSearchQueryChange: (String) -> Unit,
-    onSelectSale: (Sale) -> Unit
+    onSelectSale: (Sale) -> Unit,
+    isLoadingOlderHistory: Boolean,
+    onLoadOlderHistory: (() -> Unit)?
 ) {
     val totalSales = remember(filteredSales, billAdjBySaleId) {
         filteredSales.sumOf { billAdjBySaleId[it.id]?.effectiveRevenue ?: PnlCalculations.resolveSaleRevenue(it) }
@@ -1306,6 +1507,41 @@ private fun SalesHistoryListPane(
                         fontSize = 12.5.sp,
                         color = appColors.textSecondary
                     )
+                    if (onLoadOlderHistory != null) {
+                        Spacer(modifier = Modifier.height(14.dp))
+                        OutlinedButton(
+                            onClick = onLoadOlderHistory,
+                            enabled = !isLoadingOlderHistory,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("load_older_sales_history_button")
+                        ) {
+                            if (isLoadingOlderHistory) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.History,
+                                    contentDescription = if (isBn) "পুরনো বিল লোড করুন" else "Load older bills",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                            }
+                            Text(
+                                text = if (isLoadingOlderHistory) {
+                                    if (isBn) "পুরনো বিল লোড হচ্ছে..." else "Loading older bills..."
+                                } else {
+                                    if (isBn) "পুরনো বিল লোড করুন (>৩০ দিন)" else "Load older bills (>30 days)"
+                                },
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
                 }
             }
         } else {
@@ -1488,6 +1724,44 @@ private fun SalesHistoryListPane(
                     }
                 }
 
+                if (onLoadOlderHistory != null) {
+                    item(key = "load_older_sales_history_footer") {
+                        OutlinedButton(
+                            onClick = onLoadOlderHistory,
+                            enabled = !isLoadingOlderHistory,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .testTag("load_older_sales_history_button")
+                        ) {
+                            if (isLoadingOlderHistory) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.History,
+                                    contentDescription = if (isBn) "পুরনো বিল লোড করুন" else "Load older bills",
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                            }
+                            Text(
+                                text = if (isLoadingOlderHistory) {
+                                    if (isBn) "পুরনো বিল লোড হচ্ছে..." else "Loading older bills..."
+                                } else {
+                                    if (isBn) "পুরনো বিল লোড করুন (>৩০ দিন)" else "Load older bills (>30 days)"
+                                },
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
                 item(key = "sales_history_list_bottom_inset") {
                     val safeBottom = WindowInsets.safeDrawing
                         .union(WindowInsets.navigationBars)
@@ -1545,15 +1819,18 @@ internal fun PaymentModeChip(paymentMode: String) {
         isBn = isBn,
         configuredModes = storeInfoState.paymentModes
     )
-    val bgColor = when (behavior) {
-        com.example.data.model.PaymentModeBehavior.CASH_LIKE -> appColors.lightGreenTint
-        com.example.data.model.PaymentModeBehavior.UPI_LIKE -> appColors.infoTint
-        com.example.data.model.PaymentModeBehavior.CREDIT -> appColors.lightRedTint
+    val isSplit = paymentMode.trim().equals(com.example.data.model.PaymentModeRegistry.ID_SPLIT, ignoreCase = true)
+    val bgColor = when {
+        isSplit -> MaterialTheme.colorScheme.secondaryContainer
+        behavior == com.example.data.model.PaymentModeBehavior.CASH_LIKE -> appColors.lightGreenTint
+        behavior == com.example.data.model.PaymentModeBehavior.UPI_LIKE -> appColors.infoTint
+        else -> appColors.lightRedTint
     }
-    val textColor = when (behavior) {
-        com.example.data.model.PaymentModeBehavior.CASH_LIKE -> appColors.successGreen
-        com.example.data.model.PaymentModeBehavior.UPI_LIKE -> appColors.infoAccent
-        com.example.data.model.PaymentModeBehavior.CREDIT -> appColors.dangerAccent
+    val textColor = when {
+        isSplit -> MaterialTheme.colorScheme.onSecondaryContainer
+        behavior == com.example.data.model.PaymentModeBehavior.CASH_LIKE -> appColors.successGreen
+        behavior == com.example.data.model.PaymentModeBehavior.UPI_LIKE -> appColors.infoAccent
+        else -> appColors.dangerAccent
     }
     Surface(
         shape = RoundedCornerShape(6.dp),
@@ -1601,6 +1878,138 @@ private fun HistorySummaryPill(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+}
+
+@Composable
+private fun DuplicateComparisonBillCard(
+    title: String,
+    sale: Sale,
+    items: List<SaleItem>,
+    profit: Double,
+    productMap: Map<String, Product>,
+    dateFormat: SimpleDateFormat,
+    accentColor: Color,
+    tintColor: Color,
+    isBn: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val appColors = MaterialTheme.appColors
+    val billNo = BengaliReceiptTranslator.formatBillNumber(sale.id)
+    val timeText = dateFormat.format(Date(sale.datetime))
+        .replace("AM", "am")
+        .replace("PM", "pm")
+    val custName = sale.customerName.ifBlank { if (isBn) "খুচরা ক্রেতা" else "Walk-in Customer" }
+    val staffName = sale.staffName.ifBlank { sale.staffId }.ifBlank { "-" }
+    val deviceName = sale.createdByDeviceName.ifBlank { sale.createdByDeviceId }.ifBlank { "-" }
+
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = appColors.elevatedSurface,
+        border = BorderStroke(1.2.dp, accentColor),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = tintColor
+            ) {
+                Text(
+                    text = title,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = accentColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+            }
+            Text(
+                text = billNo,
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 13.sp,
+                color = appColors.navyPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = timeText,
+                fontSize = 10.5.sp,
+                color = appColors.textSecondary
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                PaymentModeChip(paymentMode = sale.paymentMode)
+            }
+            Text(
+                text = custName,
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = appColors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "${if (isBn) "কর্মী" else "Staff"}: $staffName",
+                fontSize = 10.5.sp,
+                color = appColors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = "${if (isBn) "ডিভাইস" else "Device"}: $deviceName",
+                fontSize = 10.5.sp,
+                color = appColors.textSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            HorizontalDivider(color = appColors.cardBorder)
+            Text(
+                text = PnlCalculations.formatInr(sale.finalAmount),
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 14.sp,
+                color = accentColor
+            )
+            Text(
+                text = "${if (isBn) "লাভ" else "Profit"}: ${PnlCalculations.formatInr(profit)}",
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = appColors.textSecondary
+            )
+            if (items.isNotEmpty()) {
+                HorizontalDivider(color = appColors.cardBorder)
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    items.forEach { item ->
+                        val product = productMap[item.productId]
+                        val name = if (isBn) {
+                            item.productNameBn.ifBlank { product?.nameBn.orEmpty() }
+                                .ifBlank { item.productNameEn.ifBlank { product?.nameEn.orEmpty() } }
+                        } else {
+                            item.productNameEn.ifBlank { product?.nameEn.orEmpty() }
+                                .ifBlank { item.productNameBn.ifBlank { product?.nameBn.orEmpty() } }
+                        }.ifBlank { "Item" }
+                        val qtyStr = if (item.quantity % 1.0 == 0.0) {
+                            "${item.quantity.toLong()}"
+                        } else {
+                            String.format(Locale.US, "%.2f", item.quantity).trimEnd('0').trimEnd('.')
+                        }
+                        val sub = if (item.subtotal > 0.0) item.subtotal else item.unitPrice * item.quantity
+                        Text(
+                            text = "$name × $qtyStr • ${PnlCalculations.formatInr(sub)}",
+                            fontSize = 10.sp,
+                            color = appColors.textPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
         }
     }
 }

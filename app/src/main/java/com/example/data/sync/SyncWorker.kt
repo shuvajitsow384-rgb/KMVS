@@ -5,7 +5,9 @@ import android.util.Log
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -64,6 +66,27 @@ class SyncWorker(
     companion object {
         private const val TAG = "AmarDukanSyncWorker"
         private const val WORK_NAME = "amar_dukan_periodic_sync"
+        private const val ONE_TIME_WORK_NAME = "amar_dukan_immediate_sync"
+
+        fun enqueueOneTimeSync(context: Context) {
+            runCatching {
+                val constraints = Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.CONNECTED)
+                    .build()
+
+                val request = OneTimeWorkRequestBuilder<SyncWorker>()
+                    .setConstraints(constraints)
+                    .build()
+
+                WorkManager.getInstance(context).enqueueUniqueWork(
+                    ONE_TIME_WORK_NAME,
+                    ExistingWorkPolicy.REPLACE,
+                    request
+                )
+            }.onFailure {
+                Log.w(TAG, "enqueueOneTimeSync skipped: ${it.message}")
+            }
+        }
 
         fun schedulePeriodicSync(context: Context) {
             val constraints = Constraints.Builder()
@@ -84,6 +107,7 @@ class SyncWorker(
         fun cancelPeriodicSync(context: Context) {
             runCatching {
                 WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+                WorkManager.getInstance(context).cancelUniqueWork(ONE_TIME_WORK_NAME)
             }
         }
     }

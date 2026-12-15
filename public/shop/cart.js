@@ -826,7 +826,10 @@ export const SHOP_STRINGS = {
   reorderAddedToast: ["Added {n} item(s) to cart", "কার্টে {n}টি পণ্য যোগ হয়েছে"],
   reorderPartialToast: ["Added {n} item(s) to cart ({skipped} unavailable)", "কার্টে {n}টি পণ্য যোগ হয়েছে ({skipped}টি স্টকে নেই)"],
   reorderAdjustedToast: ["Added {n} item(s) to cart (some quantities adjusted to stock)", "কার্টে {n}টি পণ্য যোগ হয়েছে (স্টক অনুযায়ী কিছু পরিমাণ সমন্বিত)"],
-  reorderEmptyToast: ["Items from this order are currently out of stock.", "এই অর্ডারের পণ্যগুলো বর্তমানে স্টকে নেই।"]
+  reorderEmptyToast: ["Items from this order are currently out of stock.", "এই অর্ডারের পণ্যগুলো বর্তমানে স্টকে নেই।"],
+  refreshCatalogBtn: ["Refresh", "রিফ্রেশ"],
+  refreshingCatalogBtn: ["Refreshing…", "রিফ্রেশ হচ্ছে…"],
+  catalogRefreshedToast: ["Catalog refreshed", "ক্যাটালগ রিফ্রেশ হয়েছে"]
 };
 
 export function computeOptionDiscount(product, option) {

@@ -360,7 +360,7 @@ fun ReceiptPaperCard(
                         )
                     ) {
                         Text(
-                            text = BengaliReceiptTranslator.translatePaymentMode(sale.paymentMode, isBn),
+                            text = BengaliReceiptTranslator.translateSalePaymentMode(sale, isBn),
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,
                             color = if (totals.isCreditOrDue) Color(0xFFB91C1C) else Color(0xFF166534),

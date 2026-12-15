@@ -27,6 +27,8 @@ import com.example.util.CategoryPolicy
 import com.example.util.FullStoreTransferBundle
 import com.example.util.ProductRecoveryEngine
 import com.example.util.TransferScopeSelection
+import com.example.util.getDocumentTracked
+import com.example.util.getQueryTracked
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.firebase.FirebaseApp
@@ -303,7 +305,9 @@ object LegacyFirebaseReader {
             val expenses = mutableListOf<Expense>()
 
             suspend fun getDocsSafe(collectionName: String, required: Boolean = false) = try {
-                firestore.collection(collectionName).get(Source.DEFAULT).await().documents
+                firestore.collection(collectionName)
+                    .getQueryTracked(context, "legacy:$collectionName", Source.DEFAULT)
+                    .documents
             } catch (e: CancellationException) {
                 throw e
             } catch (e: FirebaseFirestoreException) {
@@ -356,8 +360,7 @@ object LegacyFirebaseReader {
                 try {
                     val profileDoc = firestore.collection("store_settings")
                         .document("main_store_profile")
-                        .get(Source.DEFAULT)
-                        .await()
+                        .getDocumentTracked(context, "legacy:store_settings/main_store_profile", Source.DEFAULT)
                     val rawCats = (profileDoc.get("productCategories") as? List<*>)
                         ?.mapNotNull { it?.toString()?.trim()?.takeIf { c -> c.isNotEmpty() } }
                         .orEmpty()
@@ -415,8 +418,7 @@ object LegacyFirebaseReader {
                             val pubSnap = firestore.collection("customers")
                                 .document(cust.id)
                                 .collection("public_ledger")
-                                .get(Source.DEFAULT)
-                                .await()
+                                .getQueryTracked(context, "legacy:public_ledger", Source.DEFAULT)
                             pubSnap.documents.mapNotNullTo(ledgerEntries) { doc ->
                                 FirestoreDocMappers.docToLedgerEntry(doc)?.let { entry ->
                                     if (entry.partyId.isBlank()) entry.copy(partyId = cust.id, partyType = "CUSTOMER")

@@ -1,5 +1,12 @@
-import { collection, doc, getDoc, onSnapshot, serverTimestamp, setDoc } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+import { collection, doc, serverTimestamp, setDoc } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { db } from "/khata/firebase-config.js";
+import { initReadCounterDebugFooter, trackedGetDoc, trackedGetDocs } from "/shop/firestore-reads.js";
+import { bindThemeToggleButton, initSharedTheme, loadSharedLang, saveSharedLang } from "/shared/theme.js";
+import {
+  buildSafeUpiUrl, buildSingleBillWhatsAppText, buildStandaloneKhataWhatsAppText,
+  buildWhatsAppShareUrl, computeKhataHealthMetrics, extractAvailableMonths,
+  filterStandaloneKhataEntries, reconcileLocalClaims
+} from "/shared/web-helpers.js";
 
 const VPA_REGEX = /^[A-Za-z0-9._-]{2,}@[A-Za-z0-9.-]{2,}$/;
 const PLACEHOLDER_VPAS = new Set(["kalimata.store@upi", "kalimata@upi", "yourupi@upi", "yourname@upi", "yourname@bank", "example@upi", "test@upi", "demo@upi", "placeholder@upi", "store@upi", "name@handle"]);
@@ -21,6 +28,8 @@ const STRINGS = {
   loadingDesc: ["Fetching latest transactions and balance.", "সর্বশেষ লেনদেন এবং বকেয়া হিসাব আনা হচ্ছে।"],
   invalidLinkTitle: ["Link not valid", "লিঙ্কটি বৈধ নয়"],
   invalidLinkDesc: ["This Khata link is invalid, expired, or has been revoked. Please ask the store for a fresh link.", "এই খাতা লিঙ্কটি সঠিক নয়, মেয়াদ শেষ হয়েছে বা বাতিল করা হয়েছে। অনুগ্রহ করে দোকান থেকে নতুন লিঙ্ক নিন।"],
+  loadErrTitle: ["Could not load your Khata", "আপনার খাতা লোড করা যায়নি"],
+  loadErrDesc: ["Please check your internet connection and try again.", "অনুগ্রহ করে ইন্টারনেট সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।"],
   technicalDetails: ["Technical details", "প্রযুক্তিগত বিবরণ"],
   totalDue: ["Total due", "মোট বকেয়া"],
   liveLabel: ["Live", "লাইভ"],
@@ -94,24 +103,43 @@ const STRINGS = {
   paymentModeLabel: ["Payment mode", "পেমেন্ট মাধ্যম"],
   noteFieldLabel: ["Note", "নোট"],
   balanceFlowLabel: ["Balance", "ব্যালেন্স"],
-  noSearchMatches: ["No transactions match your search.", "আপনার খোঁজার সাথে কোনো লেনদেন মেলেনি।"]
+  noSearchMatches: ["No transactions match your search.", "আপনার খোঁজার সাথে কোনো লেনদেন মেলেনি।"],
+  refreshBtn: ["Refresh", "রিফ্রেশ"],
+  paidProgressLabel: ["Repayment progress", "পরিশোধের অগ্রগতি"],
+  payNowShort: ["Pay Now", "পেমেন্ট করুন"],
+  shareSummaryBtn: ["WhatsApp", "শেয়ার"],
+  claimTrackerTitle: ["Your Payment Reports", "আপনার পেমেন্ট রিপোর্ট"],
+  claimStatusPending: ["Pending Review", "যাচাইয়ের অপেক্ষায়"],
+  claimStatusConfirmed: ["Confirmed", "নিশ্চিত হয়েছে"],
+  payChipFull: ["Full Due", "সম্পূর্ণ বাকি"],
+  payChipCustom: ["Custom", "নিজের মতো"],
+  customAmtLabel: ["Enter amount (₹)", "টাকা লিখুন (₹)"],
+  openUpiAppBtn: ["Open in UPI App", "UPI অ্যাপে খুলুন"],
+  monthAll: ["All Time", "সব সময়"],
+  monthThis: ["This Month", "এই মাস"],
+  monthLast: ["Last Month", "গত মাস"],
+  month7d: ["Last 7 Days", "গত ৭ দিন"],
+  billDrawerTitle: ["Bill Details", "বিলের বিবরণ"],
+  viewBillBtn: ["View Bill ↗", "বিল দেখুন ↗"],
+  shareBillWaBtn: ["Share Bill", "বিল শেয়ার"],
+  printBillBtn: ["Print Bill", "বিল প্রিন্ট"],
+  refreshedToast: ["Khata updated", "খাতা আপডেট হয়েছে"]
 };
 
 const state = {
-  lang: "en", token: "", customerId: "", customerName: "", storeName: "KMVS", storePhone: "",
-  upiVpa: "", entries: [], txFilter: "ALL", searchQuery: "", expandedIds: new Set(),
+  lang: loadSharedLang(), token: "", customerId: "", customerName: "", storeName: "KMVS", storePhone: "",
+  upiVpa: "", entries: [], txFilter: "ALL", monthFilter: "ALL", searchQuery: "", expandedIds: new Set(),
   currentDue: 0, totalDebit: 0, totalCredit: 0,
+  payChipMode: "FULL", selectedPayAmount: 0, activeDrawerRow: null,
   lastUpdated: null, lastQrUrl: "", submitting: false, readingFile: false,
   filePickSeq: 0, screenshotDataUrl: "", screenshotRawBytes: 0,
-  activeClaimId: "", claimSentOnce: false, lastReportedClaim: null,
-  lastSuccessAmount: null, claimCooldownUntil: 0, cooldownTimerId: null,
-  unsubscribeLedger: null
+  activeClaimId: "", claimSentOnce: false, lastReportedClaim: null, localClaims: [],
+  lastSuccessAmount: null, claimCooldownUntil: 0, cooldownTimerId: null
 };
 
 const $ = (id) => document.getElementById(id);
 const t = (key) => (STRINGS[key] ? STRINGS[key][state.lang === "bn" ? 1 : 0] : key);
 const toBnDigits = (s) => String(s).replace(/\d/g, (d) => "০১২৩৪৫৬৭৮৯"[Number(d)]);
-const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const makeErr = (msg, key) => Object.assign(new Error(msg), key ? { userMessageKey: key } : {});
 
 function makeEl(tag, className, text) {
@@ -270,9 +298,13 @@ function showToast(msg) {
   showToast.timer = setTimeout(() => el.classList.add("hidden"), 2600);
 }
 
-/* ---------- Last Claim Persistence & Cooldown UI ---------- */
+/* ---------- Local Claims History & Cooldown UI ---------- */
 function getLastClaimStorageKey() {
   return `kmvs_khata_last_claim_${state.customerId || state.token || "default"}`;
+}
+
+function getClaimListStorageKey() {
+  return `kmvs_khata_claims_${state.customerId || state.token || "default"}`;
 }
 
 function saveLastReportedClaim(claimInfo) {
@@ -280,19 +312,74 @@ function saveLastReportedClaim(claimInfo) {
   try {
     sessionStorage.setItem(getLastClaimStorageKey(), JSON.stringify(claimInfo));
   } catch { /* ignore storage restrictions */ }
+  const nextList = [claimInfo, ...state.localClaims.filter((c) => c.claimId !== claimInfo.claimId)].slice(0, 5);
+  state.localClaims = nextList;
+  try {
+    localStorage.setItem(getClaimListStorageKey(), JSON.stringify(nextList));
+  } catch { /* ignore storage restrictions */ }
 }
 
 function loadLastReportedClaim() {
   try {
+    const rawList = localStorage.getItem(getClaimListStorageKey());
+    if (rawList) {
+      const arr = JSON.parse(rawList);
+      if (Array.isArray(arr)) {
+        state.localClaims = arr.filter((c) => c && Number.isFinite(c.amount) && c.amount > 0 && Number.isFinite(c.reportedAt)).slice(0, 5);
+      }
+    }
+  } catch { /* ignore */ }
+  try {
     const raw = sessionStorage.getItem(getLastClaimStorageKey());
-    if (!raw) return;
-    const parsed = JSON.parse(raw);
-    if (parsed && Number.isFinite(parsed.amount) && parsed.amount > 0 && Number.isFinite(parsed.reportedAt)) {
-      state.lastReportedClaim = parsed;
-      const remaining = parsed.reportedAt + CLAIM_COOLDOWN_MS - Date.now();
-      if (remaining > 0) startClaimCooldown(parsed.reportedAt + CLAIM_COOLDOWN_MS);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && Number.isFinite(parsed.amount) && parsed.amount > 0 && Number.isFinite(parsed.reportedAt)) {
+        state.lastReportedClaim = parsed;
+        if (!state.localClaims.some((c) => c.claimId === parsed.claimId)) {
+          state.localClaims = [parsed, ...state.localClaims].slice(0, 5);
+        }
+        const remaining = parsed.reportedAt + CLAIM_COOLDOWN_MS - Date.now();
+        if (remaining > 0) startClaimCooldown(parsed.reportedAt + CLAIM_COOLDOWN_MS);
+      }
     }
   } catch { /* ignore storage restrictions */ }
+}
+
+function renderClaimTracker() {
+  const card = $("claimTrackerCard");
+  const list = $("claimTrackerList");
+  const countChip = $("claimTrackerCount");
+  if (!card || !list) return;
+  if (!state.localClaims.length) {
+    card.classList.add("hidden");
+    list.replaceChildren();
+    return;
+  }
+  const normalizedLedger = state.entries.map((r) => ({
+    type: r.isPayment ? "CREDIT" : "DEBIT",
+    amount: r.amount,
+    timestampMs: r.datetime
+  }));
+  const reconciled = reconcileLocalClaims(state.localClaims, normalizedLedger);
+  list.replaceChildren();
+  for (const item of reconciled) {
+    const li = makeEl("li", "claim-tracker-item");
+    const left = makeEl("div", "claim-tracker-left");
+    left.append(makeEl("strong", "claim-tracker-amt", formatMoney(item.amount)));
+    const metaParts = [formatDateTime(item.reportedAt)];
+    if (item.note) metaParts.push(item.note);
+    left.append(makeEl("span", "claim-tracker-meta", metaParts.join(" • ")));
+    const isConfirmed = item.status === "confirmed";
+    const pill = makeEl(
+      "span",
+      `claim-status-pill ${isConfirmed ? "is-confirmed" : "is-pending"}`,
+      isConfirmed ? t("claimStatusConfirmed") : t("claimStatusPending")
+    );
+    li.append(left, pill);
+    list.append(li);
+  }
+  if (countChip) countChip.textContent = state.lang === "bn" ? toBnDigits(reconciled.length) : String(reconciled.length);
+  card.classList.remove("hidden");
 }
 
 function ensureDynamicClaimUi() {
@@ -359,12 +446,91 @@ function startClaimCooldown(untilMs) {
   state.cooldownTimerId = setInterval(updatePaidButtonCooldownUi, 500);
 }
 
+function resolveSelectedPayAmount() {
+  const due = Math.max(0, Math.round(state.currentDue * 100) / 100);
+  if (state.payChipMode === "500") return Math.min(due > 0 ? due : 500, 500);
+  if (state.payChipMode === "200") return Math.min(due > 0 ? due : 200, 200);
+  if (state.payChipMode === "CUSTOM") {
+    const parsed = Number.parseFloat($("upiCustomAmtInput")?.value || "");
+    if (Number.isFinite(parsed) && parsed > 0) return Math.round(parsed * 100) / 100;
+    return due;
+  }
+  return due;
+}
+
+function updateDynamicUpiQrUi() {
+  const hasDue = state.currentDue > 0.005;
+  const hasValidUpi = Boolean(state.upiVpa);
+  if (!hasDue || !hasValidUpi) return;
+
+  const amt = resolveSelectedPayAmount();
+  state.selectedPayAmount = amt;
+
+  document.querySelectorAll(".upi-amt-chip").forEach((chip) => {
+    const mode = chip.getAttribute("data-amt-mode");
+    chip.classList.toggle("active", mode === state.payChipMode);
+    if (mode === "500") chip.classList.toggle("hidden", state.currentDue <= 500.01);
+    if (mode === "200") chip.classList.toggle("hidden", state.currentDue <= 200.01);
+  });
+  $("upiCustomAmtWrap")?.classList.toggle("hidden", state.payChipMode !== "CUSTOM");
+
+  const safeUrl = buildSafeUpiUrl({
+    vpa: state.upiVpa,
+    payeeName: state.storeName || "Store",
+    amount: amt,
+    note: `Khata Payment ${state.token.slice(0, 8).toUpperCase()}`
+  });
+  state.lastQrUrl = safeUrl || buildDynamicUpiUrl(state.upiVpa, state.storeName, amt);
+  $("qrAmountPill").textContent = formatMoney(amt);
+  $("upiIdValue").textContent = state.upiVpa;
+
+  const openUpiBtn = $("openUpiAppBtn");
+  if (openUpiBtn) {
+    if (safeUrl) {
+      openUpiBtn.href = safeUrl;
+      openUpiBtn.classList.remove("hidden");
+    } else {
+      openUpiBtn.classList.add("hidden");
+    }
+  }
+  if (state.lastQrUrl) renderQrToCanvas($("upiQrCanvas"), state.lastQrUrl, 12);
+}
+
+function renderMonthFilterBar() {
+  const bar = $("txMonthFilterBar");
+  if (!bar) return;
+  bar.replaceChildren();
+  const presets = [
+    { key: "ALL", label: t("monthAll") },
+    { key: "THIS_MONTH", label: t("monthThis") },
+    { key: "LAST_MONTH", label: t("monthLast") },
+    { key: "LAST_7D", label: t("month7d") }
+  ];
+  const normalizedForMonths = state.entries.map((r) => ({ timestampMs: r.datetime }));
+  const dynamicMonths = extractAvailableMonths(normalizedForMonths, state.lang, 5);
+  const allChips = [...presets, ...dynamicMonths.map((m) => ({ key: m.key, label: m.label }))];
+
+  for (const chipDef of allChips) {
+    const btn = makeEl("button", `tx-month-chip${state.monthFilter === chipDef.key ? " active" : ""}`, chipDef.label);
+    btn.type = "button";
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-selected", String(state.monthFilter === chipDef.key));
+    btn.addEventListener("click", () => {
+      state.monthFilter = chipDef.key;
+      renderMonthFilterBar();
+      renderTransactionsList();
+    });
+    bar.append(btn);
+  }
+}
+
 function applyTranslations() {
   document.documentElement.lang = state.lang === "bn" ? "bn" : "en";
   document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.getAttribute("data-i18n")); });
   document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => { el.setAttribute("placeholder", t(el.getAttribute("data-i18n-placeholder"))); });
   $("langEnBtn").classList.toggle("active", state.lang === "en");
   $("langBnBtn").classList.toggle("active", state.lang === "bn");
+  themeToggleHandle?.refresh?.();
   const retryBtn = $("retryClaimBtn");
   if (retryBtn) retryBtn.textContent = t("tryAgainBtn");
   if (state.lastSuccessAmount !== null) {
@@ -372,7 +538,9 @@ function applyTranslations() {
   }
   renderStatement();
   renderLastClaimNotes();
+  renderClaimTracker();
   updatePaidButtonCooldownUi();
+  if (state.activeDrawerRow) renderBillDrawer(state.activeDrawerRow);
 }
 
 function renderStatement() {
@@ -395,6 +563,21 @@ function renderStatement() {
   $("totalDebitText").textContent = formatMoney(state.totalDebit);
   $("totalCreditText").textContent = formatMoney(state.totalCredit);
 
+  // Visual Paid Ratio Meter
+  const health = computeKhataHealthMetrics({
+    currentDue: state.currentDue,
+    totalCharged: state.totalDebit,
+    totalPaid: state.totalCredit
+  });
+  const pctEl = $("khataHealthPct");
+  const fillEl = $("khataHealthBarFill");
+  if (pctEl) pctEl.textContent = `${state.lang === "bn" ? toBnDigits(health.paidPercent) : health.paidPercent}%`;
+  if (fillEl) {
+    fillEl.style.width = `${health.paidPercent}%`;
+    fillEl.classList.toggle("is-full", health.paidPercent >= 100);
+  }
+  $("heroPayNowBtn")?.classList.toggle("hidden", !hasDue);
+
   const hasValidUpi = Boolean(state.upiVpa);
   $("paySection").classList.toggle("hidden", !hasDue);
   $("paidOnlySection").classList.toggle("hidden", hasDue);
@@ -402,10 +585,7 @@ function renderStatement() {
     $("upiReadyBox").classList.toggle("hidden", !hasValidUpi);
     $("upiMissingBox").classList.toggle("hidden", hasValidUpi);
     if (hasValidUpi) {
-      state.lastQrUrl = buildDynamicUpiUrl(state.upiVpa, state.storeName, due);
-      $("qrAmountPill").textContent = formatMoney(due);
-      $("upiIdValue").textContent = state.upiVpa;
-      if (state.lastQrUrl) renderQrToCanvas($("upiQrCanvas"), state.lastQrUrl, 12);
+      updateDynamicUpiQrUi();
     }
   }
 
@@ -441,6 +621,8 @@ function renderStatement() {
     chip.setAttribute("aria-selected", String(active));
   });
 
+  renderMonthFilterBar();
+  renderClaimTracker();
   renderTransactionsList();
 }
 
@@ -565,13 +747,97 @@ function buildExpandedDetailsPanel(row, fallbackBillTag) {
   return panel;
 }
 
-function renderTransactionsList() {
-  const queryLower = state.searchQuery.trim().toLowerCase();
-  const visibleRows = state.entries.filter((r) => {
-    if (state.txFilter === "DEBIT" && r.isPayment) return false;
-    if (state.txFilter === "PAYMENT" && !r.isPayment) return false;
-    return entryMatchesSearch(r, queryLower);
+function renderBillDrawer(row) {
+  if (!row) return;
+  const refTag = row.referenceId ? row.referenceId.slice(-6).toUpperCase() : "";
+  const billLabel = row.billNo ? `${t("billPrefix")} ${row.billNo}` : (refTag ? `${t("billPrefix")} #${refTag}` : t("billDrawerTitle"));
+  $("billDrawerTitle").textContent = billLabel;
+  $("billDrawerSub").textContent = `${row.isPayment ? t("creditTag") : t("debitTag")} • ${formatDateTime(row.datetime)}`;
+  const body = $("billDrawerBody");
+  body.replaceChildren(buildExpandedDetailsPanel(row, refTag));
+}
+
+function openBillDrawer(row) {
+  state.activeDrawerRow = row;
+  renderBillDrawer(row);
+  $("billDrawerBackdrop")?.classList.remove("hidden");
+}
+
+function closeBillDrawer() {
+  state.activeDrawerRow = null;
+  $("billDrawerBackdrop")?.classList.add("hidden");
+  $("billDrawerBackdrop")?.classList.remove("print-active-bill");
+  document.body.classList.remove("print-single-bill");
+}
+
+function handleShareSummaryWhatsApp() {
+  const mappedEntries = state.entries.map((r) => ({
+    type: r.isPayment ? "CREDIT" : "DEBIT",
+    amount: r.amount,
+    description: r.note || (r.billNo ? `Bill ${r.billNo}` : (r.isPayment ? t("defaultCreditDesc") : t("defaultDebitDesc")))
+  }));
+  const msg = buildStandaloneKhataWhatsAppText({
+    storeName: state.storeName || "KMVS",
+    customerName: state.customerName || "",
+    currentDue: state.currentDue,
+    totalCharged: state.totalDebit,
+    totalPaid: state.totalCredit,
+    entries: mappedEntries,
+    lang: state.lang,
+    khataUrl: window.location.href
   });
+  window.open(buildWhatsAppShareUrl(state.storePhone, msg), "_blank", "noopener,noreferrer");
+}
+
+function handleShareDrawerBillWhatsApp() {
+  const row = state.activeDrawerRow;
+  if (!row) return;
+  const items = Array.isArray(row.items)
+    ? row.items.map((it) => ({
+        name: state.lang === "bn" && it.nb ? it.nb : it.n,
+        qty: it.q,
+        unit: "",
+        lineTotal: it.a
+      }))
+    : [];
+  const msg = buildSingleBillWhatsAppText({
+    storeName: state.storeName || "KMVS",
+    customerName: state.customerName || "",
+    entry: {
+      type: row.isPayment ? "CREDIT" : "DEBIT",
+      billNo: row.billNo || (row.referenceId ? row.referenceId.slice(-6).toUpperCase() : ""),
+      dateText: formatDateTime(row.datetime),
+      amount: row.amount,
+      balanceAfter: row.runningBalance,
+      items
+    },
+    lang: state.lang
+  });
+  window.open(buildWhatsAppShareUrl(state.storePhone, msg), "_blank", "noopener,noreferrer");
+}
+
+function renderTransactionsList() {
+  const typeFilterMapped = state.txFilter === "PAYMENT" ? "CREDIT" : state.txFilter;
+  const normalizedRows = state.entries.map((r) => ({
+    ...r,
+    type: r.isPayment ? "CREDIT" : "DEBIT",
+    timestampMs: r.datetime,
+    description: r.note || "",
+    itemsForSearch: Array.isArray(r.items)
+      ? r.items.map((it) => ({ name: `${it.n || ""} ${it.nb || ""}`, unit: it.q || "" }))
+      : []
+  }));
+  const filteredIds = new Set(
+    filterStandaloneKhataEntries(
+      normalizedRows.map((r) => ({ ...r, items: r.itemsForSearch })),
+      {
+        typeFilter: typeFilterMapped,
+        monthFilter: state.monthFilter,
+        searchQuery: state.searchQuery
+      }
+    ).map((r) => r.id)
+  );
+  const visibleRows = state.entries.filter((r) => filteredIds.has(r.id));
 
   const listEl = $("txList");
   listEl.replaceChildren();
@@ -579,7 +845,7 @@ function renderTransactionsList() {
   if (emptyTextEl) {
     emptyTextEl.textContent = state.entries.length === 0
       ? t("noTransactions")
-      : (queryLower ? t("noSearchMatches") : t("noFilteredTransactions"));
+      : (state.searchQuery.trim() ? t("noSearchMatches") : t("noFilteredTransactions"));
   }
   $("txEmptyState").classList.toggle("hidden", visibleRows.length > 0);
 
@@ -610,51 +876,45 @@ function renderTransactionsList() {
       makeEl("div", "tx-running", `${t("balPrefix")} ${formatSignedMoney(row.runningBalance)}`)
     );
     mainRow.append(left, right);
+    mainRow.style.cursor = "pointer";
+    mainRow.addEventListener("click", () => openBillDrawer(row));
     li.append(mainRow);
 
-    const isExpanded = state.expandedIds.has(row.id);
-    const toggleBtn = makeEl(
-      "button",
-      "tx-details-toggle",
-      isExpanded ? t("detailsHide") : t("detailsShow")
-    );
-    toggleBtn.type = "button";
-    toggleBtn.setAttribute("aria-expanded", String(isExpanded));
-    toggleBtn.addEventListener("click", () => {
-      if (state.expandedIds.has(row.id)) state.expandedIds.delete(row.id);
-      else state.expandedIds.add(row.id);
-      renderTransactionsList();
-    });
-    li.append(toggleBtn);
+    const viewBillBtn = makeEl("button", "tx-details-toggle", t("viewBillBtn"));
+    viewBillBtn.type = "button";
+    viewBillBtn.addEventListener("click", () => openBillDrawer(row));
+    li.append(viewBillBtn);
 
-    if (isExpanded) {
-      li.append(buildExpandedDetailsPanel(row, refTag));
-    }
     listEl.append(li);
   }
 }
 
-function showInvalidLink(reason) {
+function showInvalidLink(reason, allowRetry = false) {
   $("loadingView").classList.add("hidden");
   $("statementView").classList.add("hidden");
   $("invalidView").classList.remove("hidden");
+  $("invalidTitle").textContent = t(allowRetry ? "loadErrTitle" : "invalidLinkTitle");
+  $("invalidDesc").textContent = t(allowRetry ? "loadErrDesc" : "invalidLinkDesc");
+  $("khataRetryBtn")?.classList.toggle("hidden", !allowRetry);
   $("invalidTechText").textContent = reason || "";
   $("invalidTechDetails").classList.toggle("hidden", !reason);
 }
 
 async function loadKhataPage() {
   const token = extractShareToken();
-  if (!token) { showInvalidLink("Missing or malformed share token in URL."); return; }
+  if (!token) { showInvalidLink("Missing or malformed share token in URL.", false); return; }
   state.token = token;
+  $("invalidView").classList.add("hidden");
+  $("loadingView").classList.remove("hidden");
   try {
-    const shareSnap = await getDoc(doc(db, "shareLinks", token));
-    if (!shareSnap.exists()) { showInvalidLink(`shareLinks/${token} not found.`); return; }
+    const shareSnap = await trackedGetDoc(doc(db, "shareLinks", token), "shareLinks");
+    if (!shareSnap.exists()) { showInvalidLink(`shareLinks/${token} not found.`, false); return; }
     const linkData = shareSnap.data() || {};
     const revoked = linkData.revoked === true || linkData.active === false || String(linkData.status || "").toLowerCase() === "revoked";
     const expiresAt = parseTimestampMs(linkData.expiresAt);
     const customerId = String(linkData.customerId || "").trim();
     if (revoked || (expiresAt > 0 && expiresAt < Date.now()) || !customerId) {
-      showInvalidLink("Share link is revoked, expired, or missing customerId.");
+      showInvalidLink("Share link is revoked, expired, or missing customerId.", false);
       return;
     }
     state.customerId = customerId;
@@ -662,7 +922,7 @@ async function loadKhataPage() {
     renderLastClaimNotes();
     updatePaidButtonCooldownUi();
 
-    const storeSnap = await getDoc(doc(db, "store_settings", "main_store_profile"));
+    const storeSnap = await trackedGetDoc(doc(db, "store_settings", "main_store_profile"), "store_settings");
     if (storeSnap.exists()) {
       const s = storeSnap.data() || {};
       state.storeName = String(s.storeName || s.store_name || s.shopName || s.name || "KMVS").trim() || "KMVS";
@@ -671,42 +931,39 @@ async function loadKhataPage() {
     }
     state.customerName = String(linkData.customerName || "").trim();
 
-    state.unsubscribeLedger = onSnapshot(
+    const snapshot = await trackedGetDocs(
       collection(db, "customers", customerId, "public_ledger"),
-      { includeMetadataChanges: false },
-      (snapshot) => {
-        const rawEntries = snapshot.docs.map((d) => {
-          const data = d.data() || {};
-          return {
-            id: String(data.id || d.id), partyType: String(data.partyType || "CUSTOMER"),
-            partyId: String(data.partyId || customerId), partyName: String(data.partyName || ""),
-            type: String(data.type || "DEBIT"), amount: Number(data.amount) || 0,
-            datetime: parseTimestampMs(data.datetime), note: String(data.note || "").trim(),
-            referenceId: String(data.referenceId || "").trim(), dueDate: String(data.dueDate || "").trim(),
-            items: normalizeMirrorItems(data.items),
-            subtotal: optionalNum(data.subtotal),
-            discount: optionalNum(data.discount),
-            total: optionalNum(data.total),
-            paidNow: optionalNum(data.paidNow),
-            dueAdded: optionalNum(data.dueAdded),
-            paymentMode: String(data.paymentMode || "").trim(),
-            billNo: String(data.billNo || "").trim()
-          };
-        });
-        const computed = computeLedgerRows(rawEntries);
-        Object.assign(state, {
-          entries: computed.rowsNewestFirst, currentDue: computed.currentDue,
-          totalDebit: computed.totalDebit, totalCredit: computed.totalCredit, lastUpdated: Date.now()
-        });
-        $("loadingView").classList.add("hidden");
-        $("invalidView").classList.add("hidden");
-        $("statementView").classList.remove("hidden");
-        renderStatement();
-      },
-      (err) => showInvalidLink(`Ledger listener error (${err.code || "unknown"}): ${err.message || err}`)
+      "customers/public_ledger"
     );
+    const rawEntries = snapshot.docs.map((d) => {
+      const data = d.data() || {};
+      return {
+        id: String(data.id || d.id), partyType: String(data.partyType || "CUSTOMER"),
+        partyId: String(data.partyId || customerId), partyName: String(data.partyName || ""),
+        type: String(data.type || "DEBIT"), amount: Number(data.amount) || 0,
+        datetime: parseTimestampMs(data.datetime), note: String(data.note || "").trim(),
+        referenceId: String(data.referenceId || "").trim(), dueDate: String(data.dueDate || "").trim(),
+        items: normalizeMirrorItems(data.items),
+        subtotal: optionalNum(data.subtotal),
+        discount: optionalNum(data.discount),
+        total: optionalNum(data.total),
+        paidNow: optionalNum(data.paidNow),
+        dueAdded: optionalNum(data.dueAdded),
+        paymentMode: String(data.paymentMode || "").trim(),
+        billNo: String(data.billNo || "").trim()
+      };
+    });
+    const computed = computeLedgerRows(rawEntries);
+    Object.assign(state, {
+      entries: computed.rowsNewestFirst, currentDue: computed.currentDue,
+      totalDebit: computed.totalDebit, totalCredit: computed.totalCredit, lastUpdated: Date.now()
+    });
+    $("loadingView").classList.add("hidden");
+    $("invalidView").classList.add("hidden");
+    $("statementView").classList.remove("hidden");
+    renderStatement();
   } catch (err) {
-    showInvalidLink(`Load failed (${err.code || "error"}): ${err.message || err}`);
+    showInvalidLink(`Load failed (${err.code || "error"}): ${err.message || err}`, true);
   }
 }
 
@@ -775,14 +1032,8 @@ async function readBufferOnce(file) {
   return await readBufferWithFileReader(file);
 }
 
-async function readFileBufferWithRetry(file) {
-  try {
-    return await readBufferOnce(file);
-  } catch {
-    setPipelineStage("read", t("statusReadRetry"));
-    await delay(1500);
-    return await readBufferOnce(file);
-  }
+async function readFileBuffer(file) {
+  return await readBufferOnce(file);
 }
 
 async function decodeBitmapFromBuffer(buffer, mimeType) {
@@ -851,7 +1102,7 @@ async function handleFileSelection() {
     }
 
     setPipelineStage("read", t("statusRead"));
-    const rawBuffer = await readFileBufferWithRetry(file);
+    const rawBuffer = await readFileBuffer(file);
     if (pickSeq !== state.filePickSeq) return;
     if (rawBuffer.byteLength < MIN_FILE_BYTES) {
       throw makeErr(`Read buffer too small (${rawBuffer.byteLength} bytes < ${MIN_FILE_BYTES}).`, "errSmallFile");
@@ -908,7 +1159,8 @@ function openClaimModal() {
   resetClaimForm();
   state.activeClaimId = generateNewClaimId();
   state.claimSentOnce = false;
-  if (state.currentDue > 0.005) $("claimAmountInput").value = state.currentDue.toFixed(2);
+  const prefill = state.selectedPayAmount > 0.005 ? state.selectedPayAmount : state.currentDue;
+  if (prefill > 0.005) $("claimAmountInput").value = prefill.toFixed(2);
   $("submitClaimBtn").disabled = false;
   $("claimModalBackdrop").classList.remove("hidden");
   $("claimAmountInput").focus();
@@ -992,8 +1244,9 @@ async function submitActiveClaim() {
     const roundedAmt = Math.round(amount * 100) / 100;
     const now = Date.now();
     state.lastSuccessAmount = roundedAmt;
-    saveLastReportedClaim({ amount: roundedAmt, reportedAt: now, claimId: savedClaimId });
+    saveLastReportedClaim({ amount: roundedAmt, reportedAt: now, claimId: savedClaimId, note });
     renderLastClaimNotes();
+    renderClaimTracker();
     startClaimCooldown(now + CLAIM_COOLDOWN_MS);
 
     const formattedAmt = formatMoney(roundedAmt).replace(/^₹/, "");
@@ -1053,10 +1306,36 @@ function handleDownloadQr() {
   showToast(t("qrDownloaded"));
 }
 
+let themeToggleHandle = null;
+
 function bindEvents() {
   ensureDynamicClaimUi();
-  $("langEnBtn").addEventListener("click", () => { state.lang = "en"; applyTranslations(); });
-  $("langBnBtn").addEventListener("click", () => { state.lang = "bn"; applyTranslations(); });
+  $("langEnBtn").addEventListener("click", () => { state.lang = saveSharedLang("en"); applyTranslations(); });
+  $("langBnBtn").addEventListener("click", () => { state.lang = saveSharedLang("bn"); applyTranslations(); });
+
+  $("heroRefreshBtn")?.addEventListener("click", async () => {
+    await loadKhataPage();
+    showToast(t("refreshedToast"));
+  });
+  $("heroPayNowBtn")?.addEventListener("click", () => {
+    $("paySection")?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
+  $("heroShareWaBtn")?.addEventListener("click", handleShareSummaryWhatsApp);
+  $("shareSummaryWaBtn")?.addEventListener("click", handleShareSummaryWhatsApp);
+  $("heroPrintBtn")?.addEventListener("click", () => window.print());
+
+  document.querySelectorAll(".upi-amt-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      state.payChipMode = chip.getAttribute("data-amt-mode") || "FULL";
+      updateDynamicUpiQrUi();
+      if (state.payChipMode === "CUSTOM") $("upiCustomAmtInput")?.focus();
+    });
+  });
+  $("upiCustomAmtInput")?.addEventListener("input", () => {
+    state.payChipMode = "CUSTOM";
+    updateDynamicUpiQrUi();
+  });
+
   $("copyUpiBtn").addEventListener("click", () => { handleCopyUpi(); });
   $("downloadQrBtn").addEventListener("click", handleDownloadQr);
   $("openClaimBtn").addEventListener("click", openClaimModal);
@@ -1070,6 +1349,22 @@ function bindEvents() {
     clearStoredScreenshot();
     $("claimErrorBox").classList.add("hidden");
   });
+
+  $("closeBillDrawerBtn")?.addEventListener("click", closeBillDrawer);
+  $("billDrawerBackdrop")?.addEventListener("click", (e) => {
+    if (e.target === $("billDrawerBackdrop")) closeBillDrawer();
+  });
+  $("billDrawerWaBtn")?.addEventListener("click", handleShareDrawerBillWhatsApp);
+  $("billDrawerPrintBtn")?.addEventListener("click", () => {
+    document.body.classList.add("print-single-bill");
+    $("billDrawerBackdrop")?.classList.add("print-active-bill");
+    window.print();
+  });
+  window.addEventListener("afterprint", () => {
+    document.body.classList.remove("print-single-bill");
+    $("billDrawerBackdrop")?.classList.remove("print-active-bill");
+  });
+
   document.querySelectorAll(".tx-filter-chip").forEach((chip) => {
     chip.addEventListener("click", () => {
       state.txFilter = chip.getAttribute("data-tx-filter") || "ALL";
@@ -1085,13 +1380,28 @@ function bindEvents() {
   }
   const printBtn = $("printStatementBtn");
   if (printBtn) printBtn.addEventListener("click", () => window.print());
+  $("khataRetryBtn")?.addEventListener("click", () => { void loadKhataPage(); });
   $("claimForm").addEventListener("submit", (e) => { void handleClaimSubmit(e); });
-  window.addEventListener("beforeunload", () => {
-    if (typeof state.unsubscribeLedger === "function") state.unsubscribeLedger();
-    if (state.cooldownTimerId !== null) clearInterval(state.cooldownTimerId);
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (!$("billDrawerBackdrop")?.classList.contains("hidden")) { closeBillDrawer(); return; }
+    if (!$("claimModalBackdrop")?.classList.contains("hidden")) closeClaimModal();
   });
+
+  const cleanupTimers = () => {
+    if (state.cooldownTimerId !== null) {
+      clearInterval(state.cooldownTimerId);
+      state.cooldownTimerId = null;
+    }
+  };
+  window.addEventListener("pagehide", cleanupTimers);
+  window.addEventListener("beforeunload", cleanupTimers);
 }
 
+initSharedTheme();
+themeToggleHandle = bindThemeToggleButton($("themeToggleBtn"), () => state.lang);
+initReadCounterDebugFooter();
 bindEvents();
 applyTranslations();
-loadKhataPage();
+void loadKhataPage();

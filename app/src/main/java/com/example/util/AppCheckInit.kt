@@ -14,6 +14,8 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
+import java.util.concurrent.atomic.AtomicBoolean
+
 private const val TAG = "AppCheckInit"
 
 private const val DEBUG_TOKEN_EXTRA = "FIREBASE_APPCHECK_DEBUG_TOKEN"
@@ -24,6 +26,8 @@ private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 private const val APP_CHECK_PROBE_CACHE_TTL_MS = 60_000L
 private const val APP_CHECK_RATE_LIMIT_BACKOFF_MS = 300_000L
 private const val APP_CHECK_ATTESTATION_FAIL_BACKOFF_MS = 600_000L
+
+private val appCheckProviderInstalled = AtomicBoolean(false)
 
 @Volatile
 private var appCheckProviderLabel: String = "Not Configured"
@@ -57,6 +61,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
 
         if (BuildConfig.DEBUG) {
             val debugToken = intent?.getStringExtra(DEBUG_TOKEN_EXTRA)
+            var updatedSecret = false
 
             if (!debugToken.isNullOrEmpty()) {
                 appCheckIntentTokenProvided = true
@@ -65,22 +70,29 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     "$DEBUG_STORE_PREFIX$persistenceKey",
                     Context.MODE_PRIVATE
                 )
-                // Synchronous commit() ensures DebugAppCheckProviderFactory reads the secret immediately.
-                prefs.edit()
-                    .putString(DEBUG_SECRET_KEY, debugToken)
-                    .commit()
+                val previousSecret = prefs.getString(DEBUG_SECRET_KEY, null)
+                if (previousSecret != debugToken) {
+                    // Synchronous commit() ensures DebugAppCheckProviderFactory reads the secret immediately.
+                    prefs.edit()
+                        .putString(DEBUG_SECRET_KEY, debugToken)
+                        .commit()
+                    updatedSecret = true
+                }
                 Log.d(TAG, "App Check debug secret configured successfully.")
-            } else {
+            } else if (!appCheckProviderInstalled.get()) {
                 appCheckIntentTokenProvided = false
                 Log.w(TAG, "No debug token found in Intent extra.")
             }
 
-            FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
-                DebugAppCheckProviderFactory.getInstance()
-            )
-            appCheckProviderLabel = "DebugAppCheckProviderFactory"
-            Log.d(TAG, "DebugAppCheckProviderFactory installed.")
+            if (updatedSecret || appCheckProviderInstalled.compareAndSet(false, true)) {
+                FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                    DebugAppCheckProviderFactory.getInstance()
+                )
+                appCheckProviderLabel = "DebugAppCheckProviderFactory"
+                Log.d(TAG, "DebugAppCheckProviderFactory installed.")
+            }
         } else {
+            if (appCheckProviderInstalled.get()) return
             val resId = context.resources.getIdentifier(
                 RECAPTCHA_SITE_KEY_RES,
                 "string",
@@ -89,11 +101,13 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             if (resId != 0) {
                 val siteKey = context.getString(resId)
                 if (siteKey.isNotBlank()) {
-                    FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
-                        RecaptchaAppCheckProviderFactory.getInstance()
-                    )
-                    appCheckProviderLabel = "RecaptchaAppCheckProviderFactory"
-                    Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
+                    if (appCheckProviderInstalled.compareAndSet(false, true)) {
+                        FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
+                            RecaptchaAppCheckProviderFactory.getInstance()
+                        )
+                        appCheckProviderLabel = "RecaptchaAppCheckProviderFactory"
+                        Log.d(TAG, "RecaptchaAppCheckProviderFactory installed.")
+                    }
                 } else {
                     appCheckProviderLabel = "Missing recaptcha_site_key"
                     Log.e(TAG, "recaptcha_site_key resource string is blank.")

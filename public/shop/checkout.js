@@ -1,6 +1,7 @@
-import { collection, doc, getDoc, writeBatch } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+import { collection, doc, writeBatch } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { db } from "/shop/firebase-config.js";
 import { fetchCustomerAccountProfile } from "/shop/auth.js";
+import { trackedGetDoc } from "/shop/firestore-reads.js";
 import {
   MAX_CART_ITEMS, MAX_ORDER_TOTAL, computeLineSubtotal, findMatchingPurchaseOption,
   formatErrorDetail, formatLooseQtyLabel, fromSmallIntUnits, isDecimalUnit, isLooseUnit,
@@ -11,6 +12,7 @@ import { createLocationMapController } from "/shop/location-map.js";
 import { normalizeIndianMobile } from "/shop/khata-tab.js";
 import { calculateWebDeliveryPricing, formatPaiseCleanNumber } from "/shop/delivery-pricing.js";
 import { getDefaultAddressText, loadSavedAddresses, saveSavedAddresses, upsertSavedAddress } from "/shop/shop-features.js";
+import { buildShopCartWhatsAppText, buildWhatsAppShareUrl } from "/shared/web-helpers.js";
 
 const OPEN_HOUR = 8;
 const CLOSE_HOUR = 21;
@@ -86,7 +88,8 @@ const S = {
   copy: ["Copy", "কপি"],
   copied: ["Order number copied", "অর্ডার নম্বর কপি হয়েছে"],
   track: ["Track order", "অর্ডার ট্র্যাক করুন"],
-  done: ["Back to Store", "দোকানে ফিরে যান"]
+  done: ["Back to Store", "দোকানে ফিরে যান"],
+  shareOrderWa: ["Send Order on WhatsApp", "WhatsApp-এ অর্ডার পাঠান"]
 };
 
 const I18N_BINDINGS = [
@@ -102,7 +105,8 @@ const I18N_BINDINGS = [
   ["coTotalLabel", "totalLabel"], ["placeOrderBtn", "placeOrder"],
   ["cancelCheckoutBtn", "cancel"], ["coTechSummary", "techDetails"], ["coSuccessTitle", "okTitle"],
   ["coSuccessSub", "okSub"], ["coOrderNumLabel", "orderNum"], ["copyOrderNumBtn", "copy"],
-  ["coSuccessTechSummary", "techDetails"], ["trackOrderLink", "track"], ["coDoneBtn", "done"]
+  ["coSuccessTechSummary", "techDetails"], ["trackOrderLink", "track"], ["coDoneBtn", "done"],
+  ["coShareWaLabel", "shareOrderWa"]
 ];
 const PLACEHOLDER_BINDINGS = [["coNameInput", "namePh"], ["coPhoneInput", "phonePh"], ["coAddrInput", "addrPh"], ["coNoteInput", "notePh"]];
 
@@ -159,7 +163,7 @@ function renderQrToCanvas(canvas, text, borderPx = 12) {
 }
 
 export function createCheckoutController({
-  getLang, getCart, getStoreSettings, getUser, getKhataState, onCartUpdated, onToast, onReturnToCatalog
+  getLang, getCart, getStoreSettings, getUser, getKhataState, onCartUpdated, onOpenCheckout, onOrderPlaced, onToast, onReturnToCatalog
 }) {
   const $ = (id) => document.getElementById(id);
   const tr = (k) => (S[k] ? S[k][getLang() === "bn" ? 1 : 0] : k);
@@ -395,12 +399,19 @@ export function createCheckoutController({
     $("checkoutModalBackdrop").classList.remove("hidden");
     document.body.style.overflow = "hidden";
     try {
-      const profile = await fetchCustomerAccountProfile(user.uid);
+      let profile = typeof onOpenCheckout === "function" ? await onOpenCheckout(user.uid) : null;
+      if (!profile) {
+        profile = await fetchCustomerAccountProfile(user.uid);
+      }
+      syncKhataCreditUi();
       if (profile) {
-        if (profile.name) $("coNameInput").value = profile.name.slice(0, 80);
-        if (profile.phone) $("coPhoneInput").value = profile.phone.slice(0, 10);
-        savedAddressesList = loadSavedAddresses(user.uid, profile.address || "");
-        const bestAddr = getDefaultAddressText(savedAddressesList) || String(profile.address || "").trim();
+        const profName = String(profile.name || "").trim();
+        const profPhone = String(profile.phone || "").trim();
+        const profAddr = String(profile.address || "").trim();
+        if (profName) $("coNameInput").value = profName.slice(0, 80);
+        if (profPhone) $("coPhoneInput").value = profPhone.slice(0, 10);
+        savedAddressesList = loadSavedAddresses(user.uid, profAddr);
+        const bestAddr = getDefaultAddressText(savedAddressesList) || profAddr;
         if (bestAddr) {
           savedProfileAddress = bestAddr.slice(0, 300);
           if (!$("coAddrInput").value.trim()) $("coAddrInput").value = savedProfileAddress;
@@ -448,7 +459,7 @@ export function createCheckoutController({
     const uniqueIds = [...new Set(cartLines.map((l) => l.productId))];
     const freshById = new Map();
     await Promise.all(uniqueIds.map(async (pid) => {
-      const snap = await withTimeout(getDoc(doc(db, "public_catalog", pid)), CATALOG_TIMEOUT_MS, `Product ${pid}`);
+      const snap = await withTimeout(trackedGetDoc(doc(db, "public_catalog", pid), "public_catalog"), CATALOG_TIMEOUT_MS, `Product ${pid}`);
       if (snap.exists()) freshById.set(pid, normalizeProductDoc(snap));
     }));
 
@@ -508,8 +519,11 @@ export function createCheckoutController({
     return { changed: changes.length > 0, changes, nextCart, orderItems, totalAmount, freshById, uniqueIds };
   }
 
-  function showOrderSuccess(orderNumber) {
+  let lastPlacedOrderSnapshot = null;
+
+  function showOrderSuccess(orderNumber, snapshot = null) {
     lastPlacedOrderNumber = orderNumber;
+    lastPlacedOrderSnapshot = snapshot;
     saveCartToStorage([]); onCartUpdated([], new Map(), []);
     $("checkoutFormView").classList.add("hidden");
     $("checkoutSuccessView").classList.remove("hidden");
@@ -649,10 +663,14 @@ export function createCheckoutController({
       } catch (commitErr) {
         if (isRetry && String(commitErr?.code || "").toLowerCase().includes("permission-denied")) {
           let existingSnap = null;
-          try { existingSnap = await getDoc(doc(db, "orders", activeOrderId)); } catch { /* rethrow original */ }
+          try { existingSnap = await trackedGetDoc(doc(db, "orders", activeOrderId), "orders"); } catch { /* rethrow original */ }
           if (existingSnap && existingSnap.exists()) {
             orderSucceeded = true;
-            showOrderSuccess(String(existingSnap.data()?.orderNumber || activeOrderNumber));
+            const placedId = activeOrderId;
+            const placedNum = String(existingSnap.data()?.orderNumber || activeOrderNumber);
+            const recoveredSnapshot = { id: placedId, ...(existingSnap.data() || orderPayload), orderNumber: placedNum };
+            showOrderSuccess(placedNum, recoveredSnapshot);
+            onOrderPlaced?.(recoveredSnapshot);
             return;
           }
         }
@@ -667,7 +685,9 @@ export function createCheckoutController({
           saveSavedAddresses(user.uid, updatedList);
         }
       }
-      showOrderSuccess(activeOrderNumber);
+      const placedSnapshot = { id: activeOrderId, ...orderPayload };
+      showOrderSuccess(activeOrderNumber, placedSnapshot);
+      onOrderPlaced?.(placedSnapshot);
     } catch (err) {
       showFormError(tr("errFailed"), formatErrorDetail(err));
     } finally {
@@ -710,6 +730,39 @@ export function createCheckoutController({
   }));
   $("cancelCheckoutBtn")?.addEventListener("click", wrap(close));
   $("closeCheckoutBtn")?.addEventListener("click", wrap(close));
+  $("coShareWaBtn")?.addEventListener("click", wrap(() => {
+    const snap = lastPlacedOrderSnapshot;
+    const storeInfo = typeof getStoreSettings === "function" ? getStoreSettings() : {};
+    const lang = getLang();
+    const isBn = lang === "bn";
+    const storeName = storeInfo?.storeName || "KMVS Store";
+    const storePhone = storeInfo?.storePhone || "";
+    const trackUrl = lastPlacedOrderNumber
+      ? `${window.location.origin}/shop/track.html?id=${encodeURIComponent(lastPlacedOrderNumber)}`
+      : window.location.href;
+    const items = Array.isArray(snap?.items)
+      ? snap.items.map((it) => ({
+          name: isBn ? (it.nameBn || it.nameEn) : (it.nameEn || it.nameBn),
+          qtyLabel: `${it.quantity} ${it.unitType || ""}`.trim(),
+          lineTotal: Number(it.subtotal) || 0
+        }))
+      : [];
+    const fulfillment = snap?.orderType === "DELIVERY"
+      ? (isBn ? "হোম ডেলিভারি" : "Home Delivery")
+      : (isBn ? "দোকান থেকে পিকআপ" : "Store Pickup");
+    const msg = buildShopCartWhatsAppText({
+      storeName,
+      items,
+      subtotal: Number(snap?.totalAmount) || 0,
+      deliveryFee: (Number(snap?.deliveryChargePaise) || 0) / 100,
+      total: Number(snap?.finalTotal ?? snap?.totalAmount) || 0,
+      orderRef: lastPlacedOrderNumber || "",
+      fulfillment,
+      lang,
+      shopUrl: trackUrl
+    });
+    window.open(buildWhatsAppShareUrl(storePhone, msg), "_blank", "noopener,noreferrer");
+  }));
   $("coDoneBtn")?.addEventListener("click", wrap(close));
   $("copyOrderNumBtn")?.addEventListener("click", async () => { await handleCopyOrderNumber(); });
   $("checkoutModalBackdrop")?.addEventListener("click", (e) => { if (e.target === $("checkoutModalBackdrop")) close(); });
