@@ -6,7 +6,9 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import com.example.data.dao.CashBalancesDao
 import com.example.data.dao.CashDrawerMovementDao
+import com.example.data.dao.CashLedgerDao
 import com.example.data.dao.CashRegisterClosingDao
 import com.example.data.dao.CustomerDao
 import com.example.data.dao.EmployeeAttendanceDao
@@ -28,7 +30,9 @@ import com.example.data.dao.SaleItemDao
 import com.example.data.dao.SaleReturnDao
 import com.example.data.dao.StockOutDao
 import com.example.data.dao.SupplierDao
+import com.example.data.model.CashBalancesEntity
 import com.example.data.model.CashDrawerMovement
+import com.example.data.model.CashLedgerEntry
 import com.example.data.model.CashRegisterClosing
 import com.example.data.model.Customer
 import com.example.data.model.Employee
@@ -77,10 +81,12 @@ import com.example.data.model.Supplier
         PaymentClaim::class,
         CashRegisterClosing::class,
         CashDrawerMovement::class,
+        CashLedgerEntry::class,
+        CashBalancesEntity::class,
         RewardCoupon::class,
         LoyaltyTransaction::class
     ],
-    version = 16,
+    version = 20,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -104,6 +110,8 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun paymentClaimDao(): PaymentClaimDao
     abstract fun cashRegisterClosingDao(): CashRegisterClosingDao
     abstract fun cashDrawerMovementDao(): CashDrawerMovementDao
+    abstract fun cashLedgerDao(): CashLedgerDao
+    abstract fun cashBalancesDao(): CashBalancesDao
     abstract fun rewardCouponDao(): RewardCouponDao
     abstract fun loyaltyTransactionDao(): LoyaltyTransactionDao
 
@@ -345,6 +353,84 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_16_17 = object : Migration(16, 17) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE expenses ADD COLUMN paymentMode TEXT NOT NULL DEFAULT 'CASH'")
+                db.execSQL("ALTER TABLE cash_drawer_movements ADD COLUMN customerId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE cash_drawer_movements ADD COLUMN customerName TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE cash_drawer_movements ADD COLUMN linkedLedgerId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE cash_register_closings ADD COLUMN customerAdvanceCashTotal REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE cash_register_closings ADD COLUMN supplierRefundCashTotal REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE cash_register_closings ADD COLUMN udharGivenTotal REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE cash_register_closings ADD COLUMN advanceReturnedTotal REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE cash_register_closings ADD COLUMN personalWithdrawalTotal REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE cash_register_closings ADD COLUMN bankDepositTotal REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE cash_register_closings ADD COLUMN upiExpensesTotal REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE cash_register_closings ADD COLUMN upiPurchasesTotal REAL NOT NULL DEFAULT 0.0")
+            }
+        }
+
+        private val MIGRATION_17_18 = object : Migration(17, 18) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE cash_register_closings ADD COLUMN shiftId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE cash_register_closings ADD COLUMN movedToReserveAmount REAL NOT NULL DEFAULT 0.0")
+                db.execSQL("ALTER TABLE cash_register_closings ADD COLUMN varianceReason TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE cash_drawer_movements ADD COLUMN pocket TEXT NOT NULL DEFAULT 'DRAWER'")
+                db.execSQL("ALTER TABLE cash_drawer_movements ADD COLUMN targetPocket TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE cash_drawer_movements ADD COLUMN shiftId TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE cash_drawer_movements ADD COLUMN sourceRef TEXT NOT NULL DEFAULT ''")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `cash_ledger` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `pocket` TEXT NOT NULL,
+                        `direction` TEXT NOT NULL,
+                        `amount` REAL NOT NULL,
+                        `type` TEXT NOT NULL,
+                        `note` TEXT NOT NULL,
+                        `shiftId` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `createdByName` TEXT NOT NULL,
+                        `sourceRef` TEXT NOT NULL,
+                        `pendingBalanceDelta` REAL NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `isDeleted` INTEGER NOT NULL,
+                        `deletedAt` INTEGER NOT NULL,
+                        `needsSync` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `cash_balances` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `reserveBalance` REAL NOT NULL,
+                        `bankBalance` REAL NOT NULL,
+                        `reserveOpeningSet` INTEGER NOT NULL,
+                        `bankOpeningSet` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `updatedByName` TEXT NOT NULL,
+                        `needsSync` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        private val MIGRATION_18_19 = object : Migration(18, 19) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE cash_register_closings ADD COLUMN explainedDifferenceAmount REAL NOT NULL DEFAULT 0.0")
+            }
+        }
+
+        private val MIGRATION_19_20 = object : Migration(19, 20) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE cash_register_closings ADD COLUMN manualCreditGoodsTotal REAL NOT NULL DEFAULT 0.0")
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -367,7 +453,11 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_12_13,
                         MIGRATION_13_14,
                         MIGRATION_14_15,
-                        MIGRATION_15_16
+                        MIGRATION_15_16,
+                        MIGRATION_16_17,
+                        MIGRATION_17_18,
+                        MIGRATION_18_19,
+                        MIGRATION_19_20
                     )
                     .fallbackToDestructiveMigration()
                     .build()

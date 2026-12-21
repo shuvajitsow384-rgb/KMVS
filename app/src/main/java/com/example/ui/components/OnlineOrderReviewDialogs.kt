@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.LocalOffer
 import androidx.compose.material.icons.filled.Payments
 import androidx.compose.material.icons.filled.Person
@@ -71,10 +72,14 @@ import com.example.data.model.OnlineOrder
 import com.example.data.model.PaymentModeBehavior
 import com.example.data.model.PaymentModeOption
 import com.example.data.model.PaymentModeRegistry
+import com.example.data.model.Product
 import com.example.data.store.StoreInfoManager
+import com.example.ui.screens.StorePreferences
 import com.example.ui.theme.appColors
 import com.example.util.BillDiscountCalculator
 import com.example.util.BillDiscountType
+import com.example.util.DeliveryChargePolicy
+import com.example.util.OnlineOrderEditHelper
 import com.example.util.OnlineOrderReview
 import com.example.util.OnlineOrderSaleHelper
 import com.example.util.PosCartLogic
@@ -87,22 +92,55 @@ fun AcceptOrderReviewDialog(
     review: OnlineOrderReview,
     isBn: Boolean,
     isUpdating: Boolean,
+    productMap: Map<String, Product> = emptyMap(),
+    onSaveOrderEdit: (OnlineOrder, (Result<OnlineOrder>) -> Unit) -> Unit = { _, cb ->
+        cb(Result.failure(UnsupportedOperationException("Order edit unavailable")))
+    },
     onDismiss: () -> Unit,
     onConfirmAccept: () -> Unit,
     onRejectInstead: () -> Unit
 ) {
+    val context = LocalContext.current
     val appColors = MaterialTheme.appColors
     val orderLabel = OnlineOrderSaleHelper.formatOnlineOrderLabel(
         order.orderNumber.ifBlank { order.id }
     )
+    var isEditMode by remember(order.id) { mutableStateOf(false) }
+    var isSavingEdit by remember(order.id) { mutableStateOf(false) }
+    var editError by remember(order.id) { mutableStateOf<String?>(null) }
+    var draftLines by remember(order.id, order.updatedAt) {
+        mutableStateOf(OnlineOrderEditHelper.createInitialDraftLines(order))
+    }
+    var editedNote by remember(order.id, order.updatedAt) { mutableStateOf(order.editedNote) }
+    val deliveryPolicy = remember(order.id, context) {
+        DeliveryChargePolicy(
+            enabled = StorePreferences.isDeliveryChargeEnabled(context),
+            chargePaise = StorePreferences.getDeliveryChargePaise(context),
+            freeAbovePaise = StorePreferences.getFreeDeliveryAbovePaise(context)
+        )
+    }
+    val editEvaluation = remember(order, draftLines, productMap, deliveryPolicy) {
+        OnlineOrderEditHelper.evaluateDraft(
+            order = order,
+            lines = draftLines,
+            productMap = productMap,
+            deliveryPolicy = deliveryPolicy
+        )
+    }
+    val busy = isUpdating || isSavingEdit
+
     AlertDialog(
-        onDismissRequest = { if (!isUpdating) onDismiss() },
+        onDismissRequest = { if (!busy) onDismiss() },
         containerColor = appColors.cardSurface,
         modifier = Modifier.testTag("accept_order_review_dialog"),
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    text = if (isBn) "অর্ডার যাচাই ও গ্রহণ" else "Review & Accept Order",
+                    text = if (isEditMode) {
+                        if (isBn) "অর্ডার এডিট করুন" else "Edit Order"
+                    } else {
+                        if (isBn) "অর্ডার যাচাই ও গ্রহণ" else "Review & Accept Order"
+                    },
                     fontWeight = FontWeight.Bold,
                     fontSize = 17.sp,
                     color = appColors.textPrimary
@@ -118,10 +156,78 @@ fun AcceptOrderReviewDialog(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 420.dp)
+                    .heightIn(max = 440.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                if (isEditMode) {
+                    AcceptOrderEditModeContent(
+                        evaluation = editEvaluation,
+                        productMap = productMap,
+                        editedNote = editedNote,
+                        editError = editError,
+                        isBn = isBn,
+                        isSaving = isSavingEdit,
+                        onStepLine = { lineId, delta ->
+                            editError = null
+                            draftLines = draftLines.map { line ->
+                                if (line.lineId == lineId) {
+                                    val maxQty = editEvaluation.lineMaxAllowedQty[lineId]
+                                    OnlineOrderEditHelper.stepLineQuantity(line, delta, maxQty)
+                                } else {
+                                    line
+                                }
+                            }
+                        },
+                        onQtyInputChange = { lineId, raw ->
+                            editError = null
+                            draftLines = draftLines.map { line ->
+                                if (line.lineId == lineId) {
+                                    line.copy(qtyInput = OnlineOrderEditHelper.sanitizeQtyInput(raw, line.isLooseUnit))
+                                } else {
+                                    line
+                                }
+                            }
+                        },
+                        onRemoveLine = { lineId ->
+                            editError = null
+                            draftLines = draftLines.filterNot { it.lineId == lineId }
+                        },
+                        onEditedNoteChange = {
+                            editError = null
+                            editedNote = it
+                        }
+                    )
+                } else {
+                if (order.editedByStore) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = appColors.lightGoldTint,
+                        border = BorderStroke(1.dp, appColors.warningAccent.copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("accept_dialog_edited_badge")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = if (isBn) "দোকান থেকে পরিবর্তন করা হয়েছে" else "Updated by store",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = appColors.warningAccent
+                            )
+                            if (order.editedNote.isNotBlank()) {
+                                Text(
+                                    text = order.editedNote,
+                                    fontSize = 11.5.sp,
+                                    color = appColors.textPrimary
+                                )
+                            }
+                        }
+                    }
+                }
                 if (review.hasAnyWarning) {
                     Surface(
                         shape = RoundedCornerShape(10.dp),
@@ -319,53 +425,156 @@ fun AcceptOrderReviewDialog(
                         )
                     }
                 }
+
+                OutlinedButton(
+                    onClick = {
+                        draftLines = OnlineOrderEditHelper.createInitialDraftLines(order)
+                        editedNote = order.editedNote
+                        editError = null
+                        isEditMode = true
+                    },
+                    enabled = !busy,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("accept_dialog_edit_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Edit,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (isBn) "অর্ডার এডিট করুন" else "Edit Order",
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                }
             }
         },
         confirmButton = {
-            Button(
-                onClick = onConfirmAccept,
-                enabled = !isUpdating,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = Color(0xFF15803D),
-                    contentColor = Color.White
-                ),
-                modifier = Modifier
-                    .defaultMinSize(minHeight = 48.dp)
-                    .testTag("accept_dialog_confirm_button")
-            ) {
-                if (isUpdating) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(16.dp),
-                        color = Color.White,
-                        strokeWidth = 2.dp
-                    )
-                } else {
-                    Text(
-                        text = if (isBn) "গ্রহণ নিশ্চিত করুন" else "Confirm Accept",
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold
-                    )
+            if (isEditMode) {
+                Button(
+                    onClick = {
+                        val reason = editEvaluation.blockingReason(isBn)
+                        if (reason != null) {
+                            editError = reason
+                            return@Button
+                        }
+                        val updatedOrder = OnlineOrderEditHelper.buildEditedOrder(
+                            originalOrder = order,
+                            evaluation = editEvaluation,
+                            editedNote = editedNote
+                        )
+                        isSavingEdit = true
+                        editError = null
+                        onSaveOrderEdit(updatedOrder) { res ->
+                            isSavingEdit = false
+                            res.onSuccess {
+                                isEditMode = false
+                                editError = null
+                            }.onFailure { err ->
+                                editError = err.message ?: (if (isBn) "পরিবর্তন সেভ করা যায়নি" else "Failed to save changes")
+                            }
+                        }
+                    },
+                    enabled = editEvaluation.canSave && !isSavingEdit,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("edit_order_save_button")
+                ) {
+                    if (isSavingEdit) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Text(
+                            text = if (isBn) "পরিবর্তন সেভ করুন" else "Save Changes",
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            } else {
+                Button(
+                    onClick = onConfirmAccept,
+                    enabled = !busy,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF15803D),
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("accept_dialog_confirm_button")
+                ) {
+                    if (isUpdating) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            color = Color.White,
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Text(
+                            text = if (isBn) "গ্রহণ নিশ্চিত করুন" else "Confirm Accept",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         },
         dismissButton = {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (isEditMode) {
                 TextButton(
-                    onClick = onRejectInstead,
-                    enabled = !isUpdating,
-                    modifier = Modifier.testTag("accept_dialog_reject_button")
+                    onClick = {
+                        draftLines = OnlineOrderEditHelper.createInitialDraftLines(order)
+                        editedNote = order.editedNote
+                        editError = null
+                        isEditMode = false
+                    },
+                    enabled = !isSavingEdit,
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .testTag("edit_order_cancel_button")
                 ) {
                     Text(
-                        text = if (isBn) "বাতিল করুন" else "Reject",
-                        color = appColors.dangerAccent,
+                        text = if (isBn) "এডিট বাতিল" else "Cancel Edit",
+                        color = appColors.textSecondary,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
-                TextButton(
-                    onClick = onDismiss,
-                    enabled = !isUpdating
-                ) {
-                    Text(if (isBn) "বন্ধ করুন" else "Close", color = appColors.textSecondary)
+            } else {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(
+                        onClick = onRejectInstead,
+                        enabled = !busy,
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("accept_dialog_reject_button")
+                    ) {
+                        Text(
+                            text = if (isBn) "বাতিল করুন" else "Reject",
+                            color = appColors.dangerAccent,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    TextButton(
+                        onClick = onDismiss,
+                        enabled = !busy,
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                    ) {
+                        Text(if (isBn) "বন্ধ করুন" else "Close", color = appColors.textSecondary)
+                    }
                 }
             }
         }

@@ -67,18 +67,18 @@ class SupplierKhataFormattingAndOrderingTest {
         val newlyBuiltEntries = SupplierPurchaseLedgerRepairer.buildPurchaseLedgerEntries(purchase, supplier)
 
         for (entries in listOf(existingEntriesWithPlusOneMs, newlyBuiltEntries)) {
-            // 1. Display ordering: Purchase Credit must come first (index 0), Payment Made second (index 1)
+            // 1. Display ordering (newest first): Payment Made (final balance) on top (index 0), Purchase Credit below (index 1)
             val displaySorted = SupplierKhataHelper.filterLedgerEntriesForSupplier(supplier, entries)
             assertEquals(2, displaySorted.size)
-            assertEquals("PURCHASE_CREDIT", displaySorted[0].type)
-            assertEquals("PAYMENT_MADE", displaySorted[1].type)
+            assertEquals("PAYMENT_MADE", displaySorted[0].type)
+            assertEquals("PURCHASE_CREDIT", displaySorted[1].type)
 
             // 2. Running balances:
             //    Purchase Credit (+₹394.80): Bal ₹0.00 -> ₹394.80
-            //    Payment Made (-₹394.80):    Bal ₹394.80 -> ₹0.00
+            //    Payment Made (-₹394.80):    Bal ₹394.80 -> ₹0.00 (shown on top!)
             val snapshots = LedgerCalculator.calculateSupplierRunningBalances(supplier.id, entries)
-            val creditSnap = snapshots[displaySorted[0].id]!!
-            val paymentSnap = snapshots[displaySorted[1].id]!!
+            val paymentSnap = snapshots[displaySorted[0].id]!!
+            val creditSnap = snapshots[displaySorted[1].id]!!
 
             assertEquals("0.00", LedgerCalculator.formatMoney(creditSnap.balanceBefore))
             assertEquals("394.80", LedgerCalculator.formatMoney(creditSnap.balanceAfter))

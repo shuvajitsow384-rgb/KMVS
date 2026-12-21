@@ -175,8 +175,8 @@ object LedgerCalculator {
     /**
      * Sorts ledger entries for UI display (newest transaction at top).
      * When a Purchase/Sale Credit and a Payment share the same timestamp or bill,
-     * the Purchase/Sale Credit (rank 1) is placed FIRST (above) and the Payment (rank 2)
-     * immediately below it.
+     * the newer step (Payment, rank 2) is placed FIRST (above) so the top row
+     * reflects the latest running balance, with the Credit (rank 1) immediately below it.
      */
     fun sortForDisplayDescending(entries: List<LedgerEntry>): List<LedgerEntry> {
         if (entries.size <= 1) return entries
@@ -188,13 +188,13 @@ object LedgerCalculator {
                 val timeCmp = timeB.compareTo(timeA) // descending by transaction timestamp
                 if (timeCmp != 0) return@Comparator timeCmp
 
-                val rankCmp = entrySequenceRank(a).compareTo(entrySequenceRank(b)) // credit before payment
+                val rankCmp = entrySequenceRank(b).compareTo(entrySequenceRank(a)) // payment/newer step above credit
                 if (rankCmp != 0) return@Comparator rankCmp
 
-                val rawTimeCmp = a.datetime.compareTo(b.datetime)
+                val rawTimeCmp = b.datetime.compareTo(a.datetime)
                 if (rawTimeCmp != 0) return@Comparator rawTimeCmp
 
-                a.id.compareTo(b.id)
+                b.id.compareTo(a.id)
             }
         )
     }

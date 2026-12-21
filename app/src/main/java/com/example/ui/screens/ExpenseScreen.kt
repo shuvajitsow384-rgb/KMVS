@@ -1294,6 +1294,36 @@ private fun ExpenseTimelineCard(
                             )
                         }
                     }
+
+                    if (!isAutoStockOut) {
+                        val normalizedMode = expense.paymentMode.trim().uppercase(Locale.ROOT).ifBlank { "CASH" }
+                        val (modeLabel, modeBg, modeFg) = when {
+                            normalizedMode == "UPI" -> Triple("UPI", appColors.infoTint, appColors.infoAccent)
+                            normalizedMode == "BANK" || normalizedMode == "BANK TRANSFER" -> Triple(
+                                if (isBn) "ব্যাংক" else "Bank",
+                                appColors.navyPrimary.copy(alpha = 0.12f),
+                                appColors.navyPrimary
+                            )
+                            else -> Triple(
+                                if (isBn) "নগদ" else "Cash",
+                                appColors.lightGreenTint,
+                                appColors.successGreen
+                            )
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = modeBg,
+                            modifier = Modifier.testTag("expense_mode_badge_${expense.id}")
+                        ) {
+                            Text(
+                                text = modeLabel,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = modeFg,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                 }
             }
 

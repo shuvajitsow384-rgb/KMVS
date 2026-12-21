@@ -68,11 +68,17 @@ data class SupplierPurchaseBillDraftState(
     val billPhotos: List<String> = emptyList(),
     val deliveryChargesInput: String = "0",
     val paidNowInput: String = "0",
+    val paidVia: String = SupplierPaymentModeHelper.MODE_CASH,
+    val splitCashInput: String = "",
     val invoiceNoInput: String = "",
     val billDateMillis: Long = System.currentTimeMillis(),
-    val pendingNewProductDraft: Product? = null
+    val pendingNewProductDraft: Product? = null,
+    val isEditMode: Boolean = false,
+    val editingOriginalSupplierId: String? = null,
+    val editingOriginalBillNetDue: Double = 0.0
 ) {
     fun hasUnsavedChanges(): Boolean {
+        if (isEditMode) return false
         if (billLines.isNotEmpty()) return true
         if (billPhotos.isNotEmpty()) return true
         if (selectedProductId != null || selectedProductFallback != null) return true
@@ -283,14 +289,20 @@ object PurchaseBillHelper {
 
     fun applySelectedProductToDraft(
         draft: SupplierPurchaseBillDraftState,
-        product: Product
+        product: Product,
+        initialQtyOverride: Double? = null
     ): SupplierPurchaseBillDraftState {
+        val qtyStr = if (initialQtyOverride != null && initialQtyOverride > 0.0) {
+            ProductFormValidator.formatCleanNumber(initialQtyOverride).ifBlank { "1" }
+        } else {
+            "1"
+        }
         return draft.copy(
             selectedProductId = product.id,
             selectedProductFallback = product,
             productSearchQuery = product.nameEn.ifBlank { product.nameBn },
             isSearchOpen = false,
-            itemQtyInput = "1",
+            itemQtyInput = qtyStr,
             itemCostInput = formatCostNumber(product.costPrice),
             itemMrpInput = formatInputNumber(product.mrp),
             itemSellingPriceInput = formatInputNumber(product.sellingPrice),
@@ -419,5 +431,74 @@ object PurchaseBillHelper {
             )
             .map { it.first }
             .take(limit)
+    }
+
+    fun buildEditDraftState(
+        purchase: com.example.data.model.Purchase,
+        items: List<PurchaseItem>,
+        products: List<Product>,
+        suppliers: List<com.example.data.model.Supplier>,
+        batches: List<com.example.data.model.ProductBatch> = emptyList()
+    ): SupplierPurchaseBillDraftState {
+        val productsById = products.associateBy { it.id }
+        val batchesById = batches.associateBy { it.id }
+
+        val matchedSupplier = suppliers.find { it.id == purchase.supplierId }
+            ?: suppliers.find { it.name.equals(purchase.supplierName.trim(), ignoreCase = true) }
+
+        val lineDrafts = items.map { item ->
+            val prod = productsById[item.productId]
+            val batch = batchesById["batch_${purchase.id}_${item.id}"]
+            val unitType = prod?.unitType.orEmpty().ifBlank { "pcs" }
+            val resolvedCost = item.unitCost.takeIf { it > 0.0 } ?: (prod?.costPrice ?: 0.0)
+            PurchaseBillLineDraft(
+                purchaseItem = item.copy(purchaseId = purchase.id),
+                unitType = unitType,
+                newMrp = prod?.mrp ?: 0.0,
+                newSellingPrice = batch?.sellingPrice?.takeIf { it > 0.0 } ?: (prod?.sellingPrice ?: 0.0),
+                mfgDate = batch?.mfgDate.orEmpty(),
+                unitCostInput = formatCostNumber(resolvedCost)
+            )
+        }
+
+        val goodsSubtotal = lineDrafts.sumOf { it.purchaseItem.subtotal }
+        val deliveryDiff = roundCurrency((purchase.totalAmount - goodsSubtotal).coerceAtLeast(0.0))
+
+        val rawPaidMode = purchase.paidVia.ifBlank { purchase.paymentMode }
+        val splitParsed = SupplierPaymentModeHelper.parseSplitAmounts(rawPaidMode, purchase.amountPaid)
+        val resolvedPaidVia = when {
+            splitParsed != null || SupplierPaymentModeHelper.isSplitText(rawPaidMode) -> SupplierPaymentModeHelper.MODE_SPLIT
+            purchase.amountPaid <= 0.005 -> SupplierPaymentModeHelper.MODE_CASH
+            else -> SupplierPaymentModeHelper.normalizeCanonicalMode(rawPaidMode)
+                .takeUnless { it == SupplierPaymentModeHelper.MODE_CREDIT }
+                ?: SupplierPaymentModeHelper.MODE_CASH
+        }
+        val splitCashInput = splitParsed?.let { SupplierPaymentModeHelper.formatCompactRupees(it.first) }.orEmpty()
+
+        val billNetDueImpact = roundCurrency(purchase.totalAmount - purchase.amountPaid)
+
+        return SupplierPurchaseBillDraftState(
+            isActive = true,
+            billId = purchase.id,
+            selectedSupplierId = matchedSupplier?.id ?: purchase.supplierId.takeIf { it.isNotBlank() },
+            selectedSupplierFallback = matchedSupplier ?: purchase.supplierName.takeIf { it.isNotBlank() }?.let { supName ->
+                com.example.data.model.Supplier(
+                    id = purchase.supplierId,
+                    name = supName,
+                    balance = purchase.previousBalance
+                )
+            },
+            billLines = lineDrafts,
+            billPhotos = BillPhotoHelper.decodePhotosFromJson(purchase.billPhotosJson),
+            deliveryChargesInput = if (deliveryDiff > 0.005) formatInputNumber(deliveryDiff) else "0",
+            paidNowInput = if (purchase.amountPaid > 0.005) formatInputNumber(purchase.amountPaid) else "0",
+            paidVia = resolvedPaidVia,
+            splitCashInput = splitCashInput,
+            invoiceNoInput = purchase.notes,
+            billDateMillis = purchase.datetime.takeIf { it > 0L } ?: System.currentTimeMillis(),
+            isEditMode = true,
+            editingOriginalSupplierId = matchedSupplier?.id ?: purchase.supplierId.takeIf { it.isNotBlank() },
+            editingOriginalBillNetDue = billNetDueImpact
+        )
     }
 }

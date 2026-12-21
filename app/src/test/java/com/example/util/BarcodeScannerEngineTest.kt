@@ -411,4 +411,62 @@ class BarcodeScannerEngineTest {
             guard.processFrame(listOf("012345678905" to Barcode.FORMAT_UPC_A), nowElapsedMs = 1150L)
         )
     }
+
+    @Test
+    fun posSearchMatchesNumericPriceQueriesAndSortsByMostSoldFirst() {
+        val biscuit10 = Product(id = "p_b10", nameEn = "Marie Biscuit", sellingPrice = 10.0)
+        val cake20LowSales = Product(id = "p_c20_low", nameEn = "Cup Cake", sellingPrice = 20.0)
+        val chips20TopSales = Product(id = "p_ch20_top", nameEn = "Potato Chips", sellingPrice = 20.0)
+        val soapVariant20 = Product(
+            id = "p_var20",
+            nameEn = "Mini Soap",
+            sellingPrice = 35.0,
+            barcodeVariantsJson = """[{"name":"Small","barcode":"123","unitPrice":20.0}]"""
+        )
+
+        val soldQty = mapOf(
+            "p_ch20_top" to 85.0,
+            "p_var20" to 30.0,
+            "p_c20_low" to 4.0
+        )
+
+        val pricedAt20 = PosSearchHelper.filterAndRankProducts(
+            products = listOf(biscuit10, cake20LowSales, soapVariant20, chips20TopSales),
+            searchQuery = "20",
+            selectedCategory = PosSearchHelper.CATEGORY_ALL,
+            soldQtyByProductId = soldQty
+        )
+        assertEquals(listOf("p_ch20_top", "p_var20", "p_c20_low"), pricedAt20.map { it.id })
+
+        val rupeePrefixQuery = PosSearchHelper.filterAndRankProducts(
+            products = listOf(biscuit10, cake20LowSales, chips20TopSales),
+            searchQuery = "₹20",
+            selectedCategory = PosSearchHelper.CATEGORY_ALL,
+            soldQtyByProductId = soldQty
+        )
+        assertEquals(listOf("p_ch20_top", "p_c20_low"), rupeePrefixQuery.map { it.id })
+    }
+
+    @Test
+    fun posSearchSupportsFrequentAndPinnedCategories() {
+        val p1 = Product(id = "p1", nameEn = "Tea", sellingPrice = 10.0, category = "Beverages")
+        val p2 = Product(id = "p2", nameEn = "Sugar", sellingPrice = 44.0, category = "Staples")
+        val p3 = Product(id = "p3", nameEn = "Salt", sellingPrice = 22.0, category = "Staples")
+
+        val pinnedOnly = PosSearchHelper.filterAndRankProducts(
+            products = listOf(p1, p2, p3),
+            searchQuery = "",
+            selectedCategory = PosSearchHelper.CATEGORY_PINNED,
+            pinnedProductIds = setOf("p2")
+        )
+        assertEquals(listOf("p2"), pinnedOnly.map { it.id })
+
+        val frequentSorted = PosSearchHelper.filterAndRankProducts(
+            products = listOf(p1, p2, p3),
+            searchQuery = "",
+            selectedCategory = PosSearchHelper.CATEGORY_FREQUENT,
+            soldQtyByProductId = mapOf("p3" to 40.0, "p1" to 12.0)
+        )
+        assertEquals(listOf("p3", "p1"), frequentSorted.map { it.id })
+    }
 }

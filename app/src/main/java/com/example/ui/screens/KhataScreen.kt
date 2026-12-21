@@ -205,6 +205,21 @@ fun KhataScreen(
     val managedCategories by viewModel.managedCategories.collectAsState()
     val purchaseBillDraft by viewModel.purchaseBillDraft.collectAsState()
     val isSavingPurchaseBill by viewModel.isSavingPurchaseBill.collectAsState()
+    val cashBalances by viewModel.cashBalances.collectAsState()
+    val cashLedgerEntries by viewModel.cashLedgerEntries.collectAsState()
+    val cashRegisterClosings by viewModel.cashRegisterClosings.collectAsState()
+    val cashDrawerMovements by viewModel.cashDrawerMovements.collectAsState()
+    val reserveAvailable = cashBalances?.reserveBalance ?: 0.0
+    val drawerAvailable = remember(
+        cashLedgerEntries,
+        cashRegisterClosings,
+        cashDrawerMovements,
+        purchases,
+        allLedgerEntries,
+        sales
+    ) {
+        viewModel.buildLiveGallaSummary().expectedCash
+    }
     val signedInStaffUser by com.example.data.auth.AuthManager.getInstance(context).currentUser.collectAsState()
     val reviewerLabel = remember(signedInStaffUser) {
         signedInStaffUser?.email?.ifBlank { signedInStaffUser?.displayName.orEmpty() }.orEmpty().ifBlank { "Staff" }
@@ -1989,8 +2004,10 @@ fun KhataScreen(
             partyName = sup.name,
             currentDueBalance = sup.balance,
             isSupplier = true,
+            drawerAvailable = drawerAvailable,
+            reserveAvailable = reserveAvailable,
             onDismissRequest = { customPaymentSupplier = null },
-            onSavePayment = { amount, isCreditGiven, mode, note ->
+            onSavePaymentWithPlan = { amount, isCreditGiven, mode, note, cashPlan, includeOwnerAdded ->
                 if (amount <= 0.0) return@CustomPaymentAndKhataDialog
                 if (isCreditGiven) {
                     val entry = LedgerEntry(
@@ -2006,11 +2023,19 @@ fun KhataScreen(
                     )
                     viewModel.addLedgerEntry(entry)
                 } else {
-                    viewModel.recordSupplierPayment(sup.id, amount, mode, note)
+                    viewModel.recordSupplierPayment(
+                        supplierId = sup.id,
+                        amount = amount,
+                        paidVia = mode,
+                        note = note,
+                        cashSourcePlan = cashPlan,
+                        includeOwnerAddedCash = includeOwnerAdded
+                    )
                 }
                 Toast.makeText(context, if (isBn) "মহাজন পেমেন্ট রেকর্ড করা হয়েছে" else "Supplier Payment Recorded", Toast.LENGTH_SHORT).show()
                 customPaymentSupplier = null
-            }
+            },
+            onSavePayment = { _, _, _, _ -> }
         )
     }
 
@@ -2028,6 +2053,8 @@ fun KhataScreen(
             },
             managedCategories = managedCategories,
             isSaving = isSavingPurchaseBill,
+            drawerAvailable = drawerAvailable,
+            reserveAvailable = reserveAvailable,
             onSaveNewProduct = { newProd, onResult ->
                 viewModel.saveProduct(newProd, onResult)
             },
@@ -2036,21 +2063,44 @@ fun KhataScreen(
                     showSupplierPurchaseBillDialog = false
                 }
             },
-            onSavePurchaseBill = { purchase, items, _, priceUpdates ->
-                viewModel.recordPurchase(
-                    purchase = purchase,
-                    items = items,
-                    priceUpdates = priceUpdates,
-                    onError = { errMsg ->
-                        Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
-                    },
-                    onComplete = {
-                        viewModel.clearSupplierPurchaseBillDraft()
-                        showSupplierPurchaseBillDialog = false
-                        Toast.makeText(context, "Purchase bill saved", Toast.LENGTH_SHORT).show()
-                    }
-                )
-            }
+            onSavePurchaseBillWithCashPlan = { purchase, items, _, priceUpdates, cashPlan, includeOwnerAdded ->
+                if (purchaseBillDraft.isEditMode) {
+                    viewModel.updatePurchase(
+                        purchase = purchase,
+                        items = items,
+                        priceUpdates = priceUpdates,
+                        onError = { errMsg ->
+                            Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+                        },
+                        onComplete = {
+                            viewModel.clearSupplierPurchaseBillDraft()
+                            showSupplierPurchaseBillDialog = false
+                            Toast.makeText(
+                                context,
+                                if (isBn) "ক্রয় বিল আপডেট হয়েছে" else "Purchase bill updated",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    )
+                } else {
+                    viewModel.recordPurchase(
+                        purchase = purchase,
+                        items = items,
+                        priceUpdates = priceUpdates,
+                        cashSourcePlan = cashPlan,
+                        includeOwnerAddedCash = includeOwnerAdded,
+                        onError = { errMsg ->
+                            Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+                        },
+                        onComplete = {
+                            viewModel.clearSupplierPurchaseBillDraft()
+                            showSupplierPurchaseBillDialog = false
+                            Toast.makeText(context, "Purchase bill saved", Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                }
+            },
+            onSavePurchaseBill = { _, _, _, _ -> }
         )
     }
 
@@ -2096,6 +2146,10 @@ fun KhataScreen(
             },
             onDeleteLedgerEntryClick = { entry ->
                 supplierLedgerEntryToDelete = entry
+            },
+            onEditBillClick = { purch, billItems ->
+                viewModel.openPurchaseBillEditDraft(purch, billItems)
+                showSupplierPurchaseBillDialog = true
             }
         )
     }

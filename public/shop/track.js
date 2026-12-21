@@ -43,6 +43,8 @@ const TRACK_STRINGS = {
   roundOffLabel: ["Round off", "রাউন্ড অফ"],
   finalTotalLabel: ["Payable", "মোট প্রদেয়"],
   updatedPrefix: ["Last updated:", "সর্বশেষ আপডেট:"],
+  editedTitle: ["Updated by store", "দোকান থেকে পরিবর্তন করা হয়েছে"],
+  itemsHeading: ["Order Items", "অর্ডারের পণ্যসমূহ"],
   footerTag: ["Live Order Status", "লাইভ অর্ডার স্ট্যাটাস"]
 };
 
@@ -143,6 +145,8 @@ function renderI18n() {
   if ($("trackDeliveryLabel")) $("trackDeliveryLabel").textContent = tr("deliveryLabel");
   if ($("trackRoundOffLabel")) $("trackRoundOffLabel").textContent = tr("roundOffLabel");
   if ($("trackFinalTotalLabel")) $("trackFinalTotalLabel").textContent = tr("finalTotalLabel");
+  if ($("trackEditedTitle")) $("trackEditedTitle").textContent = tr("editedTitle");
+  if ($("trackItemsHeading")) $("trackItemsHeading").textContent = tr("itemsHeading");
   $("trackFooterTag").textContent = tr("footerTag");
   renderView();
 }
@@ -164,12 +168,68 @@ function renderView() {
   const d = state.orderData;
   const stage = resolveOrderStage(d.status, d.orderType);
 
+  const itemsArray = Array.isArray(d.items) ? d.items : [];
+  const editedBanner = $("trackEditedBanner");
+  const editedNoteEl = $("trackEditedNote");
+  if (editedBanner) {
+    const isEdited = d.editedByStore === true;
+    editedBanner.classList.toggle("hidden", !isEdited);
+    if (editedNoteEl) {
+      const noteText = isEdited ? String(d.editedNote || "").trim() : "";
+      editedNoteEl.textContent = noteText;
+      editedNoteEl.classList.toggle("hidden", !noteText);
+    }
+  }
+
   $("trackOrderNum").textContent = `#${d.orderNumber || state.orderNumber}`;
   $("metaTypeVal").textContent = stage.isDelivery ? tr("delivery") : tr("pickup");
   $("metaSlotVal").textContent = d.deliveryTimeSlot ? fmtDigits(d.deliveryTimeSlot) : "—";
-  $("metaItemsVal").textContent = Number.isFinite(Number(d.itemCount)) ? fmtDigits(Number(d.itemCount)) : "—";
+  const resolvedCount = itemsArray.length > 0
+    ? itemsArray.length
+    : (Number.isFinite(Number(d.itemCount)) ? Number(d.itemCount) : null);
+  $("metaItemsVal").textContent = resolvedCount !== null ? fmtDigits(resolvedCount) : "—";
   const summary = resolveTrackOrderBillSummary(d);
   $("metaTotalVal").textContent = fmtMoney(summary.payablePaise / 100);
+
+  const itemsBox = $("trackItemsBox");
+  const itemsList = $("trackItemsList");
+  if (itemsBox && itemsList) {
+    itemsList.replaceChildren();
+    itemsBox.classList.toggle("hidden", itemsArray.length === 0);
+    if (itemsArray.length > 0) {
+      const itemsFrag = document.createDocumentFragment();
+      itemsArray.forEach((rawItem) => {
+        if (!rawItem || typeof rawItem !== "object") return;
+        const nameEn = String(rawItem.nameEn || "").trim();
+        const nameBn = String(rawItem.nameBn || "").trim();
+        const displayName = (state.lang === "bn" ? (nameBn || nameEn) : (nameEn || nameBn)) || "—";
+        const qtyNum = Number(rawItem.quantity);
+        const qtyStr = Number.isFinite(qtyNum)
+          ? fmtDigits(Number.isInteger(qtyNum) ? String(qtyNum) : String(Number(qtyNum.toFixed(3))))
+          : "0";
+        const unitType = String(rawItem.unitType || "").trim();
+        const unitPriceNum = Number(rawItem.unitPrice);
+        const unitPriceStr = Number.isFinite(unitPriceNum) ? fmtMoney(unitPriceNum) : "";
+        const subtotalRaw = Number(rawItem.subtotal);
+        const computedSub = Number.isFinite(subtotalRaw) && subtotalRaw >= 0
+          ? subtotalRaw
+          : ((Number.isFinite(qtyNum) && Number.isFinite(unitPriceNum)) ? Math.max(0, qtyNum * unitPriceNum) : 0);
+
+        const li = makeEl("li", "track-item-row");
+        const info = makeEl("div", "track-item-info");
+        info.appendChild(makeEl("span", "track-item-name", displayName));
+        const metaParts = [`${qtyStr}${unitType ? ` ${unitType}` : ""}`];
+        if (unitPriceStr) {
+          metaParts.push(`${unitPriceStr}${unitType ? ` / ${unitType}` : ""}`);
+        }
+        info.appendChild(makeEl("span", "track-item-meta", metaParts.join(" × ")));
+        const subEl = makeEl("span", "track-item-subtotal", fmtMoney(computedSub));
+        li.append(info, subEl);
+        itemsFrag.appendChild(li);
+      });
+      itemsList.appendChild(itemsFrag);
+    }
+  }
   const discountBox = $("trackDiscountBox");
   if (discountBox) {
     discountBox.classList.toggle("hidden", !summary.showBreakdownBox);

@@ -1795,6 +1795,11 @@ object ThermalPrintingService {
         val shopName = BengaliReceiptTranslator.resolveStoreName(storeProfile, isBengali)
         val title = if (isBengali) "দৈনিক গাল্লা Z-রিপোর্ট" else "DAILY GALLA Z-REPORT"
         val timeLine = "${closing.shiftDate}  ${BengaliReceiptTranslator.formatDateTime(closing.closedAt, isBengali)}"
+        val explainedReason = if (GallaRegisterCalculator.isExplainedDifference(closing)) {
+            VarianceReason.fromKeyOrNull(closing.varianceReason)
+        } else {
+            null
+        }
         val varianceLabel = when (GallaRegisterCalculator.classifyVariance(closing.variance)) {
             GallaVarianceStatus.MATCHED -> if (isBengali) "পার্থক্য (সঠিক)" else "Variance (Matched)"
             GallaVarianceStatus.EXCESS -> if (isBengali) "পার্থক্য (বেশি)" else "Variance (Excess)"
@@ -1807,33 +1812,79 @@ object ThermalPrintingService {
             if (closing.khataCashCollected > 0.005) {
                 add(Triple(if (isBengali) "(+) খাতা নগদ আদায়" else "(+) Khata Cash In", fmt(closing.khataCashCollected), false))
             }
+            if (closing.customerAdvanceCashTotal > 0.005) {
+                add(Triple(if (isBengali) "(+) কাস্টমার অগ্রিম" else "(+) Customer Advance", fmt(closing.customerAdvanceCashTotal), false))
+            }
             if (closing.cashAddedTotal > 0.005) {
-                add(Triple(if (isBengali) "(+) ড্রয়ারে জমা" else "(+) Float Added", fmt(closing.cashAddedTotal), false))
+                add(Triple(if (isBengali) "(+) ড্রয়ারে জমা" else "(+) Cash Added", fmt(closing.cashAddedTotal), false))
             }
-            if (closing.cashRefundsTotal > 0.005) {
-                add(Triple(if (isBengali) "(-) নগদ রিফান্ড" else "(-) Cash Refunds", fmt(closing.cashRefundsTotal), false))
-            }
-            if (closing.cashExpensesTotal > 0.005) {
-                add(Triple(if (isBengali) "(-) নগদ খরচ" else "(-) Cash Expenses", fmt(closing.cashExpensesTotal), false))
+            if (closing.supplierRefundCashTotal > 0.005) {
+                add(Triple(if (isBengali) "(+) সাপ্লায়ার রিফান্ড" else "(+) Supplier Refund", fmt(closing.supplierRefundCashTotal), false))
             }
             if (closing.cashPurchasesTotal > 0.005) {
-                add(Triple(if (isBengali) "(-) সাপ্লায়ার ক্যাশ" else "(-) Cash Purchases", fmt(closing.cashPurchasesTotal), false))
+                add(Triple(if (isBengali) "(-) সাপ্লায়ার ক্যাশ" else "(-) Supplier Cash", fmt(closing.cashPurchasesTotal), false))
+            }
+            if (closing.cashRefundsTotal > 0.005) {
+                add(Triple(if (isBengali) "(-) কাস্টমার রিফান্ড" else "(-) Customer Refunds", fmt(closing.cashRefundsTotal), false))
+            }
+            if (closing.udharGivenTotal > 0.005) {
+                add(Triple(if (isBengali) "(-) নগদ ধার" else "(-) Udhar Given", fmt(closing.udharGivenTotal), false))
+            }
+            if (closing.advanceReturnedTotal > 0.005) {
+                add(Triple(if (isBengali) "(-) অগ্রিম ফেরত" else "(-) Advance Returned", fmt(closing.advanceReturnedTotal), false))
+            }
+            if (closing.cashExpensesTotal > 0.005) {
+                add(Triple(if (isBengali) "(-) নগদ খরচ" else "(-) Shop Cash Exp", fmt(closing.cashExpensesTotal), false))
+            }
+            if (closing.personalWithdrawalTotal > 0.005) {
+                add(Triple(if (isBengali) "(-) ব্যক্তিগত তোলা" else "(-) Personal Draw", fmt(closing.personalWithdrawalTotal), false))
+            }
+            if (closing.bankDepositTotal > 0.005) {
+                add(Triple(if (isBengali) "(-) ব্যাংকে জমা" else "(-) Bank Deposit", fmt(closing.bankDepositTotal), false))
+            } else if (closing.personalWithdrawalTotal <= 0.005 && closing.cashDroppedTotal > 0.005) {
+                add(Triple(if (isBengali) "(-) ড্রপ / উত্তোলন" else "(-) Drops/Drawings", fmt(closing.cashDroppedTotal), false))
             }
             if (closing.cashPayrollTotal > 0.005) {
-                add(Triple(if (isBengali) "(-) বেতন (নগদ)" else "(-) Cash Payroll", fmt(closing.cashPayrollTotal), false))
-            }
-            if (closing.cashDroppedTotal > 0.005) {
-                add(Triple(if (isBengali) "(-) ড্রপ / উত্তোলন" else "(-) Drops/Drawings", fmt(closing.cashDroppedTotal), false))
+                add(Triple(if (isBengali) "(-) বেতন/অগ্রিম" else "(-) Staff Cash", fmt(closing.cashPayrollTotal), false))
             }
             add(Triple("DIVIDER", "", false))
             add(Triple(if (isBengali) "হিসাব অনুযায়ী নগদ" else "Expected Cash", fmt(closing.expectedCash), true))
             add(Triple(if (isBengali) "গোনা নগদ টাকা" else "Counted Cash", fmt(closing.countedCash), true))
-            add(Triple(varianceLabel, fmtSigned(closing.variance), true))
+            if (explainedReason != null) {
+                add(
+                    Triple(
+                        if (isBengali) "সমন্বিত (${explainedReason.label(true)})" else "Explained (${explainedReason.label(false)})",
+                        fmt(closing.explainedDifferenceAmount),
+                        true
+                    )
+                )
+            } else {
+                add(Triple(varianceLabel, fmtSigned(closing.variance), true))
+            }
             add(Triple("DIVIDER", "", false))
             add(Triple(if (isBengali) "গাল্লায় রাখা (কাল)" else "Retained Next Day", fmt(closing.retainedFloatForNextDay), false))
-            add(Triple(if (isBengali) "হ্যান্ডওভার / ব্যাংক" else "Handed Over", fmt(closing.handedOverAmount), true))
+            if (closing.movedToReserveAmount > 0.005) {
+                add(Triple(if (isBengali) "রিজার্ভে স্থানান্তর" else "Moved to Reserve", fmt(closing.movedToReserveAmount), false))
+            }
+            add(Triple(if (isBengali) "হ্যান্ডওভার / মালিক" else "Handed Over", fmt(closing.handedOverAmount), true))
             add(Triple(if (isBengali) "UPI বিক্রি" else "UPI Sales", fmt(closing.upiSalesTotal), false))
             add(Triple(if (isBengali) "বাকি বিক্রি" else "Credit Sales", fmt(closing.creditSalesTotal), false))
+            add(
+                Triple(
+                    if (isBengali) "আজ মোট বাকি দেওয়া" else "Credit Given Today",
+                    fmt(GallaRegisterCalculator.creditGivenTodayForClosing(closing)),
+                    true
+                )
+            )
+            if (closing.manualCreditGoodsTotal > 0.005) {
+                add(Triple(if (isBengali) "মাল বাকি (নগদ নয়)" else "Goods Credit (Khata)", fmt(closing.manualCreditGoodsTotal), false))
+            }
+            if (closing.upiPurchasesTotal > 0.005) {
+                add(Triple(if (isBengali) "সাপ্লায়ার (UPI/ব্যাংক)" else "Supplier UPI/Bank", fmt(closing.upiPurchasesTotal), false))
+            }
+            if (closing.upiExpensesTotal > 0.005) {
+                add(Triple(if (isBengali) "খরচ (UPI/ব্যাংক)" else "Expenses UPI/Bank", fmt(closing.upiExpensesTotal), false))
+            }
         }
 
         fun lh(p: Paint, extra: Float = 6f): Float {

@@ -12,6 +12,9 @@ import com.example.utils.LedgerCalculator
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.math.BigDecimal
+import java.math.RoundingMode
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class PurchaseStockDelta(
@@ -33,6 +36,21 @@ data class PurchaseSaveOutcome(
     val totalMs: Long = 0L
 )
 
+data class PurchaseUpdateOutcome(
+    val purchase: Purchase,
+    val items: List<PurchaseItem>,
+    val stockDeltas: List<PurchaseStockDelta>,
+    val updatedProducts: List<Product>,
+    val upsertedBatches: List<ProductBatch>,
+    val deletedBatchIds: List<String>,
+    val deletedPurchaseItemIds: List<String>,
+    val upsertedLedgerEntries: List<LedgerEntry>,
+    val deletedLedgerEntries: List<LedgerEntry>,
+    val updatedSuppliers: List<Supplier>,
+    val roomTxMs: Long = 0L,
+    val totalMs: Long = 0L
+)
+
 interface PurchaseSaveLocalStore {
     suspend fun getPurchaseById(purchaseId: String): Purchase?
     suspend fun getProductsByIds(productIds: List<String>): List<Product>
@@ -45,6 +63,15 @@ interface PurchaseSaveLocalStore {
     suspend fun insertLedgerEntries(entries: List<LedgerEntry>)
     suspend fun insertSupplier(supplier: Supplier)
     suspend fun <T> runInTransaction(block: suspend () -> T): T
+}
+
+interface PurchaseUpdateLocalStore : PurchaseSaveLocalStore {
+    suspend fun getItemsForPurchaseSync(purchaseId: String): List<PurchaseItem>
+    suspend fun deleteItemsForPurchase(purchaseId: String)
+    suspend fun getBatchesByIdPrefix(prefix: String): List<ProductBatch>
+    suspend fun deleteBatchesByIds(ids: List<String>)
+    suspend fun getEntriesByReferenceId(referenceId: String): List<LedgerEntry>
+    suspend fun getLedgerEntryById(entryId: String): LedgerEntry?
 }
 
 /**
@@ -70,7 +97,7 @@ class PurchaseSaveGuard {
 }
 
 /**
- * Performs all local Supplier Purchase Bill writes in ONE atomic Room transaction
+ * Performs all local Supplier Purchase Bill writes & edits in ONE atomic Room transaction
  * with idempotency by [Purchase.id], zero Firestore calls, and sub-millisecond timing metrics.
  */
 object PurchaseSaveCoordinator {
@@ -241,6 +268,311 @@ object PurchaseSaveCoordinator {
                 alreadySaved = false
             )
         }
+        val txEndNs = System.nanoTime()
+        val roomTxMs = (txEndNs - txStartNs) / 1_000_000L
+        val totalMs = (txEndNs - totalStartNs) / 1_000_000L
+
+        return txOutcome.copy(
+            roomTxMs = roomTxMs,
+            totalMs = totalMs
+        )
+    }
+
+    /**
+     * Atomically updates an existing Purchase bill in ONE Room transaction:
+     * - Applies exact per-product stock delta (`newQty - oldQty`, clamped >= 0) and updates product cost/MRP/selling/expiry.
+     * - Replaces PurchaseItems and deletes any removed items.
+     * - Reconciles deterministic purchase batches (`batch_${purchaseId}_*`), preserving sold consumption when present.
+     * - Updates/soft-deletes linked supplier ledger entries and recalculates balances for both old and new suppliers.
+     */
+    suspend fun updatePurchaseAtomically(
+        local: PurchaseUpdateLocalStore,
+        purchase: Purchase,
+        items: List<PurchaseItem>,
+        priceUpdates: Map<String, ProductPriceUpdate> = emptyMap(),
+        nowMs: Long = System.currentTimeMillis()
+    ): PurchaseUpdateOutcome {
+        val totalStartNs = System.nanoTime()
+        val cleanPurchaseId = purchase.id.trim()
+        require(cleanPurchaseId.isNotBlank()) { "Purchase bill ID must not be blank" }
+
+        val localPurchase = purchase.copy(
+            id = cleanPurchaseId,
+            needsSync = true
+        )
+
+        val txStartNs = System.nanoTime()
+        val txOutcome = local.runInTransaction {
+            val existingPurchase = local.getPurchaseById(cleanPurchaseId)
+            if (existingPurchase == null) {
+                // Fall back to fresh save if missing locally
+                val saveOut = savePurchaseAtomically(
+                    local = local,
+                    purchase = localPurchase,
+                    items = items,
+                    priceUpdates = priceUpdates,
+                    nowMs = nowMs
+                )
+                return@runInTransaction PurchaseUpdateOutcome(
+                    purchase = saveOut.purchase,
+                    items = saveOut.items,
+                    stockDeltas = saveOut.stockDeltas,
+                    updatedProducts = saveOut.updatedProducts,
+                    upsertedBatches = saveOut.createdBatches,
+                    deletedBatchIds = emptyList(),
+                    deletedPurchaseItemIds = emptyList(),
+                    upsertedLedgerEntries = saveOut.ledgerEntries,
+                    deletedLedgerEntries = emptyList(),
+                    updatedSuppliers = listOfNotNull(saveOut.updatedSupplier)
+                )
+            }
+
+            val oldItems = local.getItemsForPurchaseSync(cleanPurchaseId)
+            val usedItemIds = mutableSetOf<String>()
+            val normalizedItems = items.mapIndexed { idx, item ->
+                val candidateId = item.id.trim()
+                val resolvedId = if (candidateId.isNotBlank() && usedItemIds.add(candidateId)) {
+                    candidateId
+                } else {
+                    var nextId = "${cleanPurchaseId}_item_${idx + 1}_${UUID.randomUUID().toString().take(4)}"
+                    while (!usedItemIds.add(nextId)) {
+                        nextId = "${cleanPurchaseId}_item_${UUID.randomUUID().toString().take(8)}"
+                    }
+                    nextId
+                }
+                item.copy(
+                    id = resolvedId,
+                    purchaseId = cleanPurchaseId
+                )
+            }
+
+            val deletedPurchaseItemIds = oldItems
+                .map { it.id }
+                .filter { oldId -> normalizedItems.none { it.id == oldId } }
+
+            // 1. Batch-load all referenced products (from both old and edited items)
+            val allProductIds = (oldItems.map { it.productId.trim() } + normalizedItems.map { it.productId.trim() })
+                .filter { it.isNotEmpty() }
+                .distinct()
+            val originalProductsById = if (allProductIds.isNotEmpty()) {
+                local.getProductsByIds(allProductIds).associateBy { it.id }
+            } else {
+                emptyMap()
+            }
+
+            val oldQtyByProd = mutableMapOf<String, BigDecimal>()
+            for (oldItem in oldItems) {
+                val pid = oldItem.productId.trim()
+                if (pid.isNotEmpty()) {
+                    oldQtyByProd[pid] = (oldQtyByProd[pid] ?: BigDecimal.ZERO)
+                        .add(BigDecimal.valueOf(oldItem.quantity.coerceAtLeast(0.0)))
+                }
+            }
+
+            val newQtyByProd = mutableMapOf<String, BigDecimal>()
+            val latestNewItemByProd = mutableMapOf<String, PurchaseItem>()
+            for (newItem in normalizedItems) {
+                val pid = newItem.productId.trim()
+                if (pid.isNotEmpty()) {
+                    newQtyByProd[pid] = (newQtyByProd[pid] ?: BigDecimal.ZERO)
+                        .add(BigDecimal.valueOf(newItem.quantity.coerceAtLeast(0.0)))
+                    latestNewItemByProd[pid] = newItem
+                }
+            }
+
+            val workingProductsById = LinkedHashMap<String, Product>(originalProductsById)
+            for (pid in allProductIds) {
+                val currentProd = workingProductsById[pid] ?: continue
+                val oldQty = oldQtyByProd[pid] ?: BigDecimal.ZERO
+                val newQty = newQtyByProd[pid] ?: BigDecimal.ZERO
+                val deltaQty = newQty.subtract(oldQty)
+                val updatedStock = BigDecimal.valueOf(currentProd.currentStock)
+                    .add(deltaQty)
+                    .max(BigDecimal.ZERO)
+                    .setScale(4, RoundingMode.HALF_UP)
+                    .stripTrailingZeros()
+                    .toDouble()
+
+                val latestNewItem = latestNewItemByProd[pid]
+                if (latestNewItem != null) {
+                    val priceUpdate = priceUpdates[pid]
+                    val resolvedExpiry = priceUpdate?.expiryDate?.trim()?.takeIf { it.isNotBlank() }
+                        ?: latestNewItem.expiryDate.trim().takeIf { it.isNotBlank() }
+                        ?: currentProd.expiryDate
+                    val updatedCost = latestNewItem.unitCost.takeIf { it > 0.0 } ?: currentProd.costPrice
+                    val updatedMrp = priceUpdate?.newMrp?.takeIf { it > 0.0 } ?: currentProd.mrp
+                    val updatedSelling = priceUpdate?.newSellingPrice?.takeIf { it > 0.0 } ?: currentProd.sellingPrice
+
+                    workingProductsById[pid] = currentProd.copy(
+                        currentStock = updatedStock,
+                        costPrice = updatedCost,
+                        mrp = updatedMrp,
+                        sellingPrice = updatedSelling,
+                        expiryDate = resolvedExpiry,
+                        needsSync = true
+                    )
+                } else if (deltaQty.compareTo(BigDecimal.ZERO) != 0) {
+                    // Product removed from bill -> only reverse its stock contribution
+                    workingProductsById[pid] = currentProd.copy(
+                        currentStock = updatedStock,
+                        needsSync = true
+                    )
+                }
+            }
+
+            val stockDeltas = mutableListOf<PurchaseStockDelta>()
+            val updatedProducts = mutableListOf<Product>()
+            for ((pid, original) in originalProductsById) {
+                val updated = workingProductsById[pid] ?: continue
+                if (updated != original) {
+                    stockDeltas.add(
+                        PurchaseStockDelta(
+                            productId = pid,
+                            previousProduct = original,
+                            updatedProduct = updated
+                        )
+                    )
+                    updatedProducts.add(updated)
+                }
+            }
+
+            // 2. Reconcile deterministic ProductBatches created for this purchase
+            val existingPurchaseBatches = local.getBatchesByIdPrefix("batch_${cleanPurchaseId}_")
+            val oldBatchesById = existingPurchaseBatches.associateBy { it.id }
+            val oldItemsById = oldItems.associateBy { it.id }
+            val upsertedBatches = mutableListOf<ProductBatch>()
+
+            for ((idx, item) in normalizedItems.withIndex()) {
+                val pid = item.productId.trim()
+                val priceUpdate = priceUpdates[pid]
+                val resolvedExpiry = priceUpdate?.expiryDate?.trim()?.takeIf { it.isNotBlank() }
+                    ?: item.expiryDate.trim().takeIf { it.isNotBlank() }
+                    ?: ""
+                val mfgDateClean = priceUpdate?.mfgDate?.trim().orEmpty()
+                if (item.batchNumber.isNotBlank() || mfgDateClean.isNotBlank() || resolvedExpiry.isNotBlank()) {
+                    val batchId = "batch_${cleanPurchaseId}_${item.id}"
+                    val existingBatch = oldBatchesById[batchId]
+                    val oldItem = oldItemsById[item.id]
+                    val soldSoFar = if (existingBatch != null && oldItem != null) {
+                        (oldItem.quantity - existingBatch.quantity).coerceAtLeast(0.0)
+                    } else 0.0
+                    val adjustedQty = (item.quantity - soldSoFar).coerceAtLeast(0.0)
+                    val resolvedBatchNo = item.batchNumber.trim().ifBlank {
+                        existingBatch?.batchNumber?.takeIf { it.isNotBlank() }
+                            ?: "BATCH-${cleanPurchaseId.takeLast(6)}-${idx + 1}"
+                    }
+                    val finalSelling = priceUpdate?.newSellingPrice?.takeIf { it > 0.0 }
+                        ?: workingProductsById[pid]?.sellingPrice
+                        ?: existingBatch?.sellingPrice
+                        ?: 0.0
+                    upsertedBatches.add(
+                        ProductBatch(
+                            id = batchId,
+                            productId = pid,
+                            batchNumber = resolvedBatchNo,
+                            expiryDate = resolvedExpiry,
+                            costPrice = item.unitCost,
+                            sellingPrice = finalSelling,
+                            quantity = adjustedQty,
+                            mfgDate = mfgDateClean,
+                            needsSync = true
+                        )
+                    )
+                }
+            }
+
+            val upsertedBatchIds = upsertedBatches.map { it.id }.toSet()
+            val deletedBatchIds = existingPurchaseBatches
+                .map { it.id }
+                .filter { it !in upsertedBatchIds }
+
+            // 3. Persist updated Purchase, replaced PurchaseItems, Products, and Batches
+            local.insertPurchase(localPurchase)
+            local.deleteItemsForPurchase(cleanPurchaseId)
+            if (normalizedItems.isNotEmpty()) {
+                local.insertPurchaseItems(normalizedItems)
+            }
+            if (updatedProducts.isNotEmpty()) {
+                local.insertProducts(updatedProducts)
+            }
+            if (deletedBatchIds.isNotEmpty()) {
+                local.deleteBatchesByIds(deletedBatchIds)
+            }
+            if (upsertedBatches.isNotEmpty()) {
+                local.insertBatches(upsertedBatches)
+            }
+
+            // 4. Reconcile supplier ledger double-entry & supplier balance(s)
+            val existingLinkedEntries = buildList {
+                addAll(
+                    local.getEntriesByReferenceId(cleanPurchaseId)
+                        .filter { it.partyType.equals("SUPPLIER", ignoreCase = true) || it.partyType.isBlank() }
+                )
+                local.getLedgerEntryById(SupplierPurchaseLedgerRepairer.creditEntryIdForPurchase(cleanPurchaseId))
+                    ?.let { add(it) }
+                local.getLedgerEntryById(SupplierPurchaseLedgerRepairer.paymentEntryIdForPurchase(cleanPurchaseId))
+                    ?.let { add(it) }
+            }.distinctBy { it.id }
+
+            val newSupplier = if (localPurchase.supplierId.isNotBlank()) {
+                local.getSupplierById(localPurchase.supplierId)
+            } else null
+
+            val upsertedLedgerEntries = if (newSupplier != null) {
+                SupplierPurchaseLedgerRepairer.buildPurchaseLedgerEntries(
+                    purchase = localPurchase,
+                    supplier = newSupplier
+                )
+            } else {
+                emptyList()
+            }
+            val activeLedgerIds = upsertedLedgerEntries.map { it.id }.toSet()
+            val deletedLedgerEntries = existingLinkedEntries
+                .filter { it.id !in activeLedgerIds && !it.isDeleted }
+                .map { it.copy(isDeleted = true, deletedAt = nowMs, needsSync = true) }
+
+            if (upsertedLedgerEntries.isNotEmpty()) {
+                local.insertLedgerEntries(upsertedLedgerEntries)
+            }
+            if (deletedLedgerEntries.isNotEmpty()) {
+                local.insertLedgerEntries(deletedLedgerEntries)
+            }
+
+            val affectedSupplierIds = linkedSetOf<String>().apply {
+                existingPurchase.supplierId.trim().takeIf { it.isNotBlank() }?.let { add(it) }
+                localPurchase.supplierId.trim().takeIf { it.isNotBlank() }?.let { add(it) }
+                existingLinkedEntries.forEach { entry ->
+                    entry.partyId.trim().takeIf { it.isNotBlank() }?.let { add(it) }
+                }
+            }
+
+            val updatedSuppliers = mutableListOf<Supplier>()
+            for (supId in affectedSupplierIds) {
+                val sup = local.getSupplierById(supId) ?: continue
+                val allSupEntries = local.getLedgerEntriesForParty(sup.id)
+                val newBal = LedgerCalculator.calculateSupplierBalance(sup.id, allSupEntries)
+                val supWithBal = sup.copy(
+                    balance = newBal,
+                    needsSync = true
+                )
+                local.insertSupplier(supWithBal)
+                updatedSuppliers.add(supWithBal)
+            }
+
+            PurchaseUpdateOutcome(
+                purchase = localPurchase,
+                items = normalizedItems,
+                stockDeltas = stockDeltas,
+                updatedProducts = updatedProducts,
+                upsertedBatches = upsertedBatches,
+                deletedBatchIds = deletedBatchIds,
+                deletedPurchaseItemIds = deletedPurchaseItemIds,
+                upsertedLedgerEntries = upsertedLedgerEntries,
+                deletedLedgerEntries = deletedLedgerEntries,
+                updatedSuppliers = updatedSuppliers
+            )
+        }
+
         val txEndNs = System.nanoTime()
         val roomTxMs = (txEndNs - txStartNs) / 1_000_000L
         val totalMs = (txEndNs - totalStartNs) / 1_000_000L

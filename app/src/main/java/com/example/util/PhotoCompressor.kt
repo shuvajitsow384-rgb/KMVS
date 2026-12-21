@@ -19,7 +19,12 @@ import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.request.SuccessResult
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
@@ -66,11 +71,15 @@ object PhotoCompressor {
     const val DEFAULT_PREVIEW_MAX_PX = 1200
 
     private val decodeSemaphore = java.util.concurrent.Semaphore(3)
+    private val asyncDecodeSemaphore = Semaphore(4)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val imageDecodeDispatcher = Dispatchers.IO.limitedParallelism(4)
 
     private val bitmapCache: LruCache<String, Bitmap> by lazy {
         val maxKb = (Runtime.getRuntime().maxMemory() / 1024L).toInt().coerceAtLeast(32 * 1024)
-        // Use up to ~1/16 of max heap, bounded cleanly at 12 MB for decoded thumbnails/previews
-        val cacheSizeKb = min(12 * 1024, max(4 * 1024, maxKb / 16))
+        // Use up to ~1/6 of max heap, bounded at 48 MB so 460+ POS thumbnails stay warm during scroll
+        val cacheSizeKb = min(48 * 1024, max(8 * 1024, maxKb / 6))
         object : LruCache<String, Bitmap>(cacheSizeKb) {
             override fun sizeOf(key: String, value: Bitmap): Int {
                 return (value.allocationByteCount / 1024).coerceAtLeast(1)
@@ -775,6 +784,90 @@ object PhotoCompressor {
             bitmapCache.put(key, decoded)
         }
         return decoded
+    }
+
+    /**
+     * Non-blocking async Base64 decoder pinned to a bounded IO dispatcher so rapid
+     * LazyGrid scrolling never starves Compose animations or blocks Dispatchers.Default.
+     */
+    suspend fun base64ToSampledBitmapAsync(
+        dataString: String,
+        maxDimensionPx: Int = DEFAULT_THUMB_MAX_PX,
+        preferRgb565: Boolean = true
+    ): Bitmap? {
+        if (dataString.isBlank()) return null
+        val safeMaxDim = maxDimensionPx.coerceIn(64, 1440)
+        val key = buildCacheKey(dataString, safeMaxDim, preferRgb565)
+        synchronized(bitmapCache) {
+            val cached = bitmapCache.get(key)
+            if (cached != null && !cached.isRecycled) {
+                return cached
+            }
+        }
+
+        return asyncDecodeSemaphore.withPermit {
+            synchronized(bitmapCache) {
+                val cachedAfterWait = bitmapCache.get(key)
+                if (cachedAfterWait != null && !cachedAfterWait.isRecycled) {
+                    return@withPermit cachedAfterWait
+                }
+            }
+            val decoded = withContext(imageDecodeDispatcher) {
+                decodeUncachedBase64Bitmap(
+                    dataString = dataString,
+                    maxDimensionPx = safeMaxDim,
+                    preferRgb565 = preferRgb565
+                )
+            } ?: return@withPermit null
+
+            synchronized(bitmapCache) {
+                bitmapCache.put(key, decoded)
+            }
+            decoded
+        }
+    }
+
+    /**
+     * Background scroll-ahead warmer for inline Base64 thumbnails so items entering the
+     * LazyVerticalGrid viewport hit the synchronous LRU memory cache with zero fling jank.
+     */
+    suspend fun prewarmThumbnailCache(
+        imageUris: List<String>,
+        maxDimensionPx: Int = 128,
+        preferRgb565: Boolean = true
+    ) = withContext(imageDecodeDispatcher) {
+        val safeMaxDim = maxDimensionPx.coerceIn(64, 1440)
+        for (raw in imageUris) {
+            ensureActive()
+            val trimmed = raw.trim()
+            if (trimmed.length <= 64) continue
+            if (trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true) ||
+                trimmed.startsWith("content://", ignoreCase = true) ||
+                trimmed.startsWith("file://", ignoreCase = true) ||
+                trimmed.startsWith("/")
+            ) {
+                continue
+            }
+            val key = buildCacheKey(trimmed, safeMaxDim, preferRgb565)
+            val alreadyWarm = synchronized(bitmapCache) {
+                val bmp = bitmapCache.get(key)
+                bmp != null && !bmp.isRecycled
+            }
+            if (alreadyWarm) continue
+
+            val decoded = decodeUncachedBase64Bitmap(
+                dataString = trimmed,
+                maxDimensionPx = safeMaxDim,
+                preferRgb565 = preferRgb565
+            )
+            if (decoded != null) {
+                synchronized(bitmapCache) {
+                    bitmapCache.put(key, decoded)
+                }
+            }
+            yield()
+        }
     }
 
     /**

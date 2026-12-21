@@ -119,11 +119,16 @@ fun QuickManageVariantsDialog(
         VariantPackSizeHelper.bulkPresetsForBaseUnit(cleanBaseUnit)
     }
 
-    // Initial variants (non-bulk)
+    val existingSecondary = remember(product.id, product.barcodeVariantsJson) {
+        ProductVariantParser.parseSecondaryPackagingRecord(product)
+    }
+    val existingSecondaryBarcode = existingSecondary?.barcode.orEmpty()
+
+    // Initial variants (non-bulk, non-secondary)
     val variants = remember(product.id, product.barcodeVariantsJson) {
         mutableStateListOf<EditableBarcodeVariant>().apply {
             ProductVariantParser.parseRawJson(product.barcodeVariantsJson)
-                .filter { !it.isBulkTier }
+                .filter { !it.isBulkTier && !it.isSecondaryTier }
                 .forEach { rec ->
                     add(
                         EditableBarcodeVariant.fromRecord(
@@ -211,7 +216,7 @@ fun QuickManageVariantsDialog(
     }
 
     val conflicts = remember(
-        product.barcode, variantSnapshots, bulkBarcode, extraBulkSnapshots, existingProducts, product.id, isBn
+        product.barcode, existingSecondaryBarcode, variantSnapshots, bulkBarcode, extraBulkSnapshots, existingProducts, product.id, isBn
     ) {
         ProductFormValidator.findBarcodeConflicts(
             mainBarcode = product.barcode,
@@ -220,7 +225,8 @@ fun QuickManageVariantsDialog(
             editingProductId = product.id,
             isBengali = isBn,
             primaryBulkBarcode = bulkBarcode,
-            extraBulkBarcodes = extraBulkSnapshots.map { it.barcode }
+            extraBulkBarcodes = extraBulkSnapshots.map { it.barcode },
+            secondaryBarcode = existingSecondaryBarcode
         )
     }
 
@@ -330,7 +336,8 @@ fun QuickManageVariantsDialog(
             variants = variantRecords,
             bulkTiers = bulkRecords,
             baseUnit = cleanBaseUnit,
-            productCostPrice = product.costPrice
+            productCostPrice = product.costPrice,
+            secondaryTier = existingSecondary
         )
         val updated = product.copy(
             bulkUnitType = bulkUnitType.trim(),
@@ -642,7 +649,7 @@ fun QuickManageVariantsDialog(
                                                         IconButton(
                                                             onClick = {
                                                                 val excluded = (variants.filterIndexed { i, _ -> i != idx }.map { it.barcode } +
-                                                                    extraBulkTiers.map { it.barcode } + product.barcode + bulkBarcode).toSet()
+                                                                    extraBulkTiers.map { it.barcode } + product.barcode + bulkBarcode + existingSecondaryBarcode).toSet()
                                                                 variants[idx] = variant.copy(
                                                                     barcode = ProductFormValidator.generateUniqueBarcode(existingProducts, excluded)
                                                                 )
@@ -846,7 +853,7 @@ fun QuickManageVariantsDialog(
                                 onClick = {
                                     val excluded = (variants.map { it.barcode } +
                                         extraBulkTiers.map { it.barcode } +
-                                        product.barcode + bulkBarcode).toSet()
+                                        product.barcode + bulkBarcode + existingSecondaryBarcode).toSet()
                                     val autoBarcode = ProductFormValidator.generateUniqueBarcode(existingProducts, excluded)
                                     variants.add(
                                         EditableBarcodeVariant.createNew(
@@ -1024,7 +1031,7 @@ fun QuickManageVariantsDialog(
                                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                                     IconButton(
                                                         onClick = {
-                                                            val excluded = (variants.map { it.barcode } + extraBulkTiers.map { it.barcode } + product.barcode).toSet()
+                                                            val excluded = (variants.map { it.barcode } + extraBulkTiers.map { it.barcode } + product.barcode + existingSecondaryBarcode).toSet()
                                                             bulkBarcode = ProductFormValidator.generateUniqueBarcode(existingProducts, excluded)
                                                         },
                                                         modifier = Modifier.minimumInteractiveComponentSize()
@@ -1204,7 +1211,7 @@ fun QuickManageVariantsDialog(
                                                             onClick = {
                                                                 val excluded = (variants.map { it.barcode } +
                                                                     extraBulkTiers.filterIndexed { i, _ -> i != idx }.map { it.barcode } +
-                                                                    product.barcode + bulkBarcode).toSet()
+                                                                    product.barcode + bulkBarcode + existingSecondaryBarcode).toSet()
                                                                 extraBulkTiers[idx] = tier.copy(
                                                                     barcode = ProductFormValidator.generateUniqueBarcode(existingProducts, excluded)
                                                                 )

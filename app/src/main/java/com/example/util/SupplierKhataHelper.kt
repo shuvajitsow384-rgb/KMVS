@@ -330,6 +330,8 @@ object SupplierKhataHelper {
         val trimmed = note.trim()
         if (trimmed.isBlank()) return ""
 
+        SupplierPaymentModeHelper.extractSplitDisplayOrNull(trimmed)?.let { return it }
+
         val viaMatch = PAID_VIA_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.trim()
         if (!viaMatch.isNullOrBlank()) {
             return viaMatch.trimEnd('.', ';', ')').trim()
@@ -395,12 +397,13 @@ object SupplierKhataHelper {
             }
         )
 
-        val resolvedMode = listOf(
+        val rawResolvedMode = listOf(
             purchase.paidVia.trim(),
             extractPaymentModeFromNote(entryNote),
             purchase.paymentMode.trim().takeUnless { it.equals("CREDIT", ignoreCase = true) }.orEmpty()
         ).firstOrNull { it.isNotBlank() && !it.equals("CREDIT", ignoreCase = true) }
             ?: if (paidNow > 0.0) "CASH" else ""
+        val resolvedMode = SupplierPaymentModeHelper.extractSplitDisplayOrNull(rawResolvedMode) ?: rawResolvedMode
 
         return SupplierPurchaseBillBreakdown(
             billNumber = formatBillNumber(purchase.id),

@@ -6,9 +6,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
@@ -35,7 +37,9 @@ import com.example.data.model.Supplier
 import com.example.ui.components.DeleteSupplierConfirmDialog
 import com.example.ui.components.DeleteSupplierLedgerEntryDialog
 import com.example.ui.components.EditSupplierLedgerEntryDialog
+import com.example.ui.components.SupplierCashShortfallConfirmDialog
 import com.example.ui.components.SupplierKhataHistoryDialog
+import com.example.ui.components.SupplierPaymentModeSelector
 import com.example.ui.components.SupplierPurchaseBillDialog
 import com.example.ui.theme.AdaptiveDialogContainer
 import com.example.ui.theme.BrandGreen
@@ -46,8 +50,12 @@ import com.example.ui.theme.appColors
 import com.example.ui.theme.isExpandedTabletWidth
 import com.example.ui.theme.isTabletWidth
 import com.example.ui.viewmodel.StoreViewModel
+import com.example.util.CashPocketEngine
+import com.example.util.SupplierCashPaymentPlan
+import com.example.util.SupplierCashSource
 import com.example.util.SupplierContactHelper
 import com.example.util.SupplierKhataHelper
+import com.example.util.SupplierPaymentModeHelper
 import com.example.utils.LedgerCalculator
 import java.text.SimpleDateFormat
 import java.util.*
@@ -66,6 +74,20 @@ fun SuppliersTab(
     val managedCategories by viewModel.managedCategories.collectAsState()
     val purchaseBillDraft by viewModel.purchaseBillDraft.collectAsState()
     val isSavingPurchaseBill by viewModel.isSavingPurchaseBill.collectAsState()
+    val cashBalances by viewModel.cashBalances.collectAsState()
+    val cashLedgerEntries by viewModel.cashLedgerEntries.collectAsState()
+    val cashRegisterClosings by viewModel.cashRegisterClosings.collectAsState()
+    val cashDrawerMovements by viewModel.cashDrawerMovements.collectAsState()
+    val reserveAvailable = cashBalances?.reserveBalance ?: 0.0
+    val drawerAvailable = remember(
+        cashLedgerEntries,
+        cashRegisterClosings,
+        cashDrawerMovements,
+        purchases,
+        ledgerEntries
+    ) {
+        viewModel.buildLiveGallaSummary().expectedCash
+    }
     val isExpanded = isExpandedTabletWidth()
     val isTablet = isTabletWidth()
 
@@ -394,13 +416,17 @@ fun SuppliersTab(
         RecordSupplierPaymentDialog(
             supplier = sup,
             isBn = isBn,
+            drawerAvailable = drawerAvailable,
+            reserveAvailable = reserveAvailable,
             onDismiss = { supplierForPayment = null },
-            onConfirm = { amount, paidVia, note ->
+            onConfirm = { amount, paidVia, note, cashSourcePlan, includeOwnerAddedCash ->
                 viewModel.recordSupplierPayment(
                     supplierId = sup.id,
                     amount = amount,
                     paidVia = paidVia,
-                    note = note
+                    note = note,
+                    cashSourcePlan = cashSourcePlan,
+                    includeOwnerAddedCash = includeOwnerAddedCash
                 )
                 supplierForPayment = null
             }
@@ -446,6 +472,10 @@ fun SuppliersTab(
             },
             onDeleteLedgerEntryClick = { entry ->
                 supplierLedgerEntryToDelete = entry
+            },
+            onEditBillClick = { purch, billItems ->
+                viewModel.openPurchaseBillEditDraft(purch, billItems)
+                showPurchaseBillDialog = true
             }
         )
     }
@@ -464,6 +494,8 @@ fun SuppliersTab(
             },
             managedCategories = managedCategories,
             isSaving = isSavingPurchaseBill,
+            drawerAvailable = drawerAvailable,
+            reserveAvailable = reserveAvailable,
             onSaveNewProduct = { newProd, onResult ->
                 viewModel.saveProduct(newProd, onResult)
             },
@@ -472,21 +504,44 @@ fun SuppliersTab(
                     showPurchaseBillDialog = false
                 }
             },
-            onSavePurchaseBill = { purchase, items, _, priceUpdates ->
-                viewModel.recordPurchase(
-                    purchase = purchase,
-                    items = items,
-                    priceUpdates = priceUpdates,
-                    onError = { errMsg ->
-                        Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
-                    },
-                    onComplete = {
-                        viewModel.clearSupplierPurchaseBillDraft()
-                        showPurchaseBillDialog = false
-                        Toast.makeText(context, "Purchase bill saved", Toast.LENGTH_SHORT).show()
-                    }
-                )
-            }
+            onSavePurchaseBillWithCashPlan = { purchase, items, _, priceUpdates, cashPlan, includeOwnerAdded ->
+                if (purchaseBillDraft.isEditMode) {
+                    viewModel.updatePurchase(
+                        purchase = purchase,
+                        items = items,
+                        priceUpdates = priceUpdates,
+                        onError = { errMsg ->
+                            Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+                        },
+                        onComplete = {
+                            viewModel.clearSupplierPurchaseBillDraft()
+                            showPurchaseBillDialog = false
+                            Toast.makeText(
+                                context,
+                                if (isBn) "ক্রয় বিল আপডেট হয়েছে" else "Purchase bill updated",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    )
+                } else {
+                    viewModel.recordPurchase(
+                        purchase = purchase,
+                        items = items,
+                        priceUpdates = priceUpdates,
+                        cashSourcePlan = cashPlan,
+                        includeOwnerAddedCash = includeOwnerAdded,
+                        onError = { errMsg ->
+                            Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+                        },
+                        onComplete = {
+                            viewModel.clearSupplierPurchaseBillDraft()
+                            showPurchaseBillDialog = false
+                            Toast.makeText(context, "Purchase bill saved", Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                }
+            },
+            onSavePurchaseBill = { _, _, _, _ -> }
         )
     }
 
@@ -990,13 +1045,39 @@ fun AddEditSupplierDialog(
 fun RecordSupplierPaymentDialog(
     supplier: Supplier,
     isBn: Boolean,
+    drawerAvailable: Double? = null,
+    reserveAvailable: Double? = null,
     onDismiss: () -> Unit,
-    onConfirm: (amount: Double, paidVia: String, note: String) -> Unit
+    onConfirm: (
+        amount: Double,
+        paidVia: String,
+        note: String,
+        cashSourcePlan: SupplierCashPaymentPlan?,
+        includeOwnerAddedCash: Boolean
+    ) -> Unit
 ) {
     var amountText by remember { mutableStateOf(if (supplier.balance > 0) String.format(Locale.US, "%.2f", supplier.balance) else "") }
-    var selectedPaidVia by remember { mutableStateOf("CASH") } // CASH, UPI, BANK
+    var selectedPaidVia by remember { mutableStateOf(SupplierPaymentModeHelper.MODE_CASH) }
+    var splitCashInput by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var selectedCashSource by remember { mutableStateOf(SupplierCashSource.DRAWER) }
+    var pendingShortfallConfirm by remember {
+        mutableStateOf<Triple<Double, String, SupplierCashPaymentPlan>?>(null)
+    }
+    val parsedAmount = amountText.toDoubleOrNull() ?: 0.0
+
+    pendingShortfallConfirm?.let { (amt, resolvedMode, plan) ->
+        SupplierCashShortfallConfirmDialog(
+            plan = plan,
+            isBn = isBn,
+            onDismiss = { pendingShortfallConfirm = null },
+            onConfirm = { confirmedPlan, includeOwnerAdded ->
+                pendingShortfallConfirm = null
+                onConfirm(amt, resolvedMode, note.trim(), confirmedPlan, includeOwnerAdded)
+            }
+        )
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1008,7 +1089,9 @@ fun RecordSupplierPaymentDialog(
         },
         text = {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Surface(
@@ -1034,6 +1117,7 @@ fun RecordSupplierPaymentDialog(
                     onValueChange = {
                         if (it.isEmpty() || it.matches(Regex("^\\d*\\.?\\d{0,2}$"))) {
                             amountText = it
+                            errorMessage = null
                         }
                     },
                     label = { Text(if (isBn) "পরিশোধের পরিমাণ (₹) *" else "Payment Amount (₹) *") },
@@ -1043,32 +1127,26 @@ fun RecordSupplierPaymentDialog(
                     singleLine = true
                 )
 
-                // Paid Via Chips
-                Column {
-                    Text(
-                        text = if (isBn) "পরিশোধের মাধ্যম" else "Paid Via",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        listOf(
-                            "CASH" to (if (isBn) "নগদ (Cash)" else "Cash"),
-                            "UPI" to (if (isBn) "ইউপিআই (UPI)" else "UPI"),
-                            "BANK" to (if (isBn) "ব্যাংক (Bank)" else "Bank")
-                        ).forEach { (mode, label) ->
-                            FilterChip(
-                                selected = selectedPaidVia == mode,
-                                onClick = { selectedPaidVia = mode },
-                                label = { Text(label, style = MaterialTheme.typography.labelSmall) },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
+                SupplierPaymentModeSelector(
+                    selectedMode = selectedPaidVia,
+                    splitCashInput = splitCashInput,
+                    totalPaid = parsedAmount,
+                    isBn = isBn,
+                    includeBank = true,
+                    testTagPrefix = "supplier_dialog_pay",
+                    selectedCashSource = selectedCashSource,
+                    drawerAvailable = drawerAvailable,
+                    reserveAvailable = reserveAvailable,
+                    onCashSourceSelected = { selectedCashSource = it },
+                    onModeSelected = {
+                        selectedPaidVia = it
+                        errorMessage = null
+                    },
+                    onSplitCashChange = {
+                        splitCashInput = it
+                        errorMessage = null
                     }
-                }
+                )
 
                 OutlinedTextField(
                     value = note,
@@ -1096,7 +1174,36 @@ fun RecordSupplierPaymentDialog(
                         errorMessage = if (isBn) "অনুগ্রহ করে সঠিক টাকার পরিমাণ লিখুন" else "Please enter a valid amount"
                         return@Button
                     }
-                    onConfirm(amount, selectedPaidVia, note.trim())
+                    val finalPaidVia = if (SupplierPaymentModeHelper.normalizeCanonicalMode(selectedPaidVia) == SupplierPaymentModeHelper.MODE_SPLIT) {
+                        val splitCheck = SupplierPaymentModeHelper.computeSplitFromCash(amount, splitCashInput)
+                        if (splitCheck.isSplitBlank) {
+                            errorMessage = if (isBn) "স্প্লিটের জন্য নগদ টাকার পরিমাণ লিখুন" else "Please enter Cash amount for Split"
+                            return@Button
+                        }
+                        if (splitCheck.isCashExceedingTotal) {
+                            errorMessage = if (isBn) "নগদ টাকা মোট পরিশোধের বেশি হতে পারবে না" else "Cash cannot exceed total payment"
+                            return@Button
+                        }
+                        SupplierPaymentModeHelper.formatPaidViaStorage(selectedPaidVia, amount, splitCheck.cashAmount)
+                    } else {
+                        SupplierPaymentModeHelper.normalizeCanonicalMode(selectedPaidVia)
+                    }
+                    val cashPayout = SupplierPaymentModeHelper.extractCashPayout(finalPaidVia, amount)
+                    if (cashPayout > 0.005 && drawerAvailable != null && reserveAvailable != null) {
+                        val plan = CashPocketEngine.planSupplierCashPayment(
+                            requestedCash = cashPayout,
+                            drawerAvailable = drawerAvailable,
+                            reserveAvailable = reserveAvailable,
+                            preferredSource = selectedCashSource
+                        )
+                        if (plan.needsReserveConfirm || plan.needsOwnerAddedOption) {
+                            pendingShortfallConfirm = Triple(amount, finalPaidVia, plan)
+                            return@Button
+                        }
+                        onConfirm(amount, finalPaidVia, note.trim(), plan, false)
+                        return@Button
+                    }
+                    onConfirm(amount, finalPaidVia, note.trim(), null, false)
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = BrandGreen),
                 modifier = Modifier.testTag("confirm_supplier_payment_button")

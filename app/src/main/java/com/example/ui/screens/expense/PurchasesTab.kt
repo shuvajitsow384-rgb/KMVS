@@ -26,10 +26,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import android.widget.Toast
+import androidx.compose.ui.platform.LocalContext
 import com.example.data.model.Product
 import com.example.data.model.Purchase
 import com.example.data.model.PurchaseItem
 import com.example.data.model.Supplier
+import com.example.ui.components.SupplierCashShortfallConfirmDialog
+import com.example.ui.components.SupplierPaymentModeSelector
+import com.example.ui.components.SupplierPurchaseBillDialog
 import com.example.ui.theme.AdaptiveDialogContainer
 import com.example.ui.theme.BrandGreen
 import com.example.ui.theme.adaptiveBodySize
@@ -39,7 +44,12 @@ import com.example.ui.theme.appColors
 import com.example.ui.theme.isExpandedTabletWidth
 import com.example.ui.theme.isTabletWidth
 import com.example.ui.viewmodel.StoreViewModel
+import com.example.util.CashPocketEngine
 import com.example.util.PurchaseBillHelper
+import com.example.util.SupplierCashPaymentPlan
+import com.example.util.SupplierCashSource
+import com.example.util.SupplierPaymentModeHelper
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -48,14 +58,33 @@ fun PurchasesTab(
     viewModel: StoreViewModel,
     isBn: Boolean
 ) {
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val purchases by viewModel.purchases.collectAsState()
     val suppliers by viewModel.suppliers.collectAsState()
     val products by viewModel.products.collectAsState()
+    val managedCategories by viewModel.managedCategories.collectAsState()
+    val purchaseBillDraft by viewModel.purchaseBillDraft.collectAsState()
+    val isSavingPurchaseBill by viewModel.isSavingPurchaseBill.collectAsState()
+    val cashBalances by viewModel.cashBalances.collectAsState()
+    val cashLedgerEntries by viewModel.cashLedgerEntries.collectAsState()
+    val cashRegisterClosings by viewModel.cashRegisterClosings.collectAsState()
+    val cashDrawerMovements by viewModel.cashDrawerMovements.collectAsState()
+    val reserveAvailable = cashBalances?.reserveBalance ?: 0.0
+    val drawerAvailable = remember(
+        cashLedgerEntries,
+        cashRegisterClosings,
+        cashDrawerMovements,
+        purchases
+    ) {
+        viewModel.buildLiveGallaSummary().expectedCash
+    }
     val isExpanded = isExpandedTabletWidth()
 
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var selectedPurchaseId by rememberSaveable { mutableStateOf<String?>(null) }
     var showNewPurchaseDialog by remember { mutableStateOf(false) }
+    var showEditPurchaseBillDialog by rememberSaveable { mutableStateOf(false) }
     var selectedPurchaseForDetails by remember { mutableStateOf<Purchase?>(null) }
     var purchaseToDelete by remember { mutableStateOf<Purchase?>(null) }
 
@@ -296,6 +325,13 @@ fun PurchasesTab(
                                     selectedPurchaseForDetails = purchase
                                 }
                             },
+                            onEdit = {
+                                coroutineScope.launch {
+                                    val billItems = viewModel.getItemsForPurchaseSync(purchase.id)
+                                    viewModel.openPurchaseBillEditDraft(purchase, billItems)
+                                    showEditPurchaseBillDialog = true
+                                }
+                            },
                             onDelete = { purchaseToDelete = purchase }
                         )
                     }
@@ -322,6 +358,10 @@ fun PurchasesTab(
                 purchase = effectiveSelectedPurchase,
                 items = detailItems,
                 isBn = isBn,
+                onEdit = { purch, billItems ->
+                    viewModel.openPurchaseBillEditDraft(purch, billItems)
+                    showEditPurchaseBillDialog = true
+                },
                 onDelete = { purch -> purchaseToDelete = purch },
                 onNewPurchase = { showNewPurchaseDialog = true },
                 modifier = Modifier
@@ -340,10 +380,61 @@ fun PurchasesTab(
             suppliers = suppliers,
             products = products,
             isBn = isBn,
+            drawerAvailable = drawerAvailable,
+            reserveAvailable = reserveAvailable,
             onDismiss = { showNewPurchaseDialog = false },
-            onSave = { purchase, items ->
-                viewModel.recordPurchase(purchase, items)
+            onSave = { purchase, items, cashPlan, includeOwnerAdded ->
+                viewModel.recordPurchase(
+                    purchase = purchase,
+                    items = items,
+                    cashSourcePlan = cashPlan,
+                    includeOwnerAddedCash = includeOwnerAdded
+                )
                 showNewPurchaseDialog = false
+            }
+        )
+    }
+
+    // Edit Purchase Bill Dialog (full editor)
+    if (showEditPurchaseBillDialog) {
+        SupplierPurchaseBillDialog(
+            suppliers = suppliers,
+            products = products,
+            draftState = purchaseBillDraft,
+            onDraftChange = { transform ->
+                viewModel.updateSupplierPurchaseBillDraft(transform)
+            },
+            onClearDraft = {
+                viewModel.clearSupplierPurchaseBillDraft()
+            },
+            managedCategories = managedCategories,
+            isSaving = isSavingPurchaseBill,
+            onSaveNewProduct = { newProd, onResult ->
+                viewModel.saveProduct(newProd, onResult)
+            },
+            onDismissRequest = {
+                if (!isSavingPurchaseBill) {
+                    showEditPurchaseBillDialog = false
+                }
+            },
+            onSavePurchaseBill = { purchase, items, _, priceUpdates ->
+                viewModel.updatePurchase(
+                    purchase = purchase,
+                    items = items,
+                    priceUpdates = priceUpdates,
+                    onError = { errMsg ->
+                        Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+                    },
+                    onComplete = {
+                        viewModel.clearSupplierPurchaseBillDraft()
+                        showEditPurchaseBillDialog = false
+                        Toast.makeText(
+                            context,
+                            if (isBn) "ক্রয় বিল আপডেট হয়েছে" else "Purchase bill updated",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                )
             }
         )
     }
@@ -357,6 +448,11 @@ fun PurchasesTab(
             purchase = purch,
             items = purchaseItems,
             isBn = isBn,
+            onEdit = {
+                selectedPurchaseForDetails = null
+                viewModel.openPurchaseBillEditDraft(purch, purchaseItems)
+                showEditPurchaseBillDialog = true
+            },
             onDismiss = { selectedPurchaseForDetails = null }
         )
     }
@@ -401,6 +497,7 @@ fun PurchaseItemCard(
     isBn: Boolean,
     isSelected: Boolean = false,
     onClick: () -> Unit,
+    onEdit: () -> Unit = {},
     onDelete: () -> Unit
 ) {
     val isTablet = isTabletWidth()
@@ -447,24 +544,37 @@ fun PurchaseItemCard(
                 }
 
                 // Payment Mode Badge
+                val badgeCanonical = SupplierPaymentModeHelper.normalizeCanonicalMode(
+                    if (purchase.paymentMode.equals("CREDIT", ignoreCase = true)) "CREDIT"
+                    else purchase.paidVia.ifBlank { purchase.paymentMode }
+                )
                 Surface(
                     shape = RoundedCornerShape(6.dp),
-                    color = when (purchase.paymentMode.uppercase()) {
-                        "CASH" -> MaterialTheme.appColors.lightGreenTint
-                        "UPI" -> MaterialTheme.appColors.infoTint
+                    color = when (badgeCanonical) {
+                        SupplierPaymentModeHelper.MODE_CASH -> MaterialTheme.appColors.lightGreenTint
+                        SupplierPaymentModeHelper.MODE_UPI -> MaterialTheme.appColors.infoTint
+                        SupplierPaymentModeHelper.MODE_SPLIT -> MaterialTheme.appColors.lightGoldTint
+                        SupplierPaymentModeHelper.MODE_BANK,
+                        SupplierPaymentModeHelper.MODE_BANK_TRANSFER -> MaterialTheme.appColors.subtleSurface
                         else -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f)
                     }
                 ) {
                     Text(
-                        text = when (purchase.paymentMode.uppercase()) {
-                            "CASH" -> if (isBn) "নগদ (CASH)" else "CASH"
-                            "UPI" -> "UPI"
+                        text = when (badgeCanonical) {
+                            SupplierPaymentModeHelper.MODE_CASH -> if (isBn) "নগদ (CASH)" else "CASH"
+                            SupplierPaymentModeHelper.MODE_UPI -> "UPI"
+                            SupplierPaymentModeHelper.MODE_SPLIT -> if (isBn) "স্প্লিট (SPLIT)" else "SPLIT"
+                            SupplierPaymentModeHelper.MODE_BANK,
+                            SupplierPaymentModeHelper.MODE_BANK_TRANSFER -> if (isBn) "ব্যাংক (BANK)" else "BANK"
                             else -> if (isBn) "বাকি (CREDIT)" else "CREDIT"
                         },
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                        color = when (purchase.paymentMode.uppercase()) {
-                            "CASH" -> MaterialTheme.appColors.successGreen
-                            "UPI" -> MaterialTheme.appColors.infoAccent
+                        color = when (badgeCanonical) {
+                            SupplierPaymentModeHelper.MODE_CASH -> MaterialTheme.appColors.successGreen
+                            SupplierPaymentModeHelper.MODE_UPI -> MaterialTheme.appColors.infoAccent
+                            SupplierPaymentModeHelper.MODE_SPLIT -> MaterialTheme.appColors.warningAccent
+                            SupplierPaymentModeHelper.MODE_BANK,
+                            SupplierPaymentModeHelper.MODE_BANK_TRANSFER -> MaterialTheme.appColors.navyPrimary
                             else -> MaterialTheme.colorScheme.error
                         },
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -518,17 +628,31 @@ fun PurchaseItemCard(
                         }
                     }
 
-                    Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+
+                    IconButton(
+                        onClick = onEdit,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("purchase_edit_btn_${purchase.id}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Edit,
+                            contentDescription = if (isBn) "বিল সম্পাদনা" else "Edit Invoice",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(if (isTablet) 20.dp else 18.dp)
+                        )
+                    }
 
                     IconButton(
                         onClick = onDelete,
-                        modifier = Modifier.size(if (isTablet) 48.dp else 28.dp)
+                        modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.Delete,
                             contentDescription = "Delete",
-                            tint = MaterialTheme.colorScheme.error.copy(alpha = 0.6f),
-                            modifier = Modifier.size(if (isTablet) 20.dp else 16.dp)
+                            tint = MaterialTheme.colorScheme.error.copy(alpha = 0.7f),
+                            modifier = Modifier.size(if (isTablet) 20.dp else 18.dp)
                         )
                     }
                 }
@@ -552,8 +676,10 @@ fun NewPurchaseDialog(
     suppliers: List<Supplier>,
     products: List<Product>,
     isBn: Boolean,
+    drawerAvailable: Double? = null,
+    reserveAvailable: Double? = null,
     onDismiss: () -> Unit,
-    onSave: (Purchase, List<PurchaseItem>) -> Unit
+    onSave: (Purchase, List<PurchaseItem>, SupplierCashPaymentPlan?, Boolean) -> Unit
 ) {
     var selectedSupplier by remember { mutableStateOf<Supplier?>(suppliers.firstOrNull()) }
     var isSupplierDropdownExpanded by remember { mutableStateOf(false) }
@@ -563,9 +689,14 @@ fun NewPurchaseDialog(
     }
 
     var amountPaidText by remember { mutableStateOf("") }
-    var selectedPaidVia by remember { mutableStateOf("CASH") } // CASH, UPI, BANK
+    var selectedPaidVia by remember { mutableStateOf(SupplierPaymentModeHelper.MODE_CASH) }
+    var splitCashInput by remember { mutableStateOf("") }
     var notes by remember { mutableStateOf("") }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var selectedCashSource by remember { mutableStateOf(SupplierCashSource.DRAWER) }
+    var pendingShortfallConfirm by remember {
+        mutableStateOf<Triple<Purchase, List<PurchaseItem>, SupplierCashPaymentPlan>?>(null)
+    }
 
     // Calculate total amount from items
     val calculatedTotal = remember(itemsDraft) {
@@ -584,6 +715,17 @@ fun NewPurchaseDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        pendingShortfallConfirm?.let { (purchase, items, plan) ->
+            SupplierCashShortfallConfirmDialog(
+                plan = plan,
+                isBn = isBn,
+                onDismiss = { pendingShortfallConfirm = null },
+                onConfirm = { confirmedPlan, includeOwnerAdded ->
+                    pendingShortfallConfirm = null
+                    onSave(purchase, items, confirmedPlan, includeOwnerAdded)
+                }
+            )
+        }
         AdaptiveDialogContainer {
             Surface(
                 modifier = Modifier
@@ -754,30 +896,27 @@ fun NewPurchaseDialog(
                                     singleLine = true
                                 )
 
-                                // Paid Via
-                                Column {
-                                    Text(
-                                        text = if (isBn) "পরিশোধের মাধ্যম" else "Paid Via",
-                                        style = MaterialTheme.typography.labelSmall
-                                    )
-                                    Spacer(modifier = Modifier.height(4.dp))
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        listOf(
-                                            "CASH" to (if (isBn) "নগদ (Cash)" else "Cash"),
-                                            "UPI" to (if (isBn) "ইউপিআই (UPI)" else "UPI"),
-                                            "BANK" to (if (isBn) "ব্যাংক (Bank)" else "Bank")
-                                        ).forEach { (mode, label) ->
-                                            FilterChip(
-                                                selected = selectedPaidVia == mode,
-                                                onClick = { selectedPaidVia = mode },
-                                                label = { Text(label, style = MaterialTheme.typography.labelSmall) },
-                                                modifier = Modifier.weight(1f)
-                                            )
+                                if (amountPaid > 0.005) {
+                                    SupplierPaymentModeSelector(
+                                        selectedMode = selectedPaidVia,
+                                        splitCashInput = splitCashInput,
+                                        totalPaid = amountPaid,
+                                        isBn = isBn,
+                                        includeBank = true,
+                                        testTagPrefix = "new_purchase_pay",
+                                        selectedCashSource = selectedCashSource,
+                                        drawerAvailable = drawerAvailable,
+                                        reserveAvailable = reserveAvailable,
+                                        onCashSourceSelected = { selectedCashSource = it },
+                                        onModeSelected = {
+                                            selectedPaidVia = it
+                                            errorMessage = null
+                                        },
+                                        onSplitCashChange = {
+                                            splitCashInput = it
+                                            errorMessage = null
                                         }
-                                    }
+                                    )
                                 }
 
                                 // Due Amount calculation display
@@ -849,6 +988,28 @@ fun NewPurchaseDialog(
                             val finalAmountPaid = PurchaseBillHelper.parseDecimalOrNull(amountPaidText) ?: calculatedTotal
                             val finalDue = PurchaseBillHelper.roundCurrency((calculatedTotal - finalAmountPaid).coerceAtLeast(0.0))
 
+                            val canonicalMode = if (finalAmountPaid <= 0.005) {
+                                SupplierPaymentModeHelper.MODE_CREDIT
+                            } else {
+                                SupplierPaymentModeHelper.normalizeCanonicalMode(selectedPaidVia)
+                            }
+                            val finalPaidVia = if (finalAmountPaid <= 0.005) {
+                                SupplierPaymentModeHelper.MODE_CREDIT
+                            } else if (canonicalMode == SupplierPaymentModeHelper.MODE_SPLIT) {
+                                val splitCheck = SupplierPaymentModeHelper.computeSplitFromCash(finalAmountPaid, splitCashInput)
+                                if (splitCheck.isSplitBlank) {
+                                    errorMessage = if (isBn) "স্প্লিটের জন্য নগদ টাকার পরিমাণ লিখুন" else "Please enter Cash amount for Split"
+                                    return@Button
+                                }
+                                if (splitCheck.isCashExceedingTotal) {
+                                    errorMessage = if (isBn) "নগদ টাকা পরিশোধিত টাকার বেশি হতে পারবে না" else "Cash cannot exceed paid amount"
+                                    return@Button
+                                }
+                                SupplierPaymentModeHelper.formatPaidViaStorage(canonicalMode, finalAmountPaid, splitCheck.cashAmount)
+                            } else {
+                                canonicalMode
+                            }
+
                             val purchaseItems = itemsDraft.mapNotNull { draft ->
                                 val qty = PurchaseBillHelper.parseDecimalOrZero(draft.quantityText)
                                 val cost = PurchaseBillHelper.parseDecimalOrZero(draft.unitCostText)
@@ -879,15 +1040,31 @@ fun NewPurchaseDialog(
                                 supplierName = selectedSupplier?.name ?: "Direct Supplier",
                                 totalAmount = calculatedTotal,
                                 amountPaid = finalAmountPaid,
-                                paidVia = selectedPaidVia,
+                                paidVia = finalPaidVia,
                                 dueAmount = finalDue,
                                 previousBalance = selectedSupplier?.balance ?: 0.0,
-                                paymentMode = if (finalDue > 0.0) "CREDIT" else selectedPaidVia,
+                                paymentMode = if (finalDue > 0.0) SupplierPaymentModeHelper.MODE_CREDIT else canonicalMode,
                                 notes = notes.trim(),
                                 needsSync = true
                             )
 
-                            onSave(purchase, purchaseItems)
+                            val cashPayout = SupplierPaymentModeHelper.extractCashPayout(finalPaidVia, finalAmountPaid)
+                            if (cashPayout > 0.005 && drawerAvailable != null && reserveAvailable != null) {
+                                val plan = CashPocketEngine.planSupplierCashPayment(
+                                    requestedCash = cashPayout,
+                                    drawerAvailable = drawerAvailable,
+                                    reserveAvailable = reserveAvailable,
+                                    preferredSource = selectedCashSource
+                                )
+                                if (plan.needsReserveConfirm || plan.needsOwnerAddedOption) {
+                                    pendingShortfallConfirm = Triple(purchase, purchaseItems, plan)
+                                    return@Button
+                                }
+                                onSave(purchase, purchaseItems, plan, false)
+                                return@Button
+                            }
+
+                            onSave(purchase, purchaseItems, null, false)
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = BrandGreen),
                         modifier = Modifier.weight(1f).testTag("save_purchase_button")
@@ -1045,6 +1222,7 @@ fun PurchaseDetailsDialog(
     purchase: Purchase,
     items: List<PurchaseItem>,
     isBn: Boolean,
+    onEdit: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val sdf = remember { SimpleDateFormat("dd MMMM yyyy, hh:mm a", Locale.getDefault()) }
@@ -1110,7 +1288,17 @@ fun PurchaseDetailsDialog(
                         }
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text(text = if (isBn) "পেমেন্ট মাধ্যম:" else "Payment Mode:", style = MaterialTheme.typography.labelMedium)
-                            Text(text = "${purchase.paymentMode} (${purchase.paidVia})", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                            Text(
+                                text = SupplierPaymentModeHelper.formatPurchasePaymentSummary(
+                                    paymentMode = purchase.paymentMode,
+                                    paidVia = purchase.paidVia,
+                                    amountPaid = purchase.amountPaid,
+                                    dueAmount = purchase.dueAmount,
+                                    isBn = isBn
+                                ),
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.labelMedium
+                            )
                         }
                     }
                 }
@@ -1196,13 +1384,35 @@ fun PurchaseDetailsDialog(
 
                 Spacer(modifier = Modifier.height(10.dp))
 
-                Button(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .defaultMinSize(minHeight = 48.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text(if (isBn) "ঠিক আছে" else "OK")
+                    if (onEdit != null) {
+                        OutlinedButton(
+                            onClick = onEdit,
+                            modifier = Modifier
+                                .weight(1f)
+                                .defaultMinSize(minHeight = 48.dp)
+                                .testTag("purchase_detail_edit_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Edit,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (isBn) "সম্পাদনা" else "Edit Bill")
+                        }
+                    }
+                    Button(
+                        onClick = onDismiss,
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                    ) {
+                        Text(if (isBn) "ঠিক আছে" else "OK")
+                    }
                 }
             }
         }
@@ -1215,6 +1425,7 @@ private fun PurchaseTabletDetailPane(
     purchase: Purchase?,
     items: List<PurchaseItem>,
     isBn: Boolean,
+    onEdit: (Purchase, List<PurchaseItem>) -> Unit = { _, _ -> },
     onDelete: (Purchase) -> Unit,
     onNewPurchase: () -> Unit,
     modifier: Modifier = Modifier
@@ -1277,15 +1488,29 @@ private fun PurchaseTabletDetailPane(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            IconButton(
-                onClick = { onDelete(purchase) },
-                modifier = Modifier.size(48.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Outlined.Delete,
-                    contentDescription = "Delete Invoice",
-                    tint = MaterialTheme.colorScheme.error
-                )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = { onEdit(purchase, items) },
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("purchase_tablet_edit_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Edit,
+                        contentDescription = if (isBn) "বিল সম্পাদনা" else "Edit Invoice",
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+                IconButton(
+                    onClick = { onDelete(purchase) },
+                    modifier = Modifier.size(48.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Delete,
+                        contentDescription = "Delete Invoice",
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                }
             }
         }
 
@@ -1309,7 +1534,17 @@ private fun PurchaseTabletDetailPane(
                 }
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text(text = if (isBn) "পেমেন্ট মাধ্যম:" else "Payment Mode:", fontSize = 14.sp)
-                    Text(text = "${purchase.paymentMode} (${purchase.paidVia})", fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    Text(
+                        text = SupplierPaymentModeHelper.formatPurchasePaymentSummary(
+                            paymentMode = purchase.paymentMode,
+                            paidVia = purchase.paidVia,
+                            amountPaid = purchase.amountPaid,
+                            dueAmount = purchase.dueAmount,
+                            isBn = isBn
+                        ),
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
                 }
                 if (purchase.notes.isNotBlank()) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {

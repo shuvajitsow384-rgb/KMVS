@@ -249,6 +249,89 @@ service cloud.firestore {
       allow delete: if isValidAliasId(aliasId) && isStaff();
     }
 
+    match /cash_ledger/{entryId} {
+      function isStaff() {
+        return request.auth != null && request.auth.token.email is string &&
+          (request.auth.token.email_verified == true || request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com') && (
+            request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'] ||
+            (exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('active', true) != false &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('disabled', false) != true &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('role', '').lower() in ['owner', 'admin', 'store_manager', 'manager', 'employee', 'staff', 'cashier']) ||
+            exists(/databases/$(database)/documents/preassigned_roles/$(request.auth.token.email.lower()))
+          );
+      }
+      function isValidCashLedgerEntry(data) {
+        return data is map &&
+          data.size() <= 16 &&
+          data.keys().hasAll(['id', 'pocket', 'direction', 'amount', 'type', 'shiftId', 'createdAt', 'updatedAt']) &&
+          data.keys().hasOnly([
+            'id', 'pocket', 'direction', 'amount', 'type', 'note', 'shiftId',
+            'createdAt', 'createdByName', 'sourceRef', 'updatedAt', 'isDeleted', 'deletedAt'
+          ]) &&
+          data.id is string &&
+          data.id == entryId &&
+          data.id.size() >= 1 &&
+          data.id.size() <= 160 &&
+          data.pocket in ['DRAWER', 'RESERVE', 'BANK'] &&
+          data.direction in ['IN', 'OUT'] &&
+          data.amount is number &&
+          data.amount >= 0 &&
+          data.type is string &&
+          data.type.size() >= 1 &&
+          data.type.size() <= 64 &&
+          data.shiftId is string &&
+          data.shiftId.size() <= 160 &&
+          (data.createdAt is number || data.createdAt is timestamp) &&
+          (data.updatedAt is number || data.updatedAt is timestamp) &&
+          (!('note' in data) || (data.note is string && data.note.size() <= 2000)) &&
+          (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 200)) &&
+          (!('sourceRef' in data) || (data.sourceRef is string && data.sourceRef.size() <= 160)) &&
+          (!('isDeleted' in data) || data.isDeleted is bool) &&
+          (!('deletedAt' in data) || data.deletedAt is number || data.deletedAt is timestamp);
+      }
+
+      allow get, list: if isStaff();
+      allow create, update: if isStaff() && isValidCashLedgerEntry(request.resource.data);
+      allow delete: if isStaff();
+    }
+
+    match /cash_balances/{balanceId} {
+      function isStaff() {
+        return request.auth != null && request.auth.token.email is string &&
+          (request.auth.token.email_verified == true || request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com') && (
+            request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'] ||
+            (exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('active', true) != false &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('disabled', false) != true &&
+              get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('role', '').lower() in ['owner', 'admin', 'store_manager', 'manager', 'employee', 'staff', 'cashier']) ||
+            exists(/databases/$(database)/documents/preassigned_roles/$(request.auth.token.email.lower()))
+          );
+      }
+      function isValidCashBalances(data) {
+        return data is map &&
+          data.size() <= 10 &&
+          data.keys().hasOnly([
+            'id', 'reserveBalance', 'bankBalance',
+            'reserveOpeningSet', 'bankOpeningSet',
+            'updatedAt', 'updatedByName'
+          ]) &&
+          (!('id' in data) || data.id == 'main') &&
+          (!('reserveBalance' in data) || data.reserveBalance is number) &&
+          (!('bankBalance' in data) || data.bankBalance is number) &&
+          (!('reserveOpeningSet' in data) || data.reserveOpeningSet is bool) &&
+          (!('bankOpeningSet' in data) || data.bankOpeningSet is bool) &&
+          (!('updatedAt' in data) || data.updatedAt is number || data.updatedAt is timestamp) &&
+          (!('updatedByName' in data) || (data.updatedByName is string && data.updatedByName.size() <= 200));
+      }
+
+      allow get, list: if balanceId == 'main' && isStaff();
+      allow create, update: if balanceId == 'main' && isStaff() && isValidCashBalances(request.resource.data);
+      allow delete: if balanceId == 'main' && request.auth != null && request.auth.token.email is string &&
+        (request.auth.token.email_verified == true || request.auth.token.get(['firebase', 'sign_in_provider'], '') == 'google.com') &&
+        request.auth.token.email.lower() in ['shuvajitsow384@gmail.com', 'kalimthavaraitystores@gmail.com'];
+    }
+
     match /{col}/{docId} {
       function isStaff() {
         return request.auth != null && request.auth.token.email is string &&
@@ -328,9 +411,20 @@ service cloud.firestore {
               (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is number || request.resource.data.updatedAt is timestamp)) ||
             (col == 'cash_register_closings' &&
               (!('countedCash' in request.resource.data) || request.resource.data.countedCash is number) &&
+              (!('movedToReserveAmount' in request.resource.data) || request.resource.data.movedToReserveAmount is number) &&
+              (!('shiftId' in request.resource.data) || request.resource.data.shiftId is string) &&
+              (!('varianceReason' in request.resource.data) || request.resource.data.varianceReason is string) &&
               (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is number || request.resource.data.updatedAt is timestamp)) ||
             (col == 'cash_drawer_movements' &&
-              (!('type' in request.resource.data) || request.resource.data.type in ['FLOAT_IN', 'CASH_DROP', 'OWNER_DRAWING']) &&
+              (!('type' in request.resource.data) || request.resource.data.type in [
+                'FLOAT_IN', 'CASH_DROP', 'OWNER_DRAWING',
+                'CASH_ADDED', 'BANK_WITHDRAWAL', 'CUSTOMER_ADVANCE', 'SUPPLIER_REFUND',
+                'PERSONAL_WITHDRAWAL', 'BANK_DEPOSIT', 'CUSTOMER_REFUND', 'CREDIT_GIVEN', 'UDHAR_GIVEN', 'ADVANCE_RETURNED'
+              ]) &&
+              (!('pocket' in request.resource.data) || request.resource.data.pocket in ['DRAWER', 'RESERVE', 'BANK']) &&
+              (!('targetPocket' in request.resource.data) || request.resource.data.targetPocket in ['', 'DRAWER', 'RESERVE', 'BANK']) &&
+              (!('shiftId' in request.resource.data) || request.resource.data.shiftId is string) &&
+              (!('sourceRef' in request.resource.data) || request.resource.data.sourceRef is string) &&
               (!('amount' in request.resource.data) || (request.resource.data.amount is number && request.resource.data.amount >= 0))) ||
             (col == 'reward_coupons' &&
               (!('discountType' in request.resource.data) || request.resource.data.discountType in ['FLAT', 'PERCENT']) &&

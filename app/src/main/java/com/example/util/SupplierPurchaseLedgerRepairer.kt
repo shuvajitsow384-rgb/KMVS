@@ -75,7 +75,7 @@ object SupplierPurchaseLedgerRepairer {
                     partyName = supplier.name,
                     type = "PAYMENT_MADE",
                     amount = paidRounded,
-                    datetime = purchase.datetime,
+                    datetime = purchase.datetime + 1L,
                     note = "Purchase Invoice #$invoiceShort (Paid via $paidViaLabel)",
                     referenceId = purchase.id,
                     needsSync = true

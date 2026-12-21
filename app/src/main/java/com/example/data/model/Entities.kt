@@ -268,6 +268,7 @@ data class Expense(
     val quantity: Double = 0.0,
     val unitType: String = "",
     val stockOutNotes: String = "",
+    val paymentMode: String = "CASH",
     val needsSync: Boolean = false
 )
 
@@ -415,6 +416,14 @@ data class CashRegisterClosing(
     val cashDroppedTotal: Double = 0.0,
     val retainedFloatForNextDay: Double = 0.0,
     val handedOverAmount: Double = 0.0,
+    val customerAdvanceCashTotal: Double = 0.0,
+    val supplierRefundCashTotal: Double = 0.0,
+    val udharGivenTotal: Double = 0.0,
+    val advanceReturnedTotal: Double = 0.0,
+    val personalWithdrawalTotal: Double = 0.0,
+    val bankDepositTotal: Double = 0.0,
+    val upiExpensesTotal: Double = 0.0,
+    val upiPurchasesTotal: Double = 0.0,
     val denominationsJson: String = "{}",
     val closedByStaffId: String = "",
     val closedByStaffName: String = "",
@@ -424,16 +433,24 @@ data class CashRegisterClosing(
     val updatedAt: Long = System.currentTimeMillis(),
     val isDeleted: Boolean = false,
     val deletedAt: Long = 0L,
-    val needsSync: Boolean = false
+    val needsSync: Boolean = false,
+    val shiftId: String = "",
+    val movedToReserveAmount: Double = 0.0,
+    val varianceReason: String = "",
+    val explainedDifferenceAmount: Double = 0.0,
+    val manualCreditGoodsTotal: Double = 0.0
 )
 
 @Entity(tableName = "cash_drawer_movements")
 data class CashDrawerMovement(
     @PrimaryKey val id: String = "",
     val datetime: Long = System.currentTimeMillis(),
-    val type: String = "CASH_DROP", // FLOAT_IN, CASH_DROP, OWNER_DRAWING
+    val type: String = "BANK_DEPOSIT", // CREDIT_GIVEN (goods credit, non-cash), UDHAR_GIVEN (cash out), CASH_ADDED, BANK_WITHDRAWAL, CUSTOMER_ADVANCE, SUPPLIER_REFUND, PERSONAL_WITHDRAWAL, BANK_DEPOSIT, CUSTOMER_REFUND, ADVANCE_RETURNED (+ legacy FLOAT_IN, CASH_DROP, OWNER_DRAWING)
     val amount: Double = 0.0,
     val note: String = "",
+    val customerId: String = "",
+    val customerName: String = "",
+    val linkedLedgerId: String = "",
     val staffId: String = "",
     val staffName: String = "",
     val deviceId: String = "",
@@ -441,6 +458,41 @@ data class CashDrawerMovement(
     val updatedAt: Long = System.currentTimeMillis(),
     val isDeleted: Boolean = false,
     val deletedAt: Long = 0L,
+    val needsSync: Boolean = false,
+    val pocket: String = "DRAWER", // DRAWER or RESERVE
+    val targetPocket: String = "", // DRAWER, RESERVE, or BANK
+    val shiftId: String = "",
+    val sourceRef: String = ""
+)
+
+@Entity(tableName = "cash_ledger")
+data class CashLedgerEntry(
+    @PrimaryKey val id: String = "",
+    val pocket: String = "DRAWER", // DRAWER, RESERVE, BANK
+    val direction: String = "IN", // IN, OUT
+    val amount: Double = 0.0,
+    val type: String = "",
+    val note: String = "",
+    val shiftId: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val createdByName: String = "",
+    val sourceRef: String = "",
+    val pendingBalanceDelta: Double = 0.0,
+    val updatedAt: Long = System.currentTimeMillis(),
+    val isDeleted: Boolean = false,
+    val deletedAt: Long = 0L,
+    val needsSync: Boolean = false
+)
+
+@Entity(tableName = "cash_balances")
+data class CashBalancesEntity(
+    @PrimaryKey val id: String = "main",
+    val reserveBalance: Double = 0.0,
+    val bankBalance: Double = 0.0,
+    val reserveOpeningSet: Boolean = false,
+    val bankOpeningSet: Boolean = false,
+    val updatedAt: Long = 0L,
+    val updatedByName: String = "",
     val needsSync: Boolean = false
 )
 

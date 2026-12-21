@@ -384,6 +384,10 @@ internal fun MoreDetailsAccordionContent(
     onSecondaryUnitRatioChange: (String) -> Unit,
     secondaryPackPrice: String,
     onSecondaryPackPriceChange: (String) -> Unit,
+    secondaryBarcode: String = "",
+    onSecondaryBarcodeChange: (String) -> Unit = {},
+    onGenerateSecondaryBarcode: () -> Unit = {},
+    onScanSecondaryBarcode: () -> Unit = {},
     wholesaleMinQty: String,
     onWholesaleMinQtyChange: (String) -> Unit,
     wholesalePrice: String,
@@ -436,7 +440,8 @@ internal fun MoreDetailsAccordionContent(
 
     val hasSecondaryValues = secondaryUnitType.isNotBlank() ||
         ProductFormValidator.hasMeaningfulNumericInput(secondaryUnitRatio) ||
-        ProductFormValidator.hasMeaningfulNumericInput(secondaryPackPrice)
+        ProductFormValidator.hasMeaningfulNumericInput(secondaryPackPrice) ||
+        secondaryBarcode.isNotBlank()
     val hasWholesaleValues = ProductFormValidator.hasMeaningfulNumericInput(wholesalePrice)
     val hasBoxValues = ProductFormValidator.hasMeaningfulNumericInput(piecesPerBox) ||
         ProductFormValidator.hasMeaningfulNumericInput(boxPrice) ||
@@ -519,6 +524,7 @@ internal fun MoreDetailsAccordionContent(
                             onSecondaryUnitTypeChange("")
                             onSecondaryUnitRatioChange("")
                             onSecondaryPackPriceChange("")
+                            onSecondaryBarcodeChange("")
                             secondaryExpanded = false
                         },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
@@ -645,6 +651,46 @@ internal fun MoreDetailsAccordionContent(
                     }
                 }
             }
+            CompactOutlinedTextField(
+                value = secondaryBarcode,
+                onValueChange = onSecondaryBarcodeChange,
+                label = if (isBn) "প্যাক বারকোড" else "Pack Barcode",
+                placeholder = if (isBn) "ঐচ্ছিক" else "Optional",
+                helperText = if (isBn) "স্ক্যান বা তৈরি করুন (POS-এ ১ প্যাক যোগ হবে)" else "Optional pack barcode (adds 1 pack in POS)",
+                errorText = fieldErrors.secondaryBarcodeError,
+                modifier = Modifier.fillMaxWidth(),
+                fieldModifier = Modifier.testTag("secondary_barcode_input"),
+                trailingIcon = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = onGenerateSecondaryBarcode,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("generate_secondary_barcode_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AutoAwesome,
+                                contentDescription = if (isBn) "প্যাক বারকোড তৈরি করুন" else "Generate secondary pack barcode",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = onScanSecondaryBarcode,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("scan_secondary_barcode_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.QrCodeScanner,
+                                contentDescription = if (isBn) "প্যাক বারকোড স্ক্যান করুন" else "Scan secondary pack barcode",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            )
         }
 
         // 2. Wholesale Pricing Tier (No Min Qty field — only Wholesale ₹)

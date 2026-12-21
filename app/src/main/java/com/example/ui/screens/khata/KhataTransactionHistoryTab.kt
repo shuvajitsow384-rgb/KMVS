@@ -75,6 +75,8 @@ import com.example.ui.i18n.LanguageManager
 import com.example.ui.theme.TABLET_MAX_CONTROL_WIDTH
 import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.appColors
+import com.example.util.KhataHistoryDisplayItem
+import com.example.util.KhataHistoryGroupingHelper
 import com.example.util.KhataUtils
 import com.example.utils.LedgerBalanceSnapshot
 import com.example.utils.LedgerCalculator
@@ -82,6 +84,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 private val PERIOD_OPTIONS = listOf(
     "All Time",
@@ -124,6 +127,7 @@ class KhataTransactionHistoryState(
     var saleItemsBySaleId by mutableStateOf<Map<String, List<SaleItem>>>(emptyMap())
     var runningBalancesByEntryId by mutableStateOf<Map<String, LedgerBalanceSnapshot>>(emptyMap())
     var filteredEntries by mutableStateOf<List<LedgerEntry>>(emptyList())
+    var displayItems by mutableStateOf<List<KhataHistoryDisplayItem>>(emptyList())
     var paymentsInTotal by mutableStateOf(0.0)
     var creditGivenTotal by mutableStateOf(0.0)
     var supplierPaidTotal by mutableStateOf(0.0)
@@ -228,6 +232,13 @@ fun rememberKhataTransactionHistoryState(
         }.let { LedgerCalculator.sortForDisplayDescending(it) }
     }
 
+    val displayItems = remember(filteredEntries, runningBalancesByEntryId) {
+        KhataHistoryGroupingHelper.buildDisplayItems(
+            sortedEntries = filteredEntries,
+            runningBalancesByEntryId = runningBalancesByEntryId
+        )
+    }
+
     val paymentsInTotal = remember(filteredEntries) {
         LedgerCalculator.roundMoney(
             filteredEntries.filter { !KhataUtils.isSupplierParty(it) && KhataUtils.isPaymentEntry(it) }
@@ -253,6 +264,7 @@ fun rememberKhataTransactionHistoryState(
     state.saleItemsBySaleId = saleItemsBySaleId
     state.runningBalancesByEntryId = runningBalancesByEntryId
     state.filteredEntries = filteredEntries
+    state.displayItems = displayItems
     state.paymentsInTotal = paymentsInTotal
     state.creditGivenTotal = creditGivenTotal
     state.supplierPaidTotal = supplierPaidTotal
@@ -625,7 +637,7 @@ fun LazyListScope.khataTransactionHistoryItems(
                                 color = MaterialTheme.appColors.bottomBarSelectedPill
                             ) {
                                 Text(
-                                    text = "${state.filteredEntries.size} Entries",
+                                    text = "${state.displayItems.size} ${if (state.displayItems.size == 1) "Entry" else "Entries"}",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = MaterialTheme.appColors.navyPrimary,
@@ -669,7 +681,7 @@ fun LazyListScope.khataTransactionHistoryItems(
     }
 
     // Ledger Entries List (Newest First)
-    if (state.filteredEntries.isEmpty()) {
+    if (state.displayItems.isEmpty()) {
         item(key = "history_empty_card") {
             Box(
                 modifier = Modifier
@@ -714,21 +726,7 @@ fun LazyListScope.khataTransactionHistoryItems(
             }
         }
     } else {
-        items(state.filteredEntries, key = { "ledger_${it.id}" }) { entry ->
-            val isSupp = KhataUtils.isSupplierParty(entry)
-            val partyName = entry.partyName.ifBlank {
-                if (isSupp) state.supplierNameMap[entry.partyId] ?: "Supplier"
-                else state.customerNameMap[entry.partyId] ?: "Customer"
-            }
-            val isPayment = KhataUtils.isPaymentEntry(entry)
-            val isCreditSale = !isSupp && !isPayment && entry.referenceId.isNotBlank()
-            val saleItemsForEntry = if (isCreditSale || (!isSupp && entry.referenceId.isNotBlank())) {
-                state.saleItemsBySaleId[entry.referenceId].orEmpty()
-            } else {
-                emptyList()
-            }
-            val isExpanded = state.expandedItemsMap[entry.id] == true
-
+        items(state.displayItems, key = { it.itemKey }) { item ->
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -736,22 +734,52 @@ fun LazyListScope.khataTransactionHistoryItems(
                 contentAlignment = Alignment.TopCenter
             ) {
                 Box(modifier = tabletContentModifier) {
-                    val linkedCustomer = if (!isSupp) state.customerMap[entry.partyId] else null
-                    LedgerTransactionRowCard(
-                        entry = entry,
-                        partyName = partyName,
-                        isSupplier = isSupp,
-                        isPayment = isPayment,
-                        isBn = isBn,
-                        dateText = state.dateTimeFormat.format(Date(entry.datetime)),
-                        balanceSnapshot = state.runningBalancesByEntryId[entry.id],
-                        saleItems = saleItemsForEntry,
-                        isExpanded = isExpanded,
-                        onToggleExpand = { state.expandedItemsMap[entry.id] = !isExpanded },
-                        onRetrySms = if (!isSupp && entry.smsStatus.equals("FAILED", ignoreCase = true) && onRetryFailedSms != null) {
-                            { onRetryFailedSms(entry, linkedCustomer) }
-                        } else null
-                    )
+                    when (item) {
+                        is KhataHistoryDisplayItem.PairedSupplierPurchaseBill -> {
+                            val partyName = item.partyName.ifBlank {
+                                state.supplierNameMap[item.partyId] ?: "Supplier"
+                            }
+                            PairedPurchaseBillRowCard(
+                                item = item,
+                                partyName = partyName,
+                                isBn = isBn,
+                                dateText = state.dateTimeFormat.format(Date(item.datetime))
+                            )
+                        }
+
+                        is KhataHistoryDisplayItem.SingleEntry -> {
+                            val entry = item.entry
+                            val isSupp = KhataUtils.isSupplierParty(entry)
+                            val partyName = entry.partyName.ifBlank {
+                                if (isSupp) state.supplierNameMap[entry.partyId] ?: "Supplier"
+                                else state.customerNameMap[entry.partyId] ?: "Customer"
+                            }
+                            val isPayment = KhataUtils.isPaymentEntry(entry)
+                            val isCreditSale = !isSupp && !isPayment && entry.referenceId.isNotBlank()
+                            val saleItemsForEntry = if (isCreditSale || (!isSupp && entry.referenceId.isNotBlank())) {
+                                state.saleItemsBySaleId[entry.referenceId].orEmpty()
+                            } else {
+                                emptyList()
+                            }
+                            val isExpanded = state.expandedItemsMap[entry.id] == true
+                            val linkedCustomer = if (!isSupp) state.customerMap[entry.partyId] else null
+                            LedgerTransactionRowCard(
+                                entry = entry,
+                                partyName = partyName,
+                                isSupplier = isSupp,
+                                isPayment = isPayment,
+                                isBn = isBn,
+                                dateText = state.dateTimeFormat.format(Date(entry.datetime)),
+                                balanceSnapshot = item.balanceSnapshot,
+                                saleItems = saleItemsForEntry,
+                                isExpanded = isExpanded,
+                                onToggleExpand = { state.expandedItemsMap[entry.id] = !isExpanded },
+                                onRetrySms = if (!isSupp && entry.smsStatus.equals("FAILED", ignoreCase = true) && onRetryFailedSms != null) {
+                                    { onRetryFailedSms(entry, linkedCustomer) }
+                                } else null
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -1158,6 +1186,179 @@ private fun LedgerTransactionRowCard(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PairedPurchaseBillRowCard(
+    item: KhataHistoryDisplayItem.PairedSupplierPurchaseBill,
+    partyName: String,
+    isBn: Boolean,
+    dateText: String
+) {
+    val initials = remember(partyName) {
+        val parts = partyName.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
+        when {
+            parts.size >= 2 -> "${parts[0].first()}${parts[1].first()}".uppercase(Locale.US)
+            parts.size == 1 -> parts[0].take(2).uppercase(Locale.US)
+            else -> "SU"
+        }
+    }
+
+    val isSettledBill = abs(item.netDelta) < 0.005
+    val isNetPayableReduced = item.netDelta < -0.005
+
+    val badgeLabel = when {
+        isSettledBill -> if (isBn) "কেনা (পরিশোধিত)" else "Purchase (Paid)"
+        isNetPayableReduced -> if (isBn) "বিল ও জমা" else "Bill & Paid"
+        else -> if (isBn) "ক্রয় বিল" else "Purchase Bill"
+    }
+    val badgeBg = if (isSettledBill || isNetPayableReduced) {
+        MaterialTheme.appColors.lightGreenTint
+    } else {
+        MaterialTheme.appColors.lightRedTint
+    }
+    val badgeFg = if (isSettledBill || isNetPayableReduced) {
+        MaterialTheme.appColors.successGreen
+    } else {
+        MaterialTheme.appColors.dangerAccent
+    }
+    val amountText = when {
+        isSettledBill -> "₹${LedgerCalculator.formatMoney(item.billTotal)}"
+        isNetPayableReduced -> "- ₹${LedgerCalculator.formatMoney(abs(item.netDelta))}"
+        else -> "+ ₹${LedgerCalculator.formatMoney(item.netDelta)}"
+    }
+    val amountSubtext = when {
+        isSettledBill -> if (isBn) "পুরো পরিশোধ" else "Paid in full"
+        isNetPayableReduced -> if (isBn) "বাকি কমেছে" else "Payable reduced"
+        else -> null
+    }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("paired_purchase_card_${item.purchaseId}"),
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.appColors.cardSurface),
+        border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.appColors.restockAlertTint,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = initials,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.appColors.accentMaroon
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.width(10.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = partyName,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.appColors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.appColors.restockAlertTint
+                        ) {
+                            Text(
+                                text = "Supp",
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.appColors.accentMaroon,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = badgeBg
+                        ) {
+                            Text(
+                                text = badgeLabel,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = badgeFg,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(2.dp))
+
+                    Text(
+                        text = dateText,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.appColors.textSecondary
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(8.dp))
+
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = amountText,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = badgeFg
+                    )
+                    if (amountSubtext != null) {
+                        Text(
+                            text = amountSubtext,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = badgeFg
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = if (isBn) {
+                    "${item.invoiceLabel} • বিল ₹${LedgerCalculator.formatMoney(item.billTotal)} • জমা ₹${LedgerCalculator.formatMoney(item.paidAmount)} (${item.paidViaLabel})"
+                } else {
+                    "${item.invoiceLabel} • Bill ₹${LedgerCalculator.formatMoney(item.billTotal)} • Paid ₹${LedgerCalculator.formatMoney(item.paidAmount)} via ${item.paidViaLabel}"
+                },
+                fontSize = 12.sp,
+                color = MaterialTheme.appColors.textSecondary
+            )
+
+            item.balanceSnapshot?.let { snapshot ->
+                LedgerBalanceTransitionStrip(
+                    snapshot = snapshot,
+                    entryId = item.itemKey,
+                    isSupplier = true,
+                    isBn = isBn
+                )
             }
         }
     }

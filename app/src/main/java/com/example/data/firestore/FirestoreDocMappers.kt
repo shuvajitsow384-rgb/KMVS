@@ -1,6 +1,8 @@
 package com.example.data.firestore
 
+import com.example.data.model.CashBalancesEntity
 import com.example.data.model.CashDrawerMovement
+import com.example.data.model.CashLedgerEntry
 import com.example.data.model.CashRegisterClosing
 import com.example.data.model.Customer
 import com.example.data.model.Expense
@@ -588,6 +590,7 @@ internal object FirestoreDocMappers {
             quantity = asDouble(data["quantity"]) ?: asDouble(data["qty"]) ?: 0.0,
             unitType = data["unitType"]?.toString() ?: "",
             stockOutNotes = data["stockOutNotes"]?.toString() ?: "",
+            paymentMode = data["paymentMode"]?.toString()?.trim()?.ifBlank { "CASH" } ?: "CASH",
             needsSync = true
         )
     }
@@ -647,6 +650,14 @@ internal object FirestoreDocMappers {
             cashDroppedTotal = asDouble(data["cashDroppedTotal"]) ?: 0.0,
             retainedFloatForNextDay = asDouble(data["retainedFloatForNextDay"]) ?: 0.0,
             handedOverAmount = asDouble(data["handedOverAmount"]) ?: 0.0,
+            customerAdvanceCashTotal = asDouble(data["customerAdvanceCashTotal"]) ?: 0.0,
+            supplierRefundCashTotal = asDouble(data["supplierRefundCashTotal"]) ?: 0.0,
+            udharGivenTotal = asDouble(data["udharGivenTotal"]) ?: 0.0,
+            advanceReturnedTotal = asDouble(data["advanceReturnedTotal"]) ?: 0.0,
+            personalWithdrawalTotal = asDouble(data["personalWithdrawalTotal"]) ?: 0.0,
+            bankDepositTotal = asDouble(data["bankDepositTotal"]) ?: 0.0,
+            upiExpensesTotal = asDouble(data["upiExpensesTotal"]) ?: 0.0,
+            upiPurchasesTotal = asDouble(data["upiPurchasesTotal"]) ?: 0.0,
             denominationsJson = data["denominationsJson"]?.toString() ?: "{}",
             closedByStaffId = data["closedByStaffId"]?.toString() ?: "",
             closedByStaffName = data["closedByStaffName"]?.toString() ?: "",
@@ -656,7 +667,12 @@ internal object FirestoreDocMappers {
             updatedAt = updatedAt,
             isDeleted = asBoolean(data["isDeleted"]) ?: false,
             deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
-            needsSync = false
+            needsSync = false,
+            shiftId = data["shiftId"]?.toString() ?: "",
+            movedToReserveAmount = asDouble(data["movedToReserveAmount"]) ?: 0.0,
+            varianceReason = data["varianceReason"]?.toString() ?: "",
+            explainedDifferenceAmount = asDouble(data["explainedDifferenceAmount"]) ?: 0.0,
+            manualCreditGoodsTotal = asDouble(data["manualCreditGoodsTotal"]) ?: 0.0
         )
     }
 
@@ -671,9 +687,12 @@ internal object FirestoreDocMappers {
         return CashDrawerMovement(
             id = (data["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() }) ?: id,
             datetime = extractTimestampMillis(data["datetime"]) ?: now,
-            type = data["type"]?.toString()?.ifBlank { "CASH_DROP" } ?: "CASH_DROP",
+            type = data["type"]?.toString()?.ifBlank { "BANK_DEPOSIT" } ?: "BANK_DEPOSIT",
             amount = asDouble(data["amount"]) ?: 0.0,
             note = data["note"]?.toString() ?: "",
+            customerId = data["customerId"]?.toString() ?: "",
+            customerName = data["customerName"]?.toString() ?: "",
+            linkedLedgerId = data["linkedLedgerId"]?.toString() ?: "",
             staffId = data["staffId"]?.toString() ?: "",
             staffName = data["staffName"]?.toString() ?: "",
             deviceId = data["deviceId"]?.toString() ?: "",
@@ -681,6 +700,57 @@ internal object FirestoreDocMappers {
             updatedAt = updatedAt,
             isDeleted = asBoolean(data["isDeleted"]) ?: false,
             deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
+            needsSync = false,
+            pocket = data["pocket"]?.toString()?.trim()?.ifBlank { "DRAWER" } ?: "DRAWER",
+            targetPocket = data["targetPocket"]?.toString()?.trim() ?: "",
+            shiftId = data["shiftId"]?.toString()?.trim() ?: "",
+            sourceRef = data["sourceRef"]?.toString()?.trim() ?: ""
+        )
+    }
+
+    fun docToCashLedgerEntry(doc: DocumentSnapshot): CashLedgerEntry? =
+        doc.data?.let { mapToCashLedgerEntry(doc.id, it) }
+
+    fun mapToCashLedgerEntry(rawId: String, data: Map<String, Any?>): CashLedgerEntry? {
+        val id = rawId.trim()
+        if (id.isBlank()) return null
+        val now = System.currentTimeMillis()
+        val createdAt = extractTimestampMillis(data["createdAt"]) ?: now
+        val updatedAt = extractTimestampMillis(data["updatedAt"]) ?: createdAt
+        return CashLedgerEntry(
+            id = (data["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() }) ?: id,
+            pocket = data["pocket"]?.toString()?.trim()?.uppercase(Locale.ROOT)?.ifBlank { "DRAWER" } ?: "DRAWER",
+            direction = data["direction"]?.toString()?.trim()?.uppercase(Locale.ROOT)?.ifBlank { "IN" } ?: "IN",
+            amount = asDouble(data["amount"]) ?: 0.0,
+            type = data["type"]?.toString()?.trim() ?: "",
+            note = data["note"]?.toString() ?: "",
+            shiftId = data["shiftId"]?.toString()?.trim() ?: "",
+            createdAt = createdAt,
+            createdByName = data["createdByName"]?.toString() ?: "",
+            sourceRef = data["sourceRef"]?.toString() ?: "",
+            pendingBalanceDelta = 0.0,
+            updatedAt = updatedAt,
+            isDeleted = asBoolean(data["isDeleted"]) ?: false,
+            deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
+            needsSync = false
+        )
+    }
+
+    fun docToCashBalances(doc: DocumentSnapshot): CashBalancesEntity? {
+        val data = doc.data ?: return null
+        return mapToCashBalances(doc.id, data)
+    }
+
+    fun mapToCashBalances(rawId: String, data: Map<String, Any?>): CashBalancesEntity? {
+        val id = rawId.trim().ifBlank { "main" }
+        return CashBalancesEntity(
+            id = id,
+            reserveBalance = asDouble(data["reserveBalance"]) ?: 0.0,
+            bankBalance = asDouble(data["bankBalance"]) ?: 0.0,
+            reserveOpeningSet = asBoolean(data["reserveOpeningSet"]) ?: false,
+            bankOpeningSet = asBoolean(data["bankOpeningSet"]) ?: false,
+            updatedAt = extractTimestampMillis(data["updatedAt"]) ?: 0L,
+            updatedByName = data["updatedByName"]?.toString() ?: "",
             needsSync = false
         )
     }

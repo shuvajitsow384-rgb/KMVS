@@ -45,7 +45,13 @@ data class OnlineOrder(
     val latitude: Double? = null,
     val longitude: Double? = null,
     val publicBillToken: String = "",
-    val billLinkSharedAtMs: Long = 0L
+    val billLinkSharedAtMs: Long = 0L,
+    val editedByStore: Boolean = false,
+    val editedAt: Long = 0L,
+    val editedNote: String = "",
+    val originalItems: List<OnlineOrderItem> = emptyList(),
+    val originalTotalAmount: Double = 0.0,
+    val originalTotalPaise: Long = 0L
 ) {
     val isDeliveryOrder: Boolean
         get() = orderType.trim().uppercase().contains("DELIV")

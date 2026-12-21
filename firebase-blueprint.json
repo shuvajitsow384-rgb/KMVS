@@ -227,6 +227,41 @@
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp written via FieldValue.serverTimestamp()" }
       },
       "required": ["phraseNormalized", "displayPhrase", "productId", "productName", "updatedAt"]
+    },
+    "CashLedgerEntry": {
+      "title": "CashLedgerEntry",
+      "description": "Immutable/soft-deletable business cash ledger entry across DRAWER, RESERVE, and BANK pockets.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "pocket": { "type": "string", "enum": ["DRAWER", "RESERVE", "BANK"] },
+        "direction": { "type": "string", "enum": ["IN", "OUT"] },
+        "amount": { "type": "number" },
+        "type": { "type": "string" },
+        "note": { "type": "string" },
+        "shiftId": { "type": "string" },
+        "createdAt": { "type": "number" },
+        "createdByName": { "type": "string" },
+        "sourceRef": { "type": "string" },
+        "updatedAt": { "type": "number" },
+        "isDeleted": { "type": "boolean" },
+        "deletedAt": { "type": "number" }
+      },
+      "required": ["id", "pocket", "direction", "amount", "type", "shiftId", "createdAt", "updatedAt"]
+    },
+    "CashBalances": {
+      "title": "CashBalances",
+      "description": "Singleton cash_balances/main document storing synced RESERVE and BANK pocket balances.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "reserveBalance": { "type": "number" },
+        "bankBalance": { "type": "number" },
+        "reserveOpeningSet": { "type": "boolean" },
+        "bankOpeningSet": { "type": "boolean" },
+        "updatedAt": { "type": "number" },
+        "updatedByName": { "type": "string" }
+      }
     }
   },
   "firestore": {
@@ -413,6 +448,14 @@
     "/voice_aliases/{aliasId}": {
       "schema": { "$ref": "#/entities/VoiceAlias" },
       "description": "Learned shop pronunciation aliases for Smart Voice Billing, readable and writable by authorized staff only."
+    },
+    "/cash_ledger/{entryId}": {
+      "schema": { "$ref": "#/entities/CashLedgerEntry" },
+      "description": "Business money movement ledger entries across DRAWER, RESERVE, and BANK pockets."
+    },
+    "/cash_balances/{balanceId}": {
+      "schema": { "$ref": "#/entities/CashBalances" },
+      "description": "Singleton balance document cash_balances/main tracking Reserve cash and UPI/Bank balance."
     }
   }
 }

@@ -10,7 +10,9 @@ import com.example.data.ai.AiServiceConfig
 import com.example.data.ai.VoiceAiBoostFailureException
 import com.example.data.ai.VoiceAiBoostUiState
 import com.example.data.ai.VoiceOrderAiService
+import com.example.data.model.CashBalancesEntity
 import com.example.data.model.CashDrawerMovement
+import com.example.data.model.CashLedgerEntry
 import com.example.data.model.CashRegisterClosing
 import com.example.data.model.Customer
 import com.example.data.model.CustomerAccountLink
@@ -82,6 +84,7 @@ import com.example.util.BillDiscountCalculator
 import com.example.util.CategoryDeleteResult
 import com.example.util.CategoryPolicy
 import com.example.util.CategoryRenameResult
+import com.example.util.CashPocketEngine
 import com.example.util.CouponValidationResult
 import com.example.util.CsvTransferImporter
 import com.example.util.FullStoreTransferBundle
@@ -101,6 +104,7 @@ import com.example.util.RoundOffMode
 import com.example.util.SaleCostCalculator
 import com.example.util.SplitPaymentLogic
 import com.example.util.StaffAccessEngine
+import com.example.util.SupplierCashPaymentPlan
 import com.example.util.SupplierPurchaseBillDraftState
 import com.example.util.TransferCloudCancelHandle
 import com.example.util.TransferScopeSelection
@@ -194,6 +198,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             repository.repairUnscaledVariantCosts()
             repository.repairSupplierPurchaseLedgers()
+            _lastGallaRetainedFloat.value = repository.getLatestRetainedFloatSync()
         }
     }
 
@@ -338,6 +343,16 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     val cashDrawerMovements: StateFlow<List<CashDrawerMovement>> = repository.cashDrawerMovements
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val cashLedgerEntries: StateFlow<List<CashLedgerEntry>> = repository.cashLedgerEntries
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val cashBalances: StateFlow<CashBalancesEntity?> = repository.cashBalances
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    val currentShiftId: StateFlow<String> = cashRegisterClosings
+        .map { GallaRegisterCalculator.resolveActiveShiftId(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "shift_initial")
+
     val rewardCoupons: StateFlow<List<RewardCoupon>> = repository.rewardCoupons
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -389,8 +404,11 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     val voiceAiBoostState: StateFlow<VoiceAiBoostUiState> = _voiceAiBoostState.asStateFlow()
     private var voiceAiBoostJob: Job? = null
 
-    private val _lastGallaRetainedFloat = MutableStateFlow(StorePreferences.getLastGallaRetainedFloat(application))
+    private val _lastGallaRetainedFloat = MutableStateFlow(0.0)
     val lastGallaRetainedFloat: StateFlow<Double> = _lastGallaRetainedFloat.asStateFlow()
+
+    private val _gallaActionInFlight = MutableStateFlow(false)
+    val gallaActionInFlight: StateFlow<Boolean> = _gallaActionInFlight.asStateFlow()
 
     fun togglePinnedQuickProduct(productId: String) {
         val updated = StorePreferences.togglePinnedQuickProductId(getApplication(), productId)
@@ -539,8 +557,38 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
             configuredPaymentModes = storeInfo.paymentModes,
             behaviorHistory = storeInfo.paymentModeBehaviorHistory,
             customOpeningFloat = customOpeningFloat,
-            fallbackRetainedFloat = _lastGallaRetainedFloat.value,
-            nowMillis = nowMillis
+            fallbackRetainedFloat = 0.0,
+            nowMillis = nowMillis,
+            employeeAdvances = employeeAdvances.value,
+            cashLedgerEntries = cashLedgerEntries.value
+        )
+    }
+
+    fun recalculateHistoricalGallaClosing(
+        existing: CashRegisterClosing,
+        windowPreset: com.example.util.GallaRecalcWindowPreset,
+        customOpeningFloat: Double? = null
+    ): CashRegisterClosing {
+        val storeInfo = com.example.data.store.StoreInfoManager.state.value
+        return GallaRegisterCalculator.recalculateHistoricalClosing(
+            existing = existing,
+            windowPreset = windowPreset,
+            sales = sales.value,
+            saleItems = allSaleItems.value,
+            saleReturns = saleReturns.value,
+            returnItems = allReturnItems.value,
+            products = products.value,
+            ledgerEntries = ledgerEntries.value,
+            expenses = expenses.value,
+            purchases = purchases.value,
+            salaryPayments = salaryPayments.value,
+            movements = cashDrawerMovements.value,
+            allClosings = cashRegisterClosings.value,
+            configuredPaymentModes = storeInfo.paymentModes,
+            behaviorHistory = storeInfo.paymentModeBehaviorHistory,
+            customOpeningFloat = customOpeningFloat,
+            employeeAdvances = employeeAdvances.value,
+            cashLedgerEntries = cashLedgerEntries.value
         )
     }
 
@@ -1221,9 +1269,62 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { repository.deleteBatch(id) }
     }
 
-    fun recordStockOut(plan: StockOutPlan, onResult: (Result<Unit>) -> Unit = {}) {
+    fun recordStockOut(
+        plan: StockOutPlan,
+        targetBatchId: String? = null,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
         viewModelScope.launch {
-            val result = repository.recordStockOut(plan)
+            val result = repository.recordStockOut(plan, targetBatchId = targetBatchId)
+            onResult(result)
+        }
+    }
+
+    fun reconcileStuckBatches(onResult: (Result<Int>) -> Unit = {}) {
+        viewModelScope.launch {
+            val result = repository.reconcileStuckBatches()
+            onResult(result)
+        }
+    }
+
+    fun updateQuickExpiry(
+        productId: String,
+        batchId: String?,
+        newExpiryDate: String,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = repository.updateQuickExpiry(
+                productId = productId,
+                batchId = batchId,
+                newExpiryDate = newExpiryDate
+            )
+            onResult(result)
+        }
+    }
+
+    fun clearSoldOutExpiryDates(
+        productIds: List<String>? = null,
+        onResult: (Result<Int>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = repository.clearSoldOutExpiryDates(productIds)
+            onResult(result)
+        }
+    }
+
+    fun applyClearancePrice(
+        productId: String,
+        batchId: String?,
+        newSellingPrice: Double,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val result = repository.applyClearancePrice(
+                productId = productId,
+                batchId = batchId,
+                newSellingPrice = newSellingPrice
+            )
             onResult(result)
         }
     }
@@ -1265,11 +1366,21 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         amount: Double,
         paidVia: String,
         note: String,
+        cashSourcePlan: SupplierCashPaymentPlan? = null,
+        includeOwnerAddedCash: Boolean = false,
         onComplete: () -> Unit = {}
     ) {
         if (amount <= 0.0) return
         viewModelScope.launch {
-            repository.recordSupplierPayment(supplierId, amount, paidVia, note)
+            repository.recordSupplierPayment(
+                supplierId = supplierId,
+                amount = amount,
+                paidVia = paidVia,
+                note = note,
+                cashSourcePlan = cashSourcePlan,
+                includeOwnerAddedCash = includeOwnerAddedCash,
+                createdByName = _activeStaffName.value
+            )
             onComplete()
         }
     }
@@ -1279,7 +1390,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         defaultSuppliers: List<Supplier>
     ) {
         val current = _purchaseBillDraft.value
-        if (current.isActive) {
+        if (current.isActive && !current.isEditMode) {
             if (initialSupplier != null && !current.hasUnsavedChanges() && current.selectedSupplierId != initialSupplier.id) {
                 _purchaseBillDraft.value = current.copy(
                     selectedSupplierId = initialSupplier.id,
@@ -1295,6 +1406,19 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
             selectedSupplierId = resolvedSup?.id,
             selectedSupplierFallback = resolvedSup,
             billDateMillis = System.currentTimeMillis()
+        )
+    }
+
+    fun openPurchaseBillEditDraft(
+        purchase: Purchase,
+        items: List<PurchaseItem>
+    ) {
+        _purchaseBillDraft.value = PurchaseBillHelper.buildEditDraftState(
+            purchase = purchase,
+            items = items,
+            products = products.value,
+            suppliers = suppliers.value,
+            batches = allBatches.value
         )
     }
 
@@ -1321,6 +1445,8 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         purchase: Purchase,
         items: List<PurchaseItem>,
         priceUpdates: Map<String, com.example.util.ProductPriceUpdate> = emptyMap(),
+        cashSourcePlan: SupplierCashPaymentPlan? = null,
+        includeOwnerAddedCash: Boolean = false,
         onError: (String) -> Unit = {},
         onComplete: () -> Unit = {}
     ) {
@@ -1335,7 +1461,14 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         val tapStartNs = System.nanoTime()
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val outcome = repository.recordPurchase(purchase, items, priceUpdates)
+                val outcome = repository.recordPurchase(
+                    purchase = purchase,
+                    items = items,
+                    priceUpdates = priceUpdates,
+                    cashSourcePlan = cashSourcePlan,
+                    includeOwnerAddedCash = includeOwnerAddedCash,
+                    createdByName = _activeStaffName.value
+                )
                 val uiRoundTripMs = (System.nanoTime() - tapStartNs) / 1_000_000L
                 android.util.Log.i(
                     "PurchaseBillSave",
@@ -1353,6 +1486,49 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 android.util.Log.e("PurchaseBillSave", "Purchase bill save failed id=${purchase.id}", e)
                 val errMsg = e.message?.takeIf { it.isNotBlank() } ?: "Failed to save purchase bill"
+                withContext(Dispatchers.Main) {
+                    purchaseSaveGuard.release()
+                    onError(errMsg)
+                }
+            }
+        }
+    }
+
+    fun updatePurchase(
+        purchase: Purchase,
+        items: List<PurchaseItem>,
+        priceUpdates: Map<String, com.example.util.ProductPriceUpdate> = emptyMap(),
+        onError: (String) -> Unit = {},
+        onComplete: () -> Unit = {}
+    ) {
+        if (!purchaseSaveGuard.tryAcquire()) {
+            android.util.Log.w(
+                "PurchaseBillUpdate",
+                "Ignoring duplicate Update tap while purchase update is in progress (id=${purchase.id})"
+            )
+            return
+        }
+        val tapStartNs = System.nanoTime()
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val outcome = repository.updatePurchase(purchase, items, priceUpdates)
+                val uiRoundTripMs = (System.nanoTime() - tapStartNs) / 1_000_000L
+                android.util.Log.i(
+                    "PurchaseBillUpdate",
+                    "ViewModel update complete id=${outcome.purchase.id} " +
+                        "roomTxMs=${outcome.roomTxMs}ms totalRepoMs=${outcome.totalMs}ms uiRoundTripMs=${uiRoundTripMs}ms"
+                )
+                withContext(Dispatchers.Main) {
+                    purchaseSaveGuard.release()
+                    onComplete()
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) {
+                    purchaseSaveGuard.release()
+                    throw e
+                }
+                android.util.Log.e("PurchaseBillUpdate", "Purchase bill update failed id=${purchase.id}", e)
+                val errMsg = e.message?.takeIf { it.isNotBlank() } ?: "Failed to update purchase bill"
                 withContext(Dispatchers.Main) {
                     purchaseSaveGuard.release()
                     onError(errMsg)
@@ -2222,6 +2398,16 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun saveEditedOnlineOrder(
+        updatedOrder: OnlineOrder,
+        onResult: (Result<OnlineOrder>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.saveEditedOnlineOrder(updatedOrder)
+            onResult(res)
+        }
+    }
+
     fun completeOnlineOrder(
         request: com.example.util.OnlineOrderCompletionRequest,
         onResult: (Result<com.example.data.repository.OnlineOrderCompletionResult>) -> Unit = {}
@@ -2808,16 +2994,120 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         closing: CashRegisterClosing,
         onResult: (Result<Unit>) -> Unit = {}
     ) {
+        saveCashRegisterClosingWithTransfer(closing, onResult)
+    }
+
+    fun saveCashRegisterClosingWithTransfer(
+        closing: CashRegisterClosing,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        if (_gallaActionInFlight.value) return
+        _gallaActionInFlight.value = true
         viewModelScope.launch {
-            val res = repository.saveCashRegisterClosing(closing)
-            if (res.isSuccess) {
-                _lastGallaRetainedFloat.value = repository.getLatestRetainedFloatSync()
-                logStaffActivity(
-                    "Saved Galla closing for ${closing.shiftDate} (Counted ₹${"%.2f".format(closing.countedCash)}, Variance ₹${"%.2f".format(closing.variance)})",
-                    category = "OPERATIONS"
-                )
+            try {
+                val res = repository.saveCashRegisterClosingWithTransfer(closing)
+                if (res.isSuccess) {
+                    _lastGallaRetainedFloat.value = repository.getLatestRetainedFloatSync()
+                    val reserveNote = if (closing.movedToReserveAmount > 0.0) {
+                        ", Reserve ₹${"%.2f".format(closing.movedToReserveAmount)}"
+                    } else ""
+                    logStaffActivity(
+                        "Saved Galla closing for ${closing.shiftDate} (Counted ₹${"%.2f".format(closing.countedCash)}$reserveNote, Variance ₹${"%.2f".format(closing.variance)})",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _gallaActionInFlight.value = false
             }
-            onResult(res)
+        }
+    }
+
+    fun setPocketOpeningBalance(
+        pocket: String,
+        amount: Double,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        if (_gallaActionInFlight.value) return
+        _gallaActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.setPocketOpeningBalance(
+                    pocket = pocket,
+                    amount = amount,
+                    byName = _activeStaffName.value
+                )
+                if (res.isSuccess) {
+                    logStaffActivity(
+                        "Set $pocket opening balance to ₹${"%.2f".format(amount)}",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _gallaActionInFlight.value = false
+            }
+        }
+    }
+
+    fun adjustPocketBalance(
+        pocket: String,
+        signedDelta: Double,
+        note: String,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        if (_gallaActionInFlight.value) return
+        _gallaActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.adjustPocketBalance(
+                    pocket = pocket,
+                    signedDelta = signedDelta,
+                    note = note,
+                    byName = _activeStaffName.value
+                )
+                if (res.isSuccess) {
+                    val sign = if (signedDelta >= 0) "+" else "-"
+                    logStaffActivity(
+                        "Adjusted $pocket balance ($sign₹${"%.2f".format(kotlin.math.abs(signedDelta))}): $note",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _gallaActionInFlight.value = false
+            }
+        }
+    }
+
+    suspend fun loadPocketLedgerHistory(pocket: String): List<CashLedgerEntry> =
+        repository.loadPocketLedgerHistory(pocket)
+
+    suspend fun previewRecalculateCashBalances(): Result<com.example.util.RecalculatedPocketBalancesPreview> =
+        repository.previewRecalculateCashBalances()
+
+    fun applyRecalculateCashBalances(
+        preview: com.example.util.RecalculatedPocketBalancesPreview,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        if (_gallaActionInFlight.value) return
+        _gallaActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.applyRecalculateCashBalances(
+                    preview = preview,
+                    byName = _activeStaffName.value
+                )
+                if (res.isSuccess) {
+                    logStaffActivity(
+                        "Recalculated Reserve (₹${"%.2f".format(preview.beforeReserve)} -> ₹${"%.2f".format(preview.afterReserve)}) and Bank (₹${"%.2f".format(preview.beforeBank)} -> ₹${"%.2f".format(preview.afterBank)}) from cash ledger",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _gallaActionInFlight.value = false
+            }
         }
     }
 
@@ -2825,16 +3115,22 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         closing: CashRegisterClosing,
         onResult: (Result<Unit>) -> Unit = {}
     ) {
+        if (_gallaActionInFlight.value) return
+        _gallaActionInFlight.value = true
         viewModelScope.launch {
-            val res = repository.deleteCashRegisterClosing(closing.id)
-            if (res.isSuccess) {
-                _lastGallaRetainedFloat.value = repository.getLatestRetainedFloatSync()
-                logStaffActivity(
-                    "Deleted Galla closing for ${closing.shiftDate} (Counted ₹${"%.2f".format(closing.countedCash)})",
-                    category = "OPERATIONS"
-                )
+            try {
+                val res = repository.deleteCashRegisterClosing(closing.id)
+                if (res.isSuccess) {
+                    _lastGallaRetainedFloat.value = repository.getLatestRetainedFloatSync()
+                    logStaffActivity(
+                        "Deleted Galla closing for ${closing.shiftDate} (Counted ₹${"%.2f".format(closing.countedCash)})",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _gallaActionInFlight.value = false
             }
-            onResult(res)
         }
     }
 
@@ -2842,15 +3138,21 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         movement: CashDrawerMovement,
         onResult: (Result<Unit>) -> Unit = {}
     ) {
+        if (_gallaActionInFlight.value) return
+        _gallaActionInFlight.value = true
         viewModelScope.launch {
-            val res = repository.addCashDrawerMovement(movement)
-            if (res.isSuccess) {
-                logStaffActivity(
-                    "Recorded ${movement.type} ₹${"%.2f".format(movement.amount)} in Galla drawer",
-                    category = "OPERATIONS"
-                )
+            try {
+                val res = repository.addCashDrawerMovement(movement)
+                if (res.isSuccess) {
+                    logStaffActivity(
+                        "Recorded ${movement.type} ₹${"%.2f".format(movement.amount)} (${movement.pocket})",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _gallaActionInFlight.value = false
             }
-            onResult(res)
         }
     }
 
@@ -2858,15 +3160,21 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         movement: CashDrawerMovement,
         onResult: (Result<Unit>) -> Unit = {}
     ) {
+        if (_gallaActionInFlight.value) return
+        _gallaActionInFlight.value = true
         viewModelScope.launch {
-            val res = repository.updateCashDrawerMovement(movement)
-            if (res.isSuccess) {
-                logStaffActivity(
-                    "Updated ${movement.type} ₹${"%.2f".format(movement.amount)} in Galla drawer",
-                    category = "OPERATIONS"
-                )
+            try {
+                val res = repository.updateCashDrawerMovement(movement)
+                if (res.isSuccess) {
+                    logStaffActivity(
+                        "Updated ${movement.type} ₹${"%.2f".format(movement.amount)} (${movement.pocket})",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _gallaActionInFlight.value = false
             }
-            onResult(res)
         }
     }
 
@@ -2874,9 +3182,47 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         movementId: String,
         onResult: (Result<Unit>) -> Unit = {}
     ) {
+        if (_gallaActionInFlight.value) return
+        _gallaActionInFlight.value = true
         viewModelScope.launch {
-            val res = repository.deleteCashDrawerMovement(movementId)
-            onResult(res)
+            try {
+                val res = repository.deleteCashDrawerMovement(movementId)
+                onResult(res)
+            } finally {
+                _gallaActionInFlight.value = false
+            }
+        }
+    }
+
+    suspend fun findMissingCustomerCreditsForGalla(): List<com.example.util.MissingGallaCreditCandidate> =
+        repository.findMissingCustomerCreditsForGalla()
+
+    fun confirmReconcileMissingCustomerCredits(
+        choices: List<com.example.util.ReconcileGallaCreditChoice>,
+        onResult: (Result<Int>) -> Unit = {}
+    ) {
+        if (_gallaActionInFlight.value) return
+        _gallaActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.confirmReconcileMissingCustomerCredits(
+                    choices = choices,
+                    staffId = _activeStaffId.value,
+                    staffName = _activeStaffName.value
+                )
+                if (res.isSuccess) {
+                    val count = res.getOrNull() ?: 0
+                    if (count > 0) {
+                        logStaffActivity(
+                            "Reconciled $count missing customer credit(s) into Daily Galla",
+                            category = "OPERATIONS"
+                        )
+                    }
+                }
+                onResult(res)
+            } finally {
+                _gallaActionInFlight.value = false
+            }
         }
     }
 

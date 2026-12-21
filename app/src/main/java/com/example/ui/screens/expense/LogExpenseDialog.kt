@@ -123,6 +123,11 @@ fun LogExpenseDialog(
     var noteText by remember {
         mutableStateOf(initialExpense?.note ?: initialPresetNote)
     }
+    var paymentMode by remember {
+        mutableStateOf(
+            initialExpense?.paymentMode?.trim()?.uppercase(Locale.ROOT)?.ifBlank { "CASH" } ?: "CASH"
+        )
+    }
     var isRecurring by remember { mutableStateOf(initialExpense?.isRecurring ?: false) }
     var billPhotoUri by remember { mutableStateOf(initialExpense?.billPhotoUri ?: "") }
     var cameraPermissionError by remember { mutableStateOf<String?>(null) }
@@ -337,6 +342,59 @@ fun LogExpenseDialog(
                         singleLine = true
                     )
 
+                    // Payment Method (Cash / UPI / Bank)
+                    Text(
+                        text = if (isBn) "পেমেন্ট মাধ্যম (Payment Method):" else "Payment Method:",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val modes = listOf(
+                            Triple("CASH", if (isBn) "নগদ (Cash)" else "Cash", appColors.successGreen to appColors.lightGreenTint),
+                            Triple("UPI", "UPI", appColors.infoAccent to appColors.infoTint),
+                            Triple("BANK", if (isBn) "ব্যাংক (Bank)" else "Bank", appColors.navyPrimary to appColors.navyPrimary.copy(alpha = 0.12f))
+                        )
+                        modes.forEach { (modeKey, modeLabel, colorsPair) ->
+                            val isModeSelected = when (modeKey) {
+                                "BANK" -> paymentMode.equals("BANK", ignoreCase = true) || paymentMode.equals("BANK TRANSFER", ignoreCase = true)
+                                else -> paymentMode.equals(modeKey, ignoreCase = true)
+                            }
+                            Surface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        paymentMode = modeKey
+                                        errorMessage = null
+                                    }
+                                    .testTag("expense_payment_mode_${modeKey.lowercase(Locale.ROOT)}"),
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isModeSelected) colorsPair.second else appColors.elevatedSurface,
+                                border = BorderStroke(
+                                    width = if (isModeSelected) 1.5.dp else 1.dp,
+                                    color = if (isModeSelected) colorsPair.first else appColors.cardBorder
+                                )
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)
+                                ) {
+                                    Text(
+                                        text = modeLabel,
+                                        fontSize = adaptiveBodySize(13.sp),
+                                        fontWeight = if (isModeSelected) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isModeSelected) colorsPair.first else appColors.textSecondary,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // Receipt / Food Bill Photo (Camera / Gallery)
                     Text(
                         text = if (isBn) "বিল / রসিদের ছবি (ক্যামেরা / গ্যালারি):" else "Receipt / Food Bill Photo (Camera / Gallery):",
@@ -520,7 +578,7 @@ fun LogExpenseDialog(
                                 noteText.trim()
                             }
 
-                            val saved = Expense(
+                            val saved = (initialExpense ?: Expense()).copy(
                                 id = initialExpense?.id?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString(),
                                 date = currentDateStr,
                                 category = selectedCategory.key,
@@ -528,6 +586,7 @@ fun LogExpenseDialog(
                                 note = formattedNote,
                                 isRecurring = isRecurring,
                                 billPhotoUri = billPhotoUri,
+                                paymentMode = paymentMode.ifBlank { "CASH" },
                                 needsSync = true
                             )
                             onSave(saved)

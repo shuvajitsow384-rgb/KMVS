@@ -5,7 +5,9 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import com.example.data.model.CashBalancesEntity
 import com.example.data.model.CashDrawerMovement
+import com.example.data.model.CashLedgerEntry
 import com.example.data.model.CashRegisterClosing
 import com.example.data.model.Customer
 import com.example.data.model.Employee
@@ -126,6 +128,9 @@ interface ProductBatchDao {
     @Query("SELECT * FROM product_batches WHERE productId = :productId ORDER BY expiryDate ASC")
     fun getBatchesForProduct(productId: String): Flow<List<ProductBatch>>
 
+    @Query("SELECT * FROM product_batches WHERE productId = :productId ORDER BY expiryDate ASC")
+    suspend fun getBatchesForProductSync(productId: String): List<ProductBatch>
+
     @Query("SELECT * FROM product_batches WHERE id = :id LIMIT 1")
     suspend fun getBatchById(id: String): ProductBatch?
 
@@ -158,6 +163,12 @@ interface ProductBatchDao {
 
     @Query("UPDATE product_batches SET needsSync = 1")
     suspend fun markAllBatchesNeedsSync(): Int
+
+    @Query("SELECT * FROM product_batches WHERE productId IN (:productIds)")
+    suspend fun getBatchesForProducts(productIds: List<String>): List<ProductBatch>
+
+    @Query("SELECT * FROM product_batches WHERE id LIKE :idPrefix || '%'")
+    suspend fun getBatchesByIdPrefix(idPrefix: String): List<ProductBatch>
 
     @Query("DELETE FROM product_batches")
     suspend fun deleteAllBatches()
@@ -1052,4 +1063,73 @@ interface LoyaltyTransactionDao {
 
     @Query("DELETE FROM loyalty_transactions")
     suspend fun deleteAllLoyaltyTransactions()
+}
+
+@Dao
+interface CashLedgerDao {
+    @Query("SELECT * FROM cash_ledger WHERE isDeleted = 0 ORDER BY createdAt DESC")
+    fun getAllEntries(): Flow<List<CashLedgerEntry>>
+
+    @Query("SELECT * FROM cash_ledger WHERE isDeleted = 0 AND shiftId = :shiftId ORDER BY createdAt DESC")
+    fun getEntriesForShift(shiftId: String): Flow<List<CashLedgerEntry>>
+
+    @Query("SELECT * FROM cash_ledger WHERE isDeleted = 0 AND pocket = :pocket ORDER BY createdAt DESC")
+    fun getEntriesForPocket(pocket: String): Flow<List<CashLedgerEntry>>
+
+    @Query("SELECT * FROM cash_ledger WHERE isDeleted = 0 AND pocket = 'DRAWER' AND shiftId = :shiftId AND type != 'CLOSING_TO_RESERVE' ORDER BY createdAt DESC")
+    suspend fun getDrawerEntriesForShiftSync(shiftId: String): List<CashLedgerEntry>
+
+    @Query("SELECT * FROM cash_ledger WHERE isDeleted = 0 ORDER BY createdAt DESC")
+    suspend fun getAllEntriesSync(): List<CashLedgerEntry>
+
+    @Query("SELECT * FROM cash_ledger WHERE id = :id LIMIT 1")
+    suspend fun getEntryByIdIncludingDeleted(id: String): CashLedgerEntry?
+
+    @Query("SELECT * FROM cash_ledger WHERE sourceRef = :sourceRef AND isDeleted = 0")
+    suspend fun getEntriesBySourceRefSync(sourceRef: String): List<CashLedgerEntry>
+
+    @Query("SELECT * FROM cash_ledger WHERE isDeleted = 0 AND needsSync = 1")
+    suspend fun getEntriesNeedingSync(): List<CashLedgerEntry>
+
+    @Query("SELECT * FROM cash_ledger WHERE isDeleted = 1 AND needsSync = 1")
+    suspend fun getDeletedEntriesNeedingSync(): List<CashLedgerEntry>
+
+    @Query("SELECT id FROM cash_ledger WHERE isDeleted = 1")
+    suspend fun getDeletedEntryIdsSync(): List<String>
+
+    @Query("SELECT COUNT(*) FROM cash_ledger WHERE needsSync = 1")
+    suspend fun countPendingSync(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertEntry(entry: CashLedgerEntry)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertEntries(entries: List<CashLedgerEntry>)
+
+    @Query("UPDATE cash_ledger SET isDeleted = 1, deletedAt = :deletedAt, updatedAt = :deletedAt, needsSync = 1 WHERE id = :id")
+    suspend fun softDeleteEntry(id: String, deletedAt: Long = System.currentTimeMillis())
+
+    @Query("DELETE FROM cash_ledger WHERE id = :id")
+    suspend fun deleteEntryFromSync(id: String)
+
+    @Query("DELETE FROM cash_ledger WHERE id IN (:ids)")
+    suspend fun deleteEntriesByIdsFromSync(ids: List<String>)
+
+    @Query("DELETE FROM cash_ledger")
+    suspend fun deleteAllEntries()
+}
+
+@Dao
+interface CashBalancesDao {
+    @Query("SELECT * FROM cash_balances WHERE id = 'main' LIMIT 1")
+    fun observeMainBalances(): Flow<CashBalancesEntity?>
+
+    @Query("SELECT * FROM cash_balances WHERE id = 'main' LIMIT 1")
+    suspend fun getMainBalancesSync(): CashBalancesEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertMainBalances(balances: CashBalancesEntity)
+
+    @Query("DELETE FROM cash_balances")
+    suspend fun deleteAllBalances()
 }

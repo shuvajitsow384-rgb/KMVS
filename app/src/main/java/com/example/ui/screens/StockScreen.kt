@@ -101,6 +101,8 @@ fun StockScreen(
     var stockOutProduct by remember { mutableStateOf<Product?>(null) }
     var stockOutInitialQty by remember { mutableDoubleStateOf(0.0) }
     var stockOutInitialReason by remember { mutableStateOf<String?>(null) }
+    var stockOutTargetBatchId by remember { mutableStateOf<String?>(null) }
+    var stockOutTargetBatchLabel by remember { mutableStateOf<String?>(null) }
     var stockInProduct by remember { mutableStateOf<Product?>(null) }
     var fixStockProduct by remember { mutableStateOf<Product?>(null) }
     var historyProduct by remember { mutableStateOf<Product?>(null) }
@@ -112,6 +114,7 @@ fun StockScreen(
     var productToDelete by remember { mutableStateOf<Product?>(null) }
     var showReorderHubDialog by remember { mutableStateOf(false) }
     var showPurchaseHistoryDialog by remember { mutableStateOf(false) }
+    var showEditPurchaseBillDialog by remember { mutableStateOf(false) }
     var showExpiryAlertDialog by remember { mutableStateOf(false) }
     var showOfflineSyncDialog by remember { mutableStateOf(false) }
     var showManageCategoriesDialog by remember { mutableStateOf(false) }
@@ -144,6 +147,7 @@ fun StockScreen(
         showStockOutReport ||
         showReorderHubDialog ||
         showPurchaseHistoryDialog ||
+        showEditPurchaseBillDialog ||
         showExpiryAlertDialog ||
         showOfflineSyncDialog ||
         showManageCategoriesDialog
@@ -244,22 +248,15 @@ fun StockScreen(
     val batchesByProduct = remember(allBatches) { allBatches.groupBy { it.productId } }
     val isRepairingProducts by viewModel.isRepairingProducts.collectAsState()
     val recoverableProductsCount by viewModel.recoverableProductsCount.collectAsState()
-    val expiryAlerts = remember(products, allBatches) {
-        ExpiryUtils.collectExpiryAlerts(products, allBatches, thresholdDays = 30)
+    val expirySummary = remember(products, allBatches) {
+        ExpiryUtils.buildExpirySummary(products, allBatches, thresholdDays = 30)
     }
-    val expiredAlertsCount = remember(expiryAlerts) {
-        expiryAlerts.count { it.urgency == ExpiryUrgency.EXPIRED }
-    }
-    val expiringSoonAlertsCount = remember(expiryAlerts) {
-        expiryAlerts.count { it.urgency == ExpiryUrgency.EXPIRING_SOON }
-    }
-    val expiryIssueCount = expiredAlertsCount + expiringSoonAlertsCount
-    val expiryTrackedCount = expiryAlerts.size
-    val expiryAtRiskCost = remember(expiryAlerts) {
-        expiryAlerts
-            .filter { it.urgency == ExpiryUrgency.EXPIRED || it.urgency == ExpiryUrgency.EXPIRING_SOON }
-            .sumOf { it.costValue }
-    }
+    val expiryAlerts = expirySummary.activeItems
+    val expiredAlertsCount = expirySummary.expiredItems.size
+    val expiringSoonAlertsCount = expirySummary.soonItems.size
+    val expiryIssueCount = expirySummary.totalIssueCount
+    val expiryTrackedCount = expirySummary.totalActiveTracked
+    val expiryAtRiskCost = expirySummary.expiredRiskValue + expirySummary.soonRiskValue
     val expiryChipCount = if (expiryIssueCount > 0) expiryIssueCount else expiryTrackedCount
 
     LaunchedEffect(expiryChipCount) {
@@ -367,8 +364,58 @@ fun StockScreen(
         PurchaseHistoryDialog(
             purchases = purchases,
             allPurchaseItems = allPurchaseItems,
+            onEditPurchase = { purch, items ->
+                viewModel.openPurchaseBillEditDraft(purch, items)
+                showEditPurchaseBillDialog = true
+            },
             onDeletePurchase = { pId -> viewModel.deletePurchase(pId) },
             onDismissRequest = { showPurchaseHistoryDialog = false }
+        )
+    }
+
+    if (showEditPurchaseBillDialog) {
+        val suppliers by viewModel.suppliers.collectAsState()
+        val purchaseBillDraft by viewModel.purchaseBillDraft.collectAsState()
+        val isSavingPurchaseBill by viewModel.isSavingPurchaseBill.collectAsState()
+        SupplierPurchaseBillDialog(
+            suppliers = suppliers,
+            products = products,
+            draftState = purchaseBillDraft,
+            onDraftChange = { transform ->
+                viewModel.updateSupplierPurchaseBillDraft(transform)
+            },
+            onClearDraft = {
+                viewModel.clearSupplierPurchaseBillDraft()
+            },
+            managedCategories = managedCategories,
+            isSaving = isSavingPurchaseBill,
+            onSaveNewProduct = { newProd, onResult ->
+                viewModel.saveProduct(newProd, onResult)
+            },
+            onDismissRequest = {
+                if (!isSavingPurchaseBill) {
+                    showEditPurchaseBillDialog = false
+                }
+            },
+            onSavePurchaseBill = { purchase, items, _, priceUpdates ->
+                viewModel.updatePurchase(
+                    purchase = purchase,
+                    items = items,
+                    priceUpdates = priceUpdates,
+                    onError = { errMsg ->
+                        Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
+                    },
+                    onComplete = {
+                        viewModel.clearSupplierPurchaseBillDraft()
+                        showEditPurchaseBillDialog = false
+                        Toast.makeText(
+                            context,
+                            if (isBn) "ক্রয় বিল আপডেট হয়েছে" else "Purchase bill updated",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                )
+            }
         )
     }
 
@@ -486,6 +533,87 @@ fun StockScreen(
         )
     }
 
+    if (showExpiryAlertDialog) {
+        val storeNameLabel = com.example.data.store.StoreInfoManager.getReceiptStoreProfile(context).storeName
+        ExpiryAlertDialog(
+            products = products,
+            batches = allBatches,
+            storeName = storeNameLabel,
+            isExpiryFilterActive = filterExpiryOnly,
+            onToggleStockListFilter = { enable -> filterExpiryOnly = enable },
+            onWriteOffExpired = { targetProduct, targetBatch, recommendedQty ->
+                stockOutInitialQty = recommendedQty
+                stockOutInitialReason = "EXPIRED"
+                stockOutTargetBatchId = targetBatch?.id
+                stockOutTargetBatchLabel = targetBatch?.batchNumber?.ifBlank { "DEFAULT" }
+                stockOutProduct = targetProduct
+            },
+            onManageBatches = { targetProduct ->
+                managingBatchesProduct = targetProduct
+            },
+            onEditProduct = { targetProduct ->
+                editingProduct = targetProduct
+            },
+            onQuickUpdateExpiry = { productId, batchId, newDate ->
+                viewModel.updateQuickExpiry(productId, batchId, newDate) { res ->
+                    val msg = if (res.isSuccess) {
+                        if (newDate.isBlank()) {
+                            if (isBn) "মেয়াদের তারিখ মুছে ফেলা হয়েছে" else "Expiry date cleared"
+                        } else {
+                            if (isBn) "মেয়াদের তারিখ আপডেট হয়েছে" else "Expiry date updated"
+                        }
+                    } else {
+                        res.exceptionOrNull()?.message ?: "Failed to update expiry"
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+            },
+            onClearSoldOutExpiry = { productId ->
+                viewModel.clearSoldOutExpiryDates(listOf(productId)) { res ->
+                    val msg = if (res.isSuccess) {
+                        if (isBn) "পুরনো মেয়াদের তারিখ সরানো হয়েছে" else "Old expiry date cleared"
+                    } else {
+                        res.exceptionOrNull()?.message ?: "Failed to clear date"
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+            },
+            onClearAllSoldOutExpiries = {
+                viewModel.clearSoldOutExpiryDates(null) { res ->
+                    val count = res.getOrDefault(0)
+                    val msg = if (res.isSuccess) {
+                        if (isBn) "${count}টি স্টক শূন্য পণ্যের তারিখ মুছে ফেলা হয়েছে" else "Cleared old expiry dates from $count sold-out item(s)"
+                    } else {
+                        res.exceptionOrNull()?.message ?: "Failed to clear sold-out dates"
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+            },
+            onReconcileStuckBatches = {
+                viewModel.reconcileStuckBatches { res ->
+                    val count = res.getOrDefault(0)
+                    val msg = if (res.isSuccess) {
+                        if (isBn) "${count}টি পণ্যের পুরনো ব্যাচ স্টকের সাথে মিলানো হয়েছে" else "Synced stuck batches for $count product(s)"
+                    } else {
+                        res.exceptionOrNull()?.message ?: "Failed to sync batches"
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+            },
+            onApplyClearancePrice = { productId, batchId, newPrice ->
+                viewModel.applyClearancePrice(productId, batchId, newPrice) { res ->
+                    val msg = if (res.isSuccess) {
+                        if (isBn) "ক্লিয়ারেন্স মূল্য ₹${"%.2f".format(newPrice)} সেভ হয়েছে" else "Clearance price ₹${"%.2f".format(newPrice)} applied"
+                    } else {
+                        res.exceptionOrNull()?.message ?: "Failed to update price"
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+            },
+            onDismissRequest = { showExpiryAlertDialog = false }
+        )
+    }
+
     if (editingProduct != null) {
         AddEditProductDialog(
             initialProduct = editingProduct,
@@ -531,8 +659,9 @@ fun StockScreen(
             product = stockOutProduct!!,
             initialQty = stockOutInitialQty,
             initialReasonId = stockOutInitialReason,
+            targetBatchLabel = stockOutTargetBatchLabel,
             onConfirmStockOut = { plan, onResult ->
-                viewModel.recordStockOut(plan) { result ->
+                viewModel.recordStockOut(plan, targetBatchId = stockOutTargetBatchId) { result ->
                     onResult(result)
                     if (result.isSuccess) {
                         Toast.makeText(
@@ -547,6 +676,8 @@ fun StockScreen(
                         stockOutProduct = null
                         stockOutInitialQty = 0.0
                         stockOutInitialReason = null
+                        stockOutTargetBatchId = null
+                        stockOutTargetBatchLabel = null
                     }
                 }
             },
@@ -554,31 +685,9 @@ fun StockScreen(
                 stockOutProduct = null
                 stockOutInitialQty = 0.0
                 stockOutInitialReason = null
+                stockOutTargetBatchId = null
+                stockOutTargetBatchLabel = null
             }
-        )
-    }
-
-    if (showExpiryAlertDialog) {
-        ExpiryAlertDialog(
-            products = products,
-            batches = allBatches,
-            isExpiryFilterActive = filterExpiryOnly,
-            onToggleStockListFilter = { enable -> filterExpiryOnly = enable },
-            onWriteOffExpired = { targetProduct, recommendedQty ->
-                showExpiryAlertDialog = false
-                stockOutInitialQty = recommendedQty
-                stockOutInitialReason = "EXPIRED"
-                stockOutProduct = targetProduct
-            },
-            onManageBatches = { targetProduct ->
-                showExpiryAlertDialog = false
-                managingBatchesProduct = targetProduct
-            },
-            onEditProduct = { targetProduct ->
-                showExpiryAlertDialog = false
-                editingProduct = targetProduct
-            },
-            onDismissRequest = { showExpiryAlertDialog = false }
         )
     }
 

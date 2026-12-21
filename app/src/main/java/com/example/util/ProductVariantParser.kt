@@ -29,6 +29,9 @@ data class ProductVariantRecord(
     val isBulkTier: Boolean
         get() = tierType.equals(ProductVariantParser.TIER_TYPE_BULK, ignoreCase = true)
 
+    val isSecondaryTier: Boolean
+        get() = tierType.equals(ProductVariantParser.TIER_TYPE_SECONDARY, ignoreCase = true)
+
     fun effectiveUnitType(fallbackBaseUnit: String): String {
         return when {
             unitLabel.isNotBlank() -> unitLabel.trim()
@@ -46,6 +49,7 @@ object ProductVariantParser {
 
     const val TIER_TYPE_VARIANT = "VARIANT"
     const val TIER_TYPE_BULK = "BULK"
+    const val TIER_TYPE_SECONDARY = "SECONDARY"
 
     private val moshi: Moshi = Moshi.Builder().build()
     private val listOfMapsType = Types.newParameterizedType(
@@ -87,10 +91,10 @@ object ProductVariantParser {
                     val packQty = if (rawPackQty > 0.0) rawPackQty else 1.0
                     val unitLabel = obj["unitLabel"]?.toString()?.trim().orEmpty()
                     val tierTypeRaw = obj["tierType"]?.toString()?.trim().orEmpty()
-                    val tierType = if (tierTypeRaw.equals(TIER_TYPE_BULK, ignoreCase = true)) {
-                        TIER_TYPE_BULK
-                    } else {
-                        TIER_TYPE_VARIANT
+                    val tierType = when {
+                        tierTypeRaw.equals(TIER_TYPE_BULK, ignoreCase = true) -> TIER_TYPE_BULK
+                        tierTypeRaw.equals(TIER_TYPE_SECONDARY, ignoreCase = true) -> TIER_TYPE_SECONDARY
+                        else -> TIER_TYPE_VARIANT
                     }
                     val isPrimaryBulk = parseBoolean(obj["isPrimaryBulk"], false)
 
@@ -121,7 +125,7 @@ object ProductVariantParser {
      */
     fun parseBarcodeVariants(product: Product): List<ProductVariantRecord> {
         return parseRawJson(product.barcodeVariantsJson)
-            .filter { !it.isBulkTier }
+            .filter { !it.isBulkTier && !it.isSecondaryTier }
             .map { rec ->
                 val resolvedQty = rec.effectivePackQty()
                 val resolvedPrice = if (rec.unitPrice > 0.0) rec.unitPrice else product.sellingPrice
@@ -224,6 +228,62 @@ object ProductVariantParser {
     }
 
     /**
+     * Returns the Secondary Packaging metadata record stored in `barcodeVariantsJson` (if any),
+     * enriched with `product.secondaryUnitType`, `secondaryUnitRatio`, and resolved pack price.
+     */
+    fun parseSecondaryPackagingRecord(product: Product): ProductVariantRecord? {
+        val raw = parseRawJson(product.barcodeVariantsJson).firstOrNull { it.isSecondaryTier } ?: return null
+        val secUnit = product.secondaryUnitType.trim().ifBlank { raw.unitLabel.trim().ifBlank { raw.name.trim() } }
+        val ratio = when {
+            product.secondaryUnitRatio > 0.0 -> product.secondaryUnitRatio
+            raw.packQty > 0.0 -> raw.packQty
+            else -> 1.0
+        }
+        val resolvedPackPrice = resolveSecondaryPackPrice(product, raw.unitPrice, ratio)
+        val resolvedCost = when {
+            product.costPrice > 0.0 && ratio > 0.0 -> PosCartLogic.roundClean(product.costPrice * ratio, 4)
+            raw.costPrice > 0.0 -> raw.costPrice
+            else -> 0.0
+        }
+        val resolvedMrp = when {
+            raw.mrp > 0.0 -> raw.mrp
+            product.mrp > 0.0 && ratio > 0.0 -> PosCartLogic.roundClean(product.mrp * ratio, 2)
+            else -> resolvedPackPrice
+        }
+        return raw.copy(
+            name = raw.name.ifBlank { secUnit.ifBlank { "Secondary Pack" } },
+            unitLabel = secUnit,
+            packQty = ratio,
+            unitPrice = resolvedPackPrice,
+            costPrice = resolvedCost,
+            mrp = resolvedMrp,
+            tierType = TIER_TYPE_SECONDARY,
+            isPrimaryBulk = false
+        )
+    }
+
+    fun parseSecondaryBarcode(product: Product): String {
+        return parseSecondaryPackagingRecord(product)?.barcode?.trim().orEmpty()
+    }
+
+    fun resolveSecondaryPackPrice(
+        product: Product,
+        fallbackRecordPrice: Double = 0.0,
+        ratioOverride: Double = product.secondaryUnitRatio
+    ): Double {
+        val secUnit = product.secondaryUnitType.trim()
+        val hasSeparateBoxTier = product.piecesPerBox > 0 && !secUnit.equals("box", ignoreCase = true)
+        val secondaryBoxPrice = if (!hasSeparateBoxTier && product.boxPrice > 0.0) product.boxPrice else 0.0
+        val effectiveRatio = if (ratioOverride > 0.0) ratioOverride else 1.0
+        return when {
+            secondaryBoxPrice > 0.0 -> secondaryBoxPrice
+            fallbackRecordPrice > 0.0 -> fallbackRecordPrice
+            product.sellingPrice > 0.0 -> PosCartLogic.roundClean(product.sellingPrice * effectiveRatio, 2)
+            else -> 0.0
+        }
+    }
+
+    /**
      * Finds a matching variant or bulk tier record by [variantBarcode] first, or by [unitType] label.
      */
     fun findMatchingRecord(
@@ -293,7 +353,8 @@ object ProductVariantParser {
         variants: List<ProductVariantRecord>,
         bulkTiers: List<ProductVariantRecord>,
         baseUnit: String = "piece",
-        productCostPrice: Double = 0.0
+        productCostPrice: Double = 0.0,
+        secondaryTier: ProductVariantRecord? = null
     ): String {
         val maps = mutableListOf<Map<String, Any>>()
 
@@ -357,6 +418,38 @@ object ProductVariantParser {
             }
         }
 
+        // 3. Secondary Packaging tier (persisted only when a barcode is set)
+        if (secondaryTier != null && secondaryTier.barcode.trim().isNotEmpty()) {
+            val cleanBarcode = secondaryTier.barcode.trim()
+            val secUnit = secondaryTier.unitLabel.trim().ifBlank { secondaryTier.name.trim() }
+            val qty = secondaryTier.effectivePackQty()
+            val displayName = secondaryTier.name.trim().ifBlank {
+                val qtyStr = ProductFormValidator.formatCleanNumber(qty)
+                val cleanBase = baseUnit.trim().ifBlank { "piece" }
+                if (secUnit.isNotBlank() && qtyStr.isNotBlank()) "$secUnit ($qtyStr $cleanBase)"
+                else secUnit.ifBlank { "Secondary Pack" }
+            }
+            val computedCost = if (secondaryTier.costPrice > 0.0) {
+                secondaryTier.costPrice
+            } else if (productCostPrice > 0.0) {
+                PosCartLogic.roundClean(productCostPrice * qty, 4)
+            } else {
+                0.0
+            }
+            val entry = linkedMapOf<String, Any>(
+                "barcode" to cleanBarcode,
+                "name" to displayName,
+                "unitPrice" to secondaryTier.unitPrice,
+                "costPrice" to computedCost,
+                "mrp" to secondaryTier.mrp,
+                "packQty" to qty,
+                "unitLabel" to secUnit,
+                "tierType" to TIER_TYPE_SECONDARY,
+                "isPrimaryBulk" to false
+            )
+            maps.add(entry)
+        }
+
         if (maps.isEmpty()) return "[]"
         return try {
             listAdapter.toJson(maps)
@@ -366,12 +459,17 @@ object ProductVariantParser {
     }
 
     /**
-     * Losslessly serializes raw parsed variant & bulk records back into `barcodeVariantsJson`,
-     * preserving every field verbatim (used by idempotent repair passes).
+     * Losslessly serializes raw parsed variant, bulk, and secondary records back into `barcodeVariantsJson`,
+     * preserving every field verbatim (used by idempotent repair passes and label updates).
      */
     fun serializeRawRecords(records: List<ProductVariantRecord>): String {
         if (records.isEmpty()) return "[]"
         val maps = records.map { rec ->
+            val resolvedType = when {
+                rec.isBulkTier -> TIER_TYPE_BULK
+                rec.isSecondaryTier -> TIER_TYPE_SECONDARY
+                else -> TIER_TYPE_VARIANT
+            }
             val entry = linkedMapOf<String, Any>(
                 "barcode" to rec.barcode.trim(),
                 "name" to rec.name.trim(),
@@ -379,7 +477,7 @@ object ProductVariantParser {
                 "costPrice" to rec.costPrice,
                 "mrp" to rec.mrp,
                 "packQty" to rec.effectivePackQty(),
-                "tierType" to if (rec.isBulkTier) TIER_TYPE_BULK else TIER_TYPE_VARIANT
+                "tierType" to resolvedType
             )
             if (rec.unitLabel.isNotBlank()) {
                 entry["unitLabel"] = rec.unitLabel.trim()

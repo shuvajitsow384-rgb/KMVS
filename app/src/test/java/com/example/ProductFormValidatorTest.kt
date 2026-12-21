@@ -931,6 +931,78 @@ class ProductFormValidatorTest {
         assertFalse(zeroStockOnlineValid.hasOnlineError)
         assertFalse(zeroStockOnlineValid.hasAnyError)
     }
+
+    @Test
+    fun secondaryBarcodeDetectsInternalAndExternalConflicts() {
+        val otherJson = com.example.util.ProductVariantParser.serializeToJson(
+            variants = emptyList(),
+            bulkTiers = emptyList(),
+            baseUnit = "piece",
+            productCostPrice = 5.0,
+            secondaryTier = com.example.util.ProductVariantRecord(
+                barcode = "8909999999991",
+                name = "packet",
+                unitPrice = 50.0,
+                packQty = 10.0,
+                unitLabel = "packet",
+                tierType = com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY
+            )
+        )
+        val otherProduct = Product(
+            id = "other_1",
+            nameEn = "Other Biscuit",
+            unitType = "piece",
+            sellingPrice = 6.0,
+            barcode = "8909999999990",
+            barcodeVariantsJson = otherJson
+        )
+
+        // External conflict against another product's secondary barcode
+        val externalConflict = ProductFormValidator.findBarcodeConflicts(
+            mainBarcode = "8901111111111",
+            variantBarcodes = emptyList(),
+            existingProducts = listOf(otherProduct),
+            editingProductId = "cur_1",
+            secondaryBarcode = "8909999999991"
+        )
+        assertTrue(externalConflict.hasAnyConflict)
+        assertTrue(externalConflict.secondaryConflictMessage != null)
+
+        // Internal conflict against main barcode
+        val internalMainConflict = ProductFormValidator.findBarcodeConflicts(
+            mainBarcode = "8901111111111",
+            variantBarcodes = emptyList(),
+            existingProducts = emptyList(),
+            editingProductId = "cur_1",
+            secondaryBarcode = "8901111111111"
+        )
+        assertTrue(internalMainConflict.hasAnyConflict)
+        assertTrue(internalMainConflict.secondaryConflictMessage != null)
+
+        // Internal conflict against primary bulk barcode
+        val internalBulkConflict = ProductFormValidator.findBarcodeConflicts(
+            mainBarcode = "8901111111111",
+            variantBarcodes = emptyList(),
+            existingProducts = emptyList(),
+            editingProductId = "cur_1",
+            primaryBulkBarcode = "8902222222222",
+            secondaryBarcode = "8902222222222"
+        )
+        assertTrue(internalBulkConflict.hasAnyConflict)
+        assertTrue(internalBulkConflict.secondaryConflictMessage != null)
+        assertTrue(internalBulkConflict.primaryBulkConflictMessage != null)
+
+        // Distinct barcode has no conflict
+        val clean = ProductFormValidator.findBarcodeConflicts(
+            mainBarcode = "8901111111111",
+            variantBarcodes = listOf("8903333333333"),
+            existingProducts = listOf(otherProduct),
+            editingProductId = "cur_1",
+            primaryBulkBarcode = "8902222222222",
+            secondaryBarcode = "8904444444444"
+        )
+        assertFalse(clean.hasAnyConflict)
+    }
 }
 
 

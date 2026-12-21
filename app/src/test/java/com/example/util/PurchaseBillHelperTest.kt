@@ -178,4 +178,83 @@ class PurchaseBillHelperTest {
             ).hasUnsavedChanges()
         )
     }
+
+    @Test
+    fun buildEditDraftState_hydratesLinesDeliverySplitPaymentAndBaselineDue() {
+        val purchaseId = "bill_edit_1"
+        val purchase = com.example.data.model.Purchase(
+            id = purchaseId,
+            datetime = 1_765_000_000_000L,
+            supplierId = "sup_1",
+            supplierName = "Munna",
+            totalAmount = 550.0, // 500 goods + 50 delivery
+            amountPaid = 300.0,
+            paidVia = "SPLIT [Cash ₹120 + UPI ₹180]",
+            dueAmount = 250.0,
+            paymentMode = "CREDIT",
+            notes = "INV-44"
+        )
+        val items = listOf(
+            PurchaseItem(
+                id = "pi_1",
+                purchaseId = purchaseId,
+                productId = "p1",
+                productName = "Mussoorie Dal",
+                quantity = 5.0,
+                unitCost = 100.0,
+                subtotal = 500.0,
+                batchNumber = "B1",
+                expiryDate = "12/2027"
+            )
+        )
+        val products = listOf(
+            Product(
+                id = "p1",
+                nameEn = "Mussoorie Dal",
+                unitType = "kg",
+                costPrice = 95.0,
+                mrp = 130.0,
+                sellingPrice = 120.0
+            )
+        )
+        val suppliers = listOf(
+            Supplier(id = "sup_1", name = "Munna", balance = 750.0)
+        )
+        val batches = listOf(
+            com.example.data.model.ProductBatch(
+                id = "batch_${purchaseId}_pi_1",
+                productId = "p1",
+                batchNumber = "B1",
+                mfgDate = "11/2026",
+                expiryDate = "12/2027",
+                sellingPrice = 122.0
+            )
+        )
+
+        val draft = PurchaseBillHelper.buildEditDraftState(
+            purchase = purchase,
+            items = items,
+            products = products,
+            suppliers = suppliers,
+            batches = batches
+        )
+
+        assertTrue(draft.isActive)
+        assertTrue(draft.isEditMode)
+        assertEquals(purchaseId, draft.billId)
+        assertEquals("sup_1", draft.selectedSupplierId)
+        assertEquals("sup_1", draft.editingOriginalSupplierId)
+        assertEquals(250.0, draft.editingOriginalBillNetDue, 0.001)
+        assertEquals("50", draft.deliveryChargesInput)
+        assertEquals("300", draft.paidNowInput)
+        assertEquals(SupplierPaymentModeHelper.MODE_SPLIT, draft.paidVia)
+        assertEquals("120", draft.splitCashInput)
+        assertEquals("INV-44", draft.invoiceNoInput)
+        assertEquals(1_765_000_000_000L, draft.billDateMillis)
+        assertEquals(1, draft.billLines.size)
+        assertEquals("pi_1", draft.billLines[0].purchaseItem.id)
+        assertEquals("11/2026", draft.billLines[0].mfgDate)
+        assertEquals(122.0, draft.billLines[0].newSellingPrice, 0.001)
+        assertEquals("100", draft.billLines[0].unitCostInput)
+    }
 }

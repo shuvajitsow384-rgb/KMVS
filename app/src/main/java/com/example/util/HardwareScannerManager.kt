@@ -289,10 +289,44 @@ object HardwareScannerManager {
             )
         }
 
-        // 2. Check barcodeVariantsJson across all products (covers variants AND bulk/pack tiers)
+        // 2. Check barcodeVariantsJson across all products (covers variants, bulk tiers, AND secondary packaging)
         for (product in products) {
             val matched = ProductVariantParser.findMatchingRecord(product, variantBarcode = cleanCode)
             if (matched != null) {
+                if (matched.isSecondaryTier) {
+                    val ratio = when {
+                        product.secondaryUnitRatio > 0.0 -> product.secondaryUnitRatio
+                        matched.packQty > 0.0 -> matched.packQty
+                        else -> 1.0
+                    }
+                    val secUnit = product.secondaryUnitType.trim()
+                        .ifBlank { matched.unitLabel.trim() }
+                        .ifBlank { matched.name.trim() }
+                        .ifBlank { product.unitType.ifBlank { "pack" } }
+                    val resolvedPrice = ProductVariantParser.resolveSecondaryPackPrice(
+                        product = product,
+                        fallbackRecordPrice = matched.unitPrice,
+                        ratioOverride = ratio
+                    )
+                    val resolvedCost = when {
+                        product.costPrice > 0.0 -> PosCartLogic.roundClean(product.costPrice * ratio, 4)
+                        matched.costPrice > 0.0 -> matched.costPrice
+                        else -> 0.0
+                    }
+                    val resolvedMrp = when {
+                        matched.mrp > 0.0 -> matched.mrp
+                        product.mrp > 0.0 -> PosCartLogic.roundClean(product.mrp * ratio, 2)
+                        else -> resolvedPrice
+                    }
+                    return ScannedProductMatch(
+                        product = product,
+                        unitPrice = resolvedPrice,
+                        unitType = secUnit,
+                        variantBarcode = matched.barcode,
+                        costPrice = resolvedCost,
+                        mrp = resolvedMrp
+                    )
+                }
                 val unit = if (matched.isBulkTier) {
                     PosCartLogic.resolveSelectableUnitForBulkTier(product, matched)
                 } else {

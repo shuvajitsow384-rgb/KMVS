@@ -408,6 +408,9 @@ object PosCartLogic {
         val cleanCode = variantBarcode.trim()
         if (cleanCode.isNotEmpty()) {
             ProductVariantParser.findMatchingRecord(product, variantBarcode = cleanCode)?.let { rec ->
+                if (rec.isSecondaryTier) {
+                    return if (product.secondaryUnitRatio > 0.0) product.secondaryUnitRatio else rec.effectivePackQty()
+                }
                 return rec.effectivePackQty()
             }
         }

@@ -1461,6 +1461,95 @@ html, body {
 .track-meta-item { background: var(--md-surface-bg); border-radius: var(--radius-md); padding: 10px; }
 .track-meta-item strong { font-size: 13.5px; font-variant-numeric: tabular-nums; }
 .track-updated-at { margin: 0; font-size: 12px; color: var(--md-text-muted); text-align: right; }
+.track-edited-banner {
+  background: var(--md-warn-bg);
+  color: var(--md-warn);
+  border: 1px solid rgba(180, 83, 9, 0.28);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.track-edited-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--md-warn);
+}
+.track-edited-note {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--md-text);
+  word-break: break-word;
+}
+.track-items-box {
+  background: var(--md-surface-bg);
+  border: 1px solid var(--md-outline);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.track-items-heading {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--md-text-muted);
+}
+.track-items-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+.track-item-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 0;
+  border-top: 1px solid var(--md-outline);
+}
+.track-item-row:first-child {
+  border-top: none;
+  padding-top: 2px;
+}
+.track-item-row:last-child {
+  padding-bottom: 2px;
+}
+.track-item-info {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.track-item-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--md-text);
+  line-height: 1.3;
+  word-break: break-word;
+}
+.track-item-meta {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--md-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.track-item-subtotal {
+  flex-shrink: 0;
+  font-size: 13.5px;
+  font-weight: 800;
+  color: var(--md-text);
+  font-variant-numeric: tabular-nums;
+}
 
 /* Product Detail & Full-Res Zoom Modal */
 .photo-modal-backdrop {

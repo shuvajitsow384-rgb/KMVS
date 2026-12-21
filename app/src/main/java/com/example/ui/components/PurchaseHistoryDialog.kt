@@ -36,6 +36,7 @@ import com.example.ui.theme.adaptiveDialogSurface
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
 import com.example.util.BillPhotoHelper
+import com.example.util.SupplierPaymentModeHelper
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -43,6 +44,7 @@ import java.util.*
 fun PurchaseHistoryDialog(
     purchases: List<Purchase>,
     allPurchaseItems: List<PurchaseItem>,
+    onEditPurchase: (Purchase, List<PurchaseItem>) -> Unit = { _, _ -> },
     onDeletePurchase: (String) -> Unit = {},
     onDismissRequest: () -> Unit
 ) {
@@ -437,15 +439,26 @@ fun PurchaseHistoryDialog(
                                         horizontalArrangement = Arrangement.End,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.clickable {
-                                                selectedPurchaseForDetails = purchase
-                                            }
+                                        TextButton(
+                                            onClick = { onEditPurchase(purchase, itemsForThisPurchase) },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("purchase_history_edit_btn_${purchase.id}")
                                         ) {
-                                            Icon(Icons.Outlined.Edit, contentDescription = null, tint = appColors.navyPrimary, modifier = Modifier.size(16.dp))
+                                            Icon(
+                                                imageVector = Icons.Outlined.Edit,
+                                                contentDescription = if (isBn) "বিল সম্পাদনা" else "Edit Bill",
+                                                tint = appColors.navyPrimary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
                                             Spacer(modifier = Modifier.width(4.dp))
-                                            Text("Edit", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = appColors.navyPrimary)
+                                            Text(
+                                                text = if (isBn) "সম্পাদনা" else "Edit",
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = appColors.navyPrimary
+                                            )
                                         }
 
                                         Spacer(modifier = Modifier.width(16.dp))
@@ -515,7 +528,14 @@ fun PurchaseHistoryDialog(
                 ) {
                     Text("Supplier: ${p.supplierName.ifBlank { "N/A" }}", fontWeight = FontWeight.Bold)
                     Text("Date: ${SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(p.datetime))}")
-                    Text("Payment Mode: ${p.paymentMode}")
+                    val formattedPaymentMode = SupplierPaymentModeHelper.formatPurchasePaymentSummary(
+                        paymentMode = p.paymentMode,
+                        paidVia = p.paidVia,
+                        amountPaid = p.amountPaid,
+                        dueAmount = p.dueAmount,
+                        isBn = isBn
+                    )
+                    Text(if (isBn) "পেমেন্ট মাধ্যম: $formattedPaymentMode" else "Payment Mode: $formattedPaymentMode")
                     if (p.notes.isNotBlank()) {
                         Text("Invoice / Note: ${p.notes}", fontSize = 12.sp, color = appColors.textSecondary)
                     }
@@ -582,20 +602,42 @@ fun PurchaseHistoryDialog(
                 }
             },
             confirmButton = {
-                Button(
-                    onClick = { selectedPurchaseForDetails = null },
-                    colors = ButtonDefaults.buttonColors(containerColor = appColors.primaryButtonBg, contentColor = Color.White)
-                ) {
-                    Text("Close")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = {
+                            selectedPurchaseForDetails = null
+                            onEditPurchase(p, itemsForP)
+                        },
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .testTag("purchase_history_detail_edit_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Edit,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(if (isBn) "সম্পাদনা" else "Edit Bill")
+                    }
+                    Button(
+                        onClick = { selectedPurchaseForDetails = null },
+                        colors = ButtonDefaults.buttonColors(containerColor = appColors.primaryButtonBg, contentColor = Color.White),
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text(if (isBn) "বন্ধ করুন" else "Close")
+                    }
                 }
             },
             dismissButton = {
                 TextButton(
                     onClick = { purchasePendingDelete = p },
                     colors = ButtonDefaults.textButtonColors(contentColor = appColors.dangerAccent),
-                    modifier = Modifier.testTag("purchase_history_delete_bill_btn")
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("purchase_history_delete_bill_btn")
                 ) {
-                    Text("Delete Bill")
+                    Text(if (isBn) "মুছুন" else "Delete Bill")
                 }
             }
         )

@@ -1051,6 +1051,29 @@ fun OrdersDialog(
                     review = review,
                     isBn = isBn,
                     isUpdating = updatingOrderId == targetOrder.id,
+                    productMap = productMap,
+                    onSaveOrderEdit = { updatedOrder, callback ->
+                        if (viewModel == null) {
+                            callback(
+                                Result.failure(
+                                    IllegalStateException(
+                                        if (isBn) "স্টোর সংযোগ উপলব্ধ নয়" else "Store connection unavailable"
+                                    )
+                                )
+                            )
+                            return@AcceptOrderReviewDialog
+                        }
+                        viewModel.saveEditedOnlineOrder(updatedOrder) { res ->
+                            res.onSuccess { savedOrder ->
+                                reviewingAcceptOrder = savedOrder
+                                showOrdersSnackbar(
+                                    if (isBn) "অর্ডার #${savedOrder.orderNumber} আপডেট হয়েছে"
+                                    else "Order #${savedOrder.orderNumber} updated"
+                                )
+                            }
+                            callback(res)
+                        }
+                    },
                     onDismiss = { reviewingAcceptOrder = null },
                     onRejectInstead = {
                         reviewingAcceptOrder = null

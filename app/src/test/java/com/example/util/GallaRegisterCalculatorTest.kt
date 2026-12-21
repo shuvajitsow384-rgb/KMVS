@@ -2,12 +2,14 @@ package com.example.util
 
 import com.example.data.model.CashDrawerMovement
 import com.example.data.model.CashRegisterClosing
+import com.example.data.model.EmployeeAdvance
 import com.example.data.model.EmployeeSalaryPayment
 import com.example.data.model.Expense
 import com.example.data.model.LedgerEntry
 import com.example.data.model.Purchase
 import com.example.data.model.Sale
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.text.SimpleDateFormat
@@ -55,6 +57,7 @@ class GallaRegisterCalculatorTest {
             id = "close-prev",
             shiftDate = "2026-12-10",
             closedAt = yesterdayMs,
+            countedCash = 500.0,
             retainedFloatForNextDay = 500.0
         )
         val sales = listOf(
@@ -241,8 +244,8 @@ class GallaRegisterCalculatorTest {
         assertEquals(1, summary.itemsFor(GallaCategory.FLOAT_IN).size)
         assertEquals(summary.cashAddedTotal, summary.itemsFor(GallaCategory.FLOAT_IN).sumOf { it.amount }, 0.001)
 
-        assertEquals(1, summary.itemsFor(GallaCategory.CASH_DROPS).size)
-        assertEquals(summary.cashDroppedTotal, summary.itemsFor(GallaCategory.CASH_DROPS).sumOf { it.amount }, 0.001)
+        assertEquals(1, summary.itemsFor(GallaCategory.PERSONAL_WITHDRAWAL).size)
+        assertEquals(summary.personalWithdrawalTotal, summary.itemsFor(GallaCategory.PERSONAL_WITHDRAWAL).sumOf { it.amount }, 0.001)
     }
 
     @Test
@@ -595,4 +598,949 @@ class GallaRegisterCalculatorTest {
         assertEquals(550.0, summary.khataCashCollected, 0.001)
         assertEquals(3, summary.itemsFor(GallaCategory.KHATA_CASH).size)
     }
+
+    @Test
+    fun continuousShift_afterMidnightClosingIncludesPreviousDaySalesAndExpenses() {
+        // Exact user bug scenario: closing at 01:07 AM on 13 Dec after full sales on 12 Dec
+        val dec13_0107 = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 13, 1, 7, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val dec12_1500 = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 12, 15, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val dec13_0030 = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 13, 0, 30, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val dec11_2200 = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 11, 22, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+
+        val sales = listOf(
+            Sale(id = "s-dec12", datetime = dec12_1500, finalAmount = 12000.0, paymentMode = "CASH"),
+            Sale(id = "s-dec13-early", datetime = dec13_0030, finalAmount = 5.0, paymentMode = "CASH")
+        )
+        val expenses = listOf(
+            Expense(id = "e-dec12-dateonly", date = "2026-12-12", category = "Tea", amount = 248.0)
+        )
+
+        // Case A: First-ever closing at 01:07 AM (no prior closings) — automatically includes 12 Dec
+        val firstEverSummary = GallaRegisterCalculator.calculateLiveSummary(
+            sales = sales,
+            saleItems = emptyList(),
+            saleReturns = emptyList(),
+            returnItems = emptyList(),
+            products = emptyList(),
+            ledgerEntries = emptyList(),
+            expenses = expenses,
+            purchases = emptyList(),
+            salaryPayments = emptyList(),
+            movements = emptyList(),
+            closings = emptyList(),
+            nowMillis = dec13_0107
+        )
+        assertEquals("2026-12-12", firstEverSummary.shiftDate)
+        assertEquals(12005.0, firstEverSummary.cashSalesTotal, 0.001)
+        assertEquals(248.0, firstEverSummary.cashExpensesTotal, 0.001)
+        assertEquals(11757.0, firstEverSummary.expectedCash, 0.001)
+        assertEquals(12005.0, firstEverSummary.totalCashIn, 0.001)
+        assertEquals(248.0, firstEverSummary.totalCashOut, 0.001)
+
+        // Case B: Continuous shift from prior closing on 11 Dec 10 PM with ₹300 retained float
+        val priorClosing = CashRegisterClosing(
+            id = "close-dec11",
+            shiftDate = "2026-12-11",
+            closedAt = dec11_2200,
+            countedCash = 300.0,
+            retainedFloatForNextDay = 300.0
+        )
+        val continuousSummary = GallaRegisterCalculator.calculateLiveSummary(
+            sales = sales,
+            saleItems = emptyList(),
+            saleReturns = emptyList(),
+            returnItems = emptyList(),
+            products = emptyList(),
+            ledgerEntries = emptyList(),
+            expenses = expenses,
+            purchases = emptyList(),
+            salaryPayments = emptyList(),
+            movements = emptyList(),
+            closings = listOf(priorClosing),
+            nowMillis = dec13_0107
+        )
+        assertTrue(continuousSummary.isContinuousFromPreviousClosing)
+        assertEquals(300.0, continuousSummary.openingFloat, 0.001)
+        assertEquals(12057.0, continuousSummary.expectedCash, 0.001) // 300 + 12005 - 248
+    }
+
+    @Test
+    fun continuousShift_sameDaySecondClosingDoesNotDoubleCountDateOnlyExpenses() {
+        val dec13_0107 = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 13, 1, 7, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val dec13_1430 = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 13, 14, 30, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val dec13_2021 = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 13, 20, 21, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+
+        val morningClosing = CashRegisterClosing(
+            id = "close-dec13-am",
+            shiftDate = "2026-12-12",
+            closedAt = dec13_0107,
+            countedCash = 470.0,
+            retainedFloatForNextDay = 470.0
+        )
+        val summary = GallaRegisterCalculator.calculateLiveSummary(
+            sales = listOf(
+                Sale(id = "s-pm", datetime = dec13_1430, finalAmount = 1200.0, paymentMode = "CASH")
+            ),
+            saleItems = emptyList(),
+            saleReturns = emptyList(),
+            returnItems = emptyList(),
+            products = emptyList(),
+            ledgerEntries = emptyList(),
+            expenses = listOf(
+                Expense(id = "e-dateonly", date = "2026-12-13", category = "Misc", amount = 50.0),
+                Expense(id = "e-timed", date = "2026-12-13 15:00", category = "Tea", amount = 103.0)
+            ),
+            purchases = emptyList(),
+            salaryPayments = emptyList(),
+            movements = emptyList(),
+            closings = listOf(morningClosing),
+            nowMillis = dec13_2021
+        )
+        // Opening 470 + 1200 - 103 = 1567 (date-only expense skipped because a closing already occurred on 13 Dec)
+        assertEquals(470.0, summary.openingFloat, 0.001)
+        assertEquals(103.0, summary.cashExpensesTotal, 0.001)
+        assertEquals(1567.0, summary.expectedCash, 0.001)
+        assertTrue(summary.hasUnclosedActivity)
+        assertTrue(summary.isContinuousFromPreviousClosing)
+    }
+
+    @Test
+    fun recalculateHistoricalClosing_detectsMidnightBugAndRepairsExpectedAndVariance() {
+        val dec13_0000 = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 13, 0, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val dec13_0107 = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 13, 1, 7, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val dec12_1800 = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 12, 18, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val dec13_0020 = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 13, 0, 20, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+
+        val brokenClosing = CashRegisterClosing(
+            id = "broken-dec13",
+            shiftDate = "2026-12-13",
+            openedAt = dec13_0000,
+            closedAt = dec13_0107,
+            openingFloat = 0.0,
+            expectedCash = 5.0,
+            countedCash = 11757.0,
+            variance = 11752.0,
+            cashSalesTotal = 5.0,
+            retainedFloatForNextDay = 470.0,
+            handedOverAmount = 11287.0,
+            closedByStaffName = "Shuvajit Show",
+            needsSync = false
+        )
+
+        assertTrue(GallaRegisterCalculator.isLikelyMidnightCutoffClosing(brokenClosing))
+
+        val repaired = GallaRegisterCalculator.recalculateHistoricalClosing(
+            existing = brokenClosing,
+            windowPreset = GallaRecalcWindowPreset.INCLUDE_PREVIOUS_DAY,
+            sales = listOf(
+                Sale(id = "s-dec12", datetime = dec12_1800, finalAmount = 11752.0, paymentMode = "CASH"),
+                Sale(id = "s-dec13", datetime = dec13_0020, finalAmount = 5.0, paymentMode = "CASH")
+            ),
+            saleItems = emptyList(),
+            saleReturns = emptyList(),
+            returnItems = emptyList(),
+            products = emptyList(),
+            ledgerEntries = emptyList(),
+            expenses = emptyList(),
+            purchases = emptyList(),
+            salaryPayments = emptyList(),
+            movements = emptyList(),
+            allClosings = listOf(brokenClosing),
+            updatedAtMillis = 1_765_700_000_000L
+        )
+
+        assertEquals("2026-12-12", repaired.shiftDate)
+        assertEquals(11757.0, repaired.expectedCash, 0.001)
+        assertEquals(0.0, repaired.variance, 0.001)
+        assertEquals(11757.0, repaired.countedCash, 0.001)
+        assertEquals(470.0, repaired.retainedFloatForNextDay, 0.001)
+        assertEquals(11287.0, repaired.handedOverAmount, 0.001)
+        assertTrue(repaired.needsSync)
+    }
+
+    @Test
+    fun supplierSplitPayment_deductsOnlyCashPortionFromGalla() {
+        val cal = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 15, 16, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val nowMs = cal.timeInMillis
+        val dayStart = PnlCalculations.startOfTodayMillis(nowMs)
+
+        val splitPurchase = Purchase(
+            id = "purch-split-1",
+            datetime = dayStart + 60_000,
+            supplierId = "sup-1",
+            supplierName = "Metro Wholesaler",
+            totalAmount = 1200.0,
+            amountPaid = 1000.0,
+            paidVia = "SPLIT [Cash ₹350 + UPI ₹650]",
+            dueAmount = 200.0,
+            paymentMode = "CREDIT"
+        )
+        val unlinkedSplitPurchase = Purchase(
+            id = "purch-split-unlinked",
+            datetime = dayStart + 120_000,
+            supplierId = "sup-2",
+            supplierName = "Direct Mandi",
+            totalAmount = 500.0,
+            amountPaid = 500.0,
+            paidVia = "SPLIT [Cash ₹100 + UPI ₹400]",
+            dueAmount = 0.0,
+            paymentMode = "SPLIT"
+        )
+        val upiPurchase = Purchase(
+            id = "purch-upi-1",
+            datetime = dayStart + 180_000,
+            supplierId = "sup-3",
+            supplierName = "Beverage Hub",
+            totalAmount = 900.0,
+            amountPaid = 900.0,
+            paidVia = "UPI",
+            dueAmount = 0.0,
+            paymentMode = "UPI"
+        )
+
+        val ledger = listOf(
+            // Linked payment for purch-split-1 -> Cash ₹350 only
+            LedgerEntry(
+                id = "purch_pay_purch-split-1",
+                partyType = "SUPPLIER",
+                partyId = "sup-1",
+                partyName = "Metro Wholesaler",
+                type = "PAYMENT_MADE",
+                amount = 1000.0,
+                datetime = dayStart + 60_001,
+                note = "Purchase Invoice #plit-1 (Paid via SPLIT [Cash ₹350 + UPI ₹650])",
+                referenceId = "purch-split-1"
+            ),
+            // Standalone Pay Supplier split payment -> Cash ₹250 only
+            LedgerEntry(
+                id = "sup-pay-split-1",
+                partyType = "SUPPLIER",
+                partyId = "sup-1",
+                partyName = "Metro Wholesaler",
+                type = "PAYMENT_MADE",
+                amount = 800.0,
+                datetime = dayStart + 240_000,
+                note = "Settled old bill (SPLIT [Cash ₹250 + UPI ₹550])",
+                referenceId = "SUP_PAY_1765800000"
+            ),
+            // Standalone UPI supplier payment -> ₹0 cash
+            LedgerEntry(
+                id = "sup-pay-upi-1",
+                partyType = "SUPPLIER",
+                partyId = "sup-3",
+                partyName = "Beverage Hub",
+                type = "PAYMENT_MADE",
+                amount = 600.0,
+                datetime = dayStart + 300_000,
+                note = "Payment made via UPI",
+                referenceId = "SUP_PAY_1765800500"
+            )
+        )
+
+        val summary = GallaRegisterCalculator.calculateLiveSummary(
+            sales = listOf(
+                Sale(id = "s-cash", datetime = dayStart + 10_000, finalAmount = 2000.0, paymentMode = "CASH")
+            ),
+            saleItems = emptyList(),
+            saleReturns = emptyList(),
+            returnItems = emptyList(),
+            products = emptyList(),
+            ledgerEntries = ledger,
+            expenses = emptyList(),
+            purchases = listOf(splitPurchase, unlinkedSplitPurchase, upiPurchase),
+            salaryPayments = emptyList(),
+            movements = emptyList(),
+            closings = emptyList(),
+            nowMillis = nowMs
+        )
+
+        // Supplier cash outflows: 350 + 250 + 100 = 700.0 (UPI parts and UPI-only payments excluded)
+        // UPI supplier outflows (info only): 650 + 550 + 400 + 600 + 900 = 3100.0
+        assertEquals(700.0, summary.cashPurchasesTotal, 0.001)
+        assertEquals(3100.0, summary.upiPurchasesTotal, 0.001)
+        assertEquals(1300.0, summary.expectedCash, 0.001)
+        assertEquals(3, summary.itemsFor(GallaCategory.CASH_PURCHASES).size)
+        assertEquals(5, summary.itemsFor(GallaCategory.UPI_PURCHASES).size)
+    }
+
+    @Test
+    fun comprehensiveCashRegister_handlesCountedOpeningSplitAllMovementsUpiExclusionAndDedupe() {
+        val cal = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 15, 17, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val nowMs = cal.timeInMillis
+        val dayStart = PnlCalculations.startOfTodayMillis(nowMs)
+        val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMs))
+
+        // Opening must use retainedFloatForNextDay (610.0), NOT countedCash (5610.0)
+        val priorClosing = CashRegisterClosing(
+            id = "prev-closing",
+            shiftDate = "2026-12-14",
+            closedAt = dayStart - 3_600_000L,
+            countedCash = 5610.0,
+            retainedFloatForNextDay = 610.0,
+            handedOverAmount = 5000.0
+        )
+
+        val sales = listOf(
+            // Split bill: 300 cash + 200 UPI -> only 300 in Cash Sales, 200 in UPI Sales
+            Sale(
+                id = "s-split",
+                datetime = dayStart + 10_000,
+                finalAmount = 500.0,
+                paymentMode = "SPLIT",
+                notes = "[SPLIT:CASH=300.00|UPI=200.00]",
+                receivedAmount = 500.0
+            ),
+            // Cancelled / Voided / Held bills must be excluded
+            Sale(
+                id = "s-void",
+                datetime = dayStart + 12_000,
+                finalAmount = 999.0,
+                paymentMode = "CANCELLED"
+            ),
+            Sale(
+                id = "s-hold",
+                datetime = dayStart + 14_000,
+                finalAmount = 888.0,
+                paymentMode = "HOLD",
+                isHeld = true
+            )
+        )
+
+        val ledger = listOf(
+            // Khata cash collected (+250)
+            LedgerEntry(
+                id = "k-in-1",
+                partyType = "CUSTOMER",
+                partyId = "c1",
+                partyName = "Arijit",
+                type = "PAYMENT_RECEIVED",
+                amount = 250.0,
+                datetime = dayStart + 20_000,
+                note = "Collected cash"
+            ),
+            // Udhar movement also creates a linked CREDIT_GIVEN ledger entry (must not double-count anywhere)
+            LedgerEntry(
+                id = "udhar-ledger-1",
+                partyType = "CUSTOMER",
+                partyId = "c2",
+                partyName = "Suman",
+                type = "CREDIT_GIVEN",
+                amount = 150.0,
+                datetime = dayStart + 30_000,
+                note = "Cash Udhar Given",
+                referenceId = "m-udhar"
+            ),
+            // Supplier paid by Bank -> info only (UPI_PURCHASES), NOT Cash Out
+            LedgerEntry(
+                id = "sup-bank-1",
+                partyType = "SUPPLIER",
+                partyId = "sup1",
+                partyName = "Wholesale Mart",
+                type = "PAYMENT_MADE",
+                amount = 450.0,
+                datetime = dayStart + 40_000,
+                note = "Paid via BANK"
+            )
+        )
+
+        val expenses = listOf(
+            // Legacy/blank paymentMode -> treated as Cash expense (-60)
+            Expense(id = "exp-cash", date = "$todayStr 11:00", category = "Tea", amount = 60.0, paymentMode = ""),
+            // UPI & Bank expenses -> excluded from Cash Out, shown in UPI_EXPENSES (120 + 80)
+            Expense(id = "exp-upi", date = "$todayStr 11:30", category = "Electricity", amount = 120.0, paymentMode = "UPI"),
+            Expense(id = "exp-bank", date = "$todayStr 11:45", category = "Internet", amount = 80.0, paymentMode = "BANK"),
+            // Mirrored salary/advance expenses -> deduplicated against payroll records
+            Expense(id = "sal_exp_sal1", date = "$todayStr 12:00", category = "Staff Salary", amount = 300.0, paymentMode = "CASH"),
+            Expense(id = "adv_exp_adv1", date = "$todayStr 12:15", category = "Staff Advance", amount = 100.0, paymentMode = "CASH")
+        )
+
+        val salaryPayments = listOf(
+            EmployeeSalaryPayment(id = "sal1", employeeId = "e1", employeeName = "Raju", amount = 300.0, paymentDate = dayStart + 50_000, paymentMode = "CASH"),
+            EmployeeSalaryPayment(id = "sal-upi", employeeId = "e2", employeeName = "Bapi", amount = 500.0, paymentDate = dayStart + 52_000, paymentMode = "UPI")
+        )
+
+        val advances = listOf(
+            EmployeeAdvance(id = "adv1", employeeId = "e1", employeeName = "Raju", amount = 100.0, date = dayStart + 55_000)
+        )
+
+        val movements = listOf(
+            CashDrawerMovement(id = "m-add", datetime = dayStart + 60_000, type = GallaRegisterCalculator.MOVEMENT_CASH_ADDED, amount = 200.0),
+            CashDrawerMovement(id = "m-bank-in", datetime = dayStart + 62_000, type = GallaRegisterCalculator.MOVEMENT_BANK_WITHDRAWAL, amount = 400.0),
+            CashDrawerMovement(id = "m-adv-in", datetime = dayStart + 64_000, type = GallaRegisterCalculator.MOVEMENT_CUSTOMER_ADVANCE, amount = 150.0, customerId = "c1", customerName = "Arijit"),
+            CashDrawerMovement(id = "m-sup-ref", datetime = dayStart + 66_000, type = GallaRegisterCalculator.MOVEMENT_SUPPLIER_REFUND, amount = 50.0),
+            CashDrawerMovement(id = "m-pers", datetime = dayStart + 68_000, type = GallaRegisterCalculator.MOVEMENT_PERSONAL_WITHDRAWAL, amount = 90.0),
+            CashDrawerMovement(id = "m-bank-out", datetime = dayStart + 70_000, type = GallaRegisterCalculator.MOVEMENT_BANK_DEPOSIT, amount = 500.0),
+            CashDrawerMovement(id = "m-cust-ref", datetime = dayStart + 72_000, type = GallaRegisterCalculator.MOVEMENT_CUSTOMER_REFUND, amount = 40.0, customerId = "c1", customerName = "Arijit"),
+            CashDrawerMovement(id = "m-udhar", datetime = dayStart + 74_000, type = GallaRegisterCalculator.MOVEMENT_UDHAR_GIVEN, amount = 150.0, customerId = "c2", customerName = "Suman", linkedLedgerId = "udhar-ledger-1"),
+            CashDrawerMovement(id = "m-adv-ret", datetime = dayStart + 76_000, type = GallaRegisterCalculator.MOVEMENT_ADVANCE_RETURNED, amount = 30.0, customerId = "c1", customerName = "Arijit")
+        )
+
+        val summary = GallaRegisterCalculator.calculateLiveSummary(
+            sales = sales,
+            saleItems = emptyList(),
+            saleReturns = emptyList(),
+            returnItems = emptyList(),
+            products = emptyList(),
+            ledgerEntries = ledger,
+            expenses = expenses,
+            purchases = emptyList(),
+            salaryPayments = salaryPayments,
+            movements = movements,
+            closings = listOf(priorClosing),
+            nowMillis = nowMs,
+            employeeAdvances = advances
+        )
+
+        assertEquals(610.0, summary.openingFloat, 0.001)
+        assertEquals(300.0, summary.cashSalesTotal, 0.001)
+        assertEquals(200.0, summary.upiSalesTotal, 0.001)
+        assertEquals(250.0, summary.khataCashCollected, 0.001)
+        assertEquals(150.0, summary.customerAdvanceCashTotal, 0.001)
+        assertEquals(600.0, summary.cashAddedTotal, 0.001) // 200 + 400
+        assertEquals(50.0, summary.supplierRefundCashTotal, 0.001)
+
+        // Cash Out rows
+        assertEquals(0.0, summary.cashPurchasesTotal, 0.001)
+        assertEquals(40.0, summary.cashRefundsTotal, 0.001)
+        assertEquals(150.0, summary.udharGivenTotal, 0.001)
+        assertEquals(30.0, summary.advanceReturnedTotal, 0.001)
+        assertEquals(60.0, summary.cashExpensesTotal, 0.001)
+        assertEquals(90.0, summary.personalWithdrawalTotal, 0.001)
+        assertEquals(500.0, summary.bankDepositTotal, 0.001)
+        assertEquals(400.0, summary.cashPayrollTotal, 0.001) // 300 salary + 100 advance (UPI salary excluded, sal_exp/adv_exp deduped)
+
+        // Info Only
+        assertEquals(450.0, summary.upiPurchasesTotal, 0.001)
+        assertEquals(700.0, summary.upiExpensesTotal, 0.001) // 120 (UPI exp) + 80 (BANK exp) + 500 (UPI salary)
+
+        // Sum invariants
+        val sumCashInRows = summary.cashSalesTotal +
+            summary.khataCashCollected +
+            summary.customerAdvanceCashTotal +
+            summary.cashAddedTotal +
+            summary.supplierRefundCashTotal
+        assertEquals(1350.0, sumCashInRows, 0.001)
+        assertEquals(sumCashInRows, summary.totalCashIn, 0.001)
+
+        val sumCashOutRows = summary.cashPurchasesTotal +
+            summary.cashRefundsTotal +
+            summary.udharGivenTotal +
+            summary.advanceReturnedTotal +
+            summary.cashExpensesTotal +
+            summary.personalWithdrawalTotal +
+            summary.bankDepositTotal +
+            summary.cashPayrollTotal
+        assertEquals(1270.0, sumCashOutRows, 0.001)
+        assertEquals(sumCashOutRows, summary.totalCashOut, 0.001)
+
+        // Should Be = 610 + 1350 - 1270 = 690
+        assertEquals(690.0, summary.expectedCash, 0.001)
+        assertFalse(summary.isExpectedCashNegative)
+    }
+
+    @Test
+    fun negativeExpectedCash_flagsWarningFlagWithoutClampingToZero() {
+        val nowMs = System.currentTimeMillis()
+        val dayStart = PnlCalculations.startOfTodayMillis(nowMs)
+        val summary = GallaRegisterCalculator.calculateLiveSummary(
+            sales = listOf(
+                Sale(id = "s1", datetime = dayStart + 1000, finalAmount = 200.0, paymentMode = "CASH")
+            ),
+            saleItems = emptyList(),
+            saleReturns = emptyList(),
+            returnItems = emptyList(),
+            products = emptyList(),
+            ledgerEntries = emptyList(),
+            expenses = emptyList(),
+            purchases = emptyList(),
+            salaryPayments = emptyList(),
+            movements = listOf(
+                CashDrawerMovement(id = "m1", datetime = dayStart + 2000, type = GallaRegisterCalculator.MOVEMENT_BANK_DEPOSIT, amount = 500.0)
+            ),
+            closings = emptyList(),
+            nowMillis = nowMs
+        )
+        assertEquals(-300.0, summary.expectedCash, 0.001)
+        assertTrue(summary.isExpectedCashNegative)
+    }
+
+    @Test
+    fun historySummaryTotals_computesNetVarFromActualCountedMinusShouldBe() {
+        val c1 = CashRegisterClosing(
+            id = "c1",
+            shiftDate = "2026-12-13",
+            expectedCash = 1000.0,
+            countedCash = 1490.0,
+            variance = 9999.0 // intentionally stale stored variance
+        )
+        val c2 = CashRegisterClosing(
+            id = "c2",
+            shiftDate = "2026-12-14",
+            expectedCash = 500.0,
+            countedCash = 566.0,
+            variance = 1111.0 // intentionally stale stored variance
+        )
+        val c3 = CashRegisterClosing(
+            id = "c3",
+            shiftDate = "2026-12-15",
+            expectedCash = 2000.0,
+            countedCash = 1950.0,
+            variance = 599.0 // intentionally stale stored variance
+        )
+
+        val totals = GallaRegisterCalculator.computeHistorySummaryTotals(listOf(c1, c2, c3))
+        // Sum of (Actual Counted - Should Be): +490 + 66 - 50 = +506
+        assertEquals(506.0, totals.netVariance, 0.001)
+
+        // VARIANCE_ONLY filter should also classify using Actual Counted - Should Be
+        val matchedWithStaleVar = CashRegisterClosing(
+            id = "c-matched",
+            shiftDate = "2026-12-15",
+            expectedCash = 1000.0,
+            countedCash = 1000.0,
+            variance = 500.0
+        )
+        val filtered = GallaRegisterCalculator.filterClosingsHistory(
+            closings = listOf(c1, matchedWithStaleVar),
+            query = "",
+            filter = GallaHistoryDateFilter.VARIANCE_ONLY
+        )
+        assertEquals(listOf("c1"), filtered.map { it.id })
+    }
+
+    @Test
+    fun handoverAndRetained_capsKeptAtCountedCashAndComputesOwnerCash() {
+        val (keptCapped, handedCapped) = GallaRegisterCalculator.resolveHandoverAndRetained(
+            countedCash = 400.0,
+            retainedFloatInput = 610.0
+        )
+        assertEquals(400.0, keptCapped, 0.001)
+        assertEquals(0.0, handedCapped, 0.001)
+
+        val (keptNormal, handedNormal) = GallaRegisterCalculator.resolveHandoverAndRetained(
+            countedCash = 5610.0,
+            retainedFloatInput = 610.0
+        )
+        assertEquals(610.0, keptNormal, 0.001)
+        assertEquals(5000.0, handedNormal, 0.001)
+    }
+
+    @Test
+    fun explainedClosingAndLegacyReclassification_excludeExplainedFromNetVarWithoutMutatingOldClosings() {
+        val explainedClosing = CashPocketEngine.prepareClosingSubmission(
+            closing = CashRegisterClosing(
+                id = "c-explained",
+                shiftDate = "2026-12-17",
+                closedAt = 2_000_000L,
+                expectedCash = 1000.0,
+                countedCash = 9070.0,
+                retainedFloatForNextDay = 1000.0,
+                movedToReserveAmount = 6500.0,
+                handedOverAmount = 1570.0,
+                varianceReason = VarianceReason.OWNER_ADDED_CASH.key
+            ),
+            activeShiftId = "shift_1",
+            nowMs = 2_000_000L
+        ).closing
+
+        // Old legacy closing stays Extra +500 even if notes/reason mention cash until owner edits it
+        val legacyClosing = CashRegisterClosing(
+            id = "c-legacy",
+            shiftDate = "2026-12-16",
+            closedAt = 1_000_000L,
+            expectedCash = 1000.0,
+            countedCash = 1500.0,
+            variance = 500.0,
+            retainedFloatForNextDay = 500.0,
+            handedOverAmount = 1000.0,
+            varianceReason = VarianceReason.OWNER_ADDED_CASH.key,
+            explainedDifferenceAmount = 0.0
+        )
+        assertFalse(GallaRegisterCalculator.isExplainedDifference(legacyClosing))
+        assertTrue(GallaRegisterCalculator.isExplainedDifference(explainedClosing))
+
+        val totalsBeforeReclassify = GallaRegisterCalculator.computeHistorySummaryTotals(
+            listOf(explainedClosing, legacyClosing)
+        )
+        // Explained contributes 0 to Net Var; untouched legacy still contributes +500
+        assertEquals(500.0, totalsBeforeReclassify.netVariance, 0.001)
+        val varianceOnlyBefore = GallaRegisterCalculator.filterClosingsHistory(
+            closings = listOf(explainedClosing, legacyClosing),
+            query = "",
+            filter = GallaHistoryDateFilter.VARIANCE_ONLY
+        )
+        assertEquals(listOf("c-legacy"), varianceOnlyBefore.map { it.id })
+
+        // Owner manually edits legacy closing via Reclassify difference
+        val reclassifiedLegacy = GallaRegisterCalculator.recalculateEditedClosing(
+            existing = legacyClosing,
+            newDenomCount = GallaDenominationCount(
+                entryMode = GallaCashEntryMode.DIRECT_TOTAL,
+                directTotalRupees = 1500.0
+            ),
+            newRetainedFloatInput = 500.0,
+            newNotes = "",
+            updatedAtMillis = 3_000_000L,
+            newMoveToReserve = 0.0,
+            newHandToOwner = 1000.0,
+            newVarianceReason = VarianceReason.OWNER_ADDED_CASH.key
+        )
+        assertEquals(0.0, reclassifiedLegacy.variance, 0.001)
+        assertEquals(500.0, reclassifiedLegacy.explainedDifferenceAmount, 0.001)
+        val totalsAfterReclassify = GallaRegisterCalculator.computeHistorySummaryTotals(
+            listOf(explainedClosing, reclassifiedLegacy)
+        )
+        assertEquals(0.0, totalsAfterReclassify.netVariance, 0.001)
+    }
+
+    @Test
+    fun currentShiftDrawerLedger_startsWithOpeningAndAddsUpExactlyWithoutClosedShiftEntries() {
+        val nowMs = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 18, 15, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val dayStart = PnlCalculations.startOfTodayMillis(nowMs)
+
+        // Prior day closing moved ₹6500 to Reserve and kept ₹1170 in Drawer for today
+        val dec17Closing = CashRegisterClosing(
+            id = "close-dec17",
+            shiftDate = "2026-12-17",
+            closedAt = dayStart - 3_600_000L,
+            countedCash = 7670.0,
+            retainedFloatForNextDay = 1170.0,
+            movedToReserveAmount = 6500.0,
+            handedOverAmount = 0.0
+        )
+
+        val closedShiftReserveEntry = com.example.data.model.CashLedgerEntry(
+            id = CashLedgerIds.closingToReserveOut("close-dec17"),
+            pocket = CashPocket.DRAWER.key,
+            direction = LedgerDirection.OUT.key,
+            amount = 6500.0,
+            type = "CLOSING_TO_RESERVE",
+            shiftId = "shift_initial",
+            createdAt = dec17Closing.closedAt
+        )
+
+        val summary = GallaRegisterCalculator.calculateLiveSummary(
+            sales = listOf(
+                Sale(id = "s-1", datetime = dayStart + 10_000L, finalAmount = 640.0, paymentMode = "CASH")
+            ),
+            saleItems = emptyList(),
+            saleReturns = emptyList(),
+            returnItems = emptyList(),
+            products = emptyList(),
+            ledgerEntries = emptyList(),
+            expenses = listOf(
+                Expense(id = "e-1", date = "2026-12-18 11:00", category = "Tea", amount = 200.0, paymentMode = "CASH")
+            ),
+            purchases = emptyList(),
+            salaryPayments = emptyList(),
+            movements = emptyList(),
+            closings = listOf(dec17Closing),
+            cashLedgerEntries = listOf(closedShiftReserveEntry),
+            nowMillis = nowMs
+        )
+        // Drawer should be 1170 + 640 - 200 = 1610
+        assertEquals(1610.0, summary.expectedCash, 0.001)
+
+        val drawerRows = GallaRegisterCalculator.buildCurrentShiftDrawerLedgerEntries(summary, isBn = false)
+        assertEquals("OPENING_BALANCE", drawerRows.first().type)
+        assertEquals("Opening (kept from last closing)", drawerRows.first().note)
+        assertEquals(1170.0, drawerRows.first().amount, 0.001)
+        assertTrue(drawerRows.none { it.type == "CLOSING_TO_RESERVE" })
+
+        val signedSum = drawerRows.sumOf { row ->
+            if (row.direction == LedgerDirection.OUT.key) -row.amount else row.amount
+        }
+        assertEquals(summary.expectedCash, signedSum, 0.001)
+    }
+
+    @Test
+    fun manualCreditGoodsVsCashUdhar_followsDrawerRulesAndUpdatesCreditGivenToday() {
+        val nowMs = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 18, 16, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val dayStart = PnlCalculations.startOfTodayMillis(nowMs)
+
+        val sharedCreditId = "shared-credit-1"
+        val sharedCreditTime = dayStart + 25_000L
+        val movements = listOf(
+            // Goods credit: non-cash -> must NOT alter expectedCash or Drawer ledger
+            CashDrawerMovement(
+                id = sharedCreditId,
+                datetime = sharedCreditTime,
+                type = GallaRegisterCalculator.MOVEMENT_CREDIT_GIVEN,
+                amount = 450.0,
+                customerId = "c1",
+                customerName = "Ramesh",
+                linkedLedgerId = sharedCreditId,
+                sourceRef = sharedCreditId,
+                note = "Atta + Oil on credit"
+            ),
+            // Cash given / Udhar: cash out -> MUST reduce expectedCash and appear in Drawer ledger
+            CashDrawerMovement(
+                id = "udhar-cash-1",
+                datetime = dayStart + 35_000L,
+                type = GallaRegisterCalculator.MOVEMENT_UDHAR_GIVEN,
+                amount = 150.0,
+                customerId = "c2",
+                customerName = "Bapi",
+                linkedLedgerId = "udhar-cash-1",
+                sourceRef = "udhar-cash-1",
+                note = "Cash loan"
+            )
+        )
+        val sales = listOf(
+            Sale(id = "s-cash", datetime = dayStart + 10_000L, finalAmount = 1000.0, paymentMode = "CASH"),
+            Sale(id = "s-credit", datetime = dayStart + 15_000L, finalAmount = 300.0, paymentMode = "CREDIT", customerId = "c1", customerName = "Ramesh")
+        )
+        val ledger = listOf(
+            LedgerEntry(
+                id = sharedCreditId,
+                partyType = "CUSTOMER",
+                partyId = "c1",
+                partyName = "Ramesh",
+                type = "CREDIT_GIVEN",
+                amount = 450.0,
+                datetime = sharedCreditTime,
+                note = "Atta + Oil on credit",
+                referenceId = sharedCreditId
+            ),
+            LedgerEntry(
+                id = "udhar-cash-1",
+                partyType = "CUSTOMER",
+                partyId = "c2",
+                partyName = "Bapi",
+                type = "CREDIT_GIVEN",
+                amount = 150.0,
+                datetime = dayStart + 35_000L,
+                note = "Cash loan",
+                referenceId = "udhar-cash-1"
+            )
+        )
+
+        val summary = GallaRegisterCalculator.calculateLiveSummary(
+            sales = sales,
+            saleItems = emptyList(),
+            saleReturns = emptyList(),
+            returnItems = emptyList(),
+            products = emptyList(),
+            ledgerEntries = ledger,
+            expenses = emptyList(),
+            purchases = emptyList(),
+            salaryPayments = emptyList(),
+            movements = movements,
+            closings = emptyList(),
+            nowMillis = nowMs
+        )
+
+        // Drawer expected cash: 1000 (cash sale) - 150 (cash udhar) = 850 (Goods credit 450 & credit bill 300 untouched)
+        assertEquals(450.0, summary.manualCreditGoodsTotal, 0.001)
+        assertEquals(150.0, summary.udharGivenTotal, 0.001)
+        assertEquals(300.0, summary.creditSalesTotal, 0.001)
+        assertEquals(900.0, summary.creditGivenTodayTotal, 0.001)
+        assertEquals(150.0, summary.totalCashOut, 0.001)
+        assertEquals(850.0, summary.expectedCash, 0.001)
+        assertEquals(1, summary.itemsFor(GallaCategory.MANUAL_CREDIT_GOODS).size)
+
+        // Drawer ledger contains Cash Udhar OUT (-150), excludes Goods Credit
+        val drawerEntries = GallaRegisterCalculator.buildCurrentShiftDrawerLedgerEntries(summary, isBn = false)
+        assertTrue(drawerEntries.any { it.type == GallaRegisterCalculator.MOVEMENT_UDHAR_GIVEN })
+        assertTrue(drawerEntries.none { it.type == GallaRegisterCalculator.MOVEMENT_CREDIT_GIVEN })
+        val drawerSignedSum = drawerEntries.sumOf { if (it.direction == LedgerDirection.OUT.key) -it.amount else it.amount }
+        assertEquals(850.0, drawerSignedSum, 0.001)
+
+        // Closing + Z-report include Credit Given Today
+        val closing = CashRegisterClosing(
+            id = "close-credit-test",
+            shiftDate = "2026-12-18",
+            expectedCash = summary.expectedCash,
+            countedCash = 850.0,
+            cashSalesTotal = summary.cashSalesTotal,
+            creditSalesTotal = summary.creditSalesTotal,
+            manualCreditGoodsTotal = summary.manualCreditGoodsTotal,
+            udharGivenTotal = summary.udharGivenTotal
+        )
+        assertEquals(900.0, GallaRegisterCalculator.creditGivenTodayForClosing(closing), 0.001)
+        val zText = GallaRegisterCalculator.buildBilingualZReportText(closing, isBn = false)
+        assertTrue(zText.contains("Credit Given Today"))
+        assertTrue(zText.contains("900.00"))
+    }
+
+    @Test
+    fun findMissingCustomerCreditsForGalla_detectsOnlyUnlinkedManualCustomerCredits() {
+        val nowMs = 1_700_000_000_000L
+        val sales = listOf(
+            Sale(id = "sale-uuid-1", datetime = nowMs - 10_000L, finalAmount = 200.0, paymentMode = "CREDIT")
+        )
+        val movements = listOf(
+            CashDrawerMovement(
+                id = "linked-1",
+                datetime = nowMs - 5_000L,
+                type = GallaRegisterCalculator.MOVEMENT_CREDIT_GIVEN,
+                amount = 100.0,
+                linkedLedgerId = "linked-1"
+            ),
+            CashDrawerMovement(
+                id = "mv-diff-id",
+                datetime = nowMs - 4_000L,
+                type = GallaRegisterCalculator.MOVEMENT_UDHAR_GIVEN,
+                amount = 250.0,
+                linkedLedgerId = "ledger-linked-via-field"
+            )
+        )
+        val entries = listOf(
+            // Missing manual CREDIT_GIVEN -> MUST be detected
+            LedgerEntry(
+                id = "missing-credit-1",
+                partyType = "CUSTOMER",
+                partyId = "c1",
+                partyName = "Suman",
+                type = "CREDIT_GIVEN",
+                amount = 500.0,
+                datetime = nowMs - 2_000L,
+                note = "Manual goods credit"
+            ),
+            // Missing legacy manual DEBIT -> MUST be detected
+            LedgerEntry(
+                id = "missing-debit-2",
+                partyType = "CUSTOMER",
+                partyId = "c2",
+                partyName = "Raju",
+                type = "DEBIT",
+                amount = 320.0,
+                datetime = nowMs - 3_000L,
+                note = "Legacy manual udhar"
+            ),
+            // Already linked by same id -> MUST be skipped
+            LedgerEntry(
+                id = "linked-1",
+                partyType = "CUSTOMER",
+                partyId = "c1",
+                partyName = "Suman",
+                type = "CREDIT_GIVEN",
+                amount = 100.0,
+                datetime = nowMs - 5_000L
+            ),
+            // Already linked via linkedLedgerId -> MUST be skipped
+            LedgerEntry(
+                id = "ledger-linked-via-field",
+                partyType = "CUSTOMER",
+                partyId = "c2",
+                partyName = "Raju",
+                type = "CREDIT_GIVEN",
+                amount = 250.0,
+                datetime = nowMs - 4_000L,
+                referenceId = "mv-diff-id"
+            ),
+            // POS Sale entry (SALE prefix & Sale.id) -> MUST be skipped
+            LedgerEntry(
+                id = "pos-sale-entry",
+                partyType = "CUSTOMER",
+                partyId = "c1",
+                partyName = "Suman",
+                type = "CREDIT_GIVEN",
+                amount = 200.0,
+                datetime = nowMs - 10_000L,
+                referenceId = "sale-uuid-1"
+            ),
+            LedgerEntry(
+                id = "pos-sale-prefix",
+                partyType = "CUSTOMER",
+                partyId = "c1",
+                partyName = "Suman",
+                type = "CREDIT_GIVEN",
+                amount = 120.0,
+                datetime = nowMs - 9_000L,
+                referenceId = "SALE_20261218_1"
+            ),
+            // Opening balance & supplier & payment -> MUST be skipped
+            LedgerEntry(
+                id = "opening-entry",
+                partyType = "CUSTOMER",
+                partyId = "c3",
+                partyName = "Tapan",
+                type = "CREDIT_GIVEN",
+                amount = 900.0,
+                datetime = nowMs - 8_000L,
+                referenceId = "OPENING_BAL"
+            ),
+            LedgerEntry(
+                id = "payment-received",
+                partyType = "CUSTOMER",
+                partyId = "c1",
+                partyName = "Suman",
+                type = "PAYMENT_RECEIVED",
+                amount = 150.0,
+                datetime = nowMs - 1_000L
+            ),
+            LedgerEntry(
+                id = "supplier-debit",
+                partyType = "SUPPLIER",
+                partyId = "sup1",
+                partyName = "Wholesale",
+                type = "CREDIT_GIVEN",
+                amount = 800.0,
+                datetime = nowMs - 1_000L
+            )
+        )
+
+        val candidates = GallaRegisterCalculator.findMissingCustomerCreditsForGalla(
+            customers = listOf(
+                com.example.data.model.Customer(id = "c1", name = "Suman"),
+                com.example.data.model.Customer(id = "c2", name = "Raju"),
+                com.example.data.model.Customer(id = "c3", name = "Tapan")
+            ),
+            ledgerEntries = entries,
+            movements = movements,
+            sales = sales
+        )
+
+        assertEquals(listOf("missing-credit-1", "missing-debit-2"), candidates.map { it.ledgerEntryId })
+        assertEquals(500.0, candidates[0].amount, 0.001)
+        assertEquals("Suman", candidates[0].customerName)
+        assertEquals(320.0, candidates[1].amount, 0.001)
+    }
 }
+

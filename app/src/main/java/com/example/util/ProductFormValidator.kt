@@ -133,6 +133,7 @@ data class MoreDetailsFieldErrors(
     val secondaryUnitError: String? = null,
     val secondaryRatioError: String? = null,
     val secondaryPackPriceError: String? = null,
+    val secondaryBarcodeError: String? = null,
     val wholesaleMinQtyError: String? = null,
     val wholesalePriceError: String? = null,
     val boxUnitConflictError: String? = null,
@@ -158,7 +159,10 @@ data class MoreDetailsFieldErrors(
     val variantBarcodeErrors: Map<Int, String> = emptyMap()
 ) {
     val hasSecondaryError: Boolean
-        get() = secondaryUnitError != null || secondaryRatioError != null || secondaryPackPriceError != null
+        get() = secondaryUnitError != null ||
+            secondaryRatioError != null ||
+            secondaryPackPriceError != null ||
+            secondaryBarcodeError != null
 
     val hasWholesaleError: Boolean
         get() = wholesaleMinQtyError != null || wholesalePriceError != null
@@ -206,6 +210,7 @@ data class MoreDetailsFieldErrors(
         get() = secondaryUnitError
             ?: secondaryRatioError
             ?: secondaryPackPriceError
+            ?: secondaryBarcodeError
             ?: wholesaleMinQtyError
             ?: wholesalePriceError
             ?: boxUnitConflictError
@@ -235,13 +240,15 @@ data class BarcodeConflicts(
     val mainConflictMessage: String? = null,
     val variantConflictMessages: Map<Int, String> = emptyMap(),
     val primaryBulkConflictMessage: String? = null,
-    val extraBulkConflictMessages: Map<Int, String> = emptyMap()
+    val extraBulkConflictMessages: Map<Int, String> = emptyMap(),
+    val secondaryConflictMessage: String? = null
 ) {
     val hasAnyConflict: Boolean
         get() = mainConflictMessage != null ||
             variantConflictMessages.isNotEmpty() ||
             primaryBulkConflictMessage != null ||
-            extraBulkConflictMessages.isNotEmpty()
+            extraBulkConflictMessages.isNotEmpty() ||
+            secondaryConflictMessage != null
 }
 
 data class VariantInputSnapshot(
@@ -836,7 +843,9 @@ object ProductFormValidator {
         bulkBarcodeText: String = "",
         bulkBarcodeConflict: String? = null,
         extraBulkTiers: List<BulkTierInputSnapshot> = emptyList(),
-        extraBulkBarcodeConflicts: Map<Int, String> = emptyMap()
+        extraBulkBarcodeConflicts: Map<Int, String> = emptyMap(),
+        secondaryBarcodeText: String = "",
+        secondaryBarcodeConflict: String? = null
     ): MoreDetailsFieldErrors {
         val primaryNorm = unitType.trim().lowercase(Locale.ROOT)
         val secondaryNorm = secondaryUnitType.trim().lowercase(Locale.ROOT)
@@ -844,7 +853,8 @@ object ProductFormValidator {
 
         val secondaryUsed = secondaryUnitType.isNotBlank() ||
             hasMeaningfulNumericInput(secondaryUnitRatioText) ||
-            hasMeaningfulNumericInput(secondaryPackPriceText)
+            hasMeaningfulNumericInput(secondaryPackPriceText) ||
+            secondaryBarcodeText.isNotBlank()
         val wholesaleUsed = hasMeaningfulNumericInput(wholesalePriceText)
         val boxUsed = hasMeaningfulNumericInput(piecesPerBoxText) ||
             hasMeaningfulNumericInput(boxPriceText) ||
@@ -858,6 +868,7 @@ object ProductFormValidator {
         var secondaryUnitError: String? = null
         var secondaryRatioError: String? = null
         var secondaryPackPriceError: String? = null
+        val secondaryBarcodeError: String? = secondaryBarcodeConflict
         var wholesaleMinQtyError: String? = null
         var wholesalePriceError: String? = null
         var boxUnitConflictError: String? = null
@@ -1137,6 +1148,7 @@ object ProductFormValidator {
             secondaryUnitError = secondaryUnitError,
             secondaryRatioError = secondaryRatioError,
             secondaryPackPriceError = secondaryPackPriceError,
+            secondaryBarcodeError = secondaryBarcodeError,
             wholesaleMinQtyError = wholesaleMinQtyError,
             wholesalePriceError = wholesalePriceError,
             boxUnitConflictError = boxUnitConflictError,
@@ -1178,7 +1190,8 @@ object ProductFormValidator {
         editingProductId: String?,
         isBengali: Boolean = false,
         primaryBulkBarcode: String = "",
-        extraBulkBarcodes: List<String> = emptyList()
+        extraBulkBarcodes: List<String> = emptyList(),
+        secondaryBarcode: String = ""
     ): BarcodeConflicts {
         val externalIndex = mutableMapOf<String, String>()
         for (prod in existingProducts) {
@@ -1199,6 +1212,8 @@ object ProductFormValidator {
         val trimmedPrimaryBulk = primaryBulkBarcode.trim()
         val primaryBulkKey = trimmedPrimaryBulk.lowercase(Locale.ROOT)
         val trimmedExtraBulks = extraBulkBarcodes.map { it.trim() }
+        val trimmedSecondary = secondaryBarcode.trim()
+        val secondaryKey = trimmedSecondary.lowercase(Locale.ROOT)
 
         var mainConflict: String? = null
         if (mainKey.isNotEmpty()) {
@@ -1222,6 +1237,12 @@ object ProductFormValidator {
                         "বাল্ক প্যাক বারকোডের সাথে মিলে গেছে"
                     } else {
                         "Matches Bulk Pack barcode"
+                    }
+                } else if (secondaryKey.isNotEmpty() && secondaryKey == mainKey) {
+                    mainConflict = if (isBengali) {
+                        "সেকেন্ডারি প্যাক বারকোডের সাথে মিলে গেছে"
+                    } else {
+                        "Matches Secondary Pack barcode"
                     }
                 } else {
                     val ownBulkIdx = trimmedExtraBulks.indexOfFirst { it.equals(trimmedMain, ignoreCase = true) }
@@ -1259,6 +1280,12 @@ object ProductFormValidator {
                 } else {
                     "Matches Bulk Pack barcode"
                 }
+            } else if (secondaryKey.isNotEmpty() && vKey == secondaryKey) {
+                variantConflicts[idx] = if (isBengali) {
+                    "সেকেন্ডারি প্যাক বারকোডের সাথে মিলে গেছে"
+                } else {
+                    "Matches Secondary Pack barcode"
+                }
             } else {
                 val dupVarIdx = trimmedVariants.indexOfFirstIndexed { otherIdx, otherCode ->
                     otherIdx != idx && otherCode.isNotEmpty() && otherCode.equals(vCode, ignoreCase = true)
@@ -1288,6 +1315,8 @@ object ProductFormValidator {
                 mainKey.isNotEmpty() && primaryBulkKey == mainKey -> if (isBengali) "মূল বারকোডের সাথে মিলে গেছে" else "Matches main product barcode"
                 trimmedVariants.any { it.equals(trimmedPrimaryBulk, ignoreCase = true) } ->
                     if (isBengali) "একটি ভেরিয়েন্ট বারকোডের সাথে মিলে গেছে" else "Matches a variant barcode"
+                secondaryKey.isNotEmpty() && primaryBulkKey == secondaryKey ->
+                    if (isBengali) "সেকেন্ডারি প্যাক বারকোডের সাথে মিলে গেছে" else "Matches Secondary Pack barcode"
                 trimmedExtraBulks.any { it.equals(trimmedPrimaryBulk, ignoreCase = true) } ->
                     if (isBengali) "অন্য বাল্ক প্যাকের সাথে মিলে গেছে" else "Duplicates another bulk tier"
                 else -> null
@@ -1303,6 +1332,7 @@ object ProductFormValidator {
                 externalMatch != null -> extraBulkConflicts[idx] = if (isBengali) "'$externalMatch'-এ ব্যবহৃত" else "Already used by '$externalMatch'"
                 mainKey.isNotEmpty() && bKey == mainKey -> extraBulkConflicts[idx] = if (isBengali) "মূল বারকোডের সাথে মিলে গেছে" else "Matches main product barcode"
                 primaryBulkKey.isNotEmpty() && bKey == primaryBulkKey -> extraBulkConflicts[idx] = if (isBengali) "প্রথম বাল্ক প্যাকের সাথে মিলে গেছে" else "Duplicates Bulk Tier #1"
+                secondaryKey.isNotEmpty() && bKey == secondaryKey -> extraBulkConflicts[idx] = if (isBengali) "সেকেন্ডারি প্যাক বারকোডের সাথে মিলে গেছে" else "Matches Secondary Pack barcode"
                 trimmedVariants.any { it.equals(bCode, ignoreCase = true) } -> extraBulkConflicts[idx] = if (isBengali) "ভেরিয়েন্ট বারকোডের সাথে মিলে গেছে" else "Matches a variant barcode"
                 else -> {
                     val dupOther = trimmedExtraBulks.indexOfFirstIndexed { otherIdx, otherCode ->
@@ -1315,11 +1345,27 @@ object ProductFormValidator {
             }
         }
 
+        var secondaryConflict: String? = null
+        if (secondaryKey.isNotEmpty()) {
+            val externalMatch = externalIndex[secondaryKey]
+            secondaryConflict = when {
+                externalMatch != null -> if (isBengali) "'$externalMatch'-এ ব্যবহৃত" else "Already used by '$externalMatch'"
+                mainKey.isNotEmpty() && secondaryKey == mainKey -> if (isBengali) "মূল বারকোডের সাথে মিলে গেছে" else "Matches main product barcode"
+                primaryBulkKey.isNotEmpty() && secondaryKey == primaryBulkKey -> if (isBengali) "বাল্ক প্যাক বারকোডের সাথে মিলে গেছে" else "Matches Bulk Pack barcode"
+                trimmedVariants.any { it.equals(trimmedSecondary, ignoreCase = true) } ->
+                    if (isBengali) "একটি ভেরিয়েন্ট বারকোডের সাথে মিলে গেছে" else "Matches a variant barcode"
+                trimmedExtraBulks.any { it.equals(trimmedSecondary, ignoreCase = true) } ->
+                    if (isBengali) "অন্য বাল্ক প্যাকের সাথে মিলে গেছে" else "Matches another bulk tier barcode"
+                else -> null
+            }
+        }
+
         return BarcodeConflicts(
             mainConflictMessage = mainConflict,
             variantConflictMessages = variantConflicts,
             primaryBulkConflictMessage = primaryBulkConflict,
-            extraBulkConflictMessages = extraBulkConflicts
+            extraBulkConflictMessages = extraBulkConflicts,
+            secondaryConflictMessage = secondaryConflict
         )
     }
 
@@ -1511,7 +1557,8 @@ object ProductFormValidator {
         bulkUnitType: String = "",
         bulkMrpText: String = "",
         bulkBarcodeText: String = "",
-        extraBulkTiers: List<BulkTierInputSnapshot> = emptyList()
+        extraBulkTiers: List<BulkTierInputSnapshot> = emptyList(),
+        secondaryBarcodeText: String = ""
     ): ProductValidationResult {
         val conflicts = findBarcodeConflicts(
             mainBarcode = mainBarcode,
@@ -1520,7 +1567,8 @@ object ProductFormValidator {
             editingProductId = editingProductId,
             isBengali = isBengali,
             primaryBulkBarcode = bulkBarcodeText,
-            extraBulkBarcodes = extraBulkTiers.map { it.barcode }
+            extraBulkBarcodes = extraBulkTiers.map { it.barcode },
+            secondaryBarcode = secondaryBarcodeText
         )
 
         val quickErrors = validateQuickAddFields(
@@ -1564,7 +1612,9 @@ object ProductFormValidator {
             bulkBarcodeText = bulkBarcodeText,
             bulkBarcodeConflict = conflicts.primaryBulkConflictMessage,
             extraBulkTiers = extraBulkTiers,
-            extraBulkBarcodeConflicts = conflicts.extraBulkConflictMessages
+            extraBulkBarcodeConflicts = conflicts.extraBulkConflictMessages,
+            secondaryBarcodeText = secondaryBarcodeText,
+            secondaryBarcodeConflict = conflicts.secondaryConflictMessage
         )
 
         if (quickErrors.hasAnyError) {

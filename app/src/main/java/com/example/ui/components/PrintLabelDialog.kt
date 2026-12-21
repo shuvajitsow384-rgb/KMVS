@@ -36,6 +36,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -155,6 +156,11 @@ private fun serializeProductBarcodeVariants(variants: List<BarcodeVariant>): Str
 
 private fun Product.hasBulkPricingConfig(): Boolean =
     bulkPrice > 0.0 || boxPrice > 0.0
+
+private fun Product.hasSecondaryPackagingConfig(): Boolean =
+    secondaryUnitType.isNotBlank() ||
+        secondaryUnitRatio > 1.0 ||
+        com.example.util.ProductVariantParser.parseSecondaryBarcode(this).isNotBlank()
 
 private fun Product.getEffectiveBulkPriceValue(): Double =
     if (bulkPrice > 0.0) bulkPrice else boxPrice
@@ -619,11 +625,13 @@ fun PrintLabelDialog(
         val formattedQty = "${if (bulkQty % 1.0 == 0.0) bulkQty.toInt() else bulkQty} $bulkUnit"
 
         val matchingBoxVariant = effectiveVariants.find { v ->
-            v.name.contains("box", ignoreCase = true) ||
-                v.name.contains("বক্স", ignoreCase = true) ||
-                v.name.contains("bulk", ignoreCase = true) ||
-                v.name.contains("বাল্ক", ignoreCase = true) ||
-                v.name.equals(formattedQty, ignoreCase = true)
+            !v.tierType.equals(com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY, ignoreCase = true) && (
+                v.name.contains("box", ignoreCase = true) ||
+                    v.name.contains("বক্স", ignoreCase = true) ||
+                    v.name.contains("bulk", ignoreCase = true) ||
+                    v.name.contains("বাল্ক", ignoreCase = true) ||
+                    v.name.equals(formattedQty, ignoreCase = true)
+                )
         }
 
         if (matchingBoxVariant != null) {
@@ -658,6 +666,76 @@ fun PrintLabelDialog(
             activeVariant = newBoxVariant
             persistVariantsToInventory(nextList)
         }
+    }
+
+    val selectSecondaryPack: () -> Unit = {
+        val secUnit = product.secondaryUnitType.trim().ifBlank { "packet" }
+        val baseUnit = product.unitType.trim().ifBlank { "piece" }
+        val existingSecVar = effectiveVariants.find { v ->
+            v.tierType.equals(com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY, ignoreCase = true)
+        }
+        val secRatio = if (product.secondaryUnitRatio > 0.0) {
+            product.secondaryUnitRatio
+        } else {
+            existingSecVar?.packQty?.takeIf { it > 0.0 } ?: 1.0
+        }
+        val formattedRatio = if (secRatio % 1.0 == 0.0) secRatio.toLong().toString() else secRatio.toString()
+        val formattedQty = "$formattedRatio $baseUnit"
+        val resolvedPackPrice = com.example.util.ProductVariantParser.resolveSecondaryPackPrice(
+            product = product,
+            fallbackRecordPrice = existingSecVar?.unitPrice ?: 0.0,
+            ratioOverride = secRatio
+        )
+        val resolvedCost = if (product.costPrice > 0.0) product.costPrice * secRatio else (existingSecVar?.costPrice ?: 0.0)
+        val resolvedMrp = when {
+            existingSecVar != null && existingSecVar.mrp > 0.0 -> existingSecVar.mrp
+            product.mrp > 0.0 -> product.mrp * secRatio
+            else -> resolvedPackPrice
+        }
+
+        val targetVar = if (existingSecVar != null && existingSecVar.barcode.isNotBlank()) {
+            existingSecVar.copy(
+                name = secUnit,
+                unitLabel = secUnit,
+                unitPrice = resolvedPackPrice,
+                costPrice = resolvedCost,
+                mrp = resolvedMrp,
+                packQty = secRatio,
+                tierType = com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY
+            )
+        } else {
+            val excluded = (effectiveVariants.map { it.barcode } + barcodeStr).toSet()
+            val secBarcode = com.example.util.ProductFormValidator.generateUniqueBarcode(
+                existingProducts = viewModel?.products?.value.orEmpty(),
+                extraExcluded = excluded
+            )
+            val created = BarcodeVariant(
+                barcode = secBarcode,
+                name = secUnit,
+                unitPrice = resolvedPackPrice,
+                costPrice = resolvedCost,
+                mrp = resolvedMrp,
+                packQty = secRatio,
+                unitLabel = secUnit,
+                tierType = com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY,
+                isPrimaryBulk = false
+            )
+            val withoutOldSec = effectiveVariants.filterNot {
+                it.tierType.equals(com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY, ignoreCase = true)
+            }
+            val nextList = withoutOldSec + created
+            effectiveVariants = nextList
+            persistVariantsToInventory(nextList)
+            created
+        }
+
+        activeVariant = targetVar
+        activeBarcodeStr = targetVar.barcode
+        editableItemName = "${productName.take(18)} ($secUnit)"
+        editableQuantity = formattedQty
+        editablePriceText = formatCleanNumberString(targetVar.unitPrice)
+        editableMrpText = formatCleanNumberString(targetVar.getEffectiveMrp(targetVar.unitPrice))
+        editableTag = secUnit.uppercase(Locale.US)
     }
 
     val currentPrice = remember(editablePriceText) {
@@ -925,20 +1003,57 @@ fun PrintLabelDialog(
                                         )
                                     }
 
-                                    effectiveVariants.forEach { v ->
-                                        val isVarSelected = activeVariant?.barcode == v.barcode &&
-                                            activeVariant?.name == v.name
+                                    if (product.hasSecondaryPackagingConfig()) {
+                                        val isSecSelected = activeVariant?.tierType?.equals(
+                                            com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY,
+                                            ignoreCase = true
+                                        ) == true
+                                        val secUnitLabel = product.secondaryUnitType.trim().ifBlank { "Pack" }
+                                        val secRecord = effectiveVariants.find {
+                                            it.tierType.equals(com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY, ignoreCase = true)
+                                        }
+                                        val secPrice = com.example.util.ProductVariantParser.resolveSecondaryPackPrice(
+                                            product = product,
+                                            fallbackRecordPrice = secRecord?.unitPrice ?: 0.0
+                                        )
                                         DialogPillSegmentButton(
-                                            selected = isVarSelected,
-                                            label = "${v.getShortLabel()} (₹${"%.0f".format(v.unitPrice)})",
-                                            icon = Icons.Default.QrCode,
+                                            selected = isSecSelected,
+                                            label = if (isBn) {
+                                                "প্যাক: $secUnitLabel (₹${"%.0f".format(secPrice)})"
+                                            } else {
+                                                "$secUnitLabel (₹${"%.0f".format(secPrice)})"
+                                            },
+                                            icon = Icons.Default.Inventory2,
                                             isTablet = tabletWidth,
-                                            onClick = { selectVariant(v) }
+                                            onClick = selectSecondaryPack,
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .testTag("print_label_secondary_pack_chip")
                                         )
                                     }
+
+                                    effectiveVariants
+                                        .filterNot {
+                                            it.tierType.equals(com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY, ignoreCase = true)
+                                        }
+                                        .forEach { v ->
+                                            val isVarSelected = activeVariant?.barcode == v.barcode &&
+                                                activeVariant?.name == v.name
+                                            DialogPillSegmentButton(
+                                                selected = isVarSelected,
+                                                label = "${v.getShortLabel()} (₹${"%.0f".format(v.unitPrice)})",
+                                                icon = Icons.Default.QrCode,
+                                                isTablet = tabletWidth,
+                                                onClick = { selectVariant(v) }
+                                            )
+                                        }
                                 }
 
                                 if (activeVariant != null) {
+                                    val isSecondaryActive = activeVariant?.tierType?.equals(
+                                        com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY,
+                                        ignoreCase = true
+                                    ) == true
                                     Surface(
                                         color = MaterialTheme.colorScheme.surface,
                                         shape = RoundedCornerShape(6.dp),
@@ -954,7 +1069,11 @@ fun PrintLabelDialog(
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Text(
-                                                text = if (isBn) "ভ্যারিয়েন্ট বারকোড: $activeBarcodeStr" else "Variant Barcode: $activeBarcodeStr",
+                                                text = when {
+                                                    isSecondaryActive -> if (isBn) "প্যাক বারকোড: $activeBarcodeStr" else "Pack Barcode: $activeBarcodeStr"
+                                                    isBn -> "ভ্যারিয়েন্ট বারকোড: $activeBarcodeStr"
+                                                    else -> "Variant Barcode: $activeBarcodeStr"
+                                                },
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontSize = 10.5.sp,
                                                 color = MaterialTheme.colorScheme.primary,
@@ -1708,6 +1827,10 @@ fun PrintLabelDialog(
                                 label = {
                                     Text(
                                         text = when {
+                                            activeVariant?.tierType?.equals(
+                                                com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY,
+                                                ignoreCase = true
+                                            ) == true -> if (isBn) "প্যাক বারকোড (Pack Barcode)" else "Pack Barcode"
                                             editableTag == "BULK BOX" -> if (isBn) "বক্স বারকোড (Box Barcode)" else "Box Barcode"
                                             activeVariant != null -> if (isBn) "ভ্যারিয়েন্ট বারকোড (Variant Barcode)" else "Variant Barcode"
                                             else -> if (isBn) "খুচরা বারকোড (Retail Barcode)" else "Retail Barcode"

@@ -1519,7 +1519,214 @@ describe("Private Customer Khata Firestore Security Rules", () => {
     // Authorized staff can delete learned aliases
     await assertSucceeds(staffDb.doc("voice_aliases/deshi_alu").delete());
   });
+
+  it("enforces staff-only access and strict schema on cash_ledger, cash_balances/main, and all Galla movement types", async () => {
+    const anonDb = testEnv.unauthenticatedContext().firestore();
+    const custDb = ctxCustomer("custA", "a@example.com").firestore();
+    const staffDb = ctxStaff().firestore();
+    const ownerDb = ctxOwner().firestore();
+    const now = Date.now();
+
+    // All new Galla movement types (including BANK_WITHDRAWAL, CASH_ADDED, BANK_DEPOSIT, UDHAR_GIVEN) succeed for staff
+    await assertSucceeds(
+      staffDb.doc("cash_drawer_movements/mv-bank-wd").set({
+        id: "mv-bank-wd",
+        datetime: now,
+        type: "BANK_WITHDRAWAL",
+        amount: 2000,
+        pocket: "BANK",
+        targetPocket: "DRAWER",
+        shiftId: "shift_1",
+        sourceRef: "mv-bank-wd",
+        note: "ATM withdrawal to drawer",
+        staffId: STAFF_EMAIL,
+        staffName: "Cashier",
+        isDeleted: false,
+        deletedAt: 0,
+        updatedAt: now,
+      })
+    );
+    await assertSucceeds(
+      staffDb.doc("cash_drawer_movements/mv-cash-added").set({
+        id: "mv-cash-added",
+        datetime: now,
+        type: "CASH_ADDED",
+        amount: 500,
+        pocket: "RESERVE",
+        targetPocket: "RESERVE",
+        shiftId: "shift_1",
+        updatedAt: now,
+      })
+    );
+    await assertFails(
+      staffDb.doc("cash_drawer_movements/mv-bad-pocket").set({
+        id: "mv-bad-pocket",
+        type: "CASH_ADDED",
+        pocket: "OWNER",
+        amount: 500,
+      })
+    );
+
+    // Valid cash_ledger entries across DRAWER, RESERVE, BANK succeed for staff
+    const validLedger = {
+      id: "cl-drawer-1",
+      pocket: "DRAWER",
+      direction: "IN",
+      amount: 3174,
+      type: "SALE_CASH",
+      note: "Day sales",
+      shiftId: "shift_close_prev",
+      createdAt: now,
+      createdByName: "Cashier",
+      sourceRef: "sale-1",
+      updatedAt: now,
+      isDeleted: false,
+      deletedAt: 0,
+    };
+    await assertSucceeds(staffDb.doc("cash_ledger/cl-drawer-1").set(validLedger));
+    await assertSucceeds(
+      staffDb.doc("cash_ledger/cl-reserve-1").set({
+        ...validLedger,
+        id: "cl-reserve-1",
+        pocket: "RESERVE",
+        direction: "OUT",
+        amount: 3036,
+        type: "SUPPLIER_PAYMENT",
+      })
+    );
+    await assertSucceeds(
+      staffDb.doc("cash_ledger/cl-bank-1").set({
+        ...validLedger,
+        id: "cl-bank-1",
+        pocket: "BANK",
+        direction: "IN",
+        amount: 1200,
+        type: "SALE_UPI",
+      })
+    );
+
+    // Shift-scoped query and pocket list succeed for staff
+    await assertSucceeds(
+      staffDb.collection("cash_ledger").where("shiftId", "==", "shift_close_prev").get()
+    );
+    await assertSucceeds(
+      staffDb.collection("cash_ledger").where("pocket", "==", "RESERVE").get()
+    );
+
+    // Invalid pocket (e.g. OWNER), invalid direction, negative amount, ghost field, mismatched id fail
+    await assertFails(
+      staffDb.doc("cash_ledger/cl-owner-invalid").set({
+        ...validLedger,
+        id: "cl-owner-invalid",
+        pocket: "OWNER",
+      })
+    );
+    await assertFails(
+      staffDb.doc("cash_ledger/cl-bad-dir").set({
+        ...validLedger,
+        id: "cl-bad-dir",
+        direction: "TRANSFER",
+      })
+    );
+    await assertFails(
+      staffDb.doc("cash_ledger/cl-neg-amt").set({
+        ...validLedger,
+        id: "cl-neg-amt",
+        amount: -10,
+      })
+    );
+    await assertFails(
+      staffDb.doc("cash_ledger/cl-ghost").set({
+        ...validLedger,
+        id: "cl-ghost",
+        pendingBalanceDelta: 500,
+      })
+    );
+    await assertFails(
+      staffDb.doc("cash_ledger/cl-mismatch").set({
+        ...validLedger,
+        id: "other-id",
+      })
+    );
+
+    // cash_balances/main: staff can read/set/merge; non-'main' docId rejected
+    await assertSucceeds(
+      staffDb.doc("cash_balances/main").set(
+        {
+          id: "main",
+          reserveBalance: 5000,
+          bankBalance: 12000,
+          reserveOpeningSet: true,
+          bankOpeningSet: true,
+          updatedAt: now,
+          updatedByName: "Cashier",
+        },
+        { merge: true }
+      )
+    );
+    await assertSucceeds(staffDb.doc("cash_balances/main").get());
+    await assertFails(
+      staffDb.doc("cash_balances/other").set({
+        id: "other",
+        reserveBalance: 5000,
+        bankBalance: 0,
+      })
+    );
+    await assertFails(
+      staffDb.doc("cash_balances/main").set({
+        id: "main",
+        reserveBalance: "5000",
+      })
+    );
+    await assertFails(
+      staffDb.doc("cash_balances/main").set(
+        {
+          id: "main",
+          ghostField: 1,
+        },
+        { merge: true }
+      )
+    );
+
+    // Anon and customers CANNOT read or write cash_ledger or cash_balances
+    await assertFails(anonDb.doc("cash_ledger/cl-drawer-1").get());
+    await assertFails(anonDb.collection("cash_ledger").get());
+    await assertFails(anonDb.doc("cash_balances/main").get());
+    await assertFails(custDb.doc("cash_ledger/cl-drawer-1").get());
+    await assertFails(custDb.collection("cash_ledger").where("shiftId", "==", "shift_close_prev").get());
+    await assertFails(custDb.doc("cash_balances/main").get());
+    await assertFails(
+      custDb.doc("cash_balances/main").set({ id: "main", reserveBalance: 99999 }, { merge: true })
+    );
+    await assertFails(staffDb.doc("cash_balances/main").delete());
+    await assertSucceeds(ownerDb.doc("cash_balances/main").delete());
+  });
+
+  it("allows staff to write CREDIT_GIVEN cash_drawer_movements with valid schema", async () => {
+    const staffDb = ctxStaff().firestore();
+    const now = Date.now();
+    await assertSucceeds(
+      staffDb.doc("cash_drawer_movements/cred-1").set({
+        id: "cred-1",
+        datetime: now,
+        type: "CREDIT_GIVEN",
+        amount: 450,
+        note: "Groceries on credit",
+        customerId: "cust-1",
+        customerName: "Ramesh",
+        linkedLedgerId: "cred-1",
+        pocket: "DRAWER",
+        targetPocket: "",
+        shiftId: "shift-1",
+        sourceRef: "cred-1",
+        isDeleted: false,
+        deletedAt: 0,
+        updatedAt: now,
+      })
+    );
+  });
 });
+
 
 
 

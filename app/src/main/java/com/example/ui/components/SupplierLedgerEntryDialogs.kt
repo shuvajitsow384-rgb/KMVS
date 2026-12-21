@@ -1,26 +1,38 @@
 package com.example.ui.components
 
+import android.app.TimePickerDialog
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccessTime
+import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.NorthEast
 import androidx.compose.material.icons.filled.SouthWest
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
@@ -31,14 +43,17 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -55,14 +70,18 @@ import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
 import com.example.util.PurchaseBillHelper
 import com.example.util.SupplierKhataHelper
+import com.example.util.SupplierPaymentModeHelper
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 /**
- * Dialog for editing a Supplier Khata ledger entry (type, amount, and note).
- * Recalculates supplier balance and syncs via the caller's onConfirm callback.
+ * Dialog for editing a Supplier Khata ledger entry (type, amount, payment mode, date/time, and note).
+ * Recalculates supplier balance, updates Daily Galla, and syncs any linked Purchase bill.
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EditSupplierLedgerEntryDialog(
     entry: LedgerEntry,
@@ -70,10 +89,24 @@ fun EditSupplierLedgerEntryDialog(
     onDismiss: () -> Unit,
     onConfirm: (LedgerEntry) -> Unit
 ) {
+    val context = LocalContext.current
     val appColors = MaterialTheme.appColors
     val isTablet = isTabletWidth()
     val initiallyDueIncrease = remember(entry.id, entry.type, entry.note) {
         SupplierKhataHelper.isSupplierDueIncrease(entry)
+    }
+    val initialPaymentInfo = remember(entry.id, entry.note, entry.amount) {
+        SupplierPaymentModeHelper.parseLedgerPaymentForEdit(entry.note, entry.amount)
+    }
+    val linkedPurchaseId = remember(entry.id, entry.referenceId, entry.type) {
+        when {
+            entry.id.startsWith("purch_pay_") -> entry.id.removePrefix("purch_pay_").takeIf { it.isNotBlank() }
+            entry.id.startsWith("purch_credit_") -> entry.id.removePrefix("purch_credit_").takeIf { it.isNotBlank() }
+            entry.referenceId.isNotBlank() &&
+                !entry.referenceId.equals("OPENING", ignoreCase = true) &&
+                !entry.type.equals("OPENING_BALANCE", ignoreCase = true) -> entry.referenceId
+            else -> null
+        }
     }
 
     var isDueIncrease by remember(entry.id) { mutableStateOf(initiallyDueIncrease) }
@@ -86,17 +119,42 @@ fun EditSupplierLedgerEntryDialog(
             }
         )
     }
-    var noteText by remember(entry.id) { mutableStateOf(entry.note) }
+    var selectedPayMode by remember(entry.id) {
+        mutableStateOf(initialPaymentInfo.selectedMode)
+    }
+    var splitCashInput by remember(entry.id) {
+        mutableStateOf(initialPaymentInfo.splitCashInput)
+    }
+    var entryDateMillis by remember(entry.id) {
+        mutableLongStateOf(entry.datetime.takeIf { it > 0L } ?: System.currentTimeMillis())
+    }
+    var showDatePicker by remember { mutableStateOf(false) }
+    var noteText by remember(entry.id) {
+        mutableStateOf(if (initiallyDueIncrease) entry.note else initialPaymentInfo.cleanMemo)
+    }
     var errorMessage by remember(entry.id) { mutableStateOf<String?>(null) }
+
+    val parsedAmountForSelector = PurchaseBillHelper.parseDecimalOrZero(amountText)
+    val formattedDateLabel = remember(entryDateMillis) {
+        SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date(entryDateMillis))
+    }
+    val formattedTimeLabel = remember(entryDateMillis) {
+        SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(entryDateMillis))
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
     ) {
         AdaptiveDialogContainer {
             Surface(
                 modifier = Modifier
-                    .adaptiveDialogSurface(compactFillFraction = 0.92f)
+                    .adaptiveDialogSurface(compactFillFraction = 0.94f)
+                    .heightIn(max = 720.dp)
+                    .imePadding()
                     .testTag("edit_supplier_ledger_entry_dialog"),
                 shape = RoundedCornerShape(20.dp),
                 color = appColors.background,
@@ -105,6 +163,7 @@ fun EditSupplierLedgerEntryDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
                         .padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
@@ -140,6 +199,40 @@ fun EditSupplierLedgerEntryDialog(
                                 fontSize = 11.sp,
                                 color = appColors.textSecondary
                             )
+                        }
+                    }
+
+                    if (linkedPurchaseId != null) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = appColors.infoTint,
+                            border = BorderStroke(1.dp, appColors.infoAccent.copy(alpha = 0.3f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("edit_supplier_ledger_linked_bill_badge")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Link,
+                                    contentDescription = null,
+                                    tint = appColors.infoAccent,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = if (isBn) {
+                                        "বিল #${linkedPurchaseId.takeLast(6).uppercase()}-এর সাথে যুক্ত • বিল ও গাল্লা সিঙ্ক হবে"
+                                    } else {
+                                        "Linked to Bill #${linkedPurchaseId.takeLast(6).uppercase()} • Syncs Bill & Galla"
+                                    },
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = appColors.infoAccent
+                                )
+                            }
                         }
                     }
 
@@ -218,6 +311,86 @@ fun EditSupplierLedgerEntryDialog(
                         }
                     }
 
+                    // Date & Time Picker Row
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = if (isBn) "তারিখ ও সময়" else "Date & Time",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = appColors.textSecondary
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { showDatePicker = true },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("edit_supplier_ledger_date_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CalendarToday,
+                                    contentDescription = if (isBn) "তারিখ পরিবর্তন" else "Change Date",
+                                    tint = appColors.navyPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = formattedDateLabel,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = appColors.textPrimary
+                                )
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    val cal = Calendar.getInstance().apply { timeInMillis = entryDateMillis }
+                                    TimePickerDialog(
+                                        context,
+                                        { _, hourOfDay, minute ->
+                                            val updated = Calendar.getInstance().apply {
+                                                timeInMillis = entryDateMillis
+                                                set(Calendar.HOUR_OF_DAY, hourOfDay)
+                                                set(Calendar.MINUTE, minute)
+                                                set(Calendar.SECOND, 0)
+                                                set(Calendar.MILLISECOND, 0)
+                                            }.timeInMillis
+                                            entryDateMillis = updated
+                                        },
+                                        cal.get(Calendar.HOUR_OF_DAY),
+                                        cal.get(Calendar.MINUTE),
+                                        false
+                                    ).show()
+                                },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("edit_supplier_ledger_time_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.AccessTime,
+                                    contentDescription = if (isBn) "সময় পরিবর্তন" else "Change Time",
+                                    tint = appColors.navyPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = formattedTimeLabel,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = appColors.textPrimary
+                                )
+                            }
+                        }
+                    }
+
                     OutlinedTextField(
                         value = amountText,
                         onValueChange = {
@@ -238,10 +411,37 @@ fun EditSupplierLedgerEntryDialog(
                         )
                     )
 
+                    AnimatedVisibility(visible = !isDueIncrease) {
+                        SupplierPaymentModeSelector(
+                            selectedMode = selectedPayMode,
+                            splitCashInput = splitCashInput,
+                            totalPaid = parsedAmountForSelector,
+                            isBn = isBn,
+                            includeBank = true,
+                            testTagPrefix = "edit_supplier_ledger_pay",
+                            onModeSelected = { mode ->
+                                selectedPayMode = mode
+                                errorMessage = null
+                            },
+                            onSplitCashChange = { cash ->
+                                splitCashInput = cash
+                                errorMessage = null
+                            }
+                        )
+                    }
+
                     OutlinedTextField(
                         value = noteText,
                         onValueChange = { noteText = it },
                         label = { Text(if (isBn) "বিবরণ / নোট" else "Note / Description") },
+                        placeholder = {
+                            if (!isDueIncrease) {
+                                Text(
+                                    text = if (isBn) "ঐচ্ছিক মন্তব্য (পেমেন্ট মাধ্যম স্বয়ংক্রিয় যুক্ত হবে)" else "Optional note (payment mode added automatically)",
+                                    fontSize = 12.sp
+                                )
+                            }
+                        },
                         singleLine = false,
                         maxLines = 3,
                         modifier = Modifier
@@ -259,7 +459,8 @@ fun EditSupplierLedgerEntryDialog(
                             text = errorMessage!!,
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.error,
-                            fontWeight = FontWeight.Medium
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.testTag("edit_supplier_ledger_error_text")
                         )
                     }
 
@@ -291,6 +492,42 @@ fun EditSupplierLedgerEntryDialog(
                                     }
                                     return@Button
                                 }
+
+                                val canonicalPayMode = SupplierPaymentModeHelper.normalizeCanonicalMode(selectedPayMode)
+                                val splitCashAmt = if (!isDueIncrease && canonicalPayMode == SupplierPaymentModeHelper.MODE_SPLIT) {
+                                    val splitCheck = SupplierPaymentModeHelper.computeSplitFromCash(
+                                        totalPaid = parsedAmount,
+                                        cashInput = splitCashInput
+                                    )
+                                    if (splitCheck.isSplitBlank) {
+                                        errorMessage = if (isBn) {
+                                            "স্প্লিট পেমেন্টের নগদ টাকার পরিমাণ লিখুন"
+                                        } else {
+                                            "Please enter Cash amount for Split payment"
+                                        }
+                                        return@Button
+                                    }
+                                    if (splitCheck.isCashExceedingTotal) {
+                                        errorMessage = if (isBn) {
+                                            "নগদ টাকা মোট পরিশোধের বেশি হতে পারবে না"
+                                        } else {
+                                            "Cash amount cannot exceed total payment"
+                                        }
+                                        return@Button
+                                    }
+                                    splitCheck.cashAmount
+                                } else {
+                                    0.0
+                                }
+
+                                val finalNote = SupplierPaymentModeHelper.buildLedgerNoteWithPaymentMode(
+                                    rawMemo = noteText,
+                                    isDueIncrease = isDueIncrease,
+                                    selectedMode = canonicalPayMode,
+                                    totalAmount = parsedAmount,
+                                    cashAmount = splitCashAmt
+                                )
+
                                 val resolvedType = when {
                                     isDueIncrease && initiallyDueIncrease -> entry.type.ifBlank { "PURCHASE_CREDIT" }
                                     isDueIncrease -> "PURCHASE_CREDIT"
@@ -301,7 +538,8 @@ fun EditSupplierLedgerEntryDialog(
                                         partyType = "SUPPLIER",
                                         type = resolvedType,
                                         amount = parsedAmount,
-                                        note = noteText.trim(),
+                                        datetime = entryDateMillis,
+                                        note = finalNote,
                                         needsSync = true
                                     )
                                 )
@@ -322,6 +560,55 @@ fun EditSupplierLedgerEntryDialog(
                     }
                 }
             }
+        }
+    }
+
+    if (showDatePicker) {
+        val localCal = remember(entryDateMillis) {
+            Calendar.getInstance().apply { timeInMillis = entryDateMillis }
+        }
+        val initialUtcMillis = remember(entryDateMillis) {
+            Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+                clear()
+                set(
+                    localCal.get(Calendar.YEAR),
+                    localCal.get(Calendar.MONTH),
+                    localCal.get(Calendar.DAY_OF_MONTH)
+                )
+            }.timeInMillis
+        }
+        val datePickerState = rememberDatePickerState(initialSelectedDateMillis = initialUtcMillis)
+        DatePickerDialog(
+            onDismissRequest = { showDatePicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val selectedUtc = datePickerState.selectedDateMillis
+                        if (selectedUtc != null) {
+                            val utcCal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+                                timeInMillis = selectedUtc
+                            }
+                            val merged = Calendar.getInstance().apply {
+                                timeInMillis = entryDateMillis
+                                set(Calendar.YEAR, utcCal.get(Calendar.YEAR))
+                                set(Calendar.MONTH, utcCal.get(Calendar.MONTH))
+                                set(Calendar.DAY_OF_MONTH, utcCal.get(Calendar.DAY_OF_MONTH))
+                            }.timeInMillis
+                            entryDateMillis = merged
+                        }
+                        showDatePicker = false
+                    }
+                ) {
+                    Text(if (isBn) "নিশ্চিত করুন" else "OK")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDatePicker = false }) {
+                    Text(if (isBn) "বাতিল" else "Cancel")
+                }
+            }
+        ) {
+            DatePicker(state = datePickerState)
         }
     }
 }

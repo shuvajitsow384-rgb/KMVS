@@ -76,6 +76,7 @@ import com.example.ui.theme.isTabletWidth
 import com.example.ui.viewmodel.StoreViewModel
 import com.example.util.BengaliReceiptTranslator
 import com.example.util.BillDiscountCalculator
+import com.example.util.CashPocketEngine
 import com.example.util.GallaCashEntryMode
 import com.example.util.GallaCategory
 import com.example.util.GallaDenominationCount
@@ -84,6 +85,7 @@ import com.example.util.GallaRegisterCalculator
 import com.example.util.ReceiptStoreProfile
 import com.example.util.StaffAccessEngine
 import com.example.util.ThermalPrintingService
+import com.example.util.VarianceReason
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -119,9 +121,14 @@ fun GallaRegisterDialog(
     val expenses by viewModel.expenses.collectAsState()
     val purchases by viewModel.purchases.collectAsState()
     val salaryPayments by viewModel.salaryPayments.collectAsState()
+    val employeeAdvances by viewModel.employeeAdvances.collectAsState()
+    val customers by viewModel.customers.collectAsState()
     val cashDrawerMovements by viewModel.cashDrawerMovements.collectAsState()
     val cashRegisterClosings by viewModel.cashRegisterClosings.collectAsState()
+    val cashLedgerEntries by viewModel.cashLedgerEntries.collectAsState()
+    val currentShiftId by viewModel.currentShiftId.collectAsState()
     val lastRetainedFloat by viewModel.lastGallaRetainedFloat.collectAsState()
+    val gallaActionInFlight by viewModel.gallaActionInFlight.collectAsState()
     val storeInfoState by StoreInfoManager.state.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) } // 0 = Today's Closing (3-step), 1 = Movements, 2 = History
@@ -134,27 +141,35 @@ fun GallaRegisterDialog(
     var directTotalText by remember { mutableStateOf("") }
     val denomCounts = remember { mutableStateMapOf<Int, Int>() }
     var coinsText by remember { mutableStateOf("") }
-    var retainedFloatText by remember(lastRetainedFloat) {
-        mutableStateOf(
-            if (lastRetainedFloat > 0.005) formatGallaAmount(lastRetainedFloat) else ""
-        )
+    var hasInteractedWithDenoms by remember { mutableStateOf(false) }
+    val latestActiveClosing = remember(cashRegisterClosings) {
+        cashRegisterClosings.filter { !it.isDeleted }.maxByOrNull { it.closedAt }
     }
+    val suggestedRetainedFloat = latestActiveClosing?.retainedFloatForNextDay ?: lastRetainedFloat
+    var retainedFloatText by remember { mutableStateOf("") }
+    var moveToReserveText by remember { mutableStateOf("") }
+    var handToOwnerText by remember { mutableStateOf("") }
+    var hasUserEditedSplit by remember { mutableStateOf(false) }
+    var retainedCappedWarning by remember { mutableStateOf(false) }
+    var selectedVarianceReason by remember { mutableStateOf<VarianceReason?>(null) }
     var closingNotes by remember { mutableStateOf("") }
     var isSavingClosing by remember { mutableStateOf(false) }
     var lastSavedClosing by remember { mutableStateOf<CashRegisterClosing?>(null) }
 
-    // Movement form & edit/delete state
-    var movementType by remember { mutableStateOf(GallaRegisterCalculator.MOVEMENT_CASH_DROP) }
-    var movementAmountText by remember { mutableStateOf("") }
-    var movementNote by remember { mutableStateOf("") }
+    // Movement dialog & edit/delete state
+    var showAddMovementDialog by remember { mutableStateOf(false) }
+    var addMovementDefaultType by remember { mutableStateOf(GallaRegisterCalculator.MOVEMENT_CASH_ADDED) }
     var isSavingMovement by remember { mutableStateOf(false) }
     var movementToEdit by remember { mutableStateOf<CashDrawerMovement?>(null) }
     var movementToDelete by remember { mutableStateOf<CashDrawerMovement?>(null) }
+    var showReconcileCreditsDialog by remember { mutableStateOf(false) }
+    var isReconcilingCredits by remember { mutableStateOf(false) }
 
     // History filter, detail, edit & delete state
     var historySearchQuery by remember { mutableStateOf("") }
     var historyFilter by remember { mutableStateOf(GallaHistoryDateFilter.ALL) }
     var detailClosing by remember { mutableStateOf<CashRegisterClosing?>(null) }
+    var closingToRecalculate by remember { mutableStateOf<CashRegisterClosing?>(null) }
     var closingToEdit by remember { mutableStateOf<CashRegisterClosing?>(null) }
     var closingToDelete by remember { mutableStateOf<CashRegisterClosing?>(null) }
     var isUpdatingHistoryClosing by remember { mutableStateOf(false) }
@@ -171,8 +186,10 @@ fun GallaRegisterDialog(
         expenses,
         purchases,
         salaryPayments,
+        employeeAdvances,
         cashDrawerMovements,
         cashRegisterClosings,
+        cashLedgerEntries,
         lastRetainedFloat,
         customOpeningFloat,
         storeInfoState.paymentModes,
@@ -187,14 +204,60 @@ fun GallaRegisterDialog(
         entryMode = cashEntryMode,
         directTotalRupees = directTotalText.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
     )
+    val hasEnteredCountedCash = when (cashEntryMode) {
+        GallaCashEntryMode.DIRECT_TOTAL -> directTotalText.trim().toDoubleOrNull() != null
+        GallaCashEntryMode.DENOMINATIONS ->
+            hasInteractedWithDenoms ||
+                denomCounts.values.any { it > 0 } ||
+                coinsText.trim().toDoubleOrNull() != null
+    }
     val countedCash = denomCountSnapshot.totalCounted
     val variance = BillDiscountCalculator.round2(countedCash - liveSummary.expectedCash)
     val varianceStatus = GallaRegisterCalculator.classifyVariance(variance)
 
-    val retainedInput = retainedFloatText.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
-    val (resolvedRetainedFloat, resolvedHandedOver) = GallaRegisterCalculator.resolveHandoverAndRetained(
+    androidx.compose.runtime.LaunchedEffect(variance) {
+        if (variance < -0.50 && selectedVarianceReason?.isExplainedAsCashIn == true) {
+            selectedVarianceReason = null
+        }
+    }
+
+    // Default split when user hasn't manually edited Keep/Reserve/Owner yet:
+    // Keep = min(lastSavedKept, counted), Reserve = 0, Owner = counted - Keep (so Keep + Reserve + Owner == Counted).
+    androidx.compose.runtime.LaunchedEffect(countedCash, hasEnteredCountedCash, suggestedRetainedFloat) {
+        if (!hasUserEditedSplit) {
+            retainedCappedWarning = false
+            if (hasEnteredCountedCash) {
+                val defaultKeep = BillDiscountCalculator.round2(
+                    minOf(suggestedRetainedFloat.coerceAtLeast(0.0), countedCash.coerceAtLeast(0.0))
+                )
+                val defaultOwner = BillDiscountCalculator.round2((countedCash - defaultKeep).coerceAtLeast(0.0))
+                retainedFloatText = if (defaultKeep > 0.005 || suggestedRetainedFloat > 0.005) formatGallaAmount(defaultKeep) else "0"
+                moveToReserveText = "0"
+                handToOwnerText = if (defaultOwner > 0.005) formatGallaAmount(defaultOwner) else "0"
+            } else {
+                retainedFloatText = ""
+                moveToReserveText = ""
+                handToOwnerText = ""
+            }
+        } else {
+            val currentKeep = retainedFloatText.trim().toDoubleOrNull() ?: 0.0
+            if (currentKeep > countedCash + 0.005) {
+                retainedFloatText = formatGallaAmount(countedCash)
+                retainedCappedWarning = true
+            }
+        }
+    }
+
+    val keepInput = retainedFloatText.trim().toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+    val reserveInput = moveToReserveText.trim().toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+    val ownerInput = handToOwnerText.trim().toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+    val closingAllocation = CashPocketEngine.validateClosingAllocation(
         countedCash = countedCash,
-        retainedFloatInput = retainedInput
+        expectedCash = liveSummary.expectedCash,
+        keepInDrawer = keepInput,
+        moveToReserve = reserveInput,
+        handToOwner = ownerInput,
+        varianceReason = selectedVarianceReason?.key.orEmpty()
     )
 
     fun shareZReport(closing: CashRegisterClosing) {
@@ -309,7 +372,7 @@ fun GallaRegisterDialog(
 
     fun buildClosingFromCurrentInputs(): CashRegisterClosing {
         val now = System.currentTimeMillis()
-        return CashRegisterClosing(
+        val draft = CashRegisterClosing(
             id = UUID.randomUUID().toString(),
             shiftDate = liveSummary.shiftDate,
             openedAt = liveSummary.shiftWindowStartMs,
@@ -321,6 +384,7 @@ fun GallaRegisterDialog(
             cashSalesTotal = liveSummary.cashSalesTotal,
             upiSalesTotal = liveSummary.upiSalesTotal,
             creditSalesTotal = liveSummary.creditSalesTotal,
+            manualCreditGoodsTotal = liveSummary.manualCreditGoodsTotal,
             khataCashCollected = liveSummary.khataCashCollected,
             cashRefundsTotal = liveSummary.cashRefundsTotal,
             cashExpensesTotal = liveSummary.cashExpensesTotal,
@@ -328,8 +392,19 @@ fun GallaRegisterDialog(
             cashPayrollTotal = liveSummary.cashPayrollTotal,
             cashAddedTotal = liveSummary.cashAddedTotal,
             cashDroppedTotal = liveSummary.cashDroppedTotal,
-            retainedFloatForNextDay = resolvedRetainedFloat,
-            handedOverAmount = resolvedHandedOver,
+            customerAdvanceCashTotal = liveSummary.customerAdvanceCashTotal,
+            supplierRefundCashTotal = liveSummary.supplierRefundCashTotal,
+            udharGivenTotal = liveSummary.udharGivenTotal,
+            advanceReturnedTotal = liveSummary.advanceReturnedTotal,
+            personalWithdrawalTotal = liveSummary.personalWithdrawalTotal,
+            bankDepositTotal = liveSummary.bankDepositTotal,
+            upiExpensesTotal = liveSummary.upiExpensesTotal,
+            upiPurchasesTotal = liveSummary.upiPurchasesTotal,
+            retainedFloatForNextDay = closingAllocation.keepInDrawer,
+            movedToReserveAmount = closingAllocation.moveToReserve,
+            handedOverAmount = closingAllocation.handToOwner,
+            varianceReason = selectedVarianceReason?.key.orEmpty(),
+            shiftId = currentShiftId,
             denominationsJson = denomCountSnapshot.toJson(),
             closedByStaffId = staffId,
             closedByStaffName = staffName,
@@ -341,6 +416,11 @@ fun GallaRegisterDialog(
             deletedAt = 0L,
             needsSync = true
         )
+        return CashPocketEngine.prepareClosingSubmission(
+            closing = draft,
+            activeShiftId = currentShiftId,
+            nowMs = now
+        ).closing
     }
 
     if (showQuickGuide) {
@@ -355,14 +435,22 @@ fun GallaRegisterDialog(
         val catTotal = when (cat) {
             GallaCategory.CASH_SALES -> liveSummary.cashSalesTotal
             GallaCategory.KHATA_CASH -> liveSummary.khataCashCollected
+            GallaCategory.CUSTOMER_ADVANCE -> liveSummary.customerAdvanceCashTotal
             GallaCategory.FLOAT_IN -> liveSummary.cashAddedTotal
-            GallaCategory.CASH_REFUNDS -> liveSummary.cashRefundsTotal
-            GallaCategory.CASH_EXPENSES -> liveSummary.cashExpensesTotal
+            GallaCategory.SUPPLIER_REFUND -> liveSummary.supplierRefundCashTotal
             GallaCategory.CASH_PURCHASES -> liveSummary.cashPurchasesTotal
+            GallaCategory.CASH_REFUNDS -> liveSummary.cashRefundsTotal
+            GallaCategory.UDHAR_GIVEN -> liveSummary.udharGivenTotal
+            GallaCategory.ADVANCE_RETURNED -> liveSummary.advanceReturnedTotal
+            GallaCategory.CASH_EXPENSES -> liveSummary.cashExpensesTotal
+            GallaCategory.PERSONAL_WITHDRAWAL -> liveSummary.personalWithdrawalTotal
+            GallaCategory.BANK_DEPOSIT -> liveSummary.bankDepositTotal
             GallaCategory.CASH_PAYROLL -> liveSummary.cashPayrollTotal
-            GallaCategory.CASH_DROPS -> liveSummary.cashDroppedTotal
             GallaCategory.UPI_SALES -> liveSummary.upiSalesTotal
             GallaCategory.CREDIT_SALES -> liveSummary.creditSalesTotal
+            GallaCategory.MANUAL_CREDIT_GOODS -> liveSummary.manualCreditGoodsTotal
+            GallaCategory.UPI_PURCHASES -> liveSummary.upiPurchasesTotal
+            GallaCategory.UPI_EXPENSES -> liveSummary.upiExpensesTotal
         }
         GallaCategoryDrilldownDialog(
             category = cat,
@@ -370,21 +458,108 @@ fun GallaRegisterDialog(
             totalAmount = catTotal,
             isBn = isBn,
             onLogMovementClick = {
-                selectedTab = 1
-                if (cat == GallaCategory.FLOAT_IN) {
-                    movementType = GallaRegisterCalculator.MOVEMENT_FLOAT_IN
-                } else {
-                    movementType = GallaRegisterCalculator.MOVEMENT_CASH_DROP
+                addMovementDefaultType = when (cat) {
+                    GallaCategory.MANUAL_CREDIT_GOODS -> GallaRegisterCalculator.MOVEMENT_CREDIT_GIVEN
+                    GallaCategory.CUSTOMER_ADVANCE -> GallaRegisterCalculator.MOVEMENT_CUSTOMER_ADVANCE
+                    GallaCategory.SUPPLIER_REFUND -> GallaRegisterCalculator.MOVEMENT_SUPPLIER_REFUND
+                    GallaCategory.PERSONAL_WITHDRAWAL -> GallaRegisterCalculator.MOVEMENT_PERSONAL_WITHDRAWAL
+                    GallaCategory.BANK_DEPOSIT -> GallaRegisterCalculator.MOVEMENT_BANK_DEPOSIT
+                    GallaCategory.UDHAR_GIVEN -> GallaRegisterCalculator.MOVEMENT_UDHAR_GIVEN
+                    GallaCategory.ADVANCE_RETURNED -> GallaRegisterCalculator.MOVEMENT_ADVANCE_RETURNED
+                    GallaCategory.CASH_REFUNDS -> GallaRegisterCalculator.MOVEMENT_CUSTOMER_REFUND
+                    else -> GallaRegisterCalculator.MOVEMENT_CASH_ADDED
                 }
+                selectedTab = 1
+                showAddMovementDialog = true
             },
             onDismiss = { inspectedCategory = null }
         )
     }
 
+    if (showAddMovementDialog) {
+        GallaCashMovementDialog(
+            initialMovement = null,
+            initialType = addMovementDefaultType,
+            customers = customers,
+            staffId = staffId,
+            staffName = staffName,
+            deviceId = StorePreferences.getOrCreateDeviceId(context),
+            deviceName = StorePreferences.getDeviceDisplayName(),
+            isSaving = isSavingMovement,
+            isBn = isBn,
+            onSave = { entry ->
+                if (!isSavingMovement) {
+                    isSavingMovement = true
+                    viewModel.addCashDrawerMovement(entry) { res ->
+                        isSavingMovement = false
+                        res.onSuccess {
+                            showAddMovementDialog = false
+                            Toast.makeText(
+                                context,
+                                if (isBn) "ড্রয়ার লেনদেন সংরক্ষিত হয়েছে" else "Drawer movement saved",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }.onFailure { err ->
+                            Toast.makeText(
+                                context,
+                                err.message ?: if (isBn) "সংরক্ষণ ব্যর্থ হয়েছে" else "Failed to save",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            },
+            onDismiss = { showAddMovementDialog = false }
+        )
+    }
+
+    if (showReconcileCreditsDialog) {
+        GallaReconcileCustomerCreditsDialog(
+            isBn = isBn,
+            isSubmitting = isReconcilingCredits || gallaActionInFlight,
+            onScanMissingCredits = { viewModel.findMissingCustomerCreditsForGalla() },
+            onConfirmReconcile = { choices ->
+                if (!isReconcilingCredits && !gallaActionInFlight) {
+                    isReconcilingCredits = true
+                    viewModel.confirmReconcileMissingCustomerCredits(choices) { res ->
+                        isReconcilingCredits = false
+                        res.onSuccess { count ->
+                            showReconcileCreditsDialog = false
+                            Toast.makeText(
+                                context,
+                                if (isBn) {
+                                    "$count টি কাস্টমার বাকি গাল্লায় যোগ হয়েছে"
+                                } else {
+                                    "Added $count missing customer credit(s) to Galla"
+                                },
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }.onFailure { err ->
+                            Toast.makeText(
+                                context,
+                                err.message ?: if (isBn) "রিসঙ্ক ব্যর্থ হয়েছে" else "Reconcile failed",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            },
+            onDismiss = {
+                if (!isReconcilingCredits) showReconcileCreditsDialog = false
+            }
+        )
+    }
+
     if (movementToEdit != null) {
         val targetMove = movementToEdit!!
-        GallaEditMovementDialog(
-            movement = targetMove,
+        GallaCashMovementDialog(
+            initialMovement = targetMove,
+            initialType = targetMove.type,
+            customers = customers,
+            staffId = staffId,
+            staffName = staffName,
+            deviceId = StorePreferences.getOrCreateDeviceId(context),
+            deviceName = StorePreferences.getDeviceDisplayName(),
             isSaving = isSavingMovement,
             isBn = isBn,
             onSave = { updatedMovement ->
@@ -471,6 +646,11 @@ fun GallaRegisterDialog(
             isBn = isBn,
             onPrint = { requestPrintZReport(activeDetail) },
             onShare = { shareZReport(activeDetail) },
+            onRecalculate = {
+                if (isOwnerOrAdmin) {
+                    closingToRecalculate = activeDetail
+                }
+            },
             onEdit = {
                 if (isOwnerOrAdmin) {
                     closingToEdit = activeDetail
@@ -482,6 +662,51 @@ fun GallaRegisterDialog(
                 }
             },
             onDismiss = { detailClosing = null }
+        )
+    }
+
+    if (isOwnerOrAdmin && closingToRecalculate != null) {
+        val targetRecalc = closingToRecalculate!!
+        GallaRecalculateClosingDialog(
+            closing = targetRecalc,
+            isSaving = isUpdatingHistoryClosing,
+            isBn = isBn,
+            onComputePreview = { preset, openingOverride ->
+                viewModel.recalculateHistoricalGallaClosing(
+                    existing = targetRecalc,
+                    windowPreset = preset,
+                    customOpeningFloat = openingOverride
+                )
+            },
+            onApply = { fixedClosing ->
+                if (!isUpdatingHistoryClosing) {
+                    isUpdatingHistoryClosing = true
+                    viewModel.saveCashRegisterClosing(fixedClosing) { res ->
+                        isUpdatingHistoryClosing = false
+                        res.onSuccess {
+                            closingToRecalculate = null
+                            if (detailClosing?.id == fixedClosing.id) {
+                                detailClosing = fixedClosing
+                            }
+                            if (lastSavedClosing?.id == fixedClosing.id) {
+                                lastSavedClosing = fixedClosing
+                            }
+                            Toast.makeText(
+                                context,
+                                if (isBn) "গাল্লা ক্লোজিং পুনরায় মিলিয়ে সংরক্ষণ হয়েছে" else "Galla closing recalculated and saved",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }.onFailure { err ->
+                            Toast.makeText(
+                                context,
+                                err.message ?: if (isBn) "সংরক্ষণ ব্যর্থ হয়েছে" else "Update failed",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            },
+            onDismiss = { closingToRecalculate = null }
         )
     }
 
@@ -639,9 +864,9 @@ fun GallaRegisterDialog(
                                 )
                                 Text(
                                     text = if (isBn) {
-                                        "${liveSummary.shiftDate} • প্রত্যাশিত নগদ: ₹${formatGallaAmount(liveSummary.expectedCash)}"
+                                        "${liveSummary.shiftDate} • ড্রয়ারে থাকার কথা: ₹${formatGallaAmount(liveSummary.expectedCash)}"
                                     } else {
-                                        "${liveSummary.shiftDate} • Expected: ₹${formatGallaAmount(liveSummary.expectedCash)}"
+                                        "${liveSummary.shiftDate} • Should Be: ₹${formatGallaAmount(liveSummary.expectedCash)}"
                                     },
                                     fontSize = 11.5.sp,
                                     color = appColors.textSecondary
@@ -748,7 +973,11 @@ fun GallaRegisterDialog(
                                     },
                                     onInspectCategory = { category -> inspectedCategory = category },
                                     onOpenMovementsTab = { selectedTab = 1 },
-                                    onNextStep = { currentStep = 1 }
+                                    onNextStep = { currentStep = 1 },
+                                    onAddCustomerCreditClick = {
+                                        addMovementDefaultType = GallaRegisterCalculator.MOVEMENT_CREDIT_GIVEN
+                                        showAddMovementDialog = true
+                                    }
                                 )
                             }
 
@@ -760,6 +989,7 @@ fun GallaRegisterDialog(
                                     coinsText = coinsText,
                                     expectedCash = liveSummary.expectedCash,
                                     countedCash = countedCash,
+                                    hasEnteredCountedCash = hasEnteredCountedCash,
                                     variance = variance,
                                     varianceStatus = varianceStatus,
                                     isBn = isBn,
@@ -782,7 +1012,12 @@ fun GallaRegisterDialog(
                                         directTotalText = raw.filter { it.isDigit() || it == '.' }
                                     },
                                     onCoinsChange = { raw ->
-                                        coinsText = raw.filter { it.isDigit() || it == '.' }
+                                        val cleaned = raw.filter { it.isDigit() || it == '.' }
+                                        coinsText = cleaned
+                                        if (cleaned.isNotBlank()) hasInteractedWithDenoms = true
+                                    },
+                                    onDenomInteracted = { interacted ->
+                                        hasInteractedWithDenoms = interacted
                                     },
                                     onBackToReview = { currentStep = 0 },
                                     onNextStep = { currentStep = 2 }
@@ -793,26 +1028,104 @@ fun GallaRegisterDialog(
                                 GallaHandoverCloseStepPane(
                                     expectedCash = liveSummary.expectedCash,
                                     countedCash = countedCash,
+                                    hasEnteredCountedCash = hasEnteredCountedCash,
                                     variance = variance,
                                     varianceStatus = varianceStatus,
                                     retainedFloatText = retainedFloatText,
-                                    resolvedRetainedFloat = resolvedRetainedFloat,
-                                    resolvedHandedOver = resolvedHandedOver,
+                                    moveToReserveText = moveToReserveText,
+                                    handToOwnerText = handToOwnerText,
+                                    retainedCappedWarning = retainedCappedWarning,
+                                    allocation = closingAllocation,
+                                    selectedVarianceReason = selectedVarianceReason,
                                     closingNotes = closingNotes,
-                                    isSavingClosing = isSavingClosing,
+                                    isSavingClosing = isSavingClosing || gallaActionInFlight,
                                     isPrintingZReport = isPrintingZReport,
                                     lastSavedClosing = lastSavedClosing ?: liveSummary.latestClosingToday,
                                     isBn = isBn,
+                                    creditGivenTodayTotal = liveSummary.creditGivenTodayTotal,
+                                    creditSalesTotal = liveSummary.creditSalesTotal,
+                                    manualCreditGoodsTotal = liveSummary.manualCreditGoodsTotal,
+                                    udharGivenTotal = liveSummary.udharGivenTotal,
                                     onRetainedFloatChange = { raw ->
-                                        retainedFloatText = raw.filter { it.isDigit() || it == '.' }
+                                        hasUserEditedSplit = true
+                                        val cleaned = raw.filter { it.isDigit() || it == '.' }
+                                        val parsed = cleaned.toDoubleOrNull()
+                                        if (parsed != null && parsed > countedCash + 0.005) {
+                                            retainedFloatText = formatGallaAmount(countedCash)
+                                            retainedCappedWarning = true
+                                        } else {
+                                            retainedFloatText = cleaned
+                                            retainedCappedWarning = false
+                                        }
+                                    },
+                                    onMoveToReserveChange = { raw ->
+                                        hasUserEditedSplit = true
+                                        moveToReserveText = raw.filter { it.isDigit() || it == '.' }
+                                    },
+                                    onHandToOwnerChange = { raw ->
+                                        hasUserEditedSplit = true
+                                        handToOwnerText = raw.filter { it.isDigit() || it == '.' }
+                                    },
+                                    onFillRemainingToReserve = {
+                                        hasUserEditedSplit = true
+                                        val next = BillDiscountCalculator.round2(
+                                            (reserveInput + closingAllocation.remainingUnallocated).coerceAtLeast(0.0)
+                                        )
+                                        moveToReserveText = formatGallaAmount(next)
+                                    },
+                                    onFillRemainingToOwner = {
+                                        hasUserEditedSplit = true
+                                        val next = BillDiscountCalculator.round2(
+                                            (ownerInput + closingAllocation.remainingUnallocated).coerceAtLeast(0.0)
+                                        )
+                                        handToOwnerText = formatGallaAmount(next)
+                                    },
+                                    onSelectVarianceReason = { reason ->
+                                        selectedVarianceReason = reason
                                     },
                                     onNotesChange = { closingNotes = it },
                                     onBackToCount = { currentStep = 1 },
                                     onCloseRegister = {
-                                        if (!isSavingClosing) {
+                                        if (!hasEnteredCountedCash) {
+                                            Toast.makeText(
+                                                context,
+                                                if (isBn) {
+                                                    "প্রথমে হাতে গোনা নগদ টাকা লিখুন (খালি থাকলে 0 লিখুন)"
+                                                } else {
+                                                    "Please enter counted cash first (type 0 if drawer is empty)"
+                                                },
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                            return@GallaHandoverCloseStepPane
+                                        }
+                                        if (!closingAllocation.isBalanced) {
+                                            Toast.makeText(
+                                                context,
+                                                if (isBn) {
+                                                    "রাখা + রিজার্ভ + মালিক অবশ্যই গোনা টাকার সমান হতে হবে"
+                                                } else {
+                                                    "Keep + Reserve + Owner must equal Counted cash"
+                                                },
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                            return@GallaHandoverCloseStepPane
+                                        }
+                                        if (closingAllocation.requiresVarianceReason && !closingAllocation.isVarianceReasonProvided) {
+                                            Toast.makeText(
+                                                context,
+                                                if (isBn) {
+                                                    "টাকার হিসাবে পার্থক্য থাকলে কারণ নির্বাচন আবশ্যিক"
+                                                } else {
+                                                    "Please select a reason for the cash difference"
+                                                },
+                                                Toast.LENGTH_LONG
+                                            ).show()
+                                            return@GallaHandoverCloseStepPane
+                                        }
+                                        if (!isSavingClosing && !gallaActionInFlight) {
                                             isSavingClosing = true
                                             val record = buildClosingFromCurrentInputs()
-                                            viewModel.saveCashRegisterClosing(record) { res ->
+                                            viewModel.saveCashRegisterClosingWithTransfer(record) { res ->
                                                 isSavingClosing = false
                                                 res.onSuccess {
                                                     lastSavedClosing = record
@@ -899,61 +1212,17 @@ fun GallaRegisterDialog(
                                     .weight(1f)
                                     .fillMaxWidth(),
                                 movements = liveSummary.movementsInShift,
-                                movementType = movementType,
-                                movementAmountText = movementAmountText,
-                                movementNote = movementNote,
-                                isSaving = isSavingMovement,
                                 isBn = isBn,
-                                onTypeChange = { movementType = it },
-                                onAmountChange = { raw ->
-                                    movementAmountText = raw.filter { it.isDigit() || it == '.' }
+                                onOpenAddMovementDialog = {
+                                    addMovementDefaultType = GallaRegisterCalculator.MOVEMENT_CASH_ADDED
+                                    showAddMovementDialog = true
                                 },
-                                onNoteChange = { movementNote = it },
-                                onSaveMovement = {
-                                    val amt = movementAmountText.trim().toDoubleOrNull() ?: 0.0
-                                    if (amt <= 0.005) {
-                                        Toast.makeText(
-                                            context,
-                                            if (isBn) "সঠিক টাকার পরিমাণ লিখুন" else "Enter a valid cash amount",
-                                            Toast.LENGTH_SHORT
-                                        ).show()
-                                    } else if (!isSavingMovement) {
-                                        isSavingMovement = true
-                                        val now = System.currentTimeMillis()
-                                        val entry = CashDrawerMovement(
-                                            id = UUID.randomUUID().toString(),
-                                            datetime = now,
-                                            type = movementType,
-                                            amount = BillDiscountCalculator.round2(amt),
-                                            note = movementNote.trim(),
-                                            staffId = staffId,
-                                            staffName = staffName,
-                                            deviceId = StorePreferences.getOrCreateDeviceId(context),
-                                            deviceName = StorePreferences.getDeviceDisplayName(),
-                                            updatedAt = now,
-                                            isDeleted = false,
-                                            deletedAt = 0L,
-                                            needsSync = true
-                                        )
-                                        viewModel.addCashDrawerMovement(entry) { res ->
-                                            isSavingMovement = false
-                                            res.onSuccess {
-                                                movementAmountText = ""
-                                                movementNote = ""
-                                                Toast.makeText(
-                                                    context,
-                                                    if (isBn) "ড্রয়ার লেনদেন সংরক্ষিত হয়েছে" else "Drawer movement saved",
-                                                    Toast.LENGTH_SHORT
-                                                ).show()
-                                            }.onFailure { err ->
-                                                Toast.makeText(
-                                                    context,
-                                                    err.message ?: if (isBn) "সংরক্ষণ ব্যর্থ হয়েছে" else "Failed to save",
-                                                    Toast.LENGTH_LONG
-                                                ).show()
-                                            }
-                                        }
-                                    }
+                                onOpenAddCustomerCreditDialog = {
+                                    addMovementDefaultType = GallaRegisterCalculator.MOVEMENT_CREDIT_GIVEN
+                                    showAddMovementDialog = true
+                                },
+                                onOpenReconcileCreditsDialog = {
+                                    showReconcileCreditsDialog = true
                                 },
                                 onRequestEdit = { movementToEdit = it },
                                 onRequestDelete = { movementToDelete = it }
@@ -974,6 +1243,9 @@ fun GallaRegisterDialog(
                                 onSearchQueryChange = { historySearchQuery = it },
                                 onFilterChange = { historyFilter = it },
                                 onOpenDetail = { detailClosing = it },
+                                onRecalculateClosing = {
+                                    if (isOwnerOrAdmin) closingToRecalculate = it
+                                },
                                 onEditClosing = {
                                     if (isOwnerOrAdmin) closingToEdit = it
                                 },

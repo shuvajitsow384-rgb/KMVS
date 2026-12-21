@@ -53,7 +53,8 @@ fun StockOutDialog(
     onConfirmStockOut: (StockOutPlan, (Result<Unit>) -> Unit) -> Unit,
     onDismissRequest: () -> Unit,
     initialQty: Double = 0.0,
-    initialReasonId: String? = null
+    initialReasonId: String? = null,
+    targetBatchLabel: String? = null
 ) {
     val context = LocalContext.current
     val currentUser = AuthManager.getInstance(context).currentUser.value
@@ -244,6 +245,21 @@ fun StockOutDialog(
                                         fontWeight = FontWeight.SemiBold,
                                         color = appColors.textSecondary
                                     )
+                                    if (!targetBatchLabel.isNullOrBlank()) {
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = appColors.infoTint
+                                        ) {
+                                            Text(
+                                                text = if (isBn) "টার্গেট ব্যাচ: $targetBatchLabel" else "Target Batch: $targetBatchLabel",
+                                                fontSize = 10.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = appColors.infoAccent,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
                                 }
 
                                 Column(horizontalAlignment = Alignment.End) {

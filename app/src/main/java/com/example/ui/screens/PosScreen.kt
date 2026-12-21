@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -32,15 +33,18 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AccountBalance
+import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AssignmentReturn
 import androidx.compose.material.icons.filled.Clear
@@ -76,6 +80,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -93,26 +98,46 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -127,7 +152,7 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
 import com.example.data.auth.AuthManager
 import com.example.data.auth.UserRole
 import com.example.data.model.Customer
@@ -148,6 +173,7 @@ import com.example.ui.components.GallaRegisterDialog
 import com.example.ui.components.HeldBillsDialog
 import com.example.ui.components.ItemQuantityModal
 import com.example.ui.components.ManageCategoriesDialog
+import com.example.ui.components.MoneyOverviewDialog
 import com.example.ui.components.OfflineLocalModeDialog
 import com.example.ui.components.OrdersDialog
 import com.example.ui.components.PosCheckoutPaymentModeBar
@@ -184,6 +210,8 @@ import com.example.util.PnlTimeRange
 import com.example.util.PosKhataBreakdownCalculator
 import com.example.util.PosCardTapOutcome
 import com.example.util.PosCartLogic
+import com.example.util.PosCatalogIndexHelper
+import com.example.util.PosProductUiModel
 import com.example.util.PosSavingsCalculator
 import com.example.util.PosScanResolution
 import com.example.util.PosSearchHelper
@@ -201,6 +229,20 @@ import com.example.util.VoiceQueryParser
 import java.util.Calendar
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.roundToInt
+
+private val PosCardShape = RoundedCornerShape(11.dp)
+private val PosThumbShape = RoundedCornerShape(8.dp)
+private val PosBadgeShape = RoundedCornerShape(4.dp)
+private val PosChipShape = RoundedCornerShape(6.dp)
+private val PosAddBtnShape = RoundedCornerShape(7.dp)
+private val PosQtyPillShape = RoundedCornerShape(5.dp)
+
+@Immutable
+private data class PosCardCartBadgeState(
+    val inBillBannerText: String,
+    val qtyDisplayText: String
+)
 
 private fun parsePosBarcodeVariants(product: Product): List<BarcodeVariant> {
     return ProductVariantParser.parseBarcodeVariants(product).map { rec ->
@@ -258,8 +300,11 @@ fun PosScreen(
     val expenses by viewModel.expenses.collectAsState()
     val purchases by viewModel.purchases.collectAsState()
     val salaryPayments by viewModel.salaryPayments.collectAsState()
+    val employeeAdvances by viewModel.employeeAdvances.collectAsState()
     val cashDrawerMovements by viewModel.cashDrawerMovements.collectAsState()
     val cashRegisterClosings by viewModel.cashRegisterClosings.collectAsState()
+    val cashLedgerEntries by viewModel.cashLedgerEntries.collectAsState()
+    val cashBalances by viewModel.cashBalances.collectAsState()
     val lastGallaRetainedFloat by viewModel.lastGallaRetainedFloat.collectAsState()
     val posStoreInfoState by com.example.data.store.StoreInfoManager.state.collectAsState()
     val liveGallaSummary = remember(
@@ -272,8 +317,10 @@ fun PosScreen(
         expenses,
         purchases,
         salaryPayments,
+        employeeAdvances,
         cashDrawerMovements,
         cashRegisterClosings,
+        cashLedgerEntries,
         lastGallaRetainedFloat,
         posStoreInfoState.paymentModes,
         posStoreInfoState.paymentModeBehaviorHistory
@@ -281,6 +328,8 @@ fun PosScreen(
         viewModel.buildLiveGallaSummary()
     }
     val stockOutEntries by viewModel.stockOutEntries.collectAsState()
+    val allBatches by viewModel.allBatches.collectAsState()
+    val batchesByProduct = remember(allBatches) { allBatches.groupBy { it.productId } }
     val syncStatus by viewModel.syncStatus.collectAsState()
     val pendingCount by viewModel.pendingSyncCount.collectAsState()
     val lastSyncTime by viewModel.lastSyncTimestamp.collectAsState()
@@ -335,6 +384,41 @@ fun PosScreen(
     val loyaltyDiscountAmount by viewModel.posLoyaltyDiscountAmount
     val posScope = rememberCoroutineScope()
 
+    var pendingExpiredGuard by remember { mutableStateOf<PendingExpiredPosGuard?>(null) }
+    var posQuickExpiryTarget by remember { mutableStateOf<Pair<Product, com.example.data.model.ProductBatch?>?>(null) }
+
+    val resolveExpiredState: (Product) -> Pair<com.example.util.ParsedExpiry, com.example.data.model.ProductBatch?>? = { prod ->
+        val prodBatches = batchesByProduct[prod.id].orEmpty()
+        val badge = com.example.util.ExpiryUtils.getProductExpiryBadge(
+            product = prod,
+            productBatches = prodBatches,
+            thresholdDays = 30,
+            onlyInStock = true
+        )
+        if (badge != null && badge.urgency == com.example.util.ExpiryUrgency.EXPIRED) {
+            val expiredBatch = com.example.util.ExpiryBatchFefoEngine
+                .sortBatchesFefo(prodBatches.filter { it.quantity > 0.0005 && it.expiryDate.isNotBlank() })
+                .firstOrNull()
+            badge to expiredBatch
+        } else {
+            null
+        }
+    }
+
+    val guardExpiredBeforeAdd: (Product, () -> Unit) -> Unit = { prod, onProceed ->
+        val expiredInfo = resolveExpiredState(prod)
+        if (expiredInfo != null) {
+            pendingExpiredGuard = PendingExpiredPosGuard(
+                product = prod,
+                batch = expiredInfo.second,
+                parsedExpiry = expiredInfo.first,
+                onProceedAnyway = onProceed
+            )
+        } else {
+            onProceed()
+        }
+    }
+
     LaunchedEffect(cartItems.size) {
         if (cartItems.isNotEmpty()) {
             viewModel.ensurePosCheckoutId()
@@ -350,6 +434,7 @@ fun PosScreen(
     var selectedProductForVariants by remember { mutableStateOf<Product?>(null) }
     var previewProductPhoto by remember { mutableStateOf<Product?>(null) }
     var showBarcodeScanner by remember { mutableStateOf(false) }
+    var scannerSingleScanOnly by remember { mutableStateOf(false) }
     var showDailySummary by remember { mutableStateOf(false) }
     var showSalesHistory by remember { mutableStateOf(false) }
     var showReturnsDialog by remember { mutableStateOf(false) }
@@ -370,6 +455,7 @@ fun PosScreen(
     var showVoiceSearchDialog by remember { mutableStateOf(false) }
     var showCouponLoyaltyDialog by remember { mutableStateOf(false) }
     var showGallaDialog by remember { mutableStateOf(false) }
+    var showMoneyOverviewDialog by remember { mutableStateOf(false) }
     var completedSaleReceipt by remember { mutableStateOf<Pair<Sale, List<SaleItem>>?>(null) }
     var insufficientStockLines by remember { mutableStateOf<List<InsufficientStockLine>>(emptyList()) }
 
@@ -402,6 +488,7 @@ fun PosScreen(
         showVoiceSearchDialog ||
         showCouponLoyaltyDialog ||
         showGallaDialog ||
+        showMoneyOverviewDialog ||
         showReturnsDialog ||
         showOffersDialog ||
         showSalesHistory ||
@@ -429,7 +516,30 @@ fun PosScreen(
                 )
             ) {
                 is PosScanResolution.AddedToCart -> {
-                    HardwareScannerManager.soundFeedback(context, isSuccess = true)
+                    val scannedProd = outcome.cartItem.product
+                    val expiredInfo = resolveExpiredState(scannedProd)
+                    if (expiredInfo != null) {
+                        HardwareScannerManager.soundFeedback(context, isSuccess = false)
+                        pendingExpiredGuard = PendingExpiredPosGuard(
+                            product = scannedProd,
+                            batch = expiredInfo.second,
+                            parsedExpiry = expiredInfo.first,
+                            onProceedAnyway = {},
+                            onCancelRemove = {
+                                val idx = cartItems.indexOfFirst { it.id == outcome.cartItem.id }
+                                if (idx >= 0) {
+                                    val cur = cartItems[idx]
+                                    if (cur.quantity <= 1.0005) {
+                                        cartItems.removeAt(idx)
+                                    } else {
+                                        cartItems[idx] = cur.copy(quantity = (cur.quantity - 1.0).coerceAtLeast(0.0))
+                                    }
+                                }
+                            }
+                        )
+                    } else {
+                        HardwareScannerManager.soundFeedback(context, isSuccess = true)
+                    }
                 }
                 is PosScanResolution.OutOfStock -> {
                     HardwareScannerManager.soundFeedback(context, isSuccess = false)
@@ -495,6 +605,35 @@ fun PosScreen(
             searchQuery = searchQuery,
             selectedCategory = selectedCategory
         )
+    }
+
+    val modelCacheHolder = remember { HashMap<String, PosProductUiModel>() }
+    val productUiModelMap by produceState<Map<String, PosProductUiModel>>(
+        initialValue = emptyMap(),
+        key1 = products,
+        key2 = batchesByProduct
+    ) {
+        val updated = withContext(Dispatchers.Default) {
+            PosCatalogIndexHelper.buildIncrementalModelMap(
+                products = products,
+                batchesByProduct = batchesByProduct,
+                previousMap = modelCacheHolder,
+                expiryThresholdDays = 7
+            )
+        }
+        modelCacheHolder.clear()
+        modelCacheHolder.putAll(updated)
+        value = updated
+    }
+
+    val filteredModels = remember(filteredProducts, productUiModelMap) {
+        filteredProducts.map { prod ->
+            productUiModelMap[prod.id] ?: PosCatalogIndexHelper.buildUiModel(
+                product = prod,
+                productBatches = batchesByProduct[prod.id].orEmpty(),
+                expiryThresholdDays = 7
+            )
+        }
     }
 
     val quickPinProducts = remember(products, pinnedQuickProductIds, allSaleItems) {
@@ -749,14 +888,14 @@ fun PosScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 6.dp),
+                    .padding(start = 12.dp, end = 12.dp, top = 2.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
                     modifier = Modifier
                         .weight(1f)
                         .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Surface(
@@ -786,20 +925,20 @@ fun PosScreen(
                             }
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = if (isTablet) 8.dp else 6.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = if (isTablet) 7.dp else 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
                                 imageVector = Icons.Default.ShoppingBag,
                                 contentDescription = null,
                                 tint = if (isGlobalWholesaleMode) MaterialTheme.colorScheme.onPrimary else appColors.successGreen,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = if (isGlobalWholesaleMode) "✓ Wholesale" else (if (isBn) "খুচরা" else "Retail"),
                                 color = if (isGlobalWholesaleMode) MaterialTheme.colorScheme.onPrimary else appColors.successGreen,
-                                fontSize = adaptiveBodySize(12.sp, 14.sp),
+                                fontSize = adaptiveBodySize(11.5.sp, 13.5.sp),
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 softWrap = false
@@ -807,7 +946,7 @@ fun PosScreen(
                         }
                     }
 
-                    val isGallaClosedToday = liveGallaSummary.todayClosingsCount > 0
+                    val isGallaClosedToday = !liveGallaSummary.hasUnclosedActivity && liveGallaSummary.todayClosingsCount > 0
                     val gallaBadgeBg = if (isGallaClosedToday) appColors.lightGreenTint else appColors.lightGoldTint
                     val gallaBadgeAccent = if (isGallaClosedToday) appColors.successGreen else appColors.warningAccent
                     Surface(
@@ -820,7 +959,7 @@ fun PosScreen(
                             .testTag("pos_live_galla_badge")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = if (isTablet) 8.dp else 6.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = if (isTablet) 7.dp else 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(
@@ -833,13 +972,49 @@ fun PosScreen(
                                 imageVector = Icons.Default.PointOfSale,
                                 contentDescription = if (isBn) "দৈনিক গাল্লা খুলুন" else "Open Daily Galla",
                                 tint = gallaBadgeAccent,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = "${if (isBn) "গাল্লা" else "Galla"} ${PnlCalculations.formatInr(liveGallaSummary.expectedCash)}${if (isGallaClosedToday) " ✓" else ""}",
                                 color = gallaBadgeAccent,
-                                fontSize = adaptiveBodySize(12.sp, 14.sp),
+                                fontSize = adaptiveBodySize(11.5.sp, 13.5.sp),
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+
+                    val totalBusinessMoney = com.example.util.BillDiscountCalculator.round2(
+                        liveGallaSummary.expectedCash +
+                            (cashBalances?.reserveBalance ?: 0.0) +
+                            (cashBalances?.bankBalance ?: 0.0)
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = appColors.infoTint,
+                        border = BorderStroke(1.dp, appColors.infoAccent.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .then(if (isTablet) Modifier.minimumInteractiveComponentSize() else Modifier)
+                            .clickable { showMoneyOverviewDialog = true }
+                            .testTag("pos_money_overview_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = if (isTablet) 7.dp else 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AccountBalanceWallet,
+                                contentDescription = if (isBn) "ব্যবসার টাকার হিসাব" else "Open Money Overview",
+                                tint = appColors.infoAccent,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "${if (isBn) "টাকা" else "Money"} ${PnlCalculations.formatInr(totalBusinessMoney)}",
+                                color = appColors.infoAccent,
+                                fontSize = adaptiveBodySize(11.5.sp, 13.5.sp),
                                 fontWeight = FontWeight.ExtraBold,
                                 maxLines = 1,
                                 softWrap = false
@@ -856,15 +1031,15 @@ fun PosScreen(
                             .clickable { showReturnsDialog = true }
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = if (isTablet) 8.dp else 6.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = if (isTablet) 7.dp else 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(imageVector = Icons.Default.AssignmentReturn, contentDescription = null, tint = appColors.returnBorder, modifier = Modifier.size(16.dp))
+                            Icon(imageVector = Icons.Default.AssignmentReturn, contentDescription = null, tint = appColors.returnBorder, modifier = Modifier.size(15.dp))
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = if (isBn) "ফেরত" else "Return",
                                 color = appColors.returnBorder,
-                                fontSize = adaptiveBodySize(12.sp, 14.sp),
+                                fontSize = adaptiveBodySize(11.5.sp, 13.5.sp),
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 softWrap = false
@@ -881,15 +1056,15 @@ fun PosScreen(
                             .clickable { showOffersDialog = true }
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = if (isTablet) 8.dp else 6.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = if (isTablet) 7.dp else 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(imageVector = Icons.Default.LocalOffer, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                            Icon(imageVector = Icons.Default.LocalOffer, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(15.dp))
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = if (isBn) "অফার" else "Offers",
                                 color = MaterialTheme.colorScheme.primary,
-                                fontSize = adaptiveBodySize(12.sp, 14.sp),
+                                fontSize = adaptiveBodySize(11.5.sp, 13.5.sp),
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 softWrap = false
@@ -910,15 +1085,15 @@ fun PosScreen(
                             .testTag("pos_orders_chip")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = if (isTablet) 8.dp else 6.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = if (isTablet) 7.dp else 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(imageVector = Icons.Default.Storefront, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(16.dp))
+                            Icon(imageVector = Icons.Default.Storefront, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(15.dp))
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = if (isBn) "অর্ডার" else "Orders",
                                 color = MaterialTheme.colorScheme.primary,
-                                fontSize = adaptiveBodySize(12.sp, 14.sp),
+                                fontSize = adaptiveBodySize(11.5.sp, 13.5.sp),
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 softWrap = false
@@ -961,15 +1136,15 @@ fun PosScreen(
                             .testTag("pos_held_chip")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = if (isTablet) 8.dp else 6.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = if (isTablet) 7.dp else 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(imageVector = Icons.Default.Pause, contentDescription = null, tint = appColors.warningAccent, modifier = Modifier.size(16.dp))
+                            Icon(imageVector = Icons.Default.Pause, contentDescription = null, tint = appColors.warningAccent, modifier = Modifier.size(15.dp))
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = "${if (isBn) "হোল্ড" else "Held"} (${heldSales.size})",
                                 color = appColors.warningAccent,
-                                fontSize = adaptiveBodySize(12.sp, 14.sp),
+                                fontSize = adaptiveBodySize(11.5.sp, 13.5.sp),
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 softWrap = false
@@ -987,20 +1162,20 @@ fun PosScreen(
                             .testTag("pos_history_chip")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = if (isTablet) 8.dp else 6.dp),
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = if (isTablet) 7.dp else 5.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
                                 imageVector = Icons.Default.ReceiptLong,
                                 contentDescription = null,
                                 tint = appColors.infoAccent,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
                                 text = if (isBn) "ইতিহাস" else "History",
                                 color = appColors.infoAccent,
-                                fontSize = adaptiveBodySize(12.sp, 14.sp),
+                                fontSize = adaptiveBodySize(11.5.sp, 13.5.sp),
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 softWrap = false
@@ -1009,10 +1184,10 @@ fun PosScreen(
                     }
                 }
 
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(6.dp))
 
                 Surface(
-                    shape = RoundedCornerShape(16.dp),
+                    shape = RoundedCornerShape(14.dp),
                     color = if (syncStatus == SyncStatus.LIVE_ACTIVE) appColors.lightGreenTint else appColors.lightGoldTint,
                     border = BorderStroke(
                         1.dp,
@@ -1023,36 +1198,36 @@ fun PosScreen(
                         .clickable { showOfflineSyncDialog = true }
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
                             modifier = Modifier
-                                .size(8.dp)
+                                .size(7.dp)
                                 .background(
                                     if (syncStatus == SyncStatus.LIVE_ACTIVE) appColors.successGreen else appColors.warningAccent,
                                     CircleShape
                                 )
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
+                        Spacer(modifier = Modifier.width(5.dp))
                         Icon(
                             imageVector = if (syncStatus == SyncStatus.LIVE_ACTIVE) Icons.Default.CloudDone else Icons.Default.CloudOff,
                             contentDescription = "Sync Status",
                             tint = if (syncStatus == SyncStatus.LIVE_ACTIVE) appColors.successGreen else appColors.warningAccent,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(15.dp)
                         )
                     }
                 }
             }
         }
 
-        val scrollableTopHeaderContent: @Composable () -> Unit = {
+        val collapsibleToolsHeaderContent: @Composable () -> Unit = {
             Column(modifier = Modifier.fillMaxWidth()) {
                 topActionRowContent()
 
                 // Today's Sales Banner Widget
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(10.dp),
                     color = appColors.lightGreenTint,
                     border = BorderStroke(1.dp, appColors.selectedQuickCashBg),
                     modifier = Modifier
@@ -1063,7 +1238,7 @@ fun PosScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -1072,13 +1247,13 @@ fun PosScreen(
                                 imageVector = Icons.Default.Leaderboard,
                                 contentDescription = null,
                                 tint = appColors.successGreen,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(18.dp)
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
                             Text(
                                 text = "${if (isBn) "আজকের বিক্রয়:" else "Today's Sales:"} ${PnlCalculations.formatInr(todaySalesTotal)}",
                                 fontWeight = FontWeight.Bold,
-                                fontSize = adaptiveBodySize(13.sp, 14.sp),
+                                fontSize = adaptiveBodySize(12.5.sp, 13.5.sp),
                                 color = appColors.successGreen
                             )
                         }
@@ -1086,161 +1261,30 @@ fun PosScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
                                 text = "${if (isBn) "লাভ:" else "Profit:"} ${PnlCalculations.formatInr(todayProfit)}",
-                                fontSize = adaptiveBodySize(12.sp, 14.sp),
+                                fontSize = adaptiveBodySize(11.5.sp, 13.sp),
                                 color = if (todayProfit < -0.005) appColors.dangerAccent else appColors.successGreen,
                                 fontWeight = FontWeight.SemiBold
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
                             Surface(
-                                shape = RoundedCornerShape(8.dp),
+                                shape = RoundedCornerShape(7.dp),
                                 color = appColors.selectedQuickCashBg
                             ) {
                                 Text(
                                     text = "${todaySales.size} ${if (isBn) "বিল" else "Bills"} >",
-                                    fontSize = adaptiveBodySize(11.sp, 13.sp),
+                                    fontSize = adaptiveBodySize(10.5.sp, 12.sp),
                                     fontWeight = FontWeight.Bold,
                                     color = appColors.successGreen,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                 )
                             }
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // Search Bar & Scan Button Row
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        placeholder = {
-                            Text(
-                                if (isBn) "পণ্য খুঁজুন বা বারকোড লিখুন..." else "Search item or scan barcode...",
-                                fontSize = adaptiveBodySize(13.sp, 14.sp),
-                                color = appColors.textMuted
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Default.Search,
-                                contentDescription = null,
-                                tint = appColors.textSecondary
-                            )
-                        },
-                        trailingIcon = {
-                            if (searchQuery.isNotBlank()) {
-                                IconButton(onClick = { searchQuery = "" }) {
-                                    Icon(
-                                        imageVector = Icons.Default.Clear,
-                                        contentDescription = "Clear",
-                                        tint = appColors.textSecondary
-                                    )
-                                }
-                            }
-                        },
-                        modifier = Modifier
-                            .weight(1f, fill = !isTablet)
-                            .then(if (isTablet) Modifier.widthIn(max = TABLET_MAX_CONTROL_WIDTH) else Modifier)
-                            .heightIn(min = 52.dp)
-                            .testTag("pos_search_input"),
-                        shape = RoundedCornerShape(12.dp),
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = appColors.textPrimary,
-                            unfocusedTextColor = appColors.textPrimary,
-                            focusedContainerColor = appColors.elevatedSurface,
-                            unfocusedContainerColor = appColors.elevatedSurface,
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = appColors.cardBorder,
-                            focusedPlaceholderColor = appColors.textMuted,
-                            unfocusedPlaceholderColor = appColors.textMuted,
-                            focusedLeadingIconColor = MaterialTheme.colorScheme.primary,
-                            unfocusedLeadingIconColor = appColors.textSecondary
-                        )
-                    )
-
-                    Spacer(modifier = Modifier.width(8.dp))
-
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = appColors.infoTint,
-                        border = BorderStroke(1.dp, appColors.infoAccent.copy(alpha = 0.45f)),
-                        modifier = Modifier
-                            .size(52.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { showVoiceSearchDialog = true }
-                            .testTag("pos_voice_search_button")
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Default.Mic,
-                                contentDescription = if (isBn) "ভয়েস সার্চ" else "Voice item search",
-                                tint = appColors.infoAccent,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-                    }
-
-                    Spacer(modifier = Modifier.width(8.dp))
-
-                    Button(
-                        onClick = { showBarcodeScanner = true },
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
-                        ),
-                        modifier = Modifier
-                            .height(52.dp)
-                            .testTag("pos_scan_barcode_button")
-                    ) {
-                        Icon(imageVector = Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(if (isBn) "স্ক্যান" else "Scan", fontWeight = FontWeight.Bold, fontSize = adaptiveBodySize(14.sp, 14.sp))
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                // Category Filter Chips (dynamic, sorted by product count)
-                LazyRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    contentPadding = PaddingValues(horizontal = 12.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    items(categories) { cat ->
-                        val isSelected = selectedCategory == cat
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (isSelected) MaterialTheme.colorScheme.primary else appColors.cardSurface,
-                            border = BorderStroke(
-                                1.dp,
-                                if (isSelected) MaterialTheme.colorScheme.primary else appColors.cardBorder
-                            ),
-                            modifier = Modifier
-                                .then(if (isTablet) Modifier.minimumInteractiveComponentSize() else Modifier)
-                                .clickable { selectedCategory = cat }
-                        ) {
-                            Text(
-                                text = cat,
-                                fontSize = adaptiveBodySize(12.sp, 14.sp),
-                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                                color = if (isSelected) MaterialTheme.colorScheme.onPrimary else appColors.textPrimary,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = if (isTablet) 10.dp else 7.dp)
-                            )
-                        }
-                    }
-                }
-
                 // Quick-Pin Favorites / Fast-Moving Rush-Hour Bar
                 if (quickPinProducts.isNotEmpty() && searchQuery.isBlank()) {
-                    Spacer(modifier = Modifier.height(6.dp))
+                    Spacer(modifier = Modifier.height(4.dp))
                     LazyRow(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1252,28 +1296,30 @@ fun PosScreen(
                             val isPinned = quickProd.id in pinnedQuickProductIds
                             val quickLabel = if (isBn && quickProd.nameBn.isNotBlank()) quickProd.nameBn else quickProd.nameEn.ifBlank { quickProd.nameBn }
                             Surface(
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RoundedCornerShape(9.dp),
                                 color = if (isPinned) appColors.lightGoldTint else appColors.elevatedSurface,
                                 border = BorderStroke(
                                     1.dp,
                                     if (isPinned) appColors.warningAccent.copy(alpha = 0.5f) else appColors.cardBorder
                                 ),
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(RoundedCornerShape(9.dp))
                                     .clickable {
-                                        val unit = PosCartLogic.resolveQuickAddUnit(quickProd)
-                                        PosCartLogic.addOrMergeItem(
-                                            cartItems = cartItems,
-                                            product = quickProd,
-                                            unitType = unit,
-                                            quantity = 1.0,
-                                            isGlobalWholesaleMode = isGlobalWholesaleMode
-                                        )
+                                        guardExpiredBeforeAdd(quickProd) {
+                                            val unit = PosCartLogic.resolveQuickAddUnit(quickProd)
+                                            PosCartLogic.addOrMergeItem(
+                                                cartItems = cartItems,
+                                                product = quickProd,
+                                                unitType = unit,
+                                                quantity = 1.0,
+                                                isGlobalWholesaleMode = isGlobalWholesaleMode
+                                            )
+                                        }
                                     }
                                     .testTag("pos_quick_pin_${quickProd.id}")
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
@@ -1282,12 +1328,12 @@ fun PosScreen(
                                             imageVector = Icons.Default.PushPin,
                                             contentDescription = null,
                                             tint = appColors.warningAccent,
-                                            modifier = Modifier.size(12.dp)
+                                            modifier = Modifier.size(11.dp)
                                         )
                                     }
                                     Text(
                                         text = "$quickLabel • ₹${formatPosStockValue(quickProd.sellingPrice)}",
-                                        fontSize = 11.5.sp,
+                                        fontSize = 11.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = appColors.textPrimary,
                                         maxLines = 1,
@@ -1303,38 +1349,549 @@ fun PosScreen(
             }
         }
 
-        val productsGridContent: @Composable () -> Unit = {
-            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                val gridColumns = when {
-                    isExpanded -> GridCells.Fixed(5)
-                    isTablet && maxWidth >= 560.dp -> GridCells.Fixed(3)
-                    else -> GridCells.Fixed(2)
-                }
+        val pinnedSearchAndCategoriesContent: @Composable () -> Unit = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(appColors.background)
+                    .testTag("pos_pinned_search_categories")
+            ) {
+                Spacer(modifier = Modifier.height(3.dp))
 
-                LazyVerticalGrid(
-                    columns = gridColumns,
-                    contentPadding = PaddingValues(
-                        start = if (isExpanded) 8.dp else 10.dp,
-                        end = if (isExpanded) 8.dp else 10.dp,
-                        top = 2.dp,
-                        bottom = if (!isExpanded && cartItems.isNotEmpty()) 84.dp else 16.dp
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(if (isExpanded) 6.dp else 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(if (isExpanded) 6.dp else 8.dp),
-                    modifier = Modifier.fillMaxSize()
+                val searchFocusRequester = remember { FocusRequester() }
+                val searchBarInteraction = remember { MutableInteractionSource() }
+
+                // Compact Single-Line Search Bar & Voice / Scan Controls (42.dp height)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    item(key = "pos_scrollable_header", span = { GridItemSpan(maxLineSpan) }) {
-                        scrollableTopHeaderContent()
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = appColors.elevatedSurface,
+                        border = BorderStroke(
+                            1.dp,
+                            if (searchQuery.isNotBlank()) MaterialTheme.colorScheme.primary else appColors.cardBorder
+                        ),
+                        modifier = Modifier
+                            .weight(1f, fill = !isTablet)
+                            .then(if (isTablet) Modifier.widthIn(max = TABLET_MAX_CONTROL_WIDTH) else Modifier)
+                            .height(42.dp)
+                            .clickable(
+                                interactionSource = searchBarInteraction,
+                                indication = null
+                            ) {
+                                searchFocusRequester.requestFocus()
+                            }
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = null,
+                                tint = if (searchQuery.isNotBlank()) MaterialTheme.colorScheme.primary else appColors.textSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier.weight(1f),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                if (searchQuery.isEmpty()) {
+                                    Text(
+                                        text = if (isBn) "পণ্য বা বারকোড খুঁজুন..." else "Search item or barcode...",
+                                        fontSize = adaptiveBodySize(13.sp, 13.5.sp),
+                                        color = appColors.textMuted,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                BasicTextField(
+                                    value = searchQuery,
+                                    onValueChange = { searchQuery = it },
+                                    singleLine = true,
+                                    maxLines = 1,
+                                    textStyle = TextStyle(
+                                        color = appColors.textPrimary,
+                                        fontSize = adaptiveBodySize(13.sp, 13.5.sp),
+                                        fontWeight = FontWeight.Medium
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(searchFocusRequester)
+                                        .testTag("pos_search_input")
+                                )
+                            }
+                            if (searchQuery.isNotBlank()) {
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier
+                                        .size(28.dp)
+                                        .clip(CircleShape)
+                                        .clickable { searchQuery = "" }
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Clear,
+                                        contentDescription = "Clear",
+                                        tint = appColors.textSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
 
-                    if (filteredProducts.isEmpty()) {
-                        item(key = "pos_empty_products", span = { GridItemSpan(maxLineSpan) }) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 48.dp, horizontal = 16.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
+                    Spacer(modifier = Modifier.width(6.dp))
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = appColors.infoTint,
+                        border = BorderStroke(1.dp, appColors.infoAccent.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { showVoiceSearchDialog = true }
+                            .testTag("pos_voice_search_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Mic,
+                                contentDescription = if (isBn) "ভয়েস সার্চ" else "Voice item search",
+                                tint = appColors.infoAccent,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(6.dp))
+
+                    Button(
+                        onClick = {
+                            scannerSingleScanOnly = false
+                            showBarcodeScanner = true
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        ),
+                        modifier = Modifier
+                            .height(42.dp)
+                            .testTag("pos_scan_barcode_button")
+                    ) {
+                        Icon(imageVector = Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(if (isBn) "স্ক্যান" else "Scan", fontWeight = FontWeight.Bold, fontSize = adaptiveBodySize(13.sp, 13.5.sp))
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                // Category Filter Chips (pinned below Search)
+                LazyRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    contentPadding = PaddingValues(horizontal = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(categories, key = { it }) { cat ->
+                        val isSelected = selectedCategory == cat
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = if (isSelected) MaterialTheme.colorScheme.primary else appColors.cardSurface,
+                            border = BorderStroke(
+                                1.dp,
+                                if (isSelected) MaterialTheme.colorScheme.primary else appColors.cardBorder
+                            ),
+                            modifier = Modifier
+                                .then(if (isTablet) Modifier.minimumInteractiveComponentSize() else Modifier)
+                                .clickable { selectedCategory = cat }
+                        ) {
+                            Text(
+                                text = cat,
+                                fontSize = adaptiveBodySize(11.5.sp, 13.sp),
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                                color = if (isSelected) MaterialTheme.colorScheme.onPrimary else appColors.textPrimary,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = if (isTablet) 7.dp else 5.dp)
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+                HorizontalDivider(color = appColors.cardBorder.copy(alpha = 0.65f))
+            }
+        }
+
+        val productsGridContent: @Composable () -> Unit = {
+            val gridState = rememberLazyGridState()
+            val headerScrollState = remember {
+                object {
+                    var maxHeightPx: Float = 0f
+                    var offsetPx by mutableFloatStateOf(0f)
+                }
+            }
+            val headerNestedScrollConnection = remember {
+                object : NestedScrollConnection {
+                    override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                        val delta = available.y
+                        val maxH = headerScrollState.maxHeightPx
+                        if (delta < 0f && maxH > 0f && headerScrollState.offsetPx > -maxH) {
+                            val prev = headerScrollState.offsetPx
+                            val next = (prev + delta).coerceIn(-maxH, 0f)
+                            headerScrollState.offsetPx = next
+                            return Offset(0f, next - prev)
+                        }
+                        return Offset.Zero
+                    }
+
+                    override fun onPostScroll(
+                        consumed: Offset,
+                        available: Offset,
+                        source: NestedScrollSource
+                    ): Offset {
+                        val delta = available.y
+                        val maxH = headerScrollState.maxHeightPx
+                        if (delta > 0f && maxH > 0f && headerScrollState.offsetPx < 0f) {
+                            val prev = headerScrollState.offsetPx
+                            val next = (prev + delta).coerceIn(-maxH, 0f)
+                            headerScrollState.offsetPx = next
+                            return Offset(0f, next - prev)
+                        }
+                        return Offset.Zero
+                    }
+                }
+            }
+
+            LaunchedEffect(selectedCategory) {
+                headerScrollState.offsetPx = 0f
+                gridState.scrollToItem(0)
+            }
+
+            LaunchedEffect(searchQuery) {
+                gridState.scrollToItem(0)
+                if (searchQuery.isBlank() || filteredModels.size <= 5) {
+                    headerScrollState.offsetPx = 0f
+                }
+            }
+
+            LaunchedEffect(filteredModels.size) {
+                if (filteredModels.size <= 5 && headerScrollState.offsetPx < 0f) {
+                    headerScrollState.offsetPx = 0f
+                }
+            }
+
+            LaunchedEffect(gridState, filteredModels) {
+                if (filteredModels.isEmpty()) return@LaunchedEffect
+                snapshotFlow { gridState.firstVisibleItemIndex }
+                    .distinctUntilChanged()
+                    .collect { firstIdx ->
+                        val start = firstIdx.coerceAtLeast(0)
+                        val end = (start + 28).coerceAtMost(filteredModels.size)
+                        if (start < end) {
+                            val uris = ArrayList<String>(end - start)
+                            for (i in start until end) {
+                                val uri = filteredModels[i].product.imageUri
+                                if (uri.isNotBlank()) uris.add(uri)
+                            }
+                            if (uris.isNotEmpty()) {
+                                PhotoCompressor.prewarmThumbnailCache(
+                                    imageUris = uris,
+                                    maxDimensionPx = 128,
+                                    preferRgb565 = true
+                                )
+                            }
+                        }
+                    }
+            }
+
+            val primaryCartItemByProductId by remember {
+                derivedStateOf {
+                    val map = HashMap<String, CartItem>(cartItems.size)
+                    for (item in cartItems) {
+                        if (PosCartLogic.isFreeGiftLine(item)) continue
+                        val pid = item.product.id
+                        if (item.variantBarcode.isBlank()) {
+                            map[pid] = item
+                        } else if (!map.containsKey(pid)) {
+                            map[pid] = item
+                        }
+                    }
+                    map
+                }
+            }
+            val cartBadgeInfoByProductId by remember {
+                derivedStateOf {
+                    val source = primaryCartItemByProductId
+                    val map = HashMap<String, PosCardCartBadgeState>(source.size)
+                    for ((pid, item) in source) {
+                        if (item.quantity > 0.0) {
+                            val qtyFmt = formatPosStockValue(item.quantity)
+                            map[pid] = PosCardCartBadgeState(
+                                inBillBannerText = "In Bill: $qtyFmt ${item.unitType}",
+                                qtyDisplayText = qtyFmt
+                            )
+                        }
+                    }
+                    map
+                }
+            }
+            val hasCartItems by remember {
+                derivedStateOf { cartItems.isNotEmpty() }
+            }
+            val standardCartProductIds by remember {
+                derivedStateOf {
+                    val set = HashSet<String>(cartItems.size)
+                    for (item in cartItems) {
+                        if (item.variantBarcode.isBlank() && !PosCartLogic.isFreeGiftLine(item)) {
+                            set.add(item.product.id)
+                        }
+                    }
+                    set
+                }
+            }
+
+            val latestIsWholesale by rememberUpdatedState(isGlobalWholesaleMode)
+            val latestGuardExpired by rememberUpdatedState(guardExpiredBeforeAdd)
+
+            val dispatchTapOutcomeForProduct: (Product, CartItem?, PosCardTapOutcome) -> Unit = remember {
+                { product, cartItem, outcome ->
+                    latestGuardExpired(product) {
+                        when (outcome) {
+                            PosCardTapOutcome.INCREMENT_EXISTING -> {
+                                val existingIdx = cartItems.indexOfFirst {
+                                    it.product.id == product.id &&
+                                        it.variantBarcode.isBlank() &&
+                                        !PosCartLogic.isFreeGiftLine(it)
+                                }
+                                if (existingIdx >= 0) {
+                                    val existing = cartItems[existingIdx]
+                                    cartItems[existingIdx] = existing.copy(
+                                        quantity = PosCartLogic.nextIncrementQty(existing.quantity, existing.unitType)
+                                    )
+                                }
+                            }
+                            PosCardTapOutcome.OPEN_VARIANT_SELECTOR -> {
+                                selectedProductForVariants = product
+                            }
+                            PosCardTapOutcome.OPEN_QUANTITY_POPUP -> {
+                                selectedCartLine = cartItem?.takeIf { it.quantity > 0.0 }
+                                productForQuantityDialog = product
+                                showQuantityDialog = true
+                            }
+                            PosCardTapOutcome.QUICK_ADD_ONE -> {
+                                val quickUnit = PosCartLogic.resolveQuickAddUnit(product)
+                                PosCartLogic.addOrMergeItem(
+                                    cartItems = cartItems,
+                                    product = product,
+                                    unitType = quickUnit,
+                                    quantity = 1.0,
+                                    isGlobalWholesaleMode = latestIsWholesale
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            val onTogglePinStable: (PosProductUiModel) -> Unit = remember(viewModel) {
+                { model -> viewModel.togglePinnedQuickProduct(model.product.id) }
+            }
+            val onPhotoClickStable: (PosProductUiModel) -> Unit = remember {
+                { model -> previewProductPhoto = model.product }
+            }
+            val onCardClickStable: (PosProductUiModel) -> Unit = remember {
+                { model ->
+                    val cartItem = primaryCartItemByProductId[model.product.id]
+                    val isInBill = cartItem != null && cartItem.quantity > 0.0
+                    val outcome = PosCartLogic.resolveProductCardOutcome(
+                        product = model.product,
+                        hasVariants = model.variants.isNotEmpty(),
+                        isAlreadyInCart = isInBill
+                    )
+                    dispatchTapOutcomeForProduct(model.product, cartItem, outcome)
+                }
+            }
+            val onAddClickStable: (PosProductUiModel) -> Unit = remember {
+                { model ->
+                    val cartItem = primaryCartItemByProductId[model.product.id]
+                    val hasStandardLine = model.product.id in standardCartProductIds
+                    val outcome = PosCartLogic.resolveAddButtonOutcome(
+                        product = model.product,
+                        hasVariants = model.variants.isNotEmpty(),
+                        isAlreadyInCart = hasStandardLine
+                    )
+                    dispatchTapOutcomeForProduct(model.product, cartItem, outcome)
+                }
+            }
+            val onIncrementStable: (PosProductUiModel) -> Unit = remember {
+                { model ->
+                    val targetId = primaryCartItemByProductId[model.product.id]?.id
+                    val idx = if (targetId != null) {
+                        cartItems.indexOfFirst { it.id == targetId }
+                    } else {
+                        cartItems.indexOfFirst {
+                            it.product.id == model.product.id &&
+                                it.variantBarcode.isBlank() &&
+                                !PosCartLogic.isFreeGiftLine(it)
+                        }
+                    }
+                    if (idx >= 0) {
+                        val item = cartItems[idx]
+                        cartItems[idx] = item.copy(
+                            quantity = PosCartLogic.nextIncrementQty(item.quantity, item.unitType),
+                            exactSubtotal = null
+                        )
+                    }
+                }
+            }
+            val onDecrementStable: (PosProductUiModel) -> Unit = remember {
+                { model ->
+                    val targetId = primaryCartItemByProductId[model.product.id]?.id
+                    val idx = if (targetId != null) {
+                        cartItems.indexOfFirst { it.id == targetId }
+                    } else {
+                        cartItems.indexOfFirst {
+                            it.product.id == model.product.id &&
+                                it.variantBarcode.isBlank() &&
+                                !PosCartLogic.isFreeGiftLine(it)
+                        }
+                    }
+                    if (idx >= 0) {
+                        val item = cartItems[idx]
+                        val nextQty = PosCartLogic.nextDecrementQty(item.quantity, item.unitType)
+                        if (nextQty <= 1e-6) {
+                            cartItems.removeAt(idx)
+                        } else {
+                            cartItems[idx] = item.copy(quantity = nextQty, exactSubtotal = null)
+                        }
+                    }
+                }
+            }
+            val onSelectChipStable: (PosProductUiModel, Int) -> Unit = remember {
+                { model, chipListIdx ->
+                    val chip = model.preformattedChips.getOrNull(chipListIdx)
+                    if (chip != null) {
+                        if (chip.isBulk) {
+                            val tier = model.visibleBulkTiers.getOrNull(chip.sourceIndex)
+                            if (tier != null) {
+                                val tierUnit = PosCartLogic.resolveSelectableUnitForBulkTier(model.product, tier)
+                                val resolvedCost = if (tier.costPrice > 0.0) {
+                                    tier.costPrice
+                                } else {
+                                    SaleCostCalculator.resolveUnitCost(model.product, tierUnit, tier.barcode)
+                                }
+                                PosCartLogic.addOrMergeItem(
+                                    cartItems = cartItems,
+                                    product = model.product,
+                                    unitType = tierUnit,
+                                    quantity = 1.0,
+                                    variantUnitPrice = tier.unitPrice,
+                                    costPriceOverride = resolvedCost,
+                                    mrpOverride = tier.mrp.takeIf { it > 0.0 },
+                                    variantBarcode = tier.barcode,
+                                    isGlobalWholesaleMode = latestIsWholesale
+                                )
+                            }
+                        } else {
+                            val variant = model.variants.getOrNull(chip.sourceIndex)
+                            if (variant != null) {
+                                val variantUnit = variant.name.ifBlank {
+                                    variant.unitLabel.ifBlank { model.product.unitType }
+                                }
+                                PosCartLogic.addOrMergeItem(
+                                    cartItems = cartItems,
+                                    product = model.product,
+                                    unitType = variantUnit,
+                                    quantity = 1.0,
+                                    variantUnitPrice = variant.unitPrice,
+                                    costPriceOverride = variant.costPrice,
+                                    mrpOverride = variant.mrp,
+                                    variantBarcode = variant.barcode,
+                                    isGlobalWholesaleMode = latestIsWholesale
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .nestedScroll(headerNestedScrollConnection)
+            ) {
+                // Top utility actions, Today's Sales banner, and Quick-Pin strip scroll smoothly out of view
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clipToBounds()
+                        .layout { measurable, constraints ->
+                            val placeable = measurable.measure(constraints)
+                            val maxH = placeable.height.toFloat()
+                            headerScrollState.maxHeightPx = maxH
+                            val clampedOffset = headerScrollState.offsetPx.coerceIn(-maxH, 0f)
+                            val visibleHeight = (placeable.height + clampedOffset.roundToInt()).coerceIn(0, placeable.height)
+                            layout(placeable.width, visibleHeight) {
+                                placeable.placeRelative(0, clampedOffset.roundToInt())
+                            }
+                        }
+                ) {
+                    collapsibleToolsHeaderContent()
+                }
+
+                // Search bar + Voice + Scan + Category chips remain pinned at the top while scrolling
+                pinnedSearchAndCategoriesContent()
+
+                val density = LocalDensity.current
+                var gridContainerWidthDp by remember { mutableIntStateOf(0) }
+                val gridColumnCount = when {
+                    isExpanded -> 5
+                    isTablet && gridContainerWidthDp >= 560 -> 3
+                    else -> 2
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .onSizeChanged { intSize ->
+                            val widthDp = with(density) { intSize.width.toDp().value.toInt() }
+                            if (widthDp != gridContainerWidthDp) {
+                                gridContainerWidthDp = widthDp
+                            }
+                        }
+                ) {
+                    LazyVerticalGrid(
+                        state = gridState,
+                        columns = GridCells.Fixed(gridColumnCount),
+                        contentPadding = PaddingValues(
+                            start = if (isExpanded) 8.dp else 10.dp,
+                            end = if (isExpanded) 8.dp else 10.dp,
+                            top = 6.dp,
+                            bottom = if (!isExpanded && hasCartItems) 84.dp else 16.dp
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(if (isExpanded) 6.dp else 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (isExpanded) 6.dp else 8.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        if (filteredModels.isEmpty()) {
+                            item(key = "pos_empty_products", span = { GridItemSpan(maxLineSpan) }) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 48.dp, horizontal = 16.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
                                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                         Icon(imageVector = Icons.Default.Inventory2, contentDescription = null, tint = Color.Gray, modifier = Modifier.size(54.dp))
                                         Spacer(modifier = Modifier.height(10.dp))
@@ -1353,161 +1910,30 @@ fun PosScreen(
                                             )
                                         }
                                     }
-                            }
-                        }
-                    } else {
-                        items(filteredProducts, key = { it.id }) { product ->
-                            val cartItem = cartItems.find {
-                                it.product.id == product.id &&
-                                    it.variantBarcode.isBlank() &&
-                                    !PosCartLogic.isFreeGiftLine(it)
-                            } ?: cartItems.find {
-                                it.product.id == product.id && !PosCartLogic.isFreeGiftLine(it)
-                            }
-                            val dispatchTapOutcome: (PosCardTapOutcome) -> Unit = { outcome ->
-                                when (outcome) {
-                                    PosCardTapOutcome.INCREMENT_EXISTING -> {
-                                        val existingIdx = cartItems.indexOfFirst {
-                                            it.product.id == product.id &&
-                                                it.variantBarcode.isBlank() &&
-                                                !PosCartLogic.isFreeGiftLine(it)
-                                        }
-                                        if (existingIdx >= 0) {
-                                            val existing = cartItems[existingIdx]
-                                            cartItems[existingIdx] = existing.copy(
-                                                quantity = PosCartLogic.nextIncrementQty(existing.quantity, existing.unitType)
-                                            )
-                                        }
-                                    }
-                                    PosCardTapOutcome.OPEN_VARIANT_SELECTOR -> {
-                                        selectedProductForVariants = product
-                                    }
-                                    PosCardTapOutcome.OPEN_QUANTITY_POPUP -> {
-                                        selectedCartLine = cartItem?.takeIf { it.quantity > 0.0 }
-                                        productForQuantityDialog = product
-                                        showQuantityDialog = true
-                                    }
-                                    PosCardTapOutcome.QUICK_ADD_ONE -> {
-                                        val quickUnit = PosCartLogic.resolveQuickAddUnit(product)
-                                        PosCartLogic.addOrMergeItem(
-                                            cartItems = cartItems,
-                                            product = product,
-                                            unitType = quickUnit,
-                                            quantity = 1.0,
-                                            isGlobalWholesaleMode = isGlobalWholesaleMode
-                                        )
-                                    }
                                 }
                             }
-
-                            PosProductGridCard(
-                                product = product,
-                                cartItem = cartItem,
-                                isBn = isBn,
-                                isCompactFiveCol = isExpanded,
-                                isPinned = product.id in pinnedQuickProductIds,
-                                onTogglePin = { viewModel.togglePinnedQuickProduct(product.id) },
-                                onCardClick = {
-                                    val variants = parsePosBarcodeVariants(product)
-                                    val isInBill = cartItem != null && cartItem.quantity > 0.0
-                                    val outcome = PosCartLogic.resolveProductCardOutcome(
-                                        product = product,
-                                        hasVariants = variants.isNotEmpty(),
-                                        isAlreadyInCart = isInBill
-                                    )
-                                    dispatchTapOutcome(outcome)
-                                },
-                                onAddClick = {
-                                    val variants = parsePosBarcodeVariants(product)
-                                    val hasStandardLine = cartItems.any {
-                                        it.product.id == product.id &&
-                                            it.variantBarcode.isBlank() &&
-                                            !PosCartLogic.isFreeGiftLine(it)
-                                    }
-                                    val outcome = PosCartLogic.resolveAddButtonOutcome(
-                                        product = product,
-                                        hasVariants = variants.isNotEmpty(),
-                                        isAlreadyInCart = hasStandardLine
-                                    )
-                                    dispatchTapOutcome(outcome)
-                                },
-                                onPhotoClick = { previewProductPhoto = product },
-                                onIncrement = {
-                                    val targetId = cartItem?.id
-                                    val idx = if (targetId != null) {
-                                        cartItems.indexOfFirst { it.id == targetId }
-                                    } else {
-                                        cartItems.indexOfFirst {
-                                            it.product.id == product.id &&
-                                                it.variantBarcode.isBlank() &&
-                                                !PosCartLogic.isFreeGiftLine(it)
-                                        }
-                                    }
-                                    if (idx >= 0) {
-                                        val item = cartItems[idx]
-                                        cartItems[idx] = item.copy(
-                                            quantity = PosCartLogic.nextIncrementQty(item.quantity, item.unitType),
-                                            exactSubtotal = null
-                                        )
-                                    }
-                                },
-                                onDecrement = {
-                                    val targetId = cartItem?.id
-                                    val idx = if (targetId != null) {
-                                        cartItems.indexOfFirst { it.id == targetId }
-                                    } else {
-                                        cartItems.indexOfFirst {
-                                            it.product.id == product.id &&
-                                                it.variantBarcode.isBlank() &&
-                                                !PosCartLogic.isFreeGiftLine(it)
-                                        }
-                                    }
-                                    if (idx >= 0) {
-                                        val item = cartItems[idx]
-                                        val nextQty = PosCartLogic.nextDecrementQty(item.quantity, item.unitType)
-                                        if (nextQty <= 1e-6) {
-                                            cartItems.removeAt(idx)
-                                        } else {
-                                            cartItems[idx] = item.copy(quantity = nextQty, exactSubtotal = null)
-                                        }
-                                    }
-                                },
-                                onSelectVariantChip = { variant ->
-                                    val variantUnit = variant.name.ifBlank {
-                                        variant.unitLabel.ifBlank { product.unitType }
-                                    }
-                                    PosCartLogic.addOrMergeItem(
-                                        cartItems = cartItems,
-                                        product = product,
-                                        unitType = variantUnit,
-                                        quantity = 1.0,
-                                        variantUnitPrice = variant.unitPrice,
-                                        costPriceOverride = variant.costPrice,
-                                        mrpOverride = variant.mrp,
-                                        variantBarcode = variant.barcode,
-                                        isGlobalWholesaleMode = isGlobalWholesaleMode
-                                    )
-                                },
-                                onSelectBulkChip = { tier ->
-                                    val tierUnit = PosCartLogic.resolveSelectableUnitForBulkTier(product, tier)
-                                    val resolvedCost = if (tier.costPrice > 0.0) {
-                                        tier.costPrice
-                                    } else {
-                                        SaleCostCalculator.resolveUnitCost(product, tierUnit, tier.barcode)
-                                    }
-                                    PosCartLogic.addOrMergeItem(
-                                        cartItems = cartItems,
-                                        product = product,
-                                        unitType = tierUnit,
-                                        quantity = 1.0,
-                                        variantUnitPrice = tier.unitPrice,
-                                        costPriceOverride = resolvedCost,
-                                        mrpOverride = tier.mrp.takeIf { it > 0.0 },
-                                        variantBarcode = tier.barcode,
-                                        isGlobalWholesaleMode = isGlobalWholesaleMode
-                                    )
-                                }
-                            )
+                        } else {
+                            items(
+                                items = filteredModels,
+                                key = { it.product.id },
+                                contentType = { "pos_product_card" }
+                            ) { model ->
+                                val badgeState = cartBadgeInfoByProductId[model.product.id]
+                                PosProductGridCard(
+                                    model = model,
+                                    cartBadgeState = badgeState,
+                                    isBn = isBn,
+                                    isCompactFiveCol = isExpanded,
+                                    isPinned = model.product.id in pinnedQuickProductIds,
+                                    onTogglePin = onTogglePinStable,
+                                    onCardClick = onCardClickStable,
+                                    onAddClick = onAddClickStable,
+                                    onPhotoClick = onPhotoClickStable,
+                                    onIncrement = onIncrementStable,
+                                    onDecrement = onDecrementStable,
+                                    onSelectChip = onSelectChipStable
+                                )
+                            }
                         }
                     }
                 }
@@ -1549,6 +1975,10 @@ fun PosScreen(
                 highlightCustomerError = highlightCustomerError ||
                     PosCreditSaleLogic.isCreditMissingCustomer(selectedPaymentMode, selectedCustomer),
                 onBackToProducts = { selectedPosTab = 0 },
+                onScanBarcode = {
+                    scannerSingleScanOnly = true
+                    showBarcodeScanner = true
+                },
                 onSelectPaymentMode = { mode ->
                     viewModel.onPosPaymentModeChanged(mode, currentNetPayable = finalTotal)
                     if (mode.equals(PosCreditSaleLogic.PAYMENT_MODE_CREDIT, ignoreCase = true) && selectedCustomer == null) {
@@ -2142,18 +2572,23 @@ fun PosScreen(
     // Dialog: POS Barcode & QR Scanner (720p, Continuous Auto-Focus, Center Crop, Instant Local Lookup)
     if (showBarcodeScanner) {
         BarcodeScannerDialog(
-            onDismissRequest = { showBarcodeScanner = false },
-            initialMultiScan = StorePreferences.isScannerContinuousModeEnabled(context),
+            onDismissRequest = {
+                showBarcodeScanner = false
+                scannerSingleScanOnly = false
+            },
+            initialMultiScan = if (scannerSingleScanOnly) false else StorePreferences.isScannerContinuousModeEnabled(context),
             cartTotal = finalTotal,
             cartItemCount = cartItems.size,
             onDoneToCart = {
                 showBarcodeScanner = false
+                scannerSingleScanOnly = false
                 if (!isExpanded) {
                     selectedPosTab = 1
                 }
             },
             onAddNewProduct = { unknownBarcode ->
                 showBarcodeScanner = false
+                scannerSingleScanOnly = false
                 barcodeToCreateProduct = unknownBarcode
             },
             preCheckSuccessForBeep = { scannedCode ->
@@ -2174,8 +2609,31 @@ fun PosScreen(
                     )
                 ) {
                     is PosScanResolution.AddedToCart -> {
-                        if (!isMultiScan) {
+                        val scannedProd = outcome.cartItem.product
+                        val expiredInfo = resolveExpiredState(scannedProd)
+                        if (expiredInfo != null) {
                             showBarcodeScanner = false
+                            scannerSingleScanOnly = false
+                            pendingExpiredGuard = PendingExpiredPosGuard(
+                                product = scannedProd,
+                                batch = expiredInfo.second,
+                                parsedExpiry = expiredInfo.first,
+                                onProceedAnyway = {},
+                                onCancelRemove = {
+                                    val idx = cartItems.indexOfFirst { it.id == outcome.cartItem.id }
+                                    if (idx >= 0) {
+                                        val cur = cartItems[idx]
+                                        if (cur.quantity <= 1.0005) {
+                                            cartItems.removeAt(idx)
+                                        } else {
+                                            cartItems[idx] = cur.copy(quantity = (cur.quantity - 1.0).coerceAtLeast(0.0))
+                                        }
+                                    }
+                                }
+                            )
+                        } else if (!isMultiScan || scannerSingleScanOnly) {
+                            showBarcodeScanner = false
+                            scannerSingleScanOnly = false
                         }
                         BarcodeScanFeedback.Matched(
                             barcode = outcome.barcode,
@@ -2292,6 +2750,18 @@ fun PosScreen(
             staffId = billStaffId,
             staffName = billStaffName,
             onDismissRequest = { showGallaDialog = false }
+        )
+    }
+
+    if (showMoneyOverviewDialog) {
+        MoneyOverviewDialog(
+            viewModel = viewModel,
+            liveGallaSummary = liveGallaSummary,
+            onOpenGallaRegister = {
+                showMoneyOverviewDialog = false
+                showGallaDialog = true
+            },
+            onDismissRequest = { showMoneyOverviewDialog = false }
         )
     }
 
@@ -2789,6 +3259,63 @@ fun PosScreen(
         )
     }
 
+    // Dialog: POS Expired Item Cashier Guard
+    pendingExpiredGuard?.let { guard ->
+        com.example.ui.components.PosExpiredItemWarningDialog(
+            product = guard.product,
+            batch = guard.batch,
+            formattedExpiryDate = guard.parsedExpiry.formattedDate,
+            daysOverdue = -(guard.parsedExpiry.daysRemaining),
+            isBn = isBn,
+            onCancelDontSell = {
+                guard.onCancelRemove?.invoke()
+                pendingExpiredGuard = null
+            },
+            onUpdateExpiry = {
+                guard.onCancelRemove?.invoke()
+                posQuickExpiryTarget = guard.product to guard.batch
+                pendingExpiredGuard = null
+            },
+            onSellAnyway = {
+                guard.onProceedAnyway()
+                pendingExpiredGuard = null
+            }
+        )
+    }
+
+    // Dialog: Inline Quick Expiry Update from POS
+    posQuickExpiryTarget?.let { (targetProd, targetBatch) ->
+        com.example.ui.components.ExpiryQuickDateDialog(
+            product = targetProd,
+            batch = targetBatch,
+            currentExpiryDate = targetBatch?.expiryDate?.ifBlank { targetProd.expiryDate } ?: targetProd.expiryDate,
+            isBn = isBn,
+            onSaveExpiry = { newDate ->
+                viewModel.updateQuickExpiry(targetProd.id, targetBatch?.id, newDate) { res ->
+                    val msg = if (res.isSuccess) {
+                        if (isBn) "মেয়াদ আপডেট হয়েছে" else "Expiry date updated"
+                    } else {
+                        res.exceptionOrNull()?.message ?: "Failed to update expiry"
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+                posQuickExpiryTarget = null
+            },
+            onClearExpiry = {
+                viewModel.updateQuickExpiry(targetProd.id, targetBatch?.id, "") { res ->
+                    val msg = if (res.isSuccess) {
+                        if (isBn) "মেয়াদের তারিখ মুছে ফেলা হয়েছে" else "Expiry date cleared"
+                    } else {
+                        res.exceptionOrNull()?.message ?: "Failed to clear expiry"
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+                posQuickExpiryTarget = null
+            },
+            onDismissRequest = { posQuickExpiryTarget = null }
+        )
+    }
+
     // Dialog: Held Bills
     if (showHeldBillsDialog) {
         val resumingHeldBillId by viewModel.heldBillResumeInFlightId.collectAsState()
@@ -3117,62 +3644,65 @@ fun PosScreen(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+private data class PendingExpiredPosGuard(
+    val product: Product,
+    val batch: com.example.data.model.ProductBatch?,
+    val parsedExpiry: com.example.util.ParsedExpiry,
+    val onProceedAnyway: () -> Unit,
+    val onCancelRemove: (() -> Unit)? = null
+)
+
 @Composable
 private fun PosProductGridCard(
-    product: Product,
-    cartItem: CartItem?,
+    model: PosProductUiModel,
+    cartBadgeState: PosCardCartBadgeState?,
     isBn: Boolean,
     isCompactFiveCol: Boolean = false,
     isPinned: Boolean = false,
-    onTogglePin: (() -> Unit)? = null,
-    onCardClick: () -> Unit,
-    onAddClick: () -> Unit,
-    onPhotoClick: () -> Unit,
-    onIncrement: () -> Unit,
-    onDecrement: () -> Unit,
-    onSelectVariantChip: ((BarcodeVariant) -> Unit)? = null,
-    onSelectBulkChip: ((ProductVariantRecord) -> Unit)? = null
+    onTogglePin: (PosProductUiModel) -> Unit,
+    onCardClick: (PosProductUiModel) -> Unit,
+    onAddClick: (PosProductUiModel) -> Unit,
+    onPhotoClick: (PosProductUiModel) -> Unit,
+    onIncrement: (PosProductUiModel) -> Unit,
+    onDecrement: (PosProductUiModel) -> Unit,
+    onSelectChip: (PosProductUiModel, Int) -> Unit
 ) {
+    val product = model.product
     val hasPhoto = product.imageUri.isNotBlank()
-    val variants = remember(product.barcodeVariantsJson, product.sellingPrice, product.costPrice, product.mrp) {
-        parsePosBarcodeVariants(product)
-    }
-    val bulkTiers = remember(product.bulkUnitType, product.bulkQuantity, product.bulkPrice, product.barcodeVariantsJson) {
-        ProductVariantParser.parseBulkTiers(product)
-    }
+    val variants = model.variants
+    val expiryBadge = model.expiryBadge
 
     val appColors = MaterialTheme.appColors
-    val isInCart = cartItem != null && cartItem.quantity > 0.0
-    val isOutOfStock = product.currentStock <= 0.0
-    val isLowStock = !isOutOfStock && product.currentStock <= product.lowStockThreshold
+    val isInCart = cartBadgeState != null
+    val isOutOfStock = model.isOutOfStock
+    val isLowStock = model.isLowStock
 
     Card(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable { onCardClick() }
+            .clickable { onCardClick(model) }
             .testTag("pos_product_${product.id}"),
-        shape = RoundedCornerShape(12.dp),
+        shape = PosCardShape,
         colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
         border = if (isInCart) BorderStroke(1.5.dp, appColors.successGreen)
         else BorderStroke(1.dp, appColors.cardBorder),
-        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
     ) {
-        Column {
-            if (isInCart) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            if (cartBadgeState != null) {
                 Surface(
                     color = PosSuccessGreen,
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 1.5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        val qtyFmt = formatPosStockValue(cartItem!!.quantity)
                         Text(
-                            text = "In Bill: $qtyFmt ${cartItem.unitType}",
+                            text = cartBadgeState.inBillBannerText,
                             color = Color.White,
-                            fontSize = if (isCompactFiveCol) 10.5.sp else 11.sp,
+                            fontSize = 10.sp,
+                            lineHeight = 12.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
@@ -3181,31 +3711,35 @@ private fun PosProductGridCard(
                 }
             }
 
-            Column(modifier = Modifier.padding(if (isCompactFiveCol) 7.dp else 8.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(if (isCompactFiveCol) 6.dp else 7.dp)
+            ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.Top
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(if (isCompactFiveCol) 40.dp else 48.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .size(if (isCompactFiveCol) 36.dp else 38.dp)
+                            .clip(PosThumbShape)
                             .background(appColors.elevatedSurface)
                             .then(
                                 if (hasPhoto) {
                                     Modifier
-                                        .clickable { onPhotoClick() }
+                                        .clickable { onPhotoClick(model) }
                                         .testTag("pos_product_photo_${product.id}")
                                 } else Modifier
                             ),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (product.imageUri.isNotBlank()) {
+                        if (hasPhoto) {
                             com.example.ui.components.SafeBase64OrAsyncImage(
                                 imageData = product.imageUri,
                                 contentDescription = product.nameEn,
                                 contentScale = ContentScale.Crop,
-                                maxDimensionPx = 192,
+                                maxDimensionPx = 128,
                                 preferRgb565 = true,
                                 modifier = Modifier.fillMaxSize(),
                                 fallbackContent = {
@@ -3213,7 +3747,7 @@ private fun PosProductGridCard(
                                         imageVector = Icons.Default.Inventory2,
                                         contentDescription = null,
                                         tint = appColors.textMuted,
-                                        modifier = Modifier.size(if (isCompactFiveCol) 20.dp else 24.dp)
+                                        modifier = Modifier.size(if (isCompactFiveCol) 18.dp else 20.dp)
                                     )
                                 }
                             )
@@ -3222,7 +3756,7 @@ private fun PosProductGridCard(
                                 imageVector = Icons.Default.Inventory2,
                                 contentDescription = null,
                                 tint = appColors.textMuted,
-                                modifier = Modifier.size(if (isCompactFiveCol) 20.dp else 24.dp)
+                                modifier = Modifier.size(if (isCompactFiveCol) 18.dp else 20.dp)
                             )
                         }
                     }
@@ -3230,24 +3764,21 @@ private fun PosProductGridCard(
                     Spacer(modifier = Modifier.width(6.dp))
 
                     Column(modifier = Modifier.weight(1f)) {
-                        val primaryName = if (product.nameBn.isNotBlank()) product.nameBn else product.nameEn
-                        val secondaryName = if (product.nameBn.isNotBlank()) product.nameEn else ""
-
                         Text(
-                            text = primaryName,
+                            text = model.primaryName,
                             fontWeight = FontWeight.Bold,
-                            fontSize = if (isCompactFiveCol) 12.sp else 13.sp,
-                            lineHeight = if (isCompactFiveCol) 14.sp else 16.sp,
+                            fontSize = if (isCompactFiveCol) 11.5.sp else 12.5.sp,
+                            lineHeight = if (isCompactFiveCol) 13.5.sp else 14.5.sp,
                             color = appColors.textPrimary,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
 
-                        if (secondaryName.isNotBlank() && secondaryName != primaryName) {
+                        if (model.secondaryName.isNotBlank() && model.secondaryName != model.primaryName) {
                             Text(
-                                text = secondaryName,
-                                fontSize = if (isCompactFiveCol) 10.sp else 11.sp,
-                                lineHeight = 13.sp,
+                                text = model.secondaryName,
+                                fontSize = if (isCompactFiveCol) 9.5.sp else 10.sp,
+                                lineHeight = 11.5.sp,
                                 color = appColors.textSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -3255,254 +3786,230 @@ private fun PosProductGridCard(
                         }
                     }
 
-                    if (onTogglePin != null) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .clickable { onTogglePin() }
-                                .testTag("pos_pin_toggle_${product.id}")
-                        ) {
-                            Icon(
-                                imageVector = if (isPinned) Icons.Default.PushPin else Icons.Outlined.PushPin,
-                                contentDescription = if (isPinned) {
-                                    if (isBn) "পিন সরান" else "Unpin quick item"
-                                } else {
-                                    if (isBn) "পিন করুন" else "Pin to quick strip"
-                                },
-                                tint = if (isPinned) appColors.warningAccent else appColors.textMuted,
-                                modifier = Modifier.size(15.dp)
-                            )
-                        }
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .clickable { onTogglePin(model) }
+                            .testTag("pos_pin_toggle_${product.id}")
+                    ) {
+                        Icon(
+                            imageVector = if (isPinned) Icons.Default.PushPin else Icons.Outlined.PushPin,
+                            contentDescription = if (isPinned) {
+                                if (isBn) "পিন সরান" else "Unpin quick item"
+                            } else {
+                                if (isBn) "পিন করুন" else "Pin to quick strip"
+                            },
+                            tint = if (isPinned) appColors.warningAccent else appColors.textMuted,
+                            modifier = Modifier.size(13.dp)
+                        )
                     }
                 }
 
-                if (isLowStock || variants.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    FlowRow(
+                val expiryLabel = if (isBn) model.expiryChipLabelBn else model.expiryChipLabelEn
+                if (isLowStock || variants.isNotEmpty() || expiryLabel != null) {
+                    Spacer(modifier = Modifier.height(3.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        if (expiryLabel != null && expiryBadge != null) {
+                            val isExpired = expiryBadge.urgency == com.example.util.ExpiryUrgency.EXPIRED
+                            val chipBg = if (isExpired) Color(0xFFDC2626) else appColors.lightGoldTint
+                            val chipText = if (isExpired) Color.White else appColors.warningAccent
+                            Surface(
+                                shape = PosBadgeShape,
+                                color = chipBg,
+                                border = if (isExpired) null else BorderStroke(1.dp, appColors.warningAccent.copy(alpha = 0.5f))
+                            ) {
+                                Text(
+                                    text = expiryLabel,
+                                    color = chipText,
+                                    fontSize = 8.5.sp,
+                                    lineHeight = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
                         if (isLowStock) {
                             Surface(
-                                shape = RoundedCornerShape(4.dp),
+                                shape = PosBadgeShape,
                                 color = appColors.lightRedTint,
                                 border = BorderStroke(1.dp, appColors.dangerAccent.copy(alpha = 0.45f))
                             ) {
                                 Text(
                                     text = "Low",
                                     color = appColors.dangerAccent,
-                                    fontSize = 9.5.sp,
+                                    fontSize = 8.5.sp,
+                                    lineHeight = 10.sp,
                                     fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                                 )
                             }
                         }
                         if (variants.isNotEmpty()) {
                             Surface(
-                                shape = RoundedCornerShape(4.dp),
+                                shape = PosBadgeShape,
                                 color = appColors.elevatedSurface,
                                 border = BorderStroke(1.dp, appColors.cardBorder)
                             ) {
                                 Text(
-                                    text = "${variants.size} Variant${if (variants.size > 1) "s" else ""}",
+                                    text = "${variants.size} Var${if (variants.size > 1) "s" else ""}",
                                     color = MaterialTheme.colorScheme.primary,
-                                    fontSize = 9.5.sp,
+                                    fontSize = 8.5.sp,
+                                    lineHeight = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                                 )
                             }
                         }
                     }
                 }
 
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(3.dp))
 
                 Text(
-                    text = "₹${"%.2f".format(product.sellingPrice)} / ${product.unitType}",
+                    text = model.formattedRetailPrice,
                     fontWeight = FontWeight.Bold,
-                    fontSize = if (isCompactFiveCol) 12.sp else 13.sp,
+                    fontSize = if (isCompactFiveCol) 11.5.sp else 12.5.sp,
+                    lineHeight = 14.sp,
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
 
-                val secType = product.secondaryUnitType.trim()
-                if (secType.isNotBlank() && product.secondaryUnitRatio > 1.0) {
-                    val secPrice = if (product.boxPrice > 0) product.boxPrice else (product.sellingPrice * product.secondaryUnitRatio)
+                val secOrBoxLine = model.formattedBoxLine ?: model.formattedSecondaryLine
+                val extraSecondaryLine = if (model.formattedBoxLine != null) model.formattedSecondaryLine else null
+                if (extraSecondaryLine != null) {
                     Text(
-                        text = "$secType: ₹${formatPosStockValue(secPrice)} (${formatPosStockValue(product.secondaryUnitRatio)} ${product.unitType}s)",
-                        fontSize = 10.5.sp,
-                        lineHeight = 13.sp,
+                        text = extraSecondaryLine,
+                        fontSize = 9.5.sp,
+                        lineHeight = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = appColors.tierAccent,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                val bulkType = product.bulkUnitType.trim()
-                val visibleBulkTiers = remember(bulkTiers, secType, product.secondaryUnitRatio) {
-                    bulkTiers.filter { tier ->
-                        tier.packQty > 0.0 && tier.unitPrice > 0.0 &&
-                            !(secType.isNotBlank() &&
-                                tier.unitLabel.equals(secType, ignoreCase = true) &&
-                                kotlin.math.abs(tier.packQty - product.secondaryUnitRatio) < 1e-4)
-                    }
-                }
-
-                if (visibleBulkTiers.isNotEmpty() || variants.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(4.dp))
-                    val maxChips = if (isCompactFiveCol) 2 else 3
-                    val totalSpecialCount = visibleBulkTiers.size + variants.size
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(3.dp)
-                    ) {
-                        var shownCount = 0
-                        visibleBulkTiers.forEachIndexed { idx, tier ->
-                            if (shownCount < maxChips) {
-                                shownCount++
-                                Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = appColors.bottomBarSelectedPill,
-                                    border = BorderStroke(1.dp, appColors.tierAccent.copy(alpha = 0.35f)),
-                                    modifier = Modifier
-                                        .clickable {
-                                            if (onSelectBulkChip != null) onSelectBulkChip(tier) else onCardClick()
-                                        }
-                                        .testTag("pos_bulk_chip_${product.id}_$idx")
-                                ) {
-                                    Text(
-                                        text = ProductVariantParser.formatChipLabel(tier, product.unitType),
-                                        fontSize = 9.5.sp,
-                                        lineHeight = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = appColors.tierAccent,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                                    )
-                                }
-                            }
-                        }
-                        variants.forEachIndexed { idx, variant ->
-                            if (shownCount < maxChips) {
-                                shownCount++
-                                val variantRec = ProductVariantRecord(
-                                    barcode = variant.barcode,
-                                    name = variant.name,
-                                    unitPrice = variant.unitPrice,
-                                    costPrice = variant.costPrice,
-                                    mrp = variant.mrp,
-                                    packQty = variant.packQty,
-                                    unitLabel = variant.unitLabel,
-                                    tierType = ProductVariantParser.TIER_TYPE_VARIANT
-                                )
-                                Surface(
-                                    shape = RoundedCornerShape(6.dp),
-                                    color = appColors.elevatedSurface,
-                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
-                                    modifier = Modifier
-                                        .clickable {
-                                            if (onSelectVariantChip != null) onSelectVariantChip(variant) else onCardClick()
-                                        }
-                                        .testTag("pos_variant_chip_${product.id}_$idx")
-                                ) {
-                                    Text(
-                                        text = ProductVariantParser.formatChipLabel(variantRec, product.unitType),
-                                        fontSize = 9.5.sp,
-                                        lineHeight = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                                    )
-                                }
-                            }
-                        }
-                        val remaining = (totalSpecialCount - shownCount).coerceAtLeast(0)
-                        if (remaining > 0) {
-                            Surface(
-                                shape = RoundedCornerShape(6.dp),
-                                color = appColors.elevatedSurface,
-                                border = BorderStroke(1.dp, appColors.cardBorder),
-                                modifier = Modifier.clickable { onCardClick() }
-                            ) {
-                                Text(
-                                    text = "+$remaining",
-                                    fontSize = 9.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = appColors.textSecondary,
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-
-                if (product.piecesPerBox > 0 && product.boxPrice > 0.0 &&
-                    !secType.equals("box", ignoreCase = true) && !bulkType.equals("box", ignoreCase = true)
-                ) {
-                    Text(
-                        text = "box: ₹${formatPosStockValue(product.boxPrice)} (${product.piecesPerBox} pcs)",
-                        fontSize = 10.5.sp,
-                        lineHeight = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = appColors.tierAccent,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                if (product.wholesalePrice > 0.0) {
-                    Text(
-                        text = "WS: ₹${formatPosStockValue(product.wholesalePrice)}",
-                        fontSize = 10.5.sp,
-                        lineHeight = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = appColors.successGreen,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
 
+                if (secOrBoxLine != null || model.formattedWholesaleLine != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (secOrBoxLine != null) {
+                            Text(
+                                text = secOrBoxLine,
+                                fontSize = 9.5.sp,
+                                lineHeight = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = appColors.tierAccent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                        }
+                        if (model.formattedWholesaleLine != null) {
+                            Text(
+                                text = model.formattedWholesaleLine,
+                                fontSize = 9.5.sp,
+                                lineHeight = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = appColors.successGreen,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                val chips = model.preformattedChips
+                if (chips.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(3.dp))
+                    val maxChips = if (isCompactFiveCol) 2 else 3
+                    val shownLimit = minOf(maxChips, chips.size)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        for (idx in 0 until shownLimit) {
+                            val chip = chips[idx]
+                            val tagPrefix = if (chip.isBulk) "pos_bulk_chip" else "pos_variant_chip"
+                            Surface(
+                                shape = PosChipShape,
+                                color = if (chip.isBulk) appColors.bottomBarSelectedPill else appColors.elevatedSurface,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (chip.isBulk) appColors.tierAccent.copy(alpha = 0.35f)
+                                    else MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                                ),
+                                modifier = Modifier
+                                    .weight(1f, fill = false)
+                                    .clickable { onSelectChip(model, idx) }
+                                    .testTag("${tagPrefix}_${product.id}_${chip.sourceIndex}")
+                            ) {
+                                Text(
+                                    text = chip.label,
+                                    fontSize = 8.5.sp,
+                                    lineHeight = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (chip.isBulk) appColors.tierAccent else MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.5.dp)
+                                )
+                            }
+                        }
+                        val remaining = chips.size - shownLimit
+                        if (remaining > 0) {
+                            Surface(
+                                shape = PosChipShape,
+                                color = appColors.elevatedSurface,
+                                border = BorderStroke(1.dp, appColors.cardBorder),
+                                modifier = Modifier.clickable { onCardClick(model) }
+                            ) {
+                                Text(
+                                    text = "+$remaining",
+                                    fontSize = 8.5.sp,
+                                    lineHeight = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = appColors.textSecondary,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.5.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
                 Spacer(modifier = Modifier.height(6.dp))
 
-                // Bottom row: stock text on left (wraps cleanly, never cut off) + action (+ Add or inline stepper) on right
-                val stockFormatted = formatPosStockValue(product.currentStock)
-                val stockUnit = if (product.unitType.equals("piece", ignoreCase = true)) {
-                    if (isOutOfStock) "pcs" else "pieces"
-                } else {
-                    product.unitType
-                }
-                val stockText = when {
-                    isOutOfStock -> "Stock: 0 ${if (product.unitType.equals("piece", ignoreCase = true)) "pcs" else product.unitType}"
-                    product.secondaryUnitRatio > 1.0 -> {
-                        val packets = (product.currentStock / product.secondaryUnitRatio).toInt()
-                        "Stock: $stockFormatted $stockUnit (≈ $packets ${product.secondaryUnitType})"
-                    }
-                    else -> "Stock: $stockFormatted $stockUnit"
-                }
-
+                // Compact bottom row: stock text on left + action (+ Add or inline stepper) on right
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Text(
-                        text = stockText,
-                        fontSize = 10.sp,
-                        lineHeight = 12.sp,
+                        text = model.formattedStock,
+                        fontSize = 9.5.sp,
+                        lineHeight = 11.sp,
                         color = if (isOutOfStock || isLowStock) appColors.dangerAccent else appColors.textSecondary,
                         fontWeight = if (isOutOfStock || isLowStock) FontWeight.Bold else FontWeight.Normal,
-                        softWrap = true,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
 
-                    if (isInCart) {
+                    if (cartBadgeState != null) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(3.dp)
@@ -3511,8 +4018,8 @@ private fun PosProductGridCard(
                                 shape = CircleShape,
                                 color = appColors.lightRedTint,
                                 modifier = Modifier
-                                    .size(24.dp)
-                                    .clickable { onDecrement() }
+                                    .size(22.dp)
+                                    .clickable { onDecrement(model) }
                                     .testTag("pos_dec_${product.id}")
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
@@ -3520,24 +4027,23 @@ private fun PosProductGridCard(
                                         imageVector = Icons.Default.Remove,
                                         contentDescription = "Decrease quantity",
                                         tint = appColors.dangerAccent,
-                                        modifier = Modifier.size(13.dp)
+                                        modifier = Modifier.size(12.dp)
                                     )
                                 }
                             }
 
                             Surface(
-                                shape = RoundedCornerShape(5.dp),
+                                shape = PosQtyPillShape,
                                 color = appColors.lightGreenTint,
                                 border = BorderStroke(1.dp, appColors.selectedQuickCashBg)
                             ) {
-                                val formattedQty = formatPosStockValue(cartItem!!.quantity)
                                 Text(
-                                    text = formattedQty,
-                                    fontSize = 11.sp,
+                                    text = cartBadgeState.qtyDisplayText,
+                                    fontSize = 10.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = appColors.successGreen,
                                     maxLines = 1,
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.5.dp)
                                 )
                             }
 
@@ -3545,8 +4051,8 @@ private fun PosProductGridCard(
                                 shape = CircleShape,
                                 color = PosSuccessGreen,
                                 modifier = Modifier
-                                    .size(24.dp)
-                                    .clickable { onIncrement() }
+                                    .size(22.dp)
+                                    .clickable { onIncrement(model) }
                                     .testTag("pos_inc_${product.id}")
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
@@ -3554,34 +4060,34 @@ private fun PosProductGridCard(
                                         imageVector = Icons.Default.Add,
                                         contentDescription = "Increase quantity",
                                         tint = Color.White,
-                                        modifier = Modifier.size(13.dp)
+                                        modifier = Modifier.size(12.dp)
                                     )
                                 }
                             }
                         }
                     } else {
                         Surface(
-                            shape = RoundedCornerShape(7.dp),
+                            shape = PosAddBtnShape,
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier
-                                .clickable { onAddClick() }
+                                .clickable { onAddClick(model) }
                                 .testTag("pos_add_${product.id}")
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Add,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onPrimary,
-                                    modifier = Modifier.size(12.dp)
+                                    modifier = Modifier.size(11.dp)
                                 )
                                 Spacer(modifier = Modifier.width(2.dp))
                                 Text(
                                     text = if (isBn) "যোগ" else "Add",
                                     color = MaterialTheme.colorScheme.onPrimary,
-                                    fontSize = 11.sp,
+                                    fontSize = 10.5.sp,
                                     fontWeight = FontWeight.Bold
                                 )
                             }
@@ -3970,6 +4476,7 @@ private fun PosCartView(
     isCompletingSale: Boolean = false,
     highlightCustomerError: Boolean = false,
     onBackToProducts: () -> Unit,
+    onScanBarcode: () -> Unit = {},
     onSelectPaymentMode: (String) -> Unit,
     onCashReceivedChange: (String?) -> Unit,
     onSplitInputsChange: (String, String) -> Unit,
@@ -4008,7 +4515,7 @@ private fun PosCartView(
 
     Column(modifier = Modifier.fillMaxSize()) {
 
-        // Header: ← Current Bill N     [Hold] [+ Add]
+        // Header: ← Current Bill N     [Hold] [Scan] [+ Add] (Scan shown on mobile only)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -4018,7 +4525,9 @@ private fun PosCartView(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = if (!isEmbeddedRightPane) Modifier.clickable { onBackToProducts() } else Modifier
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .then(if (!isEmbeddedRightPane) Modifier.clickable { onBackToProducts() } else Modifier)
             ) {
                 if (!isEmbeddedRightPane) {
                     Icon(
@@ -4033,7 +4542,10 @@ private fun PosCartView(
                     text = if (isBn) "বর্তমান বিল" else "Current Bill",
                     fontWeight = FontWeight.Bold,
                     fontSize = if (isTablet) 16.sp else 15.sp,
-                    color = appColors.textPrimary
+                    color = appColors.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 Spacer(modifier = Modifier.width(6.dp))
                 Surface(
@@ -4075,23 +4587,53 @@ private fun PosCartView(
                 }
 
                 if (!isEmbeddedRightPane) {
-                    if (cartItems.isNotEmpty()) {
-                        Spacer(modifier = Modifier.width(6.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+
+                    Surface(
+                        onClick = onScanBarcode,
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("pos_cart_scan_barcode_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.QrCodeScanner,
+                                contentDescription = if (isBn) "বারকোড স্ক্যান করুন" else "Scan barcode",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (isBn) "স্ক্যান" else "Scan",
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 13.sp,
+                                maxLines = 1
+                            )
+                        }
                     }
+
+                    Spacer(modifier = Modifier.width(6.dp))
 
                     Surface(
                         shape = RoundedCornerShape(8.dp),
                         color = appColors.cardSurface,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary),
-                        modifier = Modifier.clickable { onBackToProducts() }
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clickable { onBackToProducts() }
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(imageVector = Icons.Default.Add, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(14.dp))
                             Spacer(modifier = Modifier.width(4.dp))
-                            Text(if (isBn) "আইটেম যোগ" else "+ Add", color = MaterialTheme.colorScheme.primary, fontSize = if (isTablet) 13.sp else 12.sp, fontWeight = FontWeight.Bold)
+                            Text(if (isBn) "আইটেম যোগ" else "+ Add", color = MaterialTheme.colorScheme.primary, fontSize = if (isTablet) 13.sp else 12.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                         }
                     }
                 }

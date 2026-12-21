@@ -5,6 +5,7 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,6 +14,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -25,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -49,6 +52,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -59,6 +63,7 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -73,6 +78,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -134,14 +140,14 @@ fun CustomerLedgerDialog(
                 modifier = if (isTablet) {
                     Modifier
                         .fillMaxWidth(0.92f)
-                        .widthIn(max = 680.dp)
-                        .fillMaxHeight(0.88f)
-                        .padding(vertical = 12.dp)
+                        .widthIn(max = 760.dp)
+                        .fillMaxHeight(0.92f)
+                        .padding(vertical = 8.dp)
                 } else {
                     Modifier
-                        .fillMaxWidth(0.96f)
-                        .fillMaxHeight(0.92f)
-                        .padding(vertical = 10.dp)
+                        .fillMaxWidth(0.98f)
+                        .fillMaxHeight(0.95f)
+                        .padding(vertical = 4.dp)
                 },
                 shape = RoundedCornerShape(22.dp),
                 color = MaterialTheme.appColors.background,
@@ -173,6 +179,7 @@ fun CustomerLedgerDialog(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CustomerLedgerPaneContent(
     customer: Customer,
@@ -297,256 +304,573 @@ fun CustomerLedgerPaneContent(
         )
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    val displayPhone = remember(customer.phone) {
+        com.example.util.CustomerNotificationService.formatDisplayPhone(customer.phone)
+    }
+    val regenerateTint = if (appColors.isDark) Color(0xFFA5B4FC) else Color(0xFF6366F1)
 
-                // Top Profile Header Banner
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = appColors.elevatedSurface,
-                    shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
+    Column(modifier = Modifier.fillMaxSize()) {
+        // Slim Pinned Top Identity Bar
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = appColors.cardSurface,
+            shadowElevation = 2.dp
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = if (!isEmbeddedPane) 6.dp else 14.dp, top = 8.dp, bottom = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.weight(1f),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(46.dp)
-                                    .clip(CircleShape)
-                                    .background(appColors.subtleSurface),
-                                contentAlignment = Alignment.Center
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(appColors.subtleSurface),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = customer.name.trim().take(2).uppercase().ifBlank { "CU" },
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 15.sp,
+                                color = appColors.textPrimary
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.width(10.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = customer.name,
+                                fontSize = adaptiveBodySize(15.sp, 17.sp),
+                                fontWeight = FontWeight.Bold,
+                                color = appColors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Text(
-                                    text = customer.name.take(2).uppercase(),
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 18.sp,
-                                    color = appColors.textPrimary
+                                    text = if (displayPhone.isNotBlank()) displayPhone else if (isBn) "ফোন নম্বর নেই" else "No Phone",
+                                    fontSize = 11.5.sp,
+                                    color = appColors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
                                 )
-                            }
-
-                            Spacer(modifier = Modifier.width(12.dp))
-
-                            Column {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = customer.name,
-                                        fontSize = 17.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = appColors.textPrimary
-                                    )
-                                }
-
-                                if (loyaltyConfig.enabled || customer.loyaltyPoints > 0.0 || customer.lifetimeLoyaltyPoints > 0.0) {
-                                    Spacer(modifier = Modifier.height(3.dp))
-                                    LoyaltyTierBadge(
-                                        tier = LoyaltyCouponCalculator.resolveTier(customer),
-                                        points = customer.loyaltyPoints,
-                                        isBn = isBn,
-                                        modifier = Modifier.testTag("customer_ledger_loyalty_badge")
-                                    )
-                                }
-
-                                val displayPhone = remember(customer.phone) {
-                                    com.example.util.CustomerNotificationService.formatDisplayPhone(customer.phone)
-                                }
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = if (displayPhone.isNotBlank()) "Ph: $displayPhone" else "No Phone",
-                                        fontSize = 12.sp,
-                                        color = appColors.textSecondary
-                                    )
-                                    if (displayPhone.isNotBlank()) {
-                                        Spacer(modifier = Modifier.width(6.dp))
+                                if (displayPhone.isNotBlank()) {
+                                    Box(
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .size(26.dp)
+                                            .clip(CircleShape)
+                                            .background(appColors.infoAccent.copy(alpha = 0.14f))
+                                            .clickable {
+                                                try {
+                                                    context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$displayPhone")))
+                                                } catch (e: Exception) {}
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
                                         Icon(
                                             imageVector = Icons.Default.Call,
                                             contentDescription = "Call",
                                             tint = appColors.infoAccent,
-                                            modifier = Modifier
-                                                .size(16.dp)
-                                                .clickable {
-                                                    try {
-                                                        context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$displayPhone")))
-                                                    } catch (e: Exception) {}
-                                                }
+                                            modifier = Modifier.size(14.dp)
                                         )
-                                        Spacer(modifier = Modifier.width(6.dp))
+                                    }
+                                    Box(
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .size(26.dp)
+                                            .clip(CircleShape)
+                                            .background(appColors.successGreen.copy(alpha = 0.14f))
+                                            .clickable {
+                                                if (onSendWhatsAppReminder != null) {
+                                                    onSendWhatsAppReminder(customer)
+                                                } else {
+                                                    val event = com.example.util.CustomerNotificationService.buildEventForKhataEntry(
+                                                        context = context,
+                                                        type = com.example.util.CustomerNotificationEventType.BALANCE_REMINDER,
+                                                        customer = customer,
+                                                        amount = 0.0,
+                                                        previousDue = customer.balance,
+                                                        newTotalDue = customer.balance
+                                                    )
+                                                    com.example.util.CustomerNotificationService.send(
+                                                        context = context,
+                                                        message = com.example.util.CustomerNotificationService.buildMessage(event),
+                                                        rawPhone = customer.phone,
+                                                        channel = com.example.util.NotificationChannel.WHATSAPP,
+                                                        isBn = isBn,
+                                                        label = "CustomerLedgerHeaderWhatsApp"
+                                                    )
+                                                }
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
                                         Icon(
                                             imageVector = Icons.Default.Chat,
-                                            contentDescription = "Chat",
+                                            contentDescription = "WhatsApp",
                                             tint = appColors.successGreen,
-                                            modifier = Modifier
-                                                .size(16.dp)
-                                                .clickable {
-                                                    if (onSendWhatsAppReminder != null) {
-                                                        onSendWhatsAppReminder(customer)
-                                                    } else {
-                                                        val event = com.example.util.CustomerNotificationService.buildEventForKhataEntry(
-                                                            context = context,
-                                                            type = com.example.util.CustomerNotificationEventType.BALANCE_REMINDER,
-                                                            customer = customer,
-                                                            amount = 0.0,
-                                                            previousDue = customer.balance,
-                                                            newTotalDue = customer.balance
-                                                        )
-                                                        com.example.util.CustomerNotificationService.send(
-                                                            context = context,
-                                                            message = com.example.util.CustomerNotificationService.buildMessage(event),
-                                                            rawPhone = customer.phone,
-                                                            channel = com.example.util.NotificationChannel.WHATSAPP,
-                                                            isBn = isBn,
-                                                            label = "CustomerLedgerHeaderWhatsApp"
-                                                        )
-                                                    }
-                                                }
+                                            modifier = Modifier.size(14.dp)
                                         )
                                     }
                                 }
                             }
                         }
+                    }
 
-                        Column(horizontalAlignment = Alignment.End) {
-                            Text(
-                                text = if (isBn) "বাকি খাতা (Due Balance)" else "Due Balance",
-                                fontSize = 10.sp,
-                                color = appColors.textSecondary
-                            )
-                            Text(
-                                text = "₹${String.format(Locale.US, "%.2f", customer.balance)}",
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = if (customer.balance > 0.01) appColors.dangerAccent else appColors.successGreen
+                    if (!isEmbeddedPane) {
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.testTag("customer_ledger_close_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "Close",
+                                tint = appColors.textSecondary
                             )
                         }
                     }
                 }
+                HorizontalDivider(color = appColors.cardBorder.copy(alpha = 0.7f))
+            }
+        }
 
-                // Sub Navigation Tabs
-                TabRow(
-                    selectedTabIndex = selectedTab,
-                    containerColor = appColors.cardSurface,
-                    contentColor = appColors.navyPrimary,
-                    indicator = { tabPositions ->
-                        if (selectedTab < tabPositions.size) {
-                            TabRowDefaults.SecondaryIndicator(
-                                modifier = Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
-                                color = appColors.navyPrimary,
-                                height = 3.dp
+        // Unified Scrollable Feed: Balance Card + Quick Actions scroll with list; Tabs stay sticky
+        LazyColumn(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentPadding = PaddingValues(bottom = 16.dp),
+            verticalArrangement = Arrangement.Top
+        ) {
+            item(key = "customer_balance_hero") {
+                Surface(color = appColors.cardSurface) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (customer.balance > 0.01) {
+                                    appColors.lightRedTint.copy(alpha = 0.65f)
+                                } else {
+                                    appColors.lightGreenTint.copy(alpha = 0.65f)
+                                }
+                            ),
+                            border = BorderStroke(
+                                1.dp,
+                                if (customer.balance > 0.01) {
+                                    appColors.dangerAccent.copy(alpha = 0.25f)
+                                } else {
+                                    appColors.successGreen.copy(alpha = 0.25f)
+                                }
                             )
-                        }
-                    }
-                ) {
-                    Tab(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        text = { Text("History (${customerEntries.size})", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
-                    )
-                    Tab(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        text = { Text("Bills & Orders (${customerSales.size})", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
-                    )
-                    Tab(
-                        selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
-                        text = { Text("Summary", fontWeight = FontWeight.Bold, fontSize = 12.sp) }
-                    )
-                }
-
-                // Tab Content Body
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                ) {
-                    when (selectedTab) {
-                        0 -> {
-                            // History Tab Content
+                        ) {
                             Column(
                                 modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(14.dp)
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                // Date Filter Chips
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column {
+                                        Text(
+                                            text = if (isBn) "বাকি খাতা (Due Balance)" else "Due Balance",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = appColors.textSecondary
+                                        )
+                                        Text(
+                                            text = "₹${String.format(Locale.US, "%.2f", customer.balance)}",
+                                            fontSize = adaptiveBodySize(19.sp, 22.sp),
+                                            fontWeight = FontWeight.ExtraBold,
+                                            maxLines = 1,
+                                            color = if (customer.balance > 0.01) appColors.dangerAccent else appColors.successGreen
+                                        )
+                                    }
+
+                                    if (loyaltyConfig.enabled || customer.loyaltyPoints > 0.0 || customer.lifetimeLoyaltyPoints > 0.0) {
+                                        LoyaltyTierBadge(
+                                            tier = LoyaltyCouponCalculator.resolveTier(customer),
+                                            points = customer.loyaltyPoints,
+                                            isBn = isBn,
+                                            modifier = Modifier.testTag("customer_ledger_loyalty_badge")
+                                        )
+                                    }
+                                }
+
+                                // Single-Row Horizontal Quick Actions (previously pinned in bottom dock)
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    listOf("All Time", "Today", "Yesterday", "Last 7 Days", "This Month").forEach { filterLabel ->
-                                        val isSel = selectedDateFilter == filterLabel
-                                        FilterChip(
-                                            selected = isSel,
-                                            onClick = { selectedDateFilter = filterLabel },
-                                            label = { Text(filterLabel, fontSize = 11.sp) },
-                                            colors = FilterChipDefaults.filterChipColors(
-                                                selectedContainerColor = appColors.primaryButtonBg,
-                                                selectedLabelColor = Color.White,
-                                                containerColor = appColors.cardSurface,
-                                                labelColor = appColors.textPrimary
-                                            )
-                                        )
-                                    }
-                                }
-
-                                Spacer(modifier = Modifier.height(10.dp))
-
-                                // Total Received / Credit Given Summary Strip
-                                Surface(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = appColors.elevatedSurface,
-                                    border = BorderStroke(1.dp, appColors.cardBorder)
-                                ) {
-                                    Row(
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = appColors.cardSurface,
+                                        border = BorderStroke(1.dp, appColors.cardBorder),
                                         modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
+                                            .minimumInteractiveComponentSize()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                onShareKhataLink?.invoke(customer)
+                                                    ?: KhataUtils.shareKhataLink(context, customer, isBn)
+                                            }
+                                            .testTag("dialog_share_khata_link")
                                     ) {
-                                        Text(
-                                            text = "Received: ₹${String.format(Locale.US, "%.2f", totalReceived)}",
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 12.sp,
-                                            color = appColors.successGreen
-                                        )
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(Icons.Default.Share, contentDescription = null, tint = appColors.infoAccent, modifier = Modifier.size(15.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                text = if (isBn) "খাতা লিঙ্ক" else "Share Khata",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = appColors.infoAccent
+                                            )
+                                        }
+                                    }
 
-                                        Text(
-                                            text = "Credit Given: ₹${String.format(Locale.US, "%.2f", totalCreditGiven)}",
-                                            fontWeight = FontWeight.Bold,
-                                            fontSize = 12.sp,
-                                            color = appColors.dangerAccent
-                                        )
+                                    if (onRegenerateKhataLink != null) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = appColors.cardSurface,
+                                            border = BorderStroke(1.dp, appColors.cardBorder),
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { onRegenerateKhataLink(customer) }
+                                                .testTag("dialog_regenerate_khata_link")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(Icons.Default.Refresh, contentDescription = "Regenerate Link", tint = regenerateTint, modifier = Modifier.size(15.dp))
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text(
+                                                    text = if (isBn) "নতুন লিঙ্ক" else "New Link",
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = regenerateTint
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = appColors.cardSurface,
+                                        border = BorderStroke(1.dp, appColors.cardBorder),
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                if (onSendSmsReminder != null) {
+                                                    onSendSmsReminder(customer)
+                                                } else {
+                                                    val event = com.example.util.CustomerNotificationService.buildEventForKhataEntry(
+                                                        context = context,
+                                                        type = com.example.util.CustomerNotificationEventType.BALANCE_REMINDER,
+                                                        customer = customer,
+                                                        amount = 0.0,
+                                                        previousDue = customer.balance,
+                                                        newTotalDue = customer.balance
+                                                    )
+                                                    com.example.util.CustomerNotificationService.send(
+                                                        context = context,
+                                                        message = com.example.util.CustomerNotificationService.buildMessage(event),
+                                                        rawPhone = customer.phone,
+                                                        channel = com.example.util.NotificationChannel.SMS,
+                                                        isBn = isBn,
+                                                        label = "CustomerLedgerSms"
+                                                    )
+                                                }
+                                            }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(Icons.Default.Sms, contentDescription = null, tint = appColors.textPrimary, modifier = Modifier.size(15.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("SMS", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = appColors.textPrimary)
+                                        }
+                                    }
+
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = appColors.cardSurface,
+                                        border = BorderStroke(1.dp, appColors.cardBorder),
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                if (onSendWhatsAppReminder != null) {
+                                                    onSendWhatsAppReminder(customer)
+                                                } else {
+                                                    val event = com.example.util.CustomerNotificationService.buildEventForKhataEntry(
+                                                        context = context,
+                                                        type = com.example.util.CustomerNotificationEventType.BALANCE_REMINDER,
+                                                        customer = customer,
+                                                        amount = 0.0,
+                                                        previousDue = customer.balance,
+                                                        newTotalDue = customer.balance
+                                                    )
+                                                    com.example.util.CustomerNotificationService.send(
+                                                        context = context,
+                                                        message = com.example.util.CustomerNotificationService.buildMessage(event),
+                                                        rawPhone = customer.phone,
+                                                        channel = com.example.util.NotificationChannel.WHATSAPP,
+                                                        isBn = isBn,
+                                                        label = "CustomerLedgerWhatsApp"
+                                                    )
+                                                }
+                                            }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(Icons.Default.Chat, contentDescription = null, tint = appColors.successGreen, modifier = Modifier.size(15.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("WhatsApp", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = appColors.successGreen)
+                                        }
+                                    }
+
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = appColors.cardSurface,
+                                        border = BorderStroke(1.dp, appColors.cardBorder),
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { showPrintStatementDialog = true }
+                                            .testTag("customer_ledger_print_statement_btn")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(Icons.Default.Print, contentDescription = if (isBn) "স্টেটমেন্ট প্রিন্ট" else "Print Statement", tint = appColors.textPrimary, modifier = Modifier.size(15.dp))
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(if (isBn) "প্রিন্ট" else "Print", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = appColors.textPrimary)
+                                        }
+                                    }
+
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = appColors.cardSurface,
+                                        border = BorderStroke(1.dp, appColors.cardBorder),
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { showLoyaltyDialog = true }
+                                            .testTag("customer_ledger_loyalty_btn")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(
+                                                Icons.Default.Stars,
+                                                contentDescription = if (isBn) "লয়ালটি পয়েন্ট" else "Loyalty Points",
+                                                tint = appColors.warningAccent,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                if (isBn) "পয়েন্ট" else "Points",
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                color = appColors.warningAccent
+                                            )
+                                        }
                                     }
                                 }
+                            }
+                        }
+                    }
+                }
+            }
 
-                                Spacer(modifier = Modifier.height(10.dp))
+            stickyHeader(key = "customer_tabs") {
+                Surface(
+                    color = appColors.cardSurface,
+                    shadowElevation = 2.dp
+                ) {
+                    TabRow(
+                        selectedTabIndex = selectedTab,
+                        containerColor = appColors.cardSurface,
+                        contentColor = appColors.navyPrimary,
+                        indicator = { tabPositions ->
+                            if (selectedTab < tabPositions.size) {
+                                TabRowDefaults.SecondaryIndicator(
+                                    modifier = Modifier.tabIndicatorOffset(tabPositions[selectedTab]),
+                                    color = appColors.navyPrimary,
+                                    height = 3.dp
+                                )
+                            }
+                        }
+                    ) {
+                        Tab(
+                            selected = selectedTab == 0,
+                            onClick = { selectedTab = 0 },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            text = { Text("History (${customerEntries.size})", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1) }
+                        )
+                        Tab(
+                            selected = selectedTab == 1,
+                            onClick = { selectedTab = 1 },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            text = { Text("Bills & Orders (${customerSales.size})", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1) }
+                        )
+                        Tab(
+                            selected = selectedTab == 2,
+                            onClick = { selectedTab = 2 },
+                            modifier = Modifier.heightIn(min = 48.dp),
+                            text = { Text("Summary", fontWeight = FontWeight.Bold, fontSize = 12.sp, maxLines = 1) }
+                        )
+                    }
+                }
+            }
 
-                                // Ledger Transactions List
-                                LazyColumn(
-                                    modifier = Modifier.fillMaxSize(),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+            when (selectedTab) {
+                0 -> {
+                    item(key = "customer_history_filters") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 14.dp, top = 8.dp, bottom = 4.dp)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf("All Time", "Today", "Yesterday", "Last 7 Days", "This Month").forEach { filterLabel ->
+                                val isSel = selectedDateFilter == filterLabel
+                                FilterChip(
+                                    selected = isSel,
+                                    onClick = { selectedDateFilter = filterLabel },
+                                    label = { Text(filterLabel, fontSize = 11.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = appColors.primaryButtonBg,
+                                        selectedLabelColor = Color.White,
+                                        containerColor = appColors.cardSurface,
+                                        labelColor = appColors.textPrimary
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    item(key = "customer_history_summary") {
+                        Surface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(10.dp),
+                            color = appColors.elevatedSurface,
+                            border = BorderStroke(1.dp, appColors.cardBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Received: ₹${String.format(Locale.US, "%.2f", totalReceived)}",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    color = appColors.successGreen
+                                )
+
+                                Text(
+                                    text = "Credit Given: ₹${String.format(Locale.US, "%.2f", totalCreditGiven)}",
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 12.sp,
+                                    maxLines = 1,
+                                    color = appColors.dangerAccent
+                                )
+                            }
+                        }
+                    }
+
+                    if (filteredCustomerEntries.isEmpty()) {
+                        item(key = "customer_history_empty") {
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+                                border = BorderStroke(1.dp, appColors.cardBorder)
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(24.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally
                                 ) {
-                                    items(filteredCustomerEntries, key = { it.id }) { entry ->
-                                        val isPayment = KhataUtils.isPaymentEntry(entry)
-                                        val relatedSale = customerSales.find { it.id == entry.referenceId }
-                                        val relatedItems = if (relatedSale != null) allSaleItems.filter { it.saleId == relatedSale.id } else emptyList()
-                                        val isExpanded = expandedItemsMap[entry.id] == true
-                                        val balanceSnapshot = runningBalancesByEntryId[entry.id]
+                                    Icon(
+                                        imageVector = Icons.Default.ReceiptLong,
+                                        contentDescription = null,
+                                        tint = appColors.textMuted,
+                                        modifier = Modifier.size(38.dp)
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        text = if (isBn) "এই সময়ে কোনো লেনদেন পাওয়া যায়নি" else "No ledger entries in this period",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 14.sp,
+                                        color = appColors.textPrimary
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        items(filteredCustomerEntries, key = { it.id }) { entry ->
+                            val isPayment = KhataUtils.isPaymentEntry(entry)
+                            val relatedSale = customerSales.find { it.id == entry.referenceId }
+                            val relatedItems = if (relatedSale != null) allSaleItems.filter { it.saleId == relatedSale.id } else emptyList()
+                            val isExpanded = expandedItemsMap[entry.id] == true
+                            val balanceSnapshot = runningBalancesByEntryId[entry.id]
 
-                                        Card(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            shape = RoundedCornerShape(12.dp),
-                                            colors = CardDefaults.cardColors(
-                                                containerColor = if (isPayment) appColors.lightGreenTint else appColors.lightRedTint
-                                            ),
-                                            border = BorderStroke(1.dp, appColors.cardBorder)
-                                        ) {
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = CardDefaults.cardColors(
+                                    containerColor = if (isPayment) appColors.lightGreenTint else appColors.lightRedTint
+                                ),
+                                border = BorderStroke(1.dp, appColors.cardBorder)
+                            ) {
                                             Column(modifier = Modifier.padding(12.dp)) {
                                                 Row(
                                                     modifier = Modifier.fillMaxWidth(),
@@ -777,7 +1101,6 @@ fun CustomerLedgerPaneContent(
                                                                     color = appColors.textSecondary
                                                                 )
                                                             }
-                                                        }
                                                     }
                                                 }
                                             }
@@ -787,61 +1110,57 @@ fun CustomerLedgerPaneContent(
                             }
                         }
 
-                        1 -> {
-                            // Bills & Orders Tab Content
-                            if (customerSales.isEmpty()) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(24.dp),
-                                    contentAlignment = Alignment.Center
+                1 -> {
+                    // Bills & Orders Tab Content
+                    if (customerSales.isEmpty()) {
+                        item(key = "customer_bills_empty") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(28.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Default.ReceiptLong,
-                                            contentDescription = null,
-                                            tint = appColors.textMuted,
-                                            modifier = Modifier.size(40.dp)
-                                        )
-                                        Text(
-                                            text = if (isBn) "এই গ্রাহকের এখনো কোনো বিল নেই" else "No bills found for this customer yet",
-                                            fontSize = 14.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = appColors.textSecondary
-                                        )
-                                    }
+                                    Icon(
+                                        imageVector = Icons.Default.ReceiptLong,
+                                        contentDescription = null,
+                                        tint = appColors.textMuted,
+                                        modifier = Modifier.size(40.dp)
+                                    )
+                                    Text(
+                                        text = if (isBn) "এই গ্রাহকের এখনো কোনো বিল নেই" else "No bills found for this customer yet",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = appColors.textSecondary
+                                    )
                                 }
-                            } else {
-                                LazyColumn(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(14.dp)
-                                        .testTag("khata_bills_list"),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    items(customerSales, key = { it.id }) { sale ->
-                                        val saleItems = remember(allSaleItems, sale.id) {
-                                            allSaleItems.filter { it.saleId == sale.id }
-                                        }
-                                        val (snapshotSale, snapshotBalance) = remember(sale, customerEntries, runningBalancesByEntryId) {
-                                            resolveSaleSnapshot(sale)
-                                        }
-                                        val billTotals = remember(snapshotSale, saleItems, snapshotBalance) {
-                                            com.example.util.BengaliReceiptTranslator.calculateTotals(
-                                                sale = snapshotSale,
-                                                items = saleItems,
-                                                customerRunningBalance = snapshotBalance
-                                            )
-                                        }
-                                        val isCreditBill = billTotals.isCreditOrDue
+                            }
+                        }
+                    } else {
+                        items(customerSales, key = { it.id }) { sale ->
+                            val saleItems = remember(allSaleItems, sale.id) {
+                                allSaleItems.filter { it.saleId == sale.id }
+                            }
+                            val (snapshotSale, snapshotBalance) = remember(sale, customerEntries, runningBalancesByEntryId) {
+                                resolveSaleSnapshot(sale)
+                            }
+                            val billTotals = remember(snapshotSale, saleItems, snapshotBalance) {
+                                com.example.util.BengaliReceiptTranslator.calculateTotals(
+                                    sale = snapshotSale,
+                                    items = saleItems,
+                                    customerRunningBalance = snapshotBalance
+                                )
+                            }
+                            val isCreditBill = billTotals.isCreditOrDue
 
-                                        Card(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .testTag("khata_bill_card_${sale.id}"),
+                            Card(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 5.dp)
+                                    .testTag("khata_bill_card_${sale.id}"),
                                             shape = RoundedCornerShape(12.dp),
                                             colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
                                             border = BorderStroke(1.dp, appColors.cardBorder)
@@ -1098,21 +1417,17 @@ fun CustomerLedgerPaneContent(
                                     }
                                 }
                             }
-                        }
 
-                        2 -> {
-                            // Summary Tab Content
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(14.dp)
-                            ) {
-                                Card(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
-                                    border = BorderStroke(1.dp, appColors.cardBorder)
-                                ) {
+                2 -> {
+                    item(key = "customer_summary_card") {
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+                            border = BorderStroke(1.dp, appColors.cardBorder)
+                        ) {
                                     Column(modifier = Modifier.padding(14.dp)) {
                                         Text("Customer Info", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = appColors.textPrimary)
                                         Spacer(modifier = Modifier.height(4.dp))
@@ -1179,214 +1494,37 @@ fun CustomerLedgerPaneContent(
                     }
                 }
 
-                // Bottom Quick Action Controls Bar
-                val regenerateTint = if (appColors.isDark) Color(0xFFA5B4FC) else Color(0xFF6366F1)
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    color = appColors.cardSurface,
-                    tonalElevation = 8.dp,
-                    shape = RoundedCornerShape(bottomStart = 22.dp, bottomEnd = 22.dp)
+        // Slim Bottom Primary Action Bar (Receive Payment only)
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            color = appColors.cardSurface,
+            shadowElevation = 4.dp,
+            shape = RoundedCornerShape(bottomStart = 22.dp, bottomEnd = 22.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = { showPaymentDialog = true },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFF15803D),
+                        contentColor = Color.White
+                    )
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(14.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        onShareKhataLink?.invoke(customer)
-                                            ?: KhataUtils.shareKhataLink(context, customer, isBn)
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp)
-                                    .testTag("dialog_share_khata_link"),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Default.Share, contentDescription = null, tint = appColors.infoAccent, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = if (isBn) "খাতা লিঙ্ক" else "Share Khata",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = appColors.infoAccent
-                                )
-                            }
-
-                            if (onRegenerateKhataLink != null) {
-                                Row(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .clickable { onRegenerateKhataLink(customer) }
-                                        .padding(horizontal = 8.dp, vertical = 6.dp)
-                                        .testTag("dialog_regenerate_khata_link"),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(Icons.Default.Refresh, contentDescription = "Regenerate Link", tint = regenerateTint, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = if (isBn) "নতুন লিঙ্ক" else "New Link",
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = regenerateTint
-                                    )
-                                }
-                            }
-
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        if (onSendSmsReminder != null) {
-                                            onSendSmsReminder(customer)
-                                        } else {
-                                            val event = com.example.util.CustomerNotificationService.buildEventForKhataEntry(
-                                                context = context,
-                                                type = com.example.util.CustomerNotificationEventType.BALANCE_REMINDER,
-                                                customer = customer,
-                                                amount = 0.0,
-                                                previousDue = customer.balance,
-                                                newTotalDue = customer.balance
-                                            )
-                                            com.example.util.CustomerNotificationService.send(
-                                                context = context,
-                                                message = com.example.util.CustomerNotificationService.buildMessage(event),
-                                                rawPhone = customer.phone,
-                                                channel = com.example.util.NotificationChannel.SMS,
-                                                isBn = isBn,
-                                                label = "CustomerLedgerSms"
-                                            )
-                                        }
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Default.Sms, contentDescription = null, tint = appColors.textPrimary, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("SMS", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = appColors.textPrimary)
-                            }
-
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        if (onSendWhatsAppReminder != null) {
-                                            onSendWhatsAppReminder(customer)
-                                        } else {
-                                            val event = com.example.util.CustomerNotificationService.buildEventForKhataEntry(
-                                                context = context,
-                                                type = com.example.util.CustomerNotificationEventType.BALANCE_REMINDER,
-                                                customer = customer,
-                                                amount = 0.0,
-                                                previousDue = customer.balance,
-                                                newTotalDue = customer.balance
-                                            )
-                                            com.example.util.CustomerNotificationService.send(
-                                                context = context,
-                                                message = com.example.util.CustomerNotificationService.buildMessage(event),
-                                                rawPhone = customer.phone,
-                                                channel = com.example.util.NotificationChannel.WHATSAPP,
-                                                isBn = isBn,
-                                                label = "CustomerLedgerWhatsApp"
-                                            )
-                                        }
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Default.Chat, contentDescription = null, tint = appColors.successGreen, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("WhatsApp", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = appColors.successGreen)
-                            }
-
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        showPrintStatementDialog = true
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp)
-                                    .testTag("customer_ledger_print_statement_btn"),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Default.Print, contentDescription = if (isBn) "স্টেটমেন্ট প্রিন্ট" else "Print Statement", tint = appColors.textPrimary, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(if (isBn) "প্রিন্ট" else "Print", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = appColors.textPrimary)
-                            }
-
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        showLoyaltyDialog = true
-                                    }
-                                    .padding(horizontal = 8.dp, vertical = 6.dp)
-                                    .testTag("customer_ledger_loyalty_btn"),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    Icons.Default.Stars,
-                                    contentDescription = if (isBn) "লয়ালটি পয়েন্ট" else "Loyalty Points",
-                                    tint = appColors.warningAccent,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    if (isBn) "পয়েন্ট" else "Points",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = appColors.warningAccent
-                                )
-                            }
-                        }
-
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Button(
-                                onClick = { showPaymentDialog = true },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = if (isTablet) 48.dp else 44.dp),
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color(0xFF15803D),
-                                    contentColor = Color.White
-                                )
-                            ) {
-                                Icon(Icons.Default.Payments, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Receive Payment", fontWeight = FontWeight.Bold, fontSize = adaptiveBodySize(13.sp, 14.sp))
-                            }
-
-                            if (!isEmbeddedPane) {
-                                Spacer(modifier = Modifier.width(10.dp))
-
-                                OutlinedButton(
-                                    onClick = onDismiss,
-                                    modifier = Modifier.heightIn(min = if (isTablet) 48.dp else 44.dp),
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(1.dp, appColors.cardBorder),
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = appColors.textPrimary)
-                                ) {
-                                    Text("Close", fontSize = adaptiveBodySize(13.sp, 14.sp))
-                                }
-                            }
-                        }
-                    }
+                    Icon(Icons.Default.Payments, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Receive Payment", fontWeight = FontWeight.Bold, fontSize = adaptiveBodySize(13.sp, 14.sp))
                 }
             }
+        }
+    }
 
             if (showPaymentDialog) {
                 CustomPaymentAndKhataDialog(

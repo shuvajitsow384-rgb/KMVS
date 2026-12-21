@@ -806,33 +806,93 @@ class LowLightDetector(
 
 /**
  * Filters and ranks POS catalog search results so an exact barcode match (primary or variant)
- * always appears first, followed by partial barcode matches and name matches.
+ * always appears first, followed by barcode matches, then BN/EN name and price matches sorted
+ * by most sold first.
  */
 object PosSearchHelper {
+
+    const val CATEGORY_FREQUENT = "Frequent"
+    const val CATEGORY_PINNED = "Pinned"
+    const val CATEGORY_ALL = "All Items"
 
     fun filterAndRankProducts(
         products: List<Product>,
         searchQuery: String,
-        selectedCategory: String
+        selectedCategory: String,
+        pinnedProductIds: Set<String> = emptySet(),
+        soldQtyByProductId: Map<String, Double> = emptyMap()
     ): List<Product> {
         val query = searchQuery.trim()
-        val categoryFiltered = products.filter { product ->
-            selectedCategory == "All Items" || product.category.equals(selectedCategory, ignoreCase = true)
+        val categoryFiltered = when {
+            selectedCategory.equals(CATEGORY_PINNED, ignoreCase = true) -> {
+                products.filter { it.id in pinnedProductIds }
+            }
+            selectedCategory.equals(CATEGORY_FREQUENT, ignoreCase = true) -> {
+                val hasSalesData = soldQtyByProductId.values.any { it > 0.0 }
+                if (hasSalesData) {
+                    products
+                        .filter { (soldQtyByProductId[it.id] ?: 0.0) > 0.0 }
+                        .sortedByDescending { soldQtyByProductId[it.keyOrId] ?: 0.0 }
+                } else {
+                    products
+                }
+            }
+            selectedCategory.equals(CATEGORY_ALL, ignoreCase = true) -> products
+            else -> products.filter { it.category.equals(selectedCategory, ignoreCase = true) }
         }
         if (query.isEmpty()) return categoryFiltered
 
+        val numericQuery = parseNumericPriceQuery(query)
         return categoryFiltered
             .mapIndexedNotNull { index, product ->
-                val rank = computeMatchRank(product, query) ?: return@mapIndexedNotNull null
-                Triple(rank, index, product)
+                val rank = computeMatchRank(product, query, numericQuery) ?: return@mapIndexedNotNull null
+                val soldQty = soldQtyByProductId[product.id] ?: 0.0
+                SearchScoredProduct(
+                    rank = rank,
+                    soldQty = soldQty,
+                    originalIndex = index,
+                    product = product
+                )
             }
-            .sortedWith(compareBy<Triple<Int, Int, Product>> { it.first }.thenBy { it.second })
-            .map { it.third }
+            .sortedWith(
+                compareBy<SearchScoredProduct> { it.rank }
+                    .thenByDescending { it.soldQty }
+                    .thenBy { it.originalIndex }
+            )
+            .map { it.product }
     }
 
-    internal fun computeMatchRank(product: Product, query: String): Int? {
+    private val Product.keyOrId: String get() = id
+
+    private data class SearchScoredProduct(
+        val rank: Int,
+        val soldQty: Double,
+        val originalIndex: Int,
+        val product: Product
+    )
+
+    internal fun parseNumericPriceQuery(query: String): Double? {
+        val stripped = query
+            .trim()
+            .removePrefix("₹")
+            .removePrefix("Rs.")
+            .removePrefix("Rs")
+            .removePrefix("rs.")
+            .removePrefix("rs")
+            .trim()
+        if (stripped.isEmpty()) return null
+        val parsed = stripped.toDoubleOrNull() ?: return null
+        return parsed.takeIf { it.isFinite() && it > 0.0 }
+    }
+
+    internal fun computeMatchRank(
+        product: Product,
+        query: String,
+        numericPriceQuery: Double? = parseNumericPriceQuery(query)
+    ): Int? {
         val primaryBarcode = product.barcode.trim()
-        val variantBarcodes = ProductFormValidator.extractVariantBarcodes(product.barcodeVariantsJson)
+        val parsedVariants = ProductVariantParser.parseRawJson(product.barcodeVariantsJson)
+        val variantBarcodes = parsedVariants.mapNotNull { it.barcode.trim().ifBlank { null } }
 
         // Rank 0: exact primary or variant barcode match
         if (primaryBarcode.equals(query, ignoreCase = true) ||
@@ -840,24 +900,50 @@ object PosSearchHelper {
         ) {
             return 0
         }
-        // Rank 1: barcode prefix match
+        // Rank 1: barcode prefix match (or long barcode contains match)
         if (primaryBarcode.startsWith(query, ignoreCase = true) ||
             variantBarcodes.any { it.startsWith(query, ignoreCase = true) }
         ) {
             return 1
         }
-        // Rank 2: barcode contains match
-        if (primaryBarcode.contains(query, ignoreCase = true) ||
-            variantBarcodes.any { it.contains(query, ignoreCase = true) }
+        if (query.length >= 5 && (
+                primaryBarcode.contains(query, ignoreCase = true) ||
+                    variantBarcodes.any { it.contains(query, ignoreCase = true) }
+                )
         ) {
             return 2
         }
-        // Rank 3: product name match (EN or BN)
+
+        // Rank 3: BN/EN name match, price match, or short barcode contains match
         if (product.nameEn.contains(query, ignoreCase = true) ||
             product.nameBn.contains(query, ignoreCase = true)
         ) {
             return 3
         }
+        if (numericPriceQuery != null && matchesProductPrice(product, parsedVariants, numericPriceQuery)) {
+            return 3
+        }
+        if (primaryBarcode.contains(query, ignoreCase = true) ||
+            variantBarcodes.any { it.contains(query, ignoreCase = true) }
+        ) {
+            return 3
+        }
         return null
+    }
+
+    private fun matchesProductPrice(
+        product: Product,
+        parsedVariants: List<ProductVariantRecord>,
+        targetPrice: Double
+    ): Boolean {
+        fun closeTo(value: Double): Boolean = value > 0.0 && kotlin.math.abs(value - targetPrice) < 1e-4
+        if (closeTo(product.sellingPrice) ||
+            closeTo(product.wholesalePrice) ||
+            closeTo(product.boxPrice) ||
+            closeTo(product.bulkPrice)
+        ) {
+            return true
+        }
+        return parsedVariants.any { closeTo(it.unitPrice) }
     }
 }

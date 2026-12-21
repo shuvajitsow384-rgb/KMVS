@@ -15,6 +15,14 @@
         { "fieldPath": "updatedAt", "order": "ASCENDING" },
         { "fieldPath": "nameEn", "order": "ASCENDING" }
       ]
+    },
+    {
+      "collectionGroup": "cash_ledger",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "pocket", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" }
+      ]
     }
   ],
   "fieldOverrides": [

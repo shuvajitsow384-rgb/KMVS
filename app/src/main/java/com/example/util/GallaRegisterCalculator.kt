@@ -1,7 +1,10 @@
 package com.example.util
 
 import com.example.data.model.CashDrawerMovement
+import com.example.data.model.CashLedgerEntry
 import com.example.data.model.CashRegisterClosing
+import com.example.data.model.Customer
+import com.example.data.model.EmployeeAdvance
 import com.example.data.model.EmployeeSalaryPayment
 import com.example.data.model.Expense
 import com.example.data.model.LedgerEntry
@@ -15,6 +18,7 @@ import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.model.SaleReturn
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
@@ -33,15 +37,38 @@ enum class GallaCashEntryMode {
 enum class GallaCategory {
     CASH_SALES,
     KHATA_CASH,
+    CUSTOMER_ADVANCE,
     FLOAT_IN,
-    CASH_REFUNDS,
-    CASH_EXPENSES,
+    SUPPLIER_REFUND,
     CASH_PURCHASES,
+    CASH_REFUNDS,
+    UDHAR_GIVEN,
+    ADVANCE_RETURNED,
+    CASH_EXPENSES,
+    PERSONAL_WITHDRAWAL,
+    BANK_DEPOSIT,
     CASH_PAYROLL,
-    CASH_DROPS,
     UPI_SALES,
-    CREDIT_SALES
+    CREDIT_SALES,
+    MANUAL_CREDIT_GOODS,
+    UPI_PURCHASES,
+    UPI_EXPENSES
 }
+
+data class MissingGallaCreditCandidate(
+    val ledgerEntryId: String,
+    val customerId: String,
+    val customerName: String,
+    val amount: Double,
+    val datetimeMs: Long,
+    val note: String,
+    val entryType: String
+)
+
+data class ReconcileGallaCreditChoice(
+    val candidate: MissingGallaCreditCandidate,
+    val isCashGiven: Boolean = false
+)
 
 data class GallaDrilldownItem(
     val id: String,
@@ -159,10 +186,66 @@ data class GallaLedgerSummary(
     val movementsInShift: List<CashDrawerMovement>,
     val todayClosingsCount: Int,
     val latestClosingToday: CashRegisterClosing?,
-    val categoryItems: Map<GallaCategory, List<GallaDrilldownItem>> = emptyMap()
+    val categoryItems: Map<GallaCategory, List<GallaDrilldownItem>> = emptyMap(),
+    val isContinuousFromPreviousClosing: Boolean = false,
+    val previousClosingTimeMs: Long? = null,
+    val customerAdvanceCashTotal: Double = 0.0,
+    val supplierRefundCashTotal: Double = 0.0,
+    val udharGivenTotal: Double = 0.0,
+    val advanceReturnedTotal: Double = 0.0,
+    val personalWithdrawalTotal: Double = 0.0,
+    val bankDepositTotal: Double = 0.0,
+    val upiExpensesTotal: Double = 0.0,
+    val upiPurchasesTotal: Double = 0.0,
+    val manualCreditGoodsTotal: Double = 0.0
 ) {
+    val totalCashIn: Double
+        get() = BillDiscountCalculator.round2(
+            cashSalesTotal +
+                khataCashCollected +
+                customerAdvanceCashTotal +
+                cashAddedTotal +
+                supplierRefundCashTotal
+        )
+
+    val totalCashOut: Double
+        get() = BillDiscountCalculator.round2(
+            cashPurchasesTotal +
+                cashRefundsTotal +
+                udharGivenTotal +
+                advanceReturnedTotal +
+                cashExpensesTotal +
+                personalWithdrawalTotal +
+                bankDepositTotal +
+                cashPayrollTotal
+        )
+
+    val creditGivenTodayTotal: Double
+        get() = BillDiscountCalculator.round2(
+            creditSalesTotal + manualCreditGoodsTotal + udharGivenTotal
+        )
+
+    val isExpectedCashNegative: Boolean
+        get() = expectedCash < -0.005
+
+    val hasUnclosedActivity: Boolean
+        get() = billsCount > 0 ||
+            returnsCount > 0 ||
+            movementsInShift.isNotEmpty() ||
+            totalCashIn > 0.005 ||
+            totalCashOut > 0.005 ||
+            manualCreditGoodsTotal > 0.005 ||
+            upiPurchasesTotal > 0.005 ||
+            upiExpensesTotal > 0.005
+
     fun itemsFor(category: GallaCategory): List<GallaDrilldownItem> =
         categoryItems[category].orEmpty()
+}
+
+enum class GallaRecalcWindowPreset {
+    AUTO_CONTINUOUS,
+    INCLUDE_PREVIOUS_DAY,
+    SAME_CALENDAR_DAY
 }
 
 enum class GallaHistoryDateFilter {
@@ -182,9 +265,78 @@ data class GallaHistorySummaryTotals(
 
 object GallaRegisterCalculator {
 
+    // Cash In movement types
+    const val MOVEMENT_CASH_ADDED = "CASH_ADDED"
+    const val MOVEMENT_BANK_WITHDRAWAL = "BANK_WITHDRAWAL"
+    const val MOVEMENT_CUSTOMER_ADVANCE = "CUSTOMER_ADVANCE"
+    const val MOVEMENT_SUPPLIER_REFUND = "SUPPLIER_REFUND"
     const val MOVEMENT_FLOAT_IN = "FLOAT_IN"
+
+    // Cash Out movement types
+    const val MOVEMENT_PERSONAL_WITHDRAWAL = "PERSONAL_WITHDRAWAL"
+    const val MOVEMENT_BANK_DEPOSIT = "BANK_DEPOSIT"
+    const val MOVEMENT_CUSTOMER_REFUND = "CUSTOMER_REFUND"
+    const val MOVEMENT_UDHAR_GIVEN = "UDHAR_GIVEN"
+    const val MOVEMENT_ADVANCE_RETURNED = "ADVANCE_RETURNED"
     const val MOVEMENT_CASH_DROP = "CASH_DROP"
     const val MOVEMENT_OWNER_DRAWING = "OWNER_DRAWING"
+
+    // Non-cash Galla movement types (recorded in Galla & Customer Khata, do NOT alter drawer cash)
+    const val MOVEMENT_CREDIT_GIVEN = "CREDIT_GIVEN"
+
+    fun isGoodsCreditMovementType(type: String): Boolean =
+        type.trim().uppercase(Locale.ROOT) == MOVEMENT_CREDIT_GIVEN
+
+    fun isMovementAffectingDrawerCash(type: String): Boolean =
+        !isGoodsCreditMovementType(type)
+
+    fun isCustomerCreditMovementType(type: String): Boolean {
+        val norm = type.trim().uppercase(Locale.ROOT)
+        return norm == MOVEMENT_CREDIT_GIVEN || norm == MOVEMENT_UDHAR_GIVEN
+    }
+
+    fun creditGivenTodayForClosing(closing: CashRegisterClosing): Double =
+        BillDiscountCalculator.round2(
+            closing.creditSalesTotal + closing.manualCreditGoodsTotal + closing.udharGivenTotal
+        )
+
+    fun isPositiveMovementType(type: String): Boolean {
+        return when (type.trim().uppercase(Locale.ROOT)) {
+            MOVEMENT_FLOAT_IN,
+            MOVEMENT_CASH_ADDED,
+            MOVEMENT_BANK_WITHDRAWAL,
+            MOVEMENT_CUSTOMER_ADVANCE,
+            MOVEMENT_SUPPLIER_REFUND -> true
+            else -> false
+        }
+    }
+
+    fun movementTypeRequiresCustomer(type: String): Boolean {
+        return when (type.trim().uppercase(Locale.ROOT)) {
+            MOVEMENT_CREDIT_GIVEN,
+            MOVEMENT_CUSTOMER_ADVANCE,
+            MOVEMENT_CUSTOMER_REFUND,
+            MOVEMENT_UDHAR_GIVEN,
+            MOVEMENT_ADVANCE_RETURNED -> true
+            else -> false
+        }
+    }
+
+    fun movementTypeLabel(type: String, isBn: Boolean): String {
+        return when (type.trim().uppercase(Locale.ROOT)) {
+            MOVEMENT_CREDIT_GIVEN -> if (isBn) "বাকি দেওয়া (মাল / খাতা)" else "Credit Given (Goods)"
+            MOVEMENT_CASH_ADDED, MOVEMENT_FLOAT_IN -> if (isBn) "নগদ যোগ (+)" else "Cash Added (+)"
+            MOVEMENT_BANK_WITHDRAWAL -> if (isBn) "ব্যাংক থেকে তোলা (+)" else "Bank Withdrawal (+)"
+            MOVEMENT_CUSTOMER_ADVANCE -> if (isBn) "কাস্টমার অগ্রিম (+)" else "Customer Advance (+)"
+            MOVEMENT_SUPPLIER_REFUND -> if (isBn) "সাপ্লায়ার রিফান্ড (+)" else "Supplier Refund (+)"
+            MOVEMENT_PERSONAL_WITHDRAWAL, MOVEMENT_OWNER_DRAWING -> if (isBn) "ব্যক্তিগত তোলা (-)" else "Personal Withdrawal (-)"
+            MOVEMENT_BANK_DEPOSIT, MOVEMENT_CASH_DROP -> if (isBn) "ব্যাংকে জমা (-)" else "Bank Deposit (-)"
+            MOVEMENT_CUSTOMER_REFUND -> if (isBn) "কাস্টমার রিফান্ড (-)" else "Customer Refund (-)"
+            MOVEMENT_UDHAR_GIVEN -> if (isBn) "নগদ ধার দেওয়া (-)" else "Cash Given / Udhar (-)"
+            MOVEMENT_ADVANCE_RETURNED -> if (isBn) "অগ্রিম ফেরত (-)" else "Advance Returned (-)"
+            else -> type
+        }
+    }
 
     private const val MATCH_TOLERANCE = 0.50
 
@@ -204,6 +356,77 @@ object GallaRegisterCalculator {
         return safeRetained to handedOver
     }
 
+    private const val FIRST_CLOSING_LATE_NIGHT_CUTOFF_HOUR = 5
+    private const val DAY_MILLIS = 86_400_000L
+
+    private fun hourOfDay(timestampMs: Long): Int {
+        val cal = Calendar.getInstance().apply { timeInMillis = timestampMs }
+        return cal.get(Calendar.HOUR_OF_DAY)
+    }
+
+    private fun startOfPreviousDayMillis(timestampMs: Long): Long {
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = PnlCalculations.startOfTodayMillis(timestampMs)
+            add(Calendar.DAY_OF_MONTH, -1)
+        }
+        return cal.timeInMillis
+    }
+
+    fun isLikelyMidnightCutoffClosing(closing: CashRegisterClosing): Boolean {
+        if (closing.isDeleted) return false
+        val closedHour = hourOfDay(closing.closedAt)
+        val closedDayStart = PnlCalculations.startOfTodayMillis(closing.closedAt)
+        val openedSameMorning = closing.openedAt <= 0L || closing.openedAt >= closedDayStart - 1000L
+        val largeMismatch = abs(closing.variance) >= 100.0 &&
+            classifyVariance(closing.variance) != GallaVarianceStatus.MATCHED
+        return closedHour < FIRST_CLOSING_LATE_NIGHT_CUTOFF_HOUR && openedSameMorning && largeMismatch
+    }
+
+    fun resolveHistoricalWindowStart(
+        targetClosing: CashRegisterClosing,
+        allClosings: List<CashRegisterClosing>,
+        preset: GallaRecalcWindowPreset
+    ): Long {
+        val closedDayStart = PnlCalculations.startOfTodayMillis(targetClosing.closedAt)
+        val previousDayStart = startOfPreviousDayMillis(targetClosing.closedAt)
+        val priorClosing = allClosings
+            .filter { !it.isDeleted && it.id != targetClosing.id && it.closedAt < targetClosing.closedAt }
+            .maxByOrNull { it.closedAt }
+
+        return when (preset) {
+            GallaRecalcWindowPreset.AUTO_CONTINUOUS -> {
+                if (priorClosing != null) {
+                    priorClosing.closedAt + 1L
+                } else if (hourOfDay(targetClosing.closedAt) < FIRST_CLOSING_LATE_NIGHT_CUTOFF_HOUR) {
+                    previousDayStart
+                } else {
+                    closedDayStart
+                }
+            }
+            GallaRecalcWindowPreset.INCLUDE_PREVIOUS_DAY -> {
+                if (priorClosing != null && priorClosing.closedAt >= previousDayStart) {
+                    priorClosing.closedAt + 1L
+                } else {
+                    previousDayStart
+                }
+            }
+            GallaRecalcWindowPreset.SAME_CALENDAR_DAY -> {
+                if (priorClosing != null && priorClosing.closedAt >= closedDayStart) {
+                    priorClosing.closedAt + 1L
+                } else {
+                    closedDayStart
+                }
+            }
+        }.coerceAtMost(targetClosing.closedAt)
+    }
+
+    fun resolveActiveShiftId(closings: List<CashRegisterClosing>): String {
+        val latest = closings
+            .filter { !it.isDeleted }
+            .maxByOrNull { it.closedAt }
+        return latest?.let { "shift_${it.closedAt}_${it.id}" } ?: "shift_initial"
+    }
+
     fun calculateLiveSummary(
         sales: List<Sale>,
         saleItems: List<SaleItem>,
@@ -220,34 +443,112 @@ object GallaRegisterCalculator {
         behaviorHistory: Map<String, String> = emptyMap(),
         customOpeningFloat: Double? = null,
         fallbackRetainedFloat: Double = 0.0,
-        nowMillis: Long = System.currentTimeMillis()
+        nowMillis: Long = System.currentTimeMillis(),
+        employeeAdvances: List<EmployeeAdvance> = emptyList(),
+        cashLedgerEntries: List<CashLedgerEntry> = emptyList()
     ): GallaLedgerSummary {
         val todayStart = PnlCalculations.startOfTodayMillis(nowMillis)
-        val shiftDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(nowMillis))
-
-        val activeClosings = closings.filter { !it.isDeleted }.sortedByDescending { it.closedAt }
+        val activeClosings = closings
+            .filter { !it.isDeleted && it.closedAt <= nowMillis }
+            .sortedByDescending { it.closedAt }
         val todayClosings = activeClosings.filter { it.closedAt >= todayStart }
         val latestToday = todayClosings.firstOrNull()
-        val previousClosingBeforeToday = activeClosings.firstOrNull { it.closedAt < todayStart }
+        val latestClosing = activeClosings.firstOrNull()
 
-        val shiftStartMs = latestToday?.let { it.closedAt + 1L } ?: todayStart
+        // Continuous shift window: always resume immediately after the latest closing so
+        // late-night closings (e.g. 1:07 AM) or skipped days never lose unclosed cash bills.
+        // For a brand-new store's very first closing during late-night hours (12:00 AM–4:59 AM),
+        // automatically include the previous business day from 12:00 AM.
+        val isContinuous = latestClosing != null
+        val shiftStartMs = when {
+            latestClosing != null -> latestClosing.closedAt + 1L
+            hourOfDay(nowMillis) < FIRST_CLOSING_LATE_NIGHT_CUTOFF_HOUR -> startOfPreviousDayMillis(nowMillis)
+            else -> todayStart
+        }
         val shiftEndMs = nowMillis.coerceAtLeast(shiftStartMs)
 
+        // Label shiftDate by the business day if closing past midnight on a single-day continuous shift
+        val shiftDateMs = if (hourOfDay(nowMillis) < FIRST_CLOSING_LATE_NIGHT_CUTOFF_HOUR && shiftStartMs < todayStart) {
+            startOfPreviousDayMillis(nowMillis)
+        } else {
+            nowMillis
+        }
+        val shiftDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(shiftDateMs))
+
+        // Next shift's Opening = "Keep in Drawer for tomorrow" (retainedFloatForNextDay) from the last closing
         val openingFloat = BillDiscountCalculator.round2(
             (customOpeningFloat
-                ?: latestToday?.retainedFloatForNextDay
-                ?: previousClosingBeforeToday?.retainedFloatForNextDay
+                ?: latestClosing?.retainedFloatForNextDay
                 ?: fallbackRetainedFloat).coerceAtLeast(0.0)
         )
 
-        val allCompletedSales = sales.filter {
-            !it.isDeleted && !it.isHeld && !it.paymentMode.equals("HOLD", ignoreCase = true)
-        }
+        return calculateWindowSummary(
+            shiftDate = shiftDate,
+            shiftStartMs = shiftStartMs,
+            shiftEndMs = shiftEndMs,
+            openingFloat = openingFloat,
+            sales = sales,
+            saleItems = saleItems,
+            saleReturns = saleReturns,
+            returnItems = returnItems,
+            products = products,
+            ledgerEntries = ledgerEntries,
+            expenses = expenses,
+            purchases = purchases,
+            salaryPayments = salaryPayments,
+            movements = movements,
+            configuredPaymentModes = configuredPaymentModes,
+            behaviorHistory = behaviorHistory,
+            todayClosingsCount = todayClosings.size,
+            latestClosingToday = latestToday,
+            isContinuousFromPreviousClosing = isContinuous,
+            previousClosingTimeMs = latestClosing?.closedAt,
+            employeeAdvances = employeeAdvances,
+            cashLedgerEntries = cashLedgerEntries
+        )
+    }
+
+    fun calculateWindowSummary(
+        shiftDate: String,
+        shiftStartMs: Long,
+        shiftEndMs: Long,
+        openingFloat: Double,
+        sales: List<Sale>,
+        saleItems: List<SaleItem>,
+        saleReturns: List<SaleReturn>,
+        returnItems: List<ReturnItem>,
+        products: List<Product>,
+        ledgerEntries: List<LedgerEntry>,
+        expenses: List<Expense>,
+        purchases: List<Purchase>,
+        salaryPayments: List<EmployeeSalaryPayment>,
+        movements: List<CashDrawerMovement>,
+        configuredPaymentModes: List<PaymentModeOption> = emptyList(),
+        behaviorHistory: Map<String, String> = emptyMap(),
+        todayClosingsCount: Int = 0,
+        latestClosingToday: CashRegisterClosing? = null,
+        isContinuousFromPreviousClosing: Boolean = false,
+        previousClosingTimeMs: Long? = null,
+        employeeAdvances: List<EmployeeAdvance> = emptyList(),
+        cashLedgerEntries: List<CashLedgerEntry> = emptyList()
+    ): GallaLedgerSummary {
+        val allCompletedSales = sales
+            .distinctBy { it.id }
+            .filter {
+                !it.isDeleted &&
+                    !it.isHeld &&
+                    !it.paymentMode.equals("HOLD", ignoreCase = true) &&
+                    !it.paymentMode.equals("CANCELLED", ignoreCase = true) &&
+                    !it.paymentMode.equals("VOID", ignoreCase = true) &&
+                    !it.notes.trim().startsWith("[VOID", ignoreCase = true) &&
+                    !it.notes.trim().startsWith("[CANCELLED", ignoreCase = true)
+            }
         val salesById = allCompletedSales.associateBy { it.id }
         val shiftSales = allCompletedSales
             .filter { it.datetime in shiftStartMs..shiftEndMs }
             .sortedByDescending { it.datetime }
         val shiftReturns = saleReturns
+            .distinctBy { it.id }
             .filter { it.datetime in shiftStartMs..shiftEndMs }
             .sortedByDescending { it.datetime }
         val productMap = products.associateBy { it.id }
@@ -363,8 +664,10 @@ object GallaRegisterCalculator {
         }
 
         // Any positive cash difference from a replacement/exchange adds to cash inflow;
-        // net cash refunds out appear separately in cashRefundsTotal.
-        val cashExtraFromExchange = returnAdj.cashAdjustment.coerceAtLeast(0.0)
+        // cash refunds out appear separately in cashRefundsTotal so row totals always equal drilldown sums.
+        val cashExtraFromExchange = BillDiscountCalculator.round2(
+            cashSaleDrilldowns.filter { it.id.startsWith("exch_cash_") }.sumOf { it.amount }
+        )
         val cashSalesTotal = BillDiscountCalculator.round2(
             (paymentSummary.cashLikeTotal + cashExtraFromExchange).coerceAtLeast(0.0)
         )
@@ -375,12 +678,19 @@ object GallaRegisterCalculator {
             (paymentSummary.creditTotal + returnAdj.creditAdjustment).coerceAtLeast(0.0)
         )
         val cashRefundsTotal = BillDiscountCalculator.round2(
-            (-returnAdj.cashAdjustment).coerceAtLeast(0.0)
+            cashRefundDrilldowns.sumOf { it.amount }.coerceAtLeast(0.0)
         )
+
+        val distinctLedgerEntries = ledgerEntries.distinctBy { it.id }
+        val distinctPurchases = purchases.distinctBy { it.id }
+        val distinctExpenses = expenses.distinctBy { it.id }
+        val distinctSalaryPayments = salaryPayments.distinctBy { it.id }
+        val distinctAdvances = employeeAdvances.distinctBy { it.id }
+        val distinctMovements = movements.distinctBy { it.id }
 
         // Khata repayments collected in cash (only real CASH payments; exclude UPI/Bank/Cheque/Card,
         // online payment claims, digital sale deposits, and non-cash CREDIT_REDUCED adjustments)
-        val khataCashEntries = ledgerEntries
+        val khataCashEntries = distinctLedgerEntries
             .filter { entry ->
                 !entry.isDeleted &&
                     entry.datetime in shiftStartMs..shiftEndMs &&
@@ -408,9 +718,10 @@ object GallaRegisterCalculator {
             )
         }
 
-        // Supplier cash payments in shift (Khata supplier ledger CASH payments + unlinked cash purchases, deduplicated 1-to-1)
-        val purchasesById = purchases.associateBy { it.id }
-        val allSupplierPaymentEntries = ledgerEntries.filter { entry ->
+        // Supplier payments in shift (Khata supplier ledger payments + unlinked purchases, deduplicated 1-to-1)
+        // Separates Cash outflow (CASH_PURCHASES) and UPI/Bank info-only (UPI_PURCHASES).
+        val purchasesById = distinctPurchases.associateBy { it.id }
+        val allSupplierPaymentEntries = distinctLedgerEntries.filter { entry ->
             !entry.isDeleted &&
                 entry.amount > 0.005 &&
                 KhataUtils.isSupplierParty(entry) &&
@@ -418,138 +729,324 @@ object GallaRegisterCalculator {
         }
         val purchaseIdsCoveredByLedger = mutableSetOf<String>()
         for (entry in allSupplierPaymentEntries) {
-            val linkedPurchase = resolveLinkedPurchase(entry, purchases, purchasesById)
+            val linkedPurchase = resolveLinkedPurchase(entry, distinctPurchases, purchasesById)
             if (linkedPurchase != null) {
                 purchaseIdsCoveredByLedger.add(linkedPurchase.id)
             }
         }
 
-        data class SupplierCashOutflowRecord(
-            val drilldown: GallaDrilldownItem,
+        data class SupplierPaymentOutflowRecord(
             val ledgerId: String,
             val referenceId: String,
             val linkedPurchaseId: String,
-            val partyName: String
+            val partyName: String,
+            val totalPaymentAmount: Double,
+            val cashDrilldown: GallaDrilldownItem?,
+            val upiDrilldown: GallaDrilldownItem?
         )
 
-        val supplierCashRecords = mutableListOf<SupplierCashOutflowRecord>()
+        val activeCashLedgerByRef = cashLedgerEntries
+            .distinctBy { it.id }
+            .filter { !it.isDeleted && it.amount > 0.005 && it.sourceRef.isNotBlank() }
+            .groupBy { it.sourceRef.trim() }
+
+        fun resolveDrawerOutflowFromCashLedger(vararg refs: String?): Double? {
+            val matched = refs
+                .mapNotNull { it?.trim()?.takeIf(String::isNotBlank) }
+                .flatMap { ref -> activeCashLedgerByRef[ref].orEmpty() }
+                .distinctBy { it.id }
+            if (matched.isEmpty()) return null
+            var drawerOut = 0.0
+            var ownerAddedOffset = 0.0
+            for (row in matched) {
+                if (row.pocket.trim().equals("DRAWER", ignoreCase = true)) {
+                    if (row.direction.trim().equals("OUT", ignoreCase = true)) {
+                        drawerOut += row.amount
+                    } else if (row.direction.trim().equals("IN", ignoreCase = true) &&
+                        row.type.trim().equals("OWNER_ADDED_CASH", ignoreCase = true)
+                    ) {
+                        ownerAddedOffset += row.amount
+                    }
+                }
+            }
+            return BillDiscountCalculator.round2((drawerOut - ownerAddedOffset).coerceAtLeast(0.0))
+        }
+
+        val supplierOutflowRecords = mutableListOf<SupplierPaymentOutflowRecord>()
         for (entry in allSupplierPaymentEntries) {
             if (entry.datetime !in shiftStartMs..shiftEndMs) continue
-            val linkedPurchase = resolveLinkedPurchase(entry, purchases, purchasesById)
-            if (!isSupplierLedgerPaymentCash(entry, linkedPurchase, configuredPaymentModes, behaviorHistory)) {
-                continue
+            val linkedPurchase = resolveLinkedPurchase(entry, distinctPurchases, purchasesById)
+            val splitCash = SupplierPaymentModeHelper.resolveSplitCashAmountOrNull(
+                totalPaid = entry.amount,
+                entry.note,
+                linkedPurchase?.paidVia,
+                linkedPurchase?.paymentMode
+            )
+            val ledgerDrawerCash = resolveDrawerOutflowFromCashLedger(
+                entry.id,
+                linkedPurchase?.id,
+                entry.referenceId.takeIf { it.isNotBlank() }
+            )
+            val cashOutflowAmt: Double
+            val nonCashOutflowAmt: Double
+            if (splitCash != null) {
+                val baseCash = BillDiscountCalculator.round2(splitCash.coerceIn(0.0, entry.amount))
+                cashOutflowAmt = ledgerDrawerCash?.coerceAtMost(baseCash) ?: baseCash
+                nonCashOutflowAmt = BillDiscountCalculator.round2((entry.amount - baseCash).coerceAtLeast(0.0))
+            } else if (isSupplierLedgerPaymentCash(entry, linkedPurchase, configuredPaymentModes, behaviorHistory)) {
+                cashOutflowAmt = ledgerDrawerCash?.coerceAtMost(BillDiscountCalculator.round2(entry.amount))
+                    ?: BillDiscountCalculator.round2(entry.amount)
+                nonCashOutflowAmt = 0.0
+            } else {
+                cashOutflowAmt = 0.0
+                nonCashOutflowAmt = BillDiscountCalculator.round2(entry.amount)
             }
-            val roundedAmt = BillDiscountCalculator.round2(entry.amount)
+
             val partyTitle = entry.partyName.trim()
                 .ifBlank { linkedPurchase?.supplierName?.trim().orEmpty() }
                 .ifBlank { "Supplier Payment" }
-            val sub = entry.note.trim().ifBlank {
-                linkedPurchase?.notes?.trim()?.ifBlank { "Cash paid to supplier" } ?: "Payment made via CASH"
-            }
-            supplierCashRecords.add(
-                SupplierCashOutflowRecord(
-                    drilldown = GallaDrilldownItem(
-                        id = "sup_ledger_${entry.id}",
-                        category = GallaCategory.CASH_PURCHASES,
-                        title = partyTitle,
-                        subtitle = sub,
-                        timestampMillis = entry.datetime,
-                        amount = roundedAmt,
-                        isPositiveCashImpact = false
-                    ),
+
+            val cashItem = if (cashOutflowAmt > 0.005) {
+                val sub = if (splitCash != null) {
+                    val cleanNote = entry.note.trim()
+                    if (SupplierPaymentModeHelper.isSplitText(cleanNote)) {
+                        cleanNote
+                    } else {
+                        "Split: Cash ₹${SupplierPaymentModeHelper.formatCompactRupees(cashOutflowAmt)} + UPI ₹${SupplierPaymentModeHelper.formatCompactRupees(nonCashOutflowAmt)}"
+                    }
+                } else {
+                    entry.note.trim().ifBlank {
+                        linkedPurchase?.notes?.trim()?.ifBlank { "Cash paid to supplier" } ?: "Payment made via CASH"
+                    }
+                }
+                GallaDrilldownItem(
+                    id = "sup_ledger_${entry.id}",
+                    category = GallaCategory.CASH_PURCHASES,
+                    title = partyTitle,
+                    subtitle = sub,
+                    timestampMillis = entry.datetime,
+                    amount = cashOutflowAmt,
+                    isPositiveCashImpact = false
+                )
+            } else null
+
+            val upiItem = if (nonCashOutflowAmt > 0.005) {
+                val modeBadge = extractLedgerPaymentMode(entry.note).ifBlank {
+                    linkedPurchase?.paidVia?.ifBlank { linkedPurchase.paymentMode }.orEmpty()
+                }.ifBlank { "UPI / Bank" }
+                val sub = if (splitCash != null) {
+                    "Split digital part • UPI ₹${SupplierPaymentModeHelper.formatCompactRupees(nonCashOutflowAmt)}"
+                } else {
+                    entry.note.trim().ifBlank { "Paid via $modeBadge (Not in Drawer)" }
+                }
+                GallaDrilldownItem(
+                    id = "sup_upi_ledger_${entry.id}",
+                    category = GallaCategory.UPI_PURCHASES,
+                    title = partyTitle,
+                    subtitle = sub,
+                    timestampMillis = entry.datetime,
+                    amount = nonCashOutflowAmt,
+                    isPositiveCashImpact = false
+                )
+            } else null
+
+            supplierOutflowRecords.add(
+                SupplierPaymentOutflowRecord(
                     ledgerId = entry.id,
                     referenceId = entry.referenceId.trim(),
                     linkedPurchaseId = linkedPurchase?.id.orEmpty(),
-                    partyName = partyTitle
+                    partyName = partyTitle,
+                    totalPaymentAmount = BillDiscountCalculator.round2(entry.amount),
+                    cashDrilldown = cashItem,
+                    upiDrilldown = upiItem
                 )
             )
         }
 
-        // Fallback for walk-in / legacy cash purchases without a linked supplier ledger payment entry
-        for (purchase in purchases) {
+        // Fallback for walk-in / legacy purchases without a linked supplier ledger payment entry
+        for (purchase in distinctPurchases) {
             if (purchase.datetime !in shiftStartMs..shiftEndMs) continue
             if (purchase.amountPaid <= 0.005) continue
             if (purchase.id in purchaseIdsCoveredByLedger) continue
             val modeRaw = purchase.paidVia.ifBlank {
                 purchase.paymentMode.takeUnless { it.equals("CREDIT", ignoreCase = true) }.orEmpty()
             }
-            if (!isResolvedModeCash(modeRaw, defaultIfBlank = true, configuredPaymentModes, behaviorHistory)) {
-                continue
+            val splitCash = SupplierPaymentModeHelper.resolveSplitCashAmountOrNull(
+                totalPaid = purchase.amountPaid,
+                purchase.paidVia,
+                purchase.paymentMode,
+                purchase.notes
+            )
+            val ledgerDrawerCash = resolveDrawerOutflowFromCashLedger(purchase.id)
+            val cashOutflowAmt: Double
+            val nonCashOutflowAmt: Double
+            if (splitCash != null) {
+                val baseCash = BillDiscountCalculator.round2(splitCash.coerceIn(0.0, purchase.amountPaid))
+                cashOutflowAmt = ledgerDrawerCash?.coerceAtMost(baseCash) ?: baseCash
+                nonCashOutflowAmt = BillDiscountCalculator.round2((purchase.amountPaid - baseCash).coerceAtLeast(0.0))
+            } else if (isResolvedModeCash(modeRaw, defaultIfBlank = true, configuredPaymentModes, behaviorHistory)) {
+                cashOutflowAmt = ledgerDrawerCash?.coerceAtMost(BillDiscountCalculator.round2(purchase.amountPaid))
+                    ?: BillDiscountCalculator.round2(purchase.amountPaid)
+                nonCashOutflowAmt = 0.0
+            } else {
+                cashOutflowAmt = 0.0
+                nonCashOutflowAmt = BillDiscountCalculator.round2(purchase.amountPaid)
             }
-            val roundedAmt = BillDiscountCalculator.round2(purchase.amountPaid)
+
             val partyTitle = purchase.supplierName.trim().ifBlank { "Supplier Payment" }
-            val sub = purchase.notes.trim().ifBlank {
-                "Cash paid (${purchase.paidVia.ifBlank { purchase.paymentMode.ifBlank { "CASH" } }})"
-            }
-            supplierCashRecords.add(
-                SupplierCashOutflowRecord(
-                    drilldown = GallaDrilldownItem(
-                        id = "purch_${purchase.id}",
-                        category = GallaCategory.CASH_PURCHASES,
-                        title = partyTitle,
-                        subtitle = sub,
-                        timestampMillis = purchase.datetime,
-                        amount = roundedAmt,
-                        isPositiveCashImpact = false
-                    ),
+            val cashItem = if (cashOutflowAmt > 0.005) {
+                val sub = purchase.notes.trim().ifBlank {
+                    if (splitCash != null) {
+                        "Split: Cash ₹${SupplierPaymentModeHelper.formatCompactRupees(cashOutflowAmt)} + UPI ₹${SupplierPaymentModeHelper.formatCompactRupees(nonCashOutflowAmt)}"
+                    } else {
+                        "Cash paid (${purchase.paidVia.ifBlank { purchase.paymentMode.ifBlank { "CASH" } }})"
+                    }
+                }
+                GallaDrilldownItem(
+                    id = "purch_${purchase.id}",
+                    category = GallaCategory.CASH_PURCHASES,
+                    title = partyTitle,
+                    subtitle = sub,
+                    timestampMillis = purchase.datetime,
+                    amount = cashOutflowAmt,
+                    isPositiveCashImpact = false
+                )
+            } else null
+
+            val upiItem = if (nonCashOutflowAmt > 0.005) {
+                val sub = purchase.notes.trim().ifBlank {
+                    if (splitCash != null) {
+                        "Split digital part • UPI ₹${SupplierPaymentModeHelper.formatCompactRupees(nonCashOutflowAmt)}"
+                    } else {
+                        "Paid via ${modeRaw.ifBlank { "UPI / Bank" }} (Not in Drawer)"
+                    }
+                }
+                GallaDrilldownItem(
+                    id = "purch_upi_${purchase.id}",
+                    category = GallaCategory.UPI_PURCHASES,
+                    title = partyTitle,
+                    subtitle = sub,
+                    timestampMillis = purchase.datetime,
+                    amount = nonCashOutflowAmt,
+                    isPositiveCashImpact = false
+                )
+            } else null
+
+            supplierOutflowRecords.add(
+                SupplierPaymentOutflowRecord(
                     ledgerId = "",
                     referenceId = purchase.id,
                     linkedPurchaseId = purchase.id,
-                    partyName = partyTitle
+                    partyName = partyTitle,
+                    totalPaymentAmount = BillDiscountCalculator.round2(purchase.amountPaid),
+                    cashDrilldown = cashItem,
+                    upiDrilldown = upiItem
                 )
             )
         }
 
-        val sortedSupplierCashRecords = supplierCashRecords.sortedByDescending { it.drilldown.timestampMillis }
+        val purchaseDrilldowns = supplierOutflowRecords
+            .mapNotNull { it.cashDrilldown }
+            .sortedByDescending { it.timestampMillis }
         val cashPurchasesTotal = BillDiscountCalculator.round2(
-            sortedSupplierCashRecords.sumOf { it.drilldown.amount.coerceAtLeast(0.0) }
+            purchaseDrilldowns.sumOf { it.amount.coerceAtLeast(0.0) }
         )
-        val purchaseDrilldowns = sortedSupplierCashRecords.map { it.drilldown }
+        val upiPurchaseDrilldowns = supplierOutflowRecords
+            .mapNotNull { it.upiDrilldown }
+            .sortedByDescending { it.timestampMillis }
+        val upiPurchasesTotal = BillDiscountCalculator.round2(
+            upiPurchaseDrilldowns.sumOf { it.amount.coerceAtLeast(0.0) }
+        )
 
-        // Expenses paid out during shift (exclude non-cash stock loss, auto stock-out accounting entries,
-        // and any expense duplicating an already-counted supplier cash payment)
-        val includeDateOnlyExpenses = shiftStartMs <= todayStart + 1000L
-        val rawShiftExpensesWithTs = expenses.mapNotNull { exp ->
+        // Expenses paid out during shift:
+        // - Exclude non-cash stock loss and auto stock-out accounting entries
+        // - Deduplicate by ID against EmployeeSalaryPayment (sal_exp_*) & EmployeeAdvance (adv_exp_*)
+        // - Deduplicate by ID / reference against supplier payments (both cash & non-cash)
+        // - Treat blank/legacy paymentMode as CASH; UPI/Bank goes to UPI_EXPENSES (Not in Drawer)
+        // - Manual cash Personal Use expenses route to PERSONAL_WITHDRAWAL so they aren't double-counted in Shop Expenses
+        val salaryPaymentIds = distinctSalaryPayments.map { it.id }.toSet()
+        val employeeAdvanceIds = distinctAdvances.map { it.id }.toSet()
+        val expensesById = distinctExpenses.associateBy { it.id }
+
+        val dayKeyFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+        val startDayStart = PnlCalculations.startOfTodayMillis(shiftStartMs)
+        val startDayKey = dayKeyFmt.format(Date(shiftStartMs))
+        val endDayKey = dayKeyFmt.format(Date(shiftEndMs))
+        val startDayBeganAtMidnight = shiftStartMs <= startDayStart + 1000L
+
+        val rawShiftExpensesWithTs = distinctExpenses.mapNotNull { exp ->
             if (ExpenseDateUtils.isStockLossExpense(exp) ||
                 StockOutAccountingHelper.isAutoGeneratedStockOutExpense(exp) ||
                 exp.amount <= 0.005
             ) {
                 return@mapNotNull null
             }
+            if (exp.id.startsWith("sal_exp_") && exp.id.removePrefix("sal_exp_") in salaryPaymentIds) {
+                return@mapNotNull null
+            }
+            if (exp.id.startsWith("adv_exp_") && exp.id.removePrefix("adv_exp_") in employeeAdvanceIds) {
+                return@mapNotNull null
+            }
             val parsed = ExpenseDateUtils.parseExpenseDate(exp.date) ?: return@mapNotNull null
             val included = if (parsed.hasExplicitTime) {
                 parsed.timestampMillis in shiftStartMs..shiftEndMs
             } else {
-                includeDateOnlyExpenses && parsed.dayKey == shiftDate
+                val inDaySpan = parsed.dayKey >= startDayKey && parsed.dayKey <= endDayKey
+                inDaySpan && (parsed.dayKey != startDayKey || startDayBeganAtMidnight)
             }
             if (!included) return@mapNotNull null
             exp to parsed.timestampMillis
         }.sortedByDescending { it.second }
 
-        val unmatchedSupplierCash = sortedSupplierCashRecords.toMutableList()
-        val shiftExpensesWithTs = rawShiftExpensesWithTs.filter { (exp, _) ->
-            val matchIdx = unmatchedSupplierCash.indexOfFirst { pay ->
+        val unmatchedSupplierOutflows = supplierOutflowRecords.toMutableList()
+        val dedupedExpensesWithTs = rawShiftExpensesWithTs.filter { (exp, _) ->
+            val matchIdx = unmatchedSupplierOutflows.indexOfFirst { pay ->
                 doesExpenseDuplicateSupplierPayment(
                     expense = exp,
                     ledgerId = pay.ledgerId,
                     referenceId = pay.referenceId,
                     linkedPurchaseId = pay.linkedPurchaseId,
                     partyName = pay.partyName,
-                    paymentAmount = pay.drilldown.amount
-                )
+                    paymentAmount = pay.cashDrilldown?.amount ?: pay.totalPaymentAmount
+                ) || (
+                    pay.totalPaymentAmount > 0.005 &&
+                        doesExpenseDuplicateSupplierPayment(
+                            expense = exp,
+                            ledgerId = pay.ledgerId,
+                            referenceId = pay.referenceId,
+                            linkedPurchaseId = pay.linkedPurchaseId,
+                            partyName = pay.partyName,
+                            paymentAmount = pay.totalPaymentAmount
+                        )
+                    )
             }
             if (matchIdx >= 0) {
-                unmatchedSupplierCash.removeAt(matchIdx)
+                unmatchedSupplierOutflows.removeAt(matchIdx)
                 false
             } else {
                 true
             }
         }
 
+        val cashShopExpenses = mutableListOf<Pair<Expense, Long>>()
+        val cashPersonalExpenses = mutableListOf<Pair<Expense, Long>>()
+        val upiExpensesList = mutableListOf<Pair<Expense, Long>>()
+
+        for ((exp, ts) in dedupedExpensesWithTs) {
+            val isCash = isCashExpenseMode(exp.paymentMode)
+            if (!isCash) {
+                upiExpensesList.add(exp to ts)
+            } else if (ExpenseDateUtils.isPersonalUseExpense(exp)) {
+                cashPersonalExpenses.add(exp to ts)
+            } else {
+                cashShopExpenses.add(exp to ts)
+            }
+        }
+
         val cashExpensesTotal = BillDiscountCalculator.round2(
-            shiftExpensesWithTs.sumOf { it.first.amount.coerceAtLeast(0.0) }
+            cashShopExpenses.sumOf { it.first.amount.coerceAtLeast(0.0) }
         )
-        val expenseDrilldowns = shiftExpensesWithTs.map { (exp, ts) ->
+        val expenseDrilldowns = cashShopExpenses.map { (exp, ts) ->
             GallaDrilldownItem(
                 id = "exp_${exp.id}",
                 category = GallaCategory.CASH_EXPENSES,
@@ -561,97 +1058,353 @@ object GallaRegisterCalculator {
             )
         }
 
-        // Staff cash salary payments in shift
-        val shiftCashPayroll = salaryPayments
+        val upiExpenseDrilldowns = upiExpensesList.map { (exp, ts) ->
+            val modeLabel = exp.paymentMode.trim().ifBlank { "UPI / Bank" }
+            GallaDrilldownItem(
+                id = "exp_upi_${exp.id}",
+                category = GallaCategory.UPI_EXPENSES,
+                title = exp.category.trim().ifBlank { "Shop Expense" },
+                subtitle = "${exp.note.trim().ifBlank { exp.date }} • $modeLabel",
+                timestampMillis = ts,
+                amount = BillDiscountCalculator.round2(exp.amount),
+                isPositiveCashImpact = false
+            )
+        }.toMutableList()
+
+        // Staff cash salary payments & advances in shift
+        val shiftCashSalaries = distinctSalaryPayments
             .filter { pay ->
                 pay.paymentDate in shiftStartMs..shiftEndMs &&
                     pay.amount > 0.005 &&
                     isCashPaymentMode(pay.paymentMode)
             }
             .sortedByDescending { it.paymentDate }
-        val cashPayrollTotal = BillDiscountCalculator.round2(
-            shiftCashPayroll.sumOf { it.amount.coerceAtLeast(0.0) }
-        )
-        val payrollDrilldowns = shiftCashPayroll.map { pay ->
-            GallaDrilldownItem(
-                id = "pay_${pay.id}",
-                category = GallaCategory.CASH_PAYROLL,
-                title = pay.employeeName.trim().ifBlank { "Staff Salary" },
-                subtitle = pay.note.trim().ifBlank { "Cash salary paid" },
-                timestampMillis = pay.paymentDate,
-                amount = BillDiscountCalculator.round2(pay.amount),
-                isPositiveCashImpact = false
+        val shiftNonCashSalaries = distinctSalaryPayments
+            .filter { pay ->
+                pay.paymentDate in shiftStartMs..shiftEndMs &&
+                    pay.amount > 0.005 &&
+                    !isCashPaymentMode(pay.paymentMode)
+            }
+            .sortedByDescending { it.paymentDate }
+        shiftNonCashSalaries.forEach { pay ->
+            upiExpenseDrilldowns.add(
+                GallaDrilldownItem(
+                    id = "pay_upi_${pay.id}",
+                    category = GallaCategory.UPI_EXPENSES,
+                    title = pay.employeeName.trim().ifBlank { "Staff Salary" },
+                    subtitle = "${pay.note.trim().ifBlank { "Salary" }} • ${pay.paymentMode}",
+                    timestampMillis = pay.paymentDate,
+                    amount = BillDiscountCalculator.round2(pay.amount),
+                    isPositiveCashImpact = false
+                )
             )
         }
 
-        // Explicit mid-shift drawer movements
-        val shiftMovements = movements
+        val shiftCashAdvances = distinctAdvances
+            .filter { adv ->
+                adv.date in shiftStartMs..shiftEndMs &&
+                    adv.amount > 0.005 &&
+                    !adv.status.equals("CANCELLED", ignoreCase = true) &&
+                    expensesById["adv_exp_${adv.id}"]?.let { isCashExpenseMode(it.paymentMode) } != false
+            }
+            .sortedByDescending { it.date }
+        val shiftNonCashAdvances = distinctAdvances
+            .filter { adv ->
+                adv.date in shiftStartMs..shiftEndMs &&
+                    adv.amount > 0.005 &&
+                    !adv.status.equals("CANCELLED", ignoreCase = true) &&
+                    expensesById["adv_exp_${adv.id}"]?.let { isCashExpenseMode(it.paymentMode) } == false
+            }
+            .sortedByDescending { it.date }
+        shiftNonCashAdvances.forEach { adv ->
+            val modeLabel = expensesById["adv_exp_${adv.id}"]?.paymentMode?.trim().orEmpty().ifBlank { "UPI / Bank" }
+            upiExpenseDrilldowns.add(
+                GallaDrilldownItem(
+                    id = "adv_upi_${adv.id}",
+                    category = GallaCategory.UPI_EXPENSES,
+                    title = adv.employeeName.trim().ifBlank { "Staff Advance" },
+                    subtitle = "${adv.note.trim().ifBlank { "Advance" }} • $modeLabel",
+                    timestampMillis = adv.date,
+                    amount = BillDiscountCalculator.round2(adv.amount),
+                    isPositiveCashImpact = false
+                )
+            )
+        }
+
+        val payrollDrilldowns = (
+            shiftCashSalaries.map { pay ->
+                GallaDrilldownItem(
+                    id = "pay_${pay.id}",
+                    category = GallaCategory.CASH_PAYROLL,
+                    title = pay.employeeName.trim().ifBlank { "Staff Salary" },
+                    subtitle = pay.note.trim().ifBlank { "Cash salary paid" },
+                    timestampMillis = pay.paymentDate,
+                    amount = BillDiscountCalculator.round2(pay.amount),
+                    isPositiveCashImpact = false
+                )
+            } + shiftCashAdvances.map { adv ->
+                GallaDrilldownItem(
+                    id = "adv_${adv.id}",
+                    category = GallaCategory.CASH_PAYROLL,
+                    title = adv.employeeName.trim().ifBlank { "Staff Advance" },
+                    subtitle = adv.note.trim().ifBlank { "Cash advance paid" },
+                    timestampMillis = adv.date,
+                    amount = BillDiscountCalculator.round2(adv.amount),
+                    isPositiveCashImpact = false
+                )
+            }
+            ).sortedByDescending { it.timestampMillis }
+        val cashPayrollTotal = BillDiscountCalculator.round2(
+            payrollDrilldowns.sumOf { it.amount.coerceAtLeast(0.0) }
+        )
+
+        val sortedUpiExpenseDrilldowns = upiExpenseDrilldowns.sortedByDescending { it.timestampMillis }
+        val upiExpensesTotal = BillDiscountCalculator.round2(
+            sortedUpiExpenseDrilldowns.sumOf { it.amount.coerceAtLeast(0.0) }
+        )
+
+        // Explicit mid-shift drawer movements (grouped strictly into the Cash In / Cash Out categories)
+        val shiftMovements = distinctMovements
             .filter { !it.isDeleted && it.datetime in shiftStartMs..shiftEndMs }
             .sortedByDescending { it.datetime }
-        val floatInMovements = shiftMovements.filter {
-            it.type.equals(MOVEMENT_FLOAT_IN, ignoreCase = true) && it.amount > 0.005
-        }
-        val dropMovements = shiftMovements.filter {
-            (it.type.equals(MOVEMENT_CASH_DROP, ignoreCase = true) ||
-                it.type.equals(MOVEMENT_OWNER_DRAWING, ignoreCase = true)) && it.amount > 0.005
-        }
-        val cashAddedTotal = BillDiscountCalculator.round2(
-            floatInMovements.sumOf { it.amount.coerceAtLeast(0.0) }
-        )
-        val cashDroppedTotal = BillDiscountCalculator.round2(
-            dropMovements.sumOf { it.amount.coerceAtLeast(0.0) }
-        )
-        val floatInDrilldowns = floatInMovements.map { mv ->
-            GallaDrilldownItem(
-                id = "mv_in_${mv.id}",
-                category = GallaCategory.FLOAT_IN,
-                title = mv.note.trim().ifBlank { "Drawer Float In" },
-                subtitle = mv.staffName.trim().ifBlank { "Cash added to drawer" },
-                timestampMillis = mv.datetime,
-                amount = BillDiscountCalculator.round2(mv.amount),
-                isPositiveCashImpact = true
-            )
-        }
-        val cashDropDrilldowns = dropMovements.map { mv ->
-            val defaultLabel = if (mv.type.equals(MOVEMENT_OWNER_DRAWING, ignoreCase = true)) {
-                "Owner Drawing"
-            } else {
-                "Safe Cash Drop"
-            }
-            GallaDrilldownItem(
-                id = "mv_out_${mv.id}",
-                category = GallaCategory.CASH_DROPS,
-                title = mv.note.trim().ifBlank { defaultLabel },
-                subtitle = "$defaultLabel${if (mv.staffName.isNotBlank()) " • ${mv.staffName}" else ""}",
-                timestampMillis = mv.datetime,
-                amount = BillDiscountCalculator.round2(mv.amount),
-                isPositiveCashImpact = false
+
+        val floatInDrilldowns = mutableListOf<GallaDrilldownItem>()
+        val customerAdvanceDrilldowns = mutableListOf<GallaDrilldownItem>()
+        val supplierRefundDrilldowns = mutableListOf<GallaDrilldownItem>()
+        val udharGivenDrilldowns = mutableListOf<GallaDrilldownItem>()
+        val manualCreditGoodsDrilldowns = mutableListOf<GallaDrilldownItem>()
+        val advanceReturnedDrilldowns = mutableListOf<GallaDrilldownItem>()
+        val personalWithdrawalDrilldowns = mutableListOf<GallaDrilldownItem>()
+        val bankDepositDrilldowns = mutableListOf<GallaDrilldownItem>()
+
+        cashPersonalExpenses.forEach { (exp, ts) ->
+            personalWithdrawalDrilldowns.add(
+                GallaDrilldownItem(
+                    id = "exp_personal_${exp.id}",
+                    category = GallaCategory.PERSONAL_WITHDRAWAL,
+                    title = exp.note.trim().ifBlank { "Personal Use" },
+                    subtitle = "Personal expense • ${exp.date}",
+                    timestampMillis = ts,
+                    amount = BillDiscountCalculator.round2(exp.amount),
+                    isPositiveCashImpact = false
+                )
             )
         }
 
-        val expectedCash = BillDiscountCalculator.round2(
-            openingFloat +
-                cashSalesTotal +
+        for (mv in shiftMovements) {
+            if (mv.amount <= 0.005) continue
+            val normType = mv.type.trim().uppercase(Locale.ROOT)
+            val mvPocket = mv.pocket.trim().uppercase(Locale.ROOT).ifBlank { "DRAWER" }
+            val mvTarget = mv.targetPocket.trim().uppercase(Locale.ROOT).ifBlank { "DRAWER" }
+            val affectsDrawer = when (normType) {
+                MOVEMENT_BANK_WITHDRAWAL -> mvTarget == "DRAWER"
+                MOVEMENT_CASH_ADDED, MOVEMENT_FLOAT_IN -> mvPocket == "DRAWER"
+                MOVEMENT_BANK_DEPOSIT, MOVEMENT_CASH_DROP -> mvPocket == "DRAWER"
+                else -> mvPocket == "DRAWER"
+            }
+            if (!affectsDrawer) continue
+            val amt = BillDiscountCalculator.round2(mv.amount)
+            val custSuffix = mv.customerName.trim().takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+            val staffSuffix = mv.staffName.trim().takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+            when (normType) {
+                MOVEMENT_FLOAT_IN, MOVEMENT_CASH_ADDED -> {
+                    floatInDrilldowns.add(
+                        GallaDrilldownItem(
+                            id = "mv_in_${mv.id}",
+                            category = GallaCategory.FLOAT_IN,
+                            title = mv.note.trim().ifBlank { "Cash Added" },
+                            subtitle = "Owner Cash Added$staffSuffix",
+                            timestampMillis = mv.datetime,
+                            amount = amt,
+                            isPositiveCashImpact = true
+                        )
+                    )
+                }
+                MOVEMENT_BANK_WITHDRAWAL -> {
+                    floatInDrilldowns.add(
+                        GallaDrilldownItem(
+                            id = "mv_in_${mv.id}",
+                            category = GallaCategory.FLOAT_IN,
+                            title = mv.note.trim().ifBlank { "Bank Cash Withdrawal" },
+                            subtitle = "Cash withdrawn from bank$staffSuffix",
+                            timestampMillis = mv.datetime,
+                            amount = amt,
+                            isPositiveCashImpact = true
+                        )
+                    )
+                }
+                MOVEMENT_CUSTOMER_ADVANCE -> {
+                    customerAdvanceDrilldowns.add(
+                        GallaDrilldownItem(
+                            id = "mv_adv_in_${mv.id}",
+                            category = GallaCategory.CUSTOMER_ADVANCE,
+                            title = mv.customerName.trim().ifBlank { mv.note.trim().ifBlank { "Customer Advance" } },
+                            subtitle = mv.note.trim().ifBlank { "Cash advance/deposit received" },
+                            timestampMillis = mv.datetime,
+                            amount = amt,
+                            isPositiveCashImpact = true
+                        )
+                    )
+                }
+                MOVEMENT_SUPPLIER_REFUND -> {
+                    supplierRefundDrilldowns.add(
+                        GallaDrilldownItem(
+                            id = "mv_sup_ref_${mv.id}",
+                            category = GallaCategory.SUPPLIER_REFUND,
+                            title = mv.note.trim().ifBlank { "Supplier Cash Refund" },
+                            subtitle = "Cash refund from supplier$staffSuffix",
+                            timestampMillis = mv.datetime,
+                            amount = amt,
+                            isPositiveCashImpact = true
+                        )
+                    )
+                }
+                MOVEMENT_CUSTOMER_REFUND -> {
+                    cashRefundDrilldowns.add(
+                        GallaDrilldownItem(
+                            id = "mv_cust_ref_${mv.id}",
+                            category = GallaCategory.CASH_REFUNDS,
+                            title = mv.customerName.trim().ifBlank { mv.note.trim().ifBlank { "Customer Cash Refund" } },
+                            subtitle = mv.note.trim().ifBlank { "Cash refund paid" },
+                            timestampMillis = mv.datetime,
+                            amount = amt,
+                            isPositiveCashImpact = false
+                        )
+                    )
+                }
+                MOVEMENT_UDHAR_GIVEN -> {
+                    udharGivenDrilldowns.add(
+                        GallaDrilldownItem(
+                            id = "mv_udhar_${mv.id}",
+                            category = GallaCategory.UDHAR_GIVEN,
+                            title = mv.customerName.trim().ifBlank { mv.note.trim().ifBlank { "Cash Udhar Given" } },
+                            subtitle = mv.note.trim().ifBlank { "Cash given as Khata udhar" },
+                            timestampMillis = mv.datetime,
+                            amount = amt,
+                            isPositiveCashImpact = false
+                        )
+                    )
+                }
+                MOVEMENT_CREDIT_GIVEN -> {
+                    manualCreditGoodsDrilldowns.add(
+                        GallaDrilldownItem(
+                            id = "mv_credit_goods_${mv.id}",
+                            category = GallaCategory.MANUAL_CREDIT_GOODS,
+                            title = mv.customerName.trim().ifBlank { mv.note.trim().ifBlank { "Manual Credit (Goods)" } },
+                            subtitle = mv.note.trim().ifBlank { "Goods credit in Khata (Not cash out)" },
+                            timestampMillis = mv.datetime,
+                            amount = amt,
+                            isPositiveCashImpact = false
+                        )
+                    )
+                }
+                MOVEMENT_ADVANCE_RETURNED -> {
+                    advanceReturnedDrilldowns.add(
+                        GallaDrilldownItem(
+                            id = "mv_adv_ret_${mv.id}",
+                            category = GallaCategory.ADVANCE_RETURNED,
+                            title = mv.customerName.trim().ifBlank { mv.note.trim().ifBlank { "Advance Returned" } },
+                            subtitle = mv.note.trim().ifBlank { "Customer advance returned in cash" },
+                            timestampMillis = mv.datetime,
+                            amount = amt,
+                            isPositiveCashImpact = false
+                        )
+                    )
+                }
+                MOVEMENT_PERSONAL_WITHDRAWAL, MOVEMENT_OWNER_DRAWING -> {
+                    personalWithdrawalDrilldowns.add(
+                        GallaDrilldownItem(
+                            id = "mv_personal_${mv.id}",
+                            category = GallaCategory.PERSONAL_WITHDRAWAL,
+                            title = mv.note.trim().ifBlank { "Personal / Home Withdrawal" },
+                            subtitle = "Owner personal withdrawal$custSuffix$staffSuffix",
+                            timestampMillis = mv.datetime,
+                            amount = amt,
+                            isPositiveCashImpact = false
+                        )
+                    )
+                }
+                MOVEMENT_BANK_DEPOSIT, MOVEMENT_CASH_DROP -> {
+                    bankDepositDrilldowns.add(
+                        GallaDrilldownItem(
+                            id = "mv_bank_dep_${mv.id}",
+                            category = GallaCategory.BANK_DEPOSIT,
+                            title = mv.note.trim().ifBlank { "Bank Deposit / Safe Drop" },
+                            subtitle = "Cash deposited to bank / safe$staffSuffix",
+                            timestampMillis = mv.datetime,
+                            amount = amt,
+                            isPositiveCashImpact = false
+                        )
+                    )
+                }
+            }
+        }
+
+        val sortedCashRefundDrilldowns = cashRefundDrilldowns.sortedByDescending { it.timestampMillis }
+        val totalCashRefundsCombined = BillDiscountCalculator.round2(
+            cashRefundsTotal +
+                shiftMovements
+                    .filter {
+                        it.type.trim().equals(MOVEMENT_CUSTOMER_REFUND, ignoreCase = true) &&
+                            it.amount > 0.005 &&
+                            it.pocket.trim().ifBlank { "DRAWER" }.equals("DRAWER", ignoreCase = true)
+                    }
+                    .sumOf { it.amount.coerceAtLeast(0.0) }
+        )
+
+        val cashAddedTotal = BillDiscountCalculator.round2(floatInDrilldowns.sumOf { it.amount })
+        val customerAdvanceCashTotal = BillDiscountCalculator.round2(customerAdvanceDrilldowns.sumOf { it.amount })
+        val supplierRefundCashTotal = BillDiscountCalculator.round2(supplierRefundDrilldowns.sumOf { it.amount })
+        val udharGivenTotal = BillDiscountCalculator.round2(udharGivenDrilldowns.sumOf { it.amount })
+        val manualCreditGoodsTotal = BillDiscountCalculator.round2(manualCreditGoodsDrilldowns.sumOf { it.amount })
+        val advanceReturnedTotal = BillDiscountCalculator.round2(advanceReturnedDrilldowns.sumOf { it.amount })
+        val personalWithdrawalTotal = BillDiscountCalculator.round2(
+            personalWithdrawalDrilldowns.sortedByDescending { it.timestampMillis }.sumOf { it.amount }
+        )
+        val bankDepositTotal = BillDiscountCalculator.round2(bankDepositDrilldowns.sumOf { it.amount })
+        // Keep cashDroppedTotal as derived sum of Personal Withdrawal + Bank Deposit for backward compat in Z-report/history
+        val cashDroppedTotal = BillDiscountCalculator.round2(personalWithdrawalTotal + bankDepositTotal)
+
+        val totalCashInComputed = BillDiscountCalculator.round2(
+            cashSalesTotal +
                 khataCashCollected +
-                cashAddedTotal -
-                cashRefundsTotal -
-                cashExpensesTotal -
-                cashPurchasesTotal -
-                cashPayrollTotal -
-                cashDroppedTotal
+                customerAdvanceCashTotal +
+                cashAddedTotal +
+                supplierRefundCashTotal
+        )
+        val totalCashOutComputed = BillDiscountCalculator.round2(
+            cashPurchasesTotal +
+                totalCashRefundsCombined +
+                udharGivenTotal +
+                advanceReturnedTotal +
+                cashExpensesTotal +
+                personalWithdrawalTotal +
+                bankDepositTotal +
+                cashPayrollTotal
+        )
+        val expectedCash = BillDiscountCalculator.round2(
+            openingFloat + totalCashInComputed - totalCashOutComputed
         )
 
         val categoryItemsMap: Map<GallaCategory, List<GallaDrilldownItem>> = mapOf(
             GallaCategory.CASH_SALES to cashSaleDrilldowns,
             GallaCategory.KHATA_CASH to khataCashDrilldowns,
+            GallaCategory.CUSTOMER_ADVANCE to customerAdvanceDrilldowns,
             GallaCategory.FLOAT_IN to floatInDrilldowns,
-            GallaCategory.CASH_REFUNDS to cashRefundDrilldowns,
-            GallaCategory.CASH_EXPENSES to expenseDrilldowns,
+            GallaCategory.SUPPLIER_REFUND to supplierRefundDrilldowns,
             GallaCategory.CASH_PURCHASES to purchaseDrilldowns,
+            GallaCategory.CASH_REFUNDS to sortedCashRefundDrilldowns,
+            GallaCategory.UDHAR_GIVEN to udharGivenDrilldowns,
+            GallaCategory.ADVANCE_RETURNED to advanceReturnedDrilldowns,
+            GallaCategory.CASH_EXPENSES to expenseDrilldowns,
+            GallaCategory.PERSONAL_WITHDRAWAL to personalWithdrawalDrilldowns.sortedByDescending { it.timestampMillis },
+            GallaCategory.BANK_DEPOSIT to bankDepositDrilldowns,
             GallaCategory.CASH_PAYROLL to payrollDrilldowns,
-            GallaCategory.CASH_DROPS to cashDropDrilldowns,
             GallaCategory.UPI_SALES to upiSaleDrilldowns,
-            GallaCategory.CREDIT_SALES to creditSaleDrilldowns
+            GallaCategory.CREDIT_SALES to creditSaleDrilldowns,
+            GallaCategory.MANUAL_CREDIT_GOODS to manualCreditGoodsDrilldowns,
+            GallaCategory.UPI_PURCHASES to upiPurchaseDrilldowns,
+            GallaCategory.UPI_EXPENSES to sortedUpiExpenseDrilldowns
         )
 
         return GallaLedgerSummary(
@@ -663,7 +1416,7 @@ object GallaRegisterCalculator {
             upiSalesTotal = upiSalesTotal,
             creditSalesTotal = creditSalesTotal,
             khataCashCollected = khataCashCollected,
-            cashRefundsTotal = cashRefundsTotal,
+            cashRefundsTotal = totalCashRefundsCombined,
             cashExpensesTotal = cashExpensesTotal,
             cashPurchasesTotal = cashPurchasesTotal,
             cashPayrollTotal = cashPayrollTotal,
@@ -673,9 +1426,20 @@ object GallaRegisterCalculator {
             billsCount = shiftSales.size,
             returnsCount = shiftReturns.size,
             movementsInShift = shiftMovements,
-            todayClosingsCount = todayClosings.size,
-            latestClosingToday = latestToday,
-            categoryItems = categoryItemsMap
+            todayClosingsCount = todayClosingsCount,
+            latestClosingToday = latestClosingToday,
+            categoryItems = categoryItemsMap,
+            isContinuousFromPreviousClosing = isContinuousFromPreviousClosing,
+            previousClosingTimeMs = previousClosingTimeMs,
+            customerAdvanceCashTotal = customerAdvanceCashTotal,
+            supplierRefundCashTotal = supplierRefundCashTotal,
+            udharGivenTotal = udharGivenTotal,
+            advanceReturnedTotal = advanceReturnedTotal,
+            personalWithdrawalTotal = personalWithdrawalTotal,
+            bankDepositTotal = bankDepositTotal,
+            upiExpensesTotal = upiExpensesTotal,
+            upiPurchasesTotal = upiPurchasesTotal,
+            manualCreditGoodsTotal = manualCreditGoodsTotal
         )
     }
 
@@ -684,9 +1448,29 @@ object GallaRegisterCalculator {
     private val TRAILING_PAREN_MODE_REGEX = Regex("""\(([^()]{2,40})\)\s*$""")
     private val CLAIM_PREFIX_REGEX = Regex("""^claim\s*#""", RegexOption.IGNORE_CASE)
 
+    private fun isNonCashToken(norm: String): Boolean {
+        return norm == "UPI" || norm == "BANK" || norm == "BANK TRANSFER" ||
+            norm == "CHEQUE" || norm == "CHECK" || norm == "CARD" ||
+            norm == "NEFT" || norm == "RTGS" || norm == "IMPS" ||
+            norm == "ONLINE" || norm == "CREDIT" || norm == "KHATA" ||
+            norm == "OTHER" || norm == "GPAY" || norm == "PHONEPE" ||
+            norm == "PAYTM" || norm == "BHIM" || norm == "WALLET" ||
+            norm.contains("UPI") || norm.contains("BANK") ||
+            norm.contains("NEFT") || norm.contains("RTGS") ||
+            norm.contains("IMPS") || norm.contains("CHEQUE")
+    }
+
     private fun isCashPaymentMode(mode: String?): Boolean {
         val norm = mode?.trim()?.uppercase(Locale.ROOT).orEmpty()
-        return norm.isBlank() || norm == "CASH" || norm == "COD" || norm.contains("CASH")
+        if (norm.isBlank() || norm == "CASH" || norm == "COD") return true
+        if (isNonCashToken(norm)) return false
+        return norm.contains("CASH")
+    }
+
+    private fun isCashExpenseMode(mode: String?): Boolean {
+        val norm = mode?.trim()?.uppercase(Locale.ROOT).orEmpty()
+        if (norm.isBlank() || norm == "CASH" || norm == "COD") return true
+        return !isNonCashToken(norm)
     }
 
     private fun isResolvedModeCash(
@@ -698,13 +1482,10 @@ object GallaRegisterCalculator {
         val trimmed = rawMode?.trim().orEmpty()
         if (trimmed.isBlank()) return defaultIfBlank
         val upper = trimmed.uppercase(Locale.ROOT)
-        if (upper == "OTHER" || upper == "CHEQUE" || upper == "CHECK" ||
-            upper == "BANK" || upper == "BANK TRANSFER" || upper == "CARD" ||
-            upper == "NEFT" || upper == "RTGS" || upper == "IMPS" ||
-            upper == "ONLINE" || upper == "CREDIT" || upper == "KHATA"
-        ) {
+        if (isNonCashToken(upper)) {
             return false
         }
+        if (SupplierPaymentModeHelper.isSplitText(trimmed)) return false
         if (upper == "CASH" || upper == "COD") return true
         return PaymentModeRegistry.resolveBehavior(
             rawMode = trimmed,
@@ -716,6 +1497,8 @@ object GallaRegisterCalculator {
     private fun extractLedgerPaymentMode(note: String): String {
         val trimmed = note.trim()
         if (trimmed.isBlank()) return ""
+
+        SupplierPaymentModeHelper.extractSplitTagFromText(trimmed)?.let { return it }
 
         val bracketMatch = BRACKET_MODE_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.trim()
         if (!bracketMatch.isNullOrBlank()) {
@@ -916,6 +1699,10 @@ object GallaRegisterCalculator {
         sb.appendLine("*$shop*")
         sb.appendLine(if (isBn) "দৈনিক গাল্লা (ক্যাশ রেজিস্টার) Z-রিপোর্ট" else "Daily Galla (Cash Register) Z-Report")
         sb.appendLine("${if (isBn) "তারিখ:" else "Date:"} ${closing.shiftDate} ($closedTime)")
+        if (closing.openedAt > 0L && closing.openedAt < closing.closedAt) {
+            val openedTime = BengaliReceiptTranslator.formatDateTime(closing.openedAt, isBn)
+            sb.appendLine("${if (isBn) "হিসাবের সময়:" else "Shift Window:"} $openedTime → $closedTime")
+        }
         if (closing.closedByStaffName.isNotBlank()) {
             sb.appendLine("${if (isBn) "বন্ধ করেছেন:" else "Closed By:"} ${closing.closedByStaffName}")
         }
@@ -925,36 +1712,234 @@ object GallaRegisterCalculator {
         if (closing.khataCashCollected > 0.005) {
             sb.appendLine("${if (isBn) "(+) খাতা নগদ আদায়:" else "(+) Khata Cash Collected:"} ${fmt(closing.khataCashCollected)}")
         }
+        if (closing.customerAdvanceCashTotal > 0.005) {
+            sb.appendLine("${if (isBn) "(+) কাস্টমার অগ্রিম:" else "(+) Customer Advance Cash:"} ${fmt(closing.customerAdvanceCashTotal)}")
+        }
         if (closing.cashAddedTotal > 0.005) {
-            sb.appendLine("${if (isBn) "(+) ড্রয়ারে জমা:" else "(+) Float Added:"} ${fmt(closing.cashAddedTotal)}")
+            sb.appendLine("${if (isBn) "(+) ড্রয়ারে জমা:" else "(+) Cash Added / Bank Withdrawal:"} ${fmt(closing.cashAddedTotal)}")
         }
-        if (closing.cashRefundsTotal > 0.005) {
-            sb.appendLine("${if (isBn) "(-) নগদ রিফান্ড:" else "(-) Cash Refunds:"} ${fmt(closing.cashRefundsTotal)}")
-        }
-        if (closing.cashExpensesTotal > 0.005) {
-            sb.appendLine("${if (isBn) "(-) নগদ খরচ:" else "(-) Cash Expenses:"} ${fmt(closing.cashExpensesTotal)}")
+        if (closing.supplierRefundCashTotal > 0.005) {
+            sb.appendLine("${if (isBn) "(+) সাপ্লায়ার রিফান্ড:" else "(+) Supplier Refund Cash:"} ${fmt(closing.supplierRefundCashTotal)}")
         }
         if (closing.cashPurchasesTotal > 0.005) {
             sb.appendLine("${if (isBn) "(-) সাপ্লায়ার পেমেন্ট:" else "(-) Supplier Cash Paid:"} ${fmt(closing.cashPurchasesTotal)}")
         }
-        if (closing.cashPayrollTotal > 0.005) {
-            sb.appendLine("${if (isBn) "(-) কর্মী বেতন (নগদ):" else "(-) Staff Cash Paid:"} ${fmt(closing.cashPayrollTotal)}")
+        if (closing.cashRefundsTotal > 0.005) {
+            sb.appendLine("${if (isBn) "(-) নগদ রিফান্ড:" else "(-) Customer Refunds:"} ${fmt(closing.cashRefundsTotal)}")
         }
-        if (closing.cashDroppedTotal > 0.005) {
+        if (closing.udharGivenTotal > 0.005) {
+            sb.appendLine("${if (isBn) "(-) নগদ ধার দেওয়া:" else "(-) Udhar Given:"} ${fmt(closing.udharGivenTotal)}")
+        }
+        if (closing.advanceReturnedTotal > 0.005) {
+            sb.appendLine("${if (isBn) "(-) অগ্রিম ফেরত:" else "(-) Advance Returned:"} ${fmt(closing.advanceReturnedTotal)}")
+        }
+        if (closing.cashExpensesTotal > 0.005) {
+            sb.appendLine("${if (isBn) "(-) নগদ খরচ:" else "(-) Shop Expenses (Cash):"} ${fmt(closing.cashExpensesTotal)}")
+        }
+        if (closing.personalWithdrawalTotal > 0.005) {
+            sb.appendLine("${if (isBn) "(-) ব্যক্তিগত তোলা:" else "(-) Personal Withdrawal:"} ${fmt(closing.personalWithdrawalTotal)}")
+        }
+        if (closing.bankDepositTotal > 0.005) {
+            sb.appendLine("${if (isBn) "(-) ব্যাংকে জমা:" else "(-) Bank Deposit:"} ${fmt(closing.bankDepositTotal)}")
+        } else if (closing.personalWithdrawalTotal <= 0.005 && closing.cashDroppedTotal > 0.005) {
             sb.appendLine("${if (isBn) "(-) ড্রপ / মালিক উত্তোলন:" else "(-) Safe Drops / Drawings:"} ${fmt(closing.cashDroppedTotal)}")
+        }
+        if (closing.cashPayrollTotal > 0.005) {
+            sb.appendLine("${if (isBn) "(-) কর্মী বেতন/অগ্রিম (নগদ):" else "(-) Staff Cash Paid:"} ${fmt(closing.cashPayrollTotal)}")
         }
         sb.appendLine("--------------------------------")
         sb.appendLine("*${if (isBn) "হিসাব অনুযায়ী নগদ:" else "Expected Cash:"} ${fmt(closing.expectedCash)}*")
         sb.appendLine("*${if (isBn) "গোনা নগদ টাকা:" else "Counted Cash:"} ${fmt(closing.countedCash)}*")
-        sb.appendLine("*${if (isBn) "পার্থক্য ($statusText):" else "Variance ($statusText):"} ${fmtSigned(closing.variance)}*")
+        val explainedLabel = explainedSummaryLabel(closing, isBn)
+        if (explainedLabel != null) {
+            sb.appendLine("*$explainedLabel*")
+        } else {
+            sb.appendLine("*${if (isBn) "পার্থক্য ($statusText):" else "Variance ($statusText):"} ${fmtSigned(closing.variance)}*")
+        }
         sb.appendLine("--------------------------------")
         sb.appendLine("${if (isBn) "কালকের জন্য গাল্লায় রাখা:" else "Retained Float (Next Day):"} ${fmt(closing.retainedFloatForNextDay)}")
-        sb.appendLine("${if (isBn) "হ্যান্ডওভার / ব্যাংক জমা:" else "Handed Over / Banked:"} ${fmt(closing.handedOverAmount)}")
-        sb.appendLine("${if (isBn) "অন্যান্য মাধ্যম — UPI:" else "Other Modes — UPI:"} ${fmt(closing.upiSalesTotal)} | ${if (isBn) "বাকি:" else "Credit:"} ${fmt(closing.creditSalesTotal)}")
+        if (closing.movedToReserveAmount > 0.005) {
+            sb.appendLine("${if (isBn) "রিজার্ভে স্থানান্তর:" else "Moved to Reserve:"} ${fmt(closing.movedToReserveAmount)}")
+        }
+        sb.appendLine("${if (isBn) "হ্যান্ডওভার / মালিক:" else "Handed Over / Owner:"} ${fmt(closing.handedOverAmount)}")
+        sb.appendLine("${if (isBn) "অন্যান্য মাধ্যম — UPI:" else "Not in Drawer — UPI Sales:"} ${fmt(closing.upiSalesTotal)} | ${if (isBn) "বাকি বিল:" else "Credit Bills:"} ${fmt(closing.creditSalesTotal)}")
+        val creditGivenToday = creditGivenTodayForClosing(closing)
+        sb.appendLine("${if (isBn) "আজ মোট বাকি দেওয়া (Credit Given Today):" else "Credit Given Today:"} ${fmt(creditGivenToday)}")
+        if (closing.manualCreditGoodsTotal > 0.005) {
+            sb.appendLine("  ${if (isBn) "• মাল বাকি (নগদ নয়):" else "• Manual Goods Credit:"} ${fmt(closing.manualCreditGoodsTotal)}")
+        }
+        if (closing.upiPurchasesTotal > 0.005 || closing.upiExpensesTotal > 0.005) {
+            sb.appendLine("${if (isBn) "UPI/ব্যাংক পেমেন্ট — সাপ্লায়ার:" else "Digital Paid — Suppliers:"} ${fmt(closing.upiPurchasesTotal)} | ${if (isBn) "খরচ:" else "Expenses:"} ${fmt(closing.upiExpensesTotal)}")
+        }
         if (closing.notes.isNotBlank()) {
             sb.appendLine("${if (isBn) "নোট:" else "Note:"} ${closing.notes}")
         }
         return sb.toString().trimEnd()
+    }
+
+    fun baseExpectedCash(closing: CashRegisterClosing): Double =
+        BillDiscountCalculator.round2(
+            closing.expectedCash - closing.explainedDifferenceAmount.coerceAtLeast(0.0)
+        )
+
+    fun effectiveVariance(closing: CashRegisterClosing): Double =
+        BillDiscountCalculator.round2(closing.countedCash - closing.expectedCash)
+
+    fun isExplainedDifference(closing: CashRegisterClosing): Boolean {
+        if (closing.explainedDifferenceAmount <= 0.005) return false
+        if (abs(effectiveVariance(closing)) > 0.50) return false
+        return VarianceReason.fromKeyOrNull(closing.varianceReason)?.isExplainedAsCashIn == true
+    }
+
+    fun explainedSummaryLabel(closing: CashRegisterClosing, isBn: Boolean): String? {
+        if (!isExplainedDifference(closing)) return null
+        val reason = VarianceReason.fromKeyOrNull(closing.varianceReason) ?: return null
+        val amtText = formatRupeesClean(closing.explainedDifferenceAmount)
+        return if (isBn) {
+            "সমন্বিত: ${reason.label(true)} ₹$amtText"
+        } else {
+            "Explained: ${reason.label(false)} ₹$amtText"
+        }
+    }
+
+    private fun formatRupeesClean(amount: Double): String {
+        val rounded = BillDiscountCalculator.round2(amount)
+        val whole = rounded.toLong()
+        return if (abs(rounded - whole.toDouble()) < 0.005) {
+            whole.toString()
+        } else {
+            String.format(Locale.US, "%.2f", rounded)
+        }
+    }
+
+    /**
+     * Builds the authoritative Drawer Cash Ledger rows strictly for the **current active shift**.
+     * Row 1 is always `"Opening (kept from last closing)"` (`OPENING_BALANCE`), followed by
+     * today's / current-shift Drawer Cash In and Cash Out items so the signed sum equals
+     * `summary.expectedCash` exactly. Closed-shift entries such as `CLOSING_TO_RESERVE` never appear.
+     */
+    fun buildCurrentShiftDrawerLedgerEntries(
+        summary: GallaLedgerSummary,
+        isBn: Boolean = false
+    ): List<CashLedgerEntry> {
+        val shiftId = "current_${summary.shiftWindowStartMs}"
+        val openingEntry = CashLedgerEntry(
+            id = "drawer_opening_${summary.shiftWindowStartMs}",
+            pocket = CashPocket.DRAWER.key,
+            direction = LedgerDirection.IN.key,
+            amount = BillDiscountCalculator.round2(summary.openingFloat.coerceAtLeast(0.0)),
+            type = "OPENING_BALANCE",
+            note = if (isBn) {
+                "ওপেনিং (শেষ ক্লোজিং থেকে রাখা)"
+            } else {
+                "Opening (kept from last closing)"
+            },
+            shiftId = shiftId,
+            createdAt = summary.shiftWindowStartMs,
+            createdByName = "",
+            sourceRef = "opening",
+            pendingBalanceDelta = 0.0,
+            updatedAt = summary.shiftWindowStartMs,
+            needsSync = false
+        )
+
+        val drawerInCategories = listOf(
+            GallaCategory.CASH_SALES to "CASH_SALE",
+            GallaCategory.KHATA_CASH to "KHATA_CASH",
+            GallaCategory.CUSTOMER_ADVANCE to "CUSTOMER_ADVANCE",
+            GallaCategory.FLOAT_IN to "CASH_ADDED",
+            GallaCategory.SUPPLIER_REFUND to "SUPPLIER_REFUND"
+        )
+        val drawerOutCategories = listOf(
+            GallaCategory.CASH_PURCHASES to "SUPPLIER_PAYMENT",
+            GallaCategory.CASH_REFUNDS to "CUSTOMER_REFUND",
+            GallaCategory.UDHAR_GIVEN to "UDHAR_GIVEN",
+            GallaCategory.ADVANCE_RETURNED to "ADVANCE_RETURNED",
+            GallaCategory.CASH_EXPENSES to "SHOP_EXPENSE",
+            GallaCategory.PERSONAL_WITHDRAWAL to "PERSONAL_WITHDRAWAL",
+            GallaCategory.BANK_DEPOSIT to "BANK_DEPOSIT",
+            GallaCategory.CASH_PAYROLL to "STAFF_PAYROLL"
+        )
+
+        val shiftItems = mutableListOf<CashLedgerEntry>()
+        var inSum = 0.0
+        var outSum = 0.0
+
+        for ((cat, typeLabel) in drawerInCategories) {
+            for (item in summary.itemsFor(cat)) {
+                if (item.amount <= 0.005) continue
+                val amt = BillDiscountCalculator.round2(item.amount)
+                inSum += amt
+                val note = listOf(item.title.trim(), item.subtitle.trim())
+                    .filter { it.isNotBlank() }
+                    .joinToString(" • ")
+                shiftItems += CashLedgerEntry(
+                    id = "drawer_shift_${cat.name}_${item.id}",
+                    pocket = CashPocket.DRAWER.key,
+                    direction = LedgerDirection.IN.key,
+                    amount = amt,
+                    type = typeLabel,
+                    note = note,
+                    shiftId = shiftId,
+                    createdAt = item.timestampMillis,
+                    createdByName = "",
+                    sourceRef = item.id,
+                    pendingBalanceDelta = 0.0,
+                    updatedAt = item.timestampMillis,
+                    needsSync = false
+                )
+            }
+        }
+
+        for ((cat, typeLabel) in drawerOutCategories) {
+            for (item in summary.itemsFor(cat)) {
+                if (item.amount <= 0.005) continue
+                val amt = BillDiscountCalculator.round2(item.amount)
+                outSum += amt
+                val note = listOf(item.title.trim(), item.subtitle.trim())
+                    .filter { it.isNotBlank() }
+                    .joinToString(" • ")
+                shiftItems += CashLedgerEntry(
+                    id = "drawer_shift_${cat.name}_${item.id}",
+                    pocket = CashPocket.DRAWER.key,
+                    direction = LedgerDirection.OUT.key,
+                    amount = amt,
+                    type = typeLabel,
+                    note = note,
+                    shiftId = shiftId,
+                    createdAt = item.timestampMillis,
+                    createdByName = "",
+                    sourceRef = item.id,
+                    pendingBalanceDelta = 0.0,
+                    updatedAt = item.timestampMillis,
+                    needsSync = false
+                )
+            }
+        }
+
+        val sortedMovements = shiftItems.sortedWith(compareBy<CashLedgerEntry> { it.createdAt }.thenBy { it.id })
+        val computedNet = BillDiscountCalculator.round2(openingEntry.amount + inSum - outSum)
+        val deltaDiff = BillDiscountCalculator.round2(summary.expectedCash - computedNet)
+        val out = mutableListOf(openingEntry)
+        out.addAll(sortedMovements)
+        if (abs(deltaDiff) > 0.005) {
+            out += CashLedgerEntry(
+                id = "drawer_shift_round_${summary.shiftWindowStartMs}",
+                pocket = CashPocket.DRAWER.key,
+                direction = if (deltaDiff >= 0.0) LedgerDirection.IN.key else LedgerDirection.OUT.key,
+                amount = BillDiscountCalculator.round2(abs(deltaDiff)),
+                type = "ROUNDING_ADJUSTMENT",
+                note = if (isBn) "রাউন্ডিং সমন্বয়" else "Rounding adjustment",
+                shiftId = shiftId,
+                createdAt = summary.shiftWindowEndMs,
+                createdByName = "",
+                sourceRef = "rounding",
+                pendingBalanceDelta = 0.0,
+                updatedAt = summary.shiftWindowEndMs,
+                needsSync = false
+            )
+        }
+        return out
     }
 
     fun filterClosingsHistory(
@@ -972,13 +1957,14 @@ object GallaRegisterCalculator {
         return closings
             .asSequence()
             .filter { !it.isDeleted }
+            .distinctBy { it.id }
             .filter { closing ->
                 when (filter) {
                     GallaHistoryDateFilter.ALL -> true
                     GallaHistoryDateFilter.LAST_7_DAYS -> closing.closedAt >= sevenDaysStart
                     GallaHistoryDateFilter.LAST_30_DAYS -> closing.closedAt >= thirtyDaysStart
                     GallaHistoryDateFilter.VARIANCE_ONLY ->
-                        classifyVariance(closing.variance) != GallaVarianceStatus.MATCHED
+                        classifyVariance(effectiveVariance(closing)) != GallaVarianceStatus.MATCHED
                 }
             }
             .filter { closing ->
@@ -999,7 +1985,7 @@ object GallaRegisterCalculator {
     }
 
     fun computeHistorySummaryTotals(closings: List<CashRegisterClosing>): GallaHistorySummaryTotals {
-        val active = closings.filter { !it.isDeleted }
+        val active = closings.filter { !it.isDeleted }.distinctBy { it.id }
         if (active.isEmpty()) {
             return GallaHistorySummaryTotals(
                 count = 0,
@@ -1014,7 +2000,7 @@ object GallaRegisterCalculator {
             totalCounted = BillDiscountCalculator.round2(active.sumOf { it.countedCash.coerceAtLeast(0.0) }),
             totalHandedOver = BillDiscountCalculator.round2(active.sumOf { it.handedOverAmount.coerceAtLeast(0.0) }),
             totalRetainedFloat = BillDiscountCalculator.round2(active.sumOf { it.retainedFloatForNextDay.coerceAtLeast(0.0) }),
-            netVariance = BillDiscountCalculator.round2(active.sumOf { it.variance })
+            netVariance = BillDiscountCalculator.round2(active.sumOf { effectiveVariance(it) })
         )
     }
 
@@ -1023,23 +2009,205 @@ object GallaRegisterCalculator {
         newDenomCount: GallaDenominationCount,
         newRetainedFloatInput: Double,
         newNotes: String,
-        updatedAtMillis: Long = System.currentTimeMillis()
+        updatedAtMillis: Long = System.currentTimeMillis(),
+        newMoveToReserve: Double = existing.movedToReserveAmount,
+        newHandToOwner: Double? = null,
+        newVarianceReason: String = existing.varianceReason
     ): CashRegisterClosing {
         val newCountedCash = newDenomCount.totalCounted
-        val newVariance = BillDiscountCalculator.round2(newCountedCash - existing.expectedCash)
-        val (resolvedRetained, resolvedHandedOver) = resolveHandoverAndRetained(
+        val resolvedReserve = BillDiscountCalculator.round2(newMoveToReserve.coerceAtLeast(0.0))
+        val (resolvedRetained, resolvedHandedOver) = if (newHandToOwner != null) {
+            BillDiscountCalculator.round2(newRetainedFloatInput.coerceAtLeast(0.0)) to
+                BillDiscountCalculator.round2(newHandToOwner.coerceAtLeast(0.0))
+        } else {
+            val cappedKeep = BillDiscountCalculator.round2(
+                newRetainedFloatInput.coerceIn(0.0, (newCountedCash - resolvedReserve).coerceAtLeast(0.0))
+            )
+            val autoOwner = BillDiscountCalculator.round2((newCountedCash - cappedKeep - resolvedReserve).coerceAtLeast(0.0))
+            cappedKeep to autoOwner
+        }
+
+        val draft = existing.copy(
             countedCash = newCountedCash,
-            retainedFloatInput = newRetainedFloatInput
-        )
-        return existing.copy(
-            countedCash = newCountedCash,
-            variance = newVariance,
             retainedFloatForNextDay = resolvedRetained,
+            movedToReserveAmount = resolvedReserve,
             handedOverAmount = resolvedHandedOver,
+            varianceReason = newVarianceReason.trim(),
             denominationsJson = newDenomCount.toJson(),
             notes = newNotes.trim(),
             updatedAt = updatedAtMillis,
             needsSync = true
         )
+        return CashPocketEngine.prepareClosingSubmission(
+            closing = draft,
+            activeShiftId = existing.shiftId,
+            nowMs = updatedAtMillis
+        ).closing
+    }
+
+    fun recalculateHistoricalClosing(
+        existing: CashRegisterClosing,
+        windowPreset: GallaRecalcWindowPreset,
+        sales: List<Sale>,
+        saleItems: List<SaleItem>,
+        saleReturns: List<SaleReturn>,
+        returnItems: List<ReturnItem>,
+        products: List<Product>,
+        ledgerEntries: List<LedgerEntry>,
+        expenses: List<Expense>,
+        purchases: List<Purchase>,
+        salaryPayments: List<EmployeeSalaryPayment>,
+        movements: List<CashDrawerMovement>,
+        allClosings: List<CashRegisterClosing>,
+        configuredPaymentModes: List<PaymentModeOption> = emptyList(),
+        behaviorHistory: Map<String, String> = emptyMap(),
+        customOpeningFloat: Double? = null,
+        updatedAtMillis: Long = System.currentTimeMillis(),
+        employeeAdvances: List<EmployeeAdvance> = emptyList(),
+        cashLedgerEntries: List<CashLedgerEntry> = emptyList()
+    ): CashRegisterClosing {
+        val resolvedStartMs = resolveHistoricalWindowStart(
+            targetClosing = existing,
+            allClosings = allClosings,
+            preset = windowPreset
+        )
+        val priorClosing = allClosings
+            .filter { !it.isDeleted && it.id != existing.id && it.closedAt < existing.closedAt }
+            .maxByOrNull { it.closedAt }
+        val resolvedOpening = BillDiscountCalculator.round2(
+            (customOpeningFloat
+                ?: priorClosing?.retainedFloatForNextDay
+                ?: existing.openingFloat).coerceAtLeast(0.0)
+        )
+        val closedDayStart = PnlCalculations.startOfTodayMillis(existing.closedAt)
+        val resolvedShiftDateMs = if (
+            hourOfDay(existing.closedAt) < FIRST_CLOSING_LATE_NIGHT_CUTOFF_HOUR &&
+            resolvedStartMs < closedDayStart
+        ) {
+            startOfPreviousDayMillis(existing.closedAt)
+        } else {
+            existing.closedAt
+        }
+        val resolvedShiftDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(resolvedShiftDateMs))
+
+        val recalculatedSummary = calculateWindowSummary(
+            shiftDate = resolvedShiftDate,
+            shiftStartMs = resolvedStartMs,
+            shiftEndMs = existing.closedAt,
+            openingFloat = resolvedOpening,
+            sales = sales,
+            saleItems = saleItems,
+            saleReturns = saleReturns,
+            returnItems = returnItems,
+            products = products,
+            ledgerEntries = ledgerEntries,
+            expenses = expenses,
+            purchases = purchases,
+            salaryPayments = salaryPayments,
+            movements = movements,
+            configuredPaymentModes = configuredPaymentModes,
+            behaviorHistory = behaviorHistory,
+            employeeAdvances = employeeAdvances,
+            cashLedgerEntries = cashLedgerEntries
+        )
+        val baseUpdated = existing.copy(
+            shiftDate = resolvedShiftDate,
+            openedAt = resolvedStartMs,
+            openingFloat = recalculatedSummary.openingFloat,
+            expectedCash = recalculatedSummary.expectedCash,
+            variance = BillDiscountCalculator.round2(existing.countedCash - recalculatedSummary.expectedCash),
+            cashSalesTotal = recalculatedSummary.cashSalesTotal,
+            upiSalesTotal = recalculatedSummary.upiSalesTotal,
+            creditSalesTotal = recalculatedSummary.creditSalesTotal,
+            khataCashCollected = recalculatedSummary.khataCashCollected,
+            cashRefundsTotal = recalculatedSummary.cashRefundsTotal,
+            cashExpensesTotal = recalculatedSummary.cashExpensesTotal,
+            cashPurchasesTotal = recalculatedSummary.cashPurchasesTotal,
+            cashPayrollTotal = recalculatedSummary.cashPayrollTotal,
+            cashAddedTotal = recalculatedSummary.cashAddedTotal,
+            cashDroppedTotal = recalculatedSummary.cashDroppedTotal,
+            customerAdvanceCashTotal = recalculatedSummary.customerAdvanceCashTotal,
+            supplierRefundCashTotal = recalculatedSummary.supplierRefundCashTotal,
+            udharGivenTotal = recalculatedSummary.udharGivenTotal,
+            advanceReturnedTotal = recalculatedSummary.advanceReturnedTotal,
+            personalWithdrawalTotal = recalculatedSummary.personalWithdrawalTotal,
+            bankDepositTotal = recalculatedSummary.bankDepositTotal,
+            upiExpensesTotal = recalculatedSummary.upiExpensesTotal,
+            upiPurchasesTotal = recalculatedSummary.upiPurchasesTotal,
+            manualCreditGoodsTotal = recalculatedSummary.manualCreditGoodsTotal,
+            explainedDifferenceAmount = 0.0,
+            updatedAt = updatedAtMillis,
+            needsSync = true
+        )
+        // Preserve already-explained reclassification if this closing was explicitly explained,
+        // without auto-converting old legacy closings that had explainedDifferenceAmount == 0.
+        return if (existing.explainedDifferenceAmount > 0.005) {
+            CashPocketEngine.prepareClosingSubmission(
+                closing = baseUpdated,
+                activeShiftId = existing.shiftId,
+                nowMs = updatedAtMillis
+            ).closing
+        } else {
+            baseUpdated
+        }
+    }
+
+    /**
+     * Read-only scan that finds existing manual customer credit [LedgerEntry] items that do not have
+     * a corresponding active [CashDrawerMovement] in Galla yet. Modifies NOTHING.
+     */
+    fun findMissingCustomerCreditsForGalla(
+        customers: List<Customer>,
+        ledgerEntries: List<LedgerEntry>,
+        movements: List<CashDrawerMovement>,
+        sales: List<Sale> = emptyList()
+    ): List<MissingGallaCreditCandidate> {
+        val customersById = customers.associateBy { it.id }
+        val saleIds = sales.map { it.id }.toSet()
+        val activeMovements = movements.filter { !it.isDeleted }
+        val movementById = activeMovements.associateBy { it.id }
+        val movementByLinkedLedgerId = activeMovements
+            .mapNotNull { mv -> mv.linkedLedgerId.trim().takeIf { it.isNotBlank() }?.let { it to mv } }
+            .toMap()
+
+        return ledgerEntries
+            .asSequence()
+            .distinctBy { it.id }
+            .filter { entry ->
+                if (entry.isDeleted || entry.amount <= 0.005 || entry.partyId.isBlank()) return@filter false
+                if (!KhataUtils.isCustomerParty(entry)) return@filter false
+                val normType = entry.type.trim().uppercase(Locale.ROOT)
+                val refTrim = entry.referenceId.trim()
+                if (refTrim.startsWith("SALE", ignoreCase = true) ||
+                    refTrim.startsWith("OPENING", ignoreCase = true) ||
+                    (refTrim.isNotBlank() && refTrim in saleIds)
+                ) {
+                    return@filter false
+                }
+                val isManualCreditEntry = normType == "CREDIT_GIVEN" || normType == "DEBIT"
+                if (!isManualCreditEntry) return@filter false
+
+                val alreadyInGalla = movementById.containsKey(entry.id) ||
+                    movementByLinkedLedgerId.containsKey(entry.id) ||
+                    (refTrim.startsWith("GALLA_MV_") && movementById.containsKey(refTrim.removePrefix("GALLA_MV_"))) ||
+                    (refTrim.isNotBlank() && movementById.containsKey(refTrim))
+                !alreadyInGalla
+            }
+            .map { entry ->
+                val resolvedName = entry.partyName.trim().ifBlank {
+                    customersById[entry.partyId]?.name?.trim().orEmpty()
+                }.ifBlank { "Customer" }
+                MissingGallaCreditCandidate(
+                    ledgerEntryId = entry.id,
+                    customerId = entry.partyId,
+                    customerName = resolvedName,
+                    amount = BillDiscountCalculator.round2(entry.amount),
+                    datetimeMs = entry.datetime,
+                    note = entry.note.trim(),
+                    entryType = entry.type.trim().uppercase(Locale.ROOT)
+                )
+            }
+            .sortedByDescending { it.datetimeMs }
+            .toList()
     }
 }

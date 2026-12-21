@@ -21,7 +21,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+Bengali:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/shop/style.css?v=10">
+  <link rel="stylesheet" href="/shop/style.css?v=11">
   <link rel="stylesheet" href="/shared/theme.css?v=10">
 </head>
 <body>
@@ -96,6 +96,11 @@
           </span>
         </div>
 
+        <div id="trackEditedBanner" class="track-edited-banner hidden" role="status">
+          <strong id="trackEditedTitle" class="track-edited-title">Updated by store</strong>
+          <p id="trackEditedNote" class="track-edited-note hidden"></p>
+        </div>
+
         <div id="trackCancelledBox" class="cancelled-box hidden" role="alert">
           <strong id="trackCancelledTitle">Cancelled</strong>
           <p id="trackCancelReason" class="cancel-reason-text"></p>
@@ -120,6 +125,11 @@
             <span id="metaTotalLabel" class="meta-small">Total</span>
             <strong id="metaTotalVal">—</strong>
           </div>
+        </div>
+
+        <div id="trackItemsBox" class="track-items-box hidden">
+          <h3 id="trackItemsHeading" class="track-items-heading">Order Items</h3>
+          <ul id="trackItemsList" class="track-items-list"></ul>
         </div>
 
         <div id="trackDiscountBox" class="track-discount-box hidden" style="margin-top:12px;padding:10px 12px;border-radius:12px;background:#ecfdf5;border:1px solid #bbf7d0;font-size:13px;">
@@ -158,6 +168,6 @@
     </footer>
   </div>
 
-  <script type="module" src="/shop/track.js?v=10"></script>
+  <script type="module" src="/shop/track.js?v=11"></script>
 </body>
 </html>

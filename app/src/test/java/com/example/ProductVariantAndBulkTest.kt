@@ -211,4 +211,161 @@ class ProductVariantAndBulkTest {
             assertFalse(pack.values.any { it.toString().contains("890") })
         }
     }
+
+    @Test
+    fun `secondary packaging barcode round-trips excluded from variants and bulk tiers`() {
+        val secRecord = ProductVariantRecord(
+            barcode = "8903000000099",
+            name = "packet",
+            unitPrice = 95.0,
+            costPrice = 0.0,
+            mrp = 0.0,
+            packQty = 10.0,
+            unitLabel = "packet",
+            tierType = ProductVariantParser.TIER_TYPE_SECONDARY
+        )
+        val variantRecord = ProductVariantRecord(
+            barcode = "8903000000011",
+            name = "Single Jar",
+            unitPrice = 12.0,
+            costPrice = 8.0,
+            mrp = 15.0,
+            packQty = 1.0,
+            unitLabel = "jar",
+            tierType = ProductVariantParser.TIER_TYPE_VARIANT
+        )
+        val bulkRecord = ProductVariantRecord(
+            barcode = "8903000000022",
+            name = "carton",
+            unitPrice = 900.0,
+            costPrice = 0.0,
+            mrp = 950.0,
+            packQty = 100.0,
+            unitLabel = "carton",
+            tierType = ProductVariantParser.TIER_TYPE_BULK,
+            isPrimaryBulk = true
+        )
+        val json = ProductVariantParser.serializeToJson(
+            variants = listOf(variantRecord),
+            bulkTiers = listOf(bulkRecord),
+            baseUnit = "piece",
+            productCostPrice = 7.0,
+            secondaryTier = secRecord
+        )
+        val product = Product(
+            id = "prod_biscuit",
+            nameEn = "Biscuit",
+            unitType = "piece",
+            sellingPrice = 10.0,
+            costPrice = 7.0,
+            mrp = 11.0,
+            currentStock = 25.0,
+            secondaryUnitType = "packet",
+            secondaryUnitRatio = 10.0,
+            piecesPerBox = 0,
+            boxPrice = 95.0,
+            bulkUnitType = "carton",
+            bulkQuantity = 100.0,
+            bulkPrice = 900.0,
+            barcode = "8903000000001",
+            barcodeVariantsJson = json
+        )
+
+        assertEquals("8903000000099", ProductVariantParser.parseSecondaryBarcode(product))
+        val parsedSec = ProductVariantParser.parseSecondaryPackagingRecord(product)
+        assertNotNull(parsedSec)
+        assertTrue(parsedSec!!.isSecondaryTier)
+        assertEquals(95.0, ProductVariantParser.resolveSecondaryPackPrice(product, parsedSec.unitPrice), 0.0001)
+
+        // Excluded from generic barcode variants and bulk tiers
+        val variants = ProductVariantParser.parseBarcodeVariants(product)
+        assertEquals(1, variants.size)
+        assertEquals("8903000000011", variants[0].barcode)
+
+        val bulkTiers = ProductVariantParser.parseBulkTiers(product)
+        assertEquals(1, bulkTiers.size)
+        assertEquals("8903000000022", bulkTiers[0].barcode)
+    }
+
+    @Test
+    fun `scanning secondary packaging barcode matches live pack price ratio and deducts pack stock in POS cart`() {
+        val secRecord = ProductVariantRecord(
+            barcode = "8903000000099",
+            name = "packet",
+            unitPrice = 90.0, // stale record price — live product.boxPrice (95) should win
+            costPrice = 0.0,
+            mrp = 0.0,
+            packQty = 8.0, // stale record ratio — live product.secondaryUnitRatio (10) should win
+            unitLabel = "packet",
+            tierType = ProductVariantParser.TIER_TYPE_SECONDARY
+        )
+        val json = ProductVariantParser.serializeToJson(
+            variants = emptyList(),
+            bulkTiers = emptyList(),
+            baseUnit = "piece",
+            productCostPrice = 7.0,
+            secondaryTier = secRecord
+        )
+        val product = Product(
+            id = "prod_biscuit",
+            nameEn = "Biscuit",
+            unitType = "piece",
+            sellingPrice = 10.0,
+            costPrice = 7.0,
+            mrp = 11.0,
+            currentStock = 25.0,
+            secondaryUnitType = "packet",
+            secondaryUnitRatio = 10.0,
+            piecesPerBox = 0,
+            boxPrice = 95.0,
+            barcode = "8903000000001",
+            barcodeVariantsJson = json
+        )
+
+        val match = HardwareScannerManager.findProductByBarcode(listOf(product), "8903000000099")
+        assertNotNull(match)
+        assertEquals("packet", match!!.unitType)
+        assertEquals(95.0, match.unitPrice, 0.0001)
+        assertEquals(70.0, match.costPrice, 0.0001)
+        assertEquals(110.0, match.mrp, 0.0001)
+        assertEquals("8903000000099", match.variantBarcode)
+
+        // Add once, then scan again to confirm merge & stock deduction
+        val cart = mutableListOf<CartItem>()
+        PosCartLogic.addOrMergeItem(
+            cartItems = cart,
+            product = product,
+            unitType = match.unitType,
+            quantity = 1.0,
+            variantUnitPrice = match.unitPrice,
+            costPriceOverride = match.costPrice,
+            mrpOverride = match.mrp,
+            variantBarcode = match.variantBarcode
+        )
+        assertEquals(1, cart.size)
+        assertEquals(95.0, cart[0].subtotal, 0.0001)
+        assertEquals(10.0, PosCartLogic.toBaseMultiplier(product, match.unitType, match.variantBarcode), 0.0001)
+
+        PosCartLogic.addOrMergeItem(
+            cartItems = cart,
+            product = product,
+            unitType = match.unitType,
+            quantity = 1.0,
+            variantUnitPrice = match.unitPrice,
+            costPriceOverride = match.costPrice,
+            mrpOverride = match.mrp,
+            variantBarcode = match.variantBarcode
+        )
+        assertEquals(1, cart.size)
+        assertEquals(2.0, cart[0].quantity, 0.0001)
+        assertEquals(190.0, cart[0].subtotal, 0.0001)
+
+        // Verify PurchaseBillHelper pre-fills pack quantity override
+        val draft = com.example.util.PurchaseBillHelper.applySelectedProductToDraft(
+            draft = com.example.util.SupplierPurchaseBillDraftState(),
+            product = product,
+            initialQtyOverride = 10.0
+        )
+        assertEquals("10", draft.itemQtyInput)
+    }
 }

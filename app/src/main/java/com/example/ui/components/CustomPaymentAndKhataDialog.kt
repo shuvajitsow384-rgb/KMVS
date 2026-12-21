@@ -65,6 +65,10 @@ import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.adaptiveDialogSurface
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
+import com.example.util.CashPocketEngine
+import com.example.util.SupplierCashPaymentPlan
+import com.example.util.SupplierCashSource
+import com.example.util.SupplierPaymentModeHelper
 import java.util.Locale
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -73,7 +77,17 @@ fun CustomPaymentAndKhataDialog(
     partyName: String,
     currentDueBalance: Double,
     isSupplier: Boolean = false,
+    drawerAvailable: Double? = null,
+    reserveAvailable: Double? = null,
     onDismissRequest: () -> Unit,
+    onSavePaymentWithPlan: ((
+        amount: Double,
+        isCreditGiven: Boolean,
+        paymentMode: String,
+        note: String,
+        cashSourcePlan: SupplierCashPaymentPlan?,
+        includeOwnerAddedCash: Boolean
+    ) -> Unit)? = null,
     onSavePayment: (amount: Double, isCreditGiven: Boolean, paymentMode: String, note: String) -> Unit,
     onSaveAdjustment: ((amount: Double, note: String) -> Unit)? = null
 ) {
@@ -87,10 +101,22 @@ fun CustomPaymentAndKhataDialog(
 
     var amountInputText by remember { mutableStateOf("") }
     var selectedPaymentMode by remember { mutableStateOf("CASH") }
+    var splitCashInput by remember { mutableStateOf("") }
     var noteText by remember { mutableStateOf("") }
+    var selectedCashSource by remember { mutableStateOf(SupplierCashSource.DRAWER) }
+    var pendingShortfallConfirm by remember {
+        mutableStateOf<Triple<Double, String, SupplierCashPaymentPlan>?>(null)
+    }
 
     val parsedAmount = amountInputText.trim().toDoubleOrNull() ?: 0.0
     val isAmountValid = parsedAmount > 0.0
+    val isSupplierSplitActive = isSupplier &&
+        !isCreditEntry &&
+        !isAdjustmentEntry &&
+        SupplierPaymentModeHelper.normalizeCanonicalMode(selectedPaymentMode) == SupplierPaymentModeHelper.MODE_SPLIT
+    val supplierSplitCheck = SupplierPaymentModeHelper.computeSplitFromCash(parsedAmount, splitCashInput)
+    val isSaveEnabled = isAmountValid &&
+        (!isSupplierSplitActive || (!supplierSplitCheck.isSplitBlank && !supplierSplitCheck.isCashExceedingTotal))
 
     val formattedDue = com.example.utils.LedgerCalculator.formatMoney(currentDueBalance)
     val fullDueChipLabel = "Full Due (₹$formattedDue)"
@@ -101,6 +127,28 @@ fun CustomPaymentAndKhataDialog(
         onDismissRequest = onDismissRequest,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        pendingShortfallConfirm?.let { (amt, resolvedMode, plan) ->
+            SupplierCashShortfallConfirmDialog(
+                plan = plan,
+                isBn = isBn,
+                onDismiss = { pendingShortfallConfirm = null },
+                onConfirm = { confirmedPlan, includeOwnerAdded ->
+                    pendingShortfallConfirm = null
+                    if (onSavePaymentWithPlan != null) {
+                        onSavePaymentWithPlan(
+                            amt,
+                            false,
+                            resolvedMode,
+                            noteText,
+                            confirmedPlan,
+                            includeOwnerAdded
+                        )
+                    } else {
+                        onSavePayment(amt, false, resolvedMode, noteText)
+                    }
+                }
+            )
+        }
         val tabletWidth = isTabletWidth()
         AdaptiveDialogContainer {
             Surface(
@@ -413,39 +461,58 @@ fun CustomPaymentAndKhataDialog(
 
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    // Payment Mode / Channel Selection Pills (selected one gold)
-                    Text(
-                        text = if (isBn) "পেমেন্ট মোড / মাধ্যম:" else "Payment Mode / Channel:",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = appColors.textSecondary
-                    )
-                    Spacer(modifier = Modifier.height(6.dp))
+                    // Payment Mode / Channel Selection
+                    if (isSupplier && !isCreditEntry && !isAdjustmentEntry) {
+                        SupplierPaymentModeSelector(
+                            selectedMode = selectedPaymentMode,
+                            splitCashInput = splitCashInput,
+                            totalPaid = parsedAmount,
+                            isBn = isBn,
+                            includeBank = true,
+                            bankModeValue = SupplierPaymentModeHelper.MODE_BANK_TRANSFER,
+                            includeChequeAndOther = true,
+                            testTagPrefix = "custom_khata_supplier_pay",
+                            selectedCashSource = selectedCashSource,
+                            drawerAvailable = drawerAvailable,
+                            reserveAvailable = reserveAvailable,
+                            onCashSourceSelected = { selectedCashSource = it },
+                            onModeSelected = { selectedPaymentMode = it },
+                            onSplitCashChange = { splitCashInput = it }
+                        )
+                    } else {
+                        Text(
+                            text = if (isBn) "পেমেন্ট মোড / মাধ্যম:" else "Payment Mode / Channel:",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = appColors.textSecondary
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
 
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        listOf("CASH", "UPI", "BANK TRANSFER", "CHEQUE", "OTHER").forEach { mode ->
-                            val isSel = selectedPaymentMode.equals(mode, ignoreCase = true)
-                            FilterChip(
-                                selected = isSel,
-                                onClick = { selectedPaymentMode = mode },
-                                label = { Text(mode, fontSize = 11.sp, fontWeight = FontWeight.Bold) },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = appColors.accentGold,
-                                    selectedLabelColor = if (appColors.isDark) Color(0xFF1F1600) else Color.White,
-                                    containerColor = appColors.cardSurface,
-                                    labelColor = appColors.textPrimary
-                                ),
-                                border = FilterChipDefaults.filterChipBorder(
-                                    enabled = true,
+                        FlowRow(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            listOf("CASH", "UPI", "BANK TRANSFER", "CHEQUE", "OTHER").forEach { mode ->
+                                val isSel = selectedPaymentMode.equals(mode, ignoreCase = true)
+                                FilterChip(
                                     selected = isSel,
-                                    borderColor = appColors.cardBorder,
-                                    selectedBorderColor = appColors.accentGold
+                                    onClick = { selectedPaymentMode = mode },
+                                    label = { Text(mode, fontSize = 11.sp, fontWeight = FontWeight.Bold) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = appColors.accentGold,
+                                        selectedLabelColor = if (appColors.isDark) Color(0xFF1F1600) else Color.White,
+                                        containerColor = appColors.cardSurface,
+                                        labelColor = appColors.textPrimary
+                                    ),
+                                    border = FilterChipDefaults.filterChipBorder(
+                                        enabled = true,
+                                        selected = isSel,
+                                        borderColor = appColors.cardBorder,
+                                        selectedBorderColor = appColors.accentGold
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
 
@@ -552,10 +619,46 @@ fun CustomPaymentAndKhataDialog(
                                 if (isAdjustmentEntry && onSaveAdjustment != null) {
                                     onSaveAdjustment(amt, noteText)
                                 } else {
-                                    onSavePayment(amt, isCreditEntry, selectedPaymentMode, noteText)
+                                    val resolvedMode = if (isSupplierSplitActive) {
+                                        val check = SupplierPaymentModeHelper.computeSplitFromCash(amt, splitCashInput)
+                                        if (check.isSplitBlank || check.isCashExceedingTotal) {
+                                            return@Button
+                                        }
+                                        SupplierPaymentModeHelper.formatPaidViaStorage(
+                                            selectedMode = selectedPaymentMode,
+                                            totalPaid = amt,
+                                            cashAmount = check.cashAmount
+                                        )
+                                    } else {
+                                        selectedPaymentMode
+                                    }
+                                    val cashPayout = if (isSupplier && !isCreditEntry) {
+                                        SupplierPaymentModeHelper.extractCashPayout(resolvedMode, amt)
+                                    } else 0.0
+                                    if (isSupplier && !isCreditEntry && cashPayout > 0.005 && drawerAvailable != null && reserveAvailable != null) {
+                                        val plan = CashPocketEngine.planSupplierCashPayment(
+                                            requestedCash = cashPayout,
+                                            drawerAvailable = drawerAvailable,
+                                            reserveAvailable = reserveAvailable,
+                                            preferredSource = selectedCashSource
+                                        )
+                                        if (plan.needsReserveConfirm || plan.needsOwnerAddedOption) {
+                                            pendingShortfallConfirm = Triple(amt, resolvedMode, plan)
+                                            return@Button
+                                        }
+                                        if (onSavePaymentWithPlan != null) {
+                                            onSavePaymentWithPlan(amt, false, resolvedMode, noteText, plan, false)
+                                            return@Button
+                                        }
+                                    }
+                                    if (onSavePaymentWithPlan != null) {
+                                        onSavePaymentWithPlan(amt, isCreditEntry, resolvedMode, noteText, null, false)
+                                    } else {
+                                        onSavePayment(amt, isCreditEntry, resolvedMode, noteText)
+                                    }
                                 }
                             },
-                            enabled = isAmountValid,
+                            enabled = isSaveEnabled,
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = Color(0xFF15803D),

@@ -163,6 +163,8 @@ object StorePreferences {
     private const val KEY_LOYALTY_EARN_ON_CREDIT = "loyalty_earn_on_credit_v1"
     private const val KEY_RECEIPT_TEAR_OFF_COUPON_ID = "receipt_tear_off_coupon_id_v1"
     private const val KEY_RECEIPT_TEAR_OFF_ENABLED = "receipt_tear_off_enabled_v1"
+    private const val KEY_POS_IS_GRID_PHONE = "pos_is_grid_phone_v1"
+    private const val KEY_POS_IS_GRID_TABLET = "pos_is_grid_tablet_v1"
 
     fun isExternalScannerEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -1837,6 +1839,22 @@ object StorePreferences {
             .putFloat(KEY_LOYALTY_MAX_REDEEM_PCT, config.maxRedeemPercentOfBill.coerceIn(5.0, 100.0).toFloat())
             .putFloat(KEY_LOYALTY_MIN_BILL, config.minBillToEarn.coerceAtLeast(0.0).toFloat())
             .putBoolean(KEY_LOYALTY_EARN_ON_CREDIT, config.allowEarnOnCredit)
+            .apply()
+    }
+
+    fun isPosGridView(context: Context, isTablet: Boolean): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return if (isTablet) {
+            prefs.getBoolean(KEY_POS_IS_GRID_TABLET, true)
+        } else {
+            prefs.getBoolean(KEY_POS_IS_GRID_PHONE, false)
+        }
+    }
+
+    fun setPosGridView(context: Context, isTablet: Boolean, isGrid: Boolean) {
+        val key = if (isTablet) KEY_POS_IS_GRID_TABLET else KEY_POS_IS_GRID_PHONE
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(key, isGrid)
             .apply()
     }
 }

@@ -324,6 +324,7 @@ private data class ProductFormDirtySnapshot(
     val secondaryUnitType: String,
     val secondaryUnitRatio: String,
     val secondaryPackPrice: String,
+    val secondaryBarcode: String,
     val wholesalePrice: String,
     val piecesPerBox: String,
     val boxPrice: String,
@@ -431,6 +432,9 @@ fun AddEditProductFormContent(
     var secondaryUnitType by remember { mutableStateOf(initialProduct?.secondaryUnitType ?: "") }
     var secondaryUnitRatio by remember { mutableStateOf(ProductFormValidator.formatCleanNumber(initialProduct?.secondaryUnitRatio ?: 0.0)) }
     var secondaryPackPrice by remember { mutableStateOf(initialSecondaryAndBox.first) }
+    var secondaryBarcode by remember {
+        mutableStateOf(initialProduct?.let { ProductVariantParser.parseSecondaryBarcode(it) }.orEmpty())
+    }
     var wholesalePrice by remember { mutableStateOf(ProductFormValidator.formatCleanNumber(initialProduct?.wholesalePrice ?: 0.0)) }
     var wholesaleMinQty by remember { mutableStateOf("") }
     var piecesPerBox by remember {
@@ -508,7 +512,7 @@ fun AddEditProductFormContent(
             val initCost = initialProduct?.costPrice ?: 0.0
             val initMrp = initialProduct?.mrp ?: 0.0
             ProductVariantParser.parseRawJson(initialProduct?.barcodeVariantsJson)
-                .filter { !it.isBulkTier }
+                .filter { !it.isBulkTier && !it.isSecondaryTier }
                 .forEach { rec ->
                     add(
                         EditableBarcodeVariant.fromRecord(
@@ -524,6 +528,7 @@ fun AddEditProductFormContent(
     }
 
     var showScannerForBarcode by remember { mutableStateOf(false) }
+    var showScannerForSecondary by remember { mutableStateOf(false) }
     var showScannerForPrimaryBulk by remember { mutableStateOf(false) }
     var showScannerForExtraBulkIndex by remember { mutableStateOf<Int?>(null) }
     var showScannerForVariantIndex by remember { mutableStateOf<Int?>(null) }
@@ -548,6 +553,7 @@ fun AddEditProductFormContent(
         secondaryUnitType = secondaryUnitType.trim(),
         secondaryUnitRatio = secondaryUnitRatio.trim(),
         secondaryPackPrice = secondaryPackPrice.trim(),
+        secondaryBarcode = secondaryBarcode.trim(),
         wholesalePrice = wholesalePrice.trim(),
         piecesPerBox = piecesPerBox.trim(),
         boxPrice = boxPrice.trim(),
@@ -582,6 +588,7 @@ fun AddEditProductFormContent(
     }
 
     val isSubDialogOpen = showScannerForBarcode ||
+        showScannerForSecondary ||
         showScannerForPrimaryBulk ||
         showScannerForExtraBulkIndex != null ||
         showScannerForVariantIndex != null ||
@@ -676,7 +683,7 @@ fun AddEditProductFormContent(
     val variantBarcodesSnapshot = variantSnapshots.map { it.barcode }
     val extraBulkBarcodesSnapshot = extraBulkSnapshots.map { it.barcode }
     val barcodeConflicts = remember(
-        barcode, variantBarcodesSnapshot, bulkBarcode, extraBulkBarcodesSnapshot, existingProducts, editingProductId, isBn
+        barcode, secondaryBarcode, variantBarcodesSnapshot, bulkBarcode, extraBulkBarcodesSnapshot, existingProducts, editingProductId, isBn
     ) {
         ProductFormValidator.findBarcodeConflicts(
             mainBarcode = barcode,
@@ -685,7 +692,8 @@ fun AddEditProductFormContent(
             editingProductId = editingProductId,
             isBengali = isBn,
             primaryBulkBarcode = bulkBarcode,
-            extraBulkBarcodes = extraBulkBarcodesSnapshot
+            extraBulkBarcodes = extraBulkBarcodesSnapshot,
+            secondaryBarcode = secondaryBarcode
         )
     }
 
@@ -710,7 +718,7 @@ fun AddEditProductFormContent(
 
     val moreDetailsErrors = remember(
         unitType, parsedSelling, parsedStock,
-        secondaryUnitType, secondaryUnitRatio, secondaryPackPrice,
+        secondaryUnitType, secondaryUnitRatio, secondaryPackPrice, secondaryBarcode,
         wholesaleMinQty, wholesalePrice,
         piecesPerBox, boxPrice, boxMrp,
         bulkUnitType, bulkQuantity, bulkPrice, bulkMrp, bulkBarcode, extraBulkSnapshots,
@@ -742,7 +750,9 @@ fun AddEditProductFormContent(
             bulkBarcodeText = bulkBarcode,
             bulkBarcodeConflict = barcodeConflicts.primaryBulkConflictMessage,
             extraBulkTiers = extraBulkSnapshots,
-            extraBulkBarcodeConflicts = barcodeConflicts.extraBulkConflictMessages
+            extraBulkBarcodeConflicts = barcodeConflicts.extraBulkConflictMessages,
+            secondaryBarcodeText = secondaryBarcode,
+            secondaryBarcodeConflict = barcodeConflicts.secondaryConflictMessage
         )
     }
 
@@ -756,11 +766,15 @@ fun AddEditProductFormContent(
     }
 
     val configuredMoreSummary = remember(
-        secondaryUnitType, secondaryUnitRatio, secondaryPackPrice, wholesalePrice, wholesaleMinQty,
+        secondaryUnitType, secondaryUnitRatio, secondaryPackPrice, secondaryBarcode, wholesalePrice, wholesaleMinQty,
         piecesPerBox, boxPrice, bulkUnitType, bulkPrice, extraBulkTiers.size, variants.size, isOnlineVisible, isBn
     ) {
         buildList {
-            if (secondaryUnitType.isNotBlank() || (secondaryUnitRatio.toDoubleOrNull() ?: 0.0) > 0.0 || (secondaryPackPrice.toDoubleOrNull() ?: 0.0) > 0.0) {
+            if (secondaryUnitType.isNotBlank() ||
+                (secondaryUnitRatio.toDoubleOrNull() ?: 0.0) > 0.0 ||
+                (secondaryPackPrice.toDoubleOrNull() ?: 0.0) > 0.0 ||
+                secondaryBarcode.isNotBlank()
+            ) {
                 add(if (isBn) "প্যাক" else "Secondary")
             }
             if ((wholesalePrice.toDoubleOrNull() ?: 0.0) > 0.0) {
@@ -933,7 +947,8 @@ fun AddEditProductFormContent(
             bulkUnitType = bulkUnitType,
             bulkMrpText = bulkMrp,
             bulkBarcodeText = bulkBarcode,
-            extraBulkTiers = extraBulkSnapshots
+            extraBulkTiers = extraBulkSnapshots,
+            secondaryBarcodeText = secondaryBarcode
         )
 
         if (!validation.isValid) {
@@ -1015,16 +1030,33 @@ fun AddEditProductFormContent(
                 }
             }
         }
+        val parsedPiecesPerBox = piecesPerBox.trim().toIntOrNull() ?: 0
+        val parsedBoxPrice = boxPrice.trim().toDoubleOrNull() ?: 0.0
+        val parsedSecondaryPackPrice = secondaryPackPrice.trim().toDoubleOrNull() ?: 0.0
+        val parsedSecondaryRatio = secondaryUnitRatio.trim().toDoubleOrNull() ?: 0.0
+        val cleanSecondaryUnit = secondaryUnitType.trim()
+        val secondaryTierRecord = secondaryBarcode.trim().takeIf { it.isNotEmpty() }?.let { secCode ->
+            val resolvedUnitLabel = cleanSecondaryUnit.ifBlank { "packet" }
+            ProductVariantRecord(
+                barcode = secCode,
+                name = resolvedUnitLabel,
+                unitPrice = parsedSecondaryPackPrice,
+                costPrice = 0.0,
+                mrp = 0.0,
+                packQty = if (parsedSecondaryRatio > 0.0) parsedSecondaryRatio else 1.0,
+                unitLabel = resolvedUnitLabel,
+                tierType = ProductVariantParser.TIER_TYPE_SECONDARY,
+                isPrimaryBulk = false
+            )
+        }
         val serializedVariantsJson = ProductVariantParser.serializeToJson(
             variants = variantRecords,
             bulkTiers = bulkRecords,
             baseUnit = resolvedBaseUnit,
-            productCostPrice = resolvedBaseCost
+            productCostPrice = resolvedBaseCost,
+            secondaryTier = secondaryTierRecord
         )
 
-        val parsedPiecesPerBox = piecesPerBox.trim().toIntOrNull() ?: 0
-        val parsedBoxPrice = boxPrice.trim().toDoubleOrNull() ?: 0.0
-        val parsedSecondaryPackPrice = secondaryPackPrice.trim().toDoubleOrNull() ?: 0.0
         val resolvedBoxPrice = ProductFormValidator.resolveSavedBoxPrice(
             boxPrice = parsedBoxPrice,
             piecesPerBox = parsedPiecesPerBox,
@@ -1104,6 +1136,7 @@ fun AddEditProductFormContent(
             secondaryUnitType = ""
             secondaryUnitRatio = ""
             secondaryPackPrice = ""
+            secondaryBarcode = ""
             wholesaleMinQty = ""
             wholesalePrice = ""
             piecesPerBox = ""
@@ -1148,6 +1181,16 @@ fun AddEditProductFormContent(
             onBarcodeScanned = { code ->
                 barcode = code
                 showScannerForBarcode = false
+            }
+        )
+    }
+
+    if (showScannerForSecondary) {
+        BarcodeScannerDialog(
+            onDismissRequest = { showScannerForSecondary = false },
+            onBarcodeScanned = { code ->
+                secondaryBarcode = code
+                showScannerForSecondary = false
             }
         )
     }
@@ -2020,6 +2063,20 @@ fun AddEditProductFormContent(
                                 secondaryPackPrice = it
                                 errorMessage = null
                             },
+                            secondaryBarcode = secondaryBarcode,
+                            onSecondaryBarcodeChange = {
+                                secondaryBarcode = it
+                                errorMessage = null
+                            },
+                            onGenerateSecondaryBarcode = {
+                                val excluded = (variants.map { it.barcode } + extraBulkTiers.map { it.barcode } + barcode + bulkBarcode).toSet()
+                                secondaryBarcode = ProductFormValidator.generateUniqueBarcode(
+                                    existingProducts = existingProducts,
+                                    extraExcluded = excluded
+                                )
+                                errorMessage = null
+                            },
+                            onScanSecondaryBarcode = { showScannerForSecondary = true },
                             wholesaleMinQty = wholesaleMinQty,
                             onWholesaleMinQtyChange = {
                                 wholesaleMinQty = it
@@ -2071,7 +2128,7 @@ fun AddEditProductFormContent(
                                 errorMessage = null
                             },
                             onGenerateBulkBarcode = {
-                                val excluded = (variants.map { it.barcode } + extraBulkTiers.map { it.barcode } + barcode).toSet()
+                                val excluded = (variants.map { it.barcode } + extraBulkTiers.map { it.barcode } + barcode + secondaryBarcode).toSet()
                                 bulkBarcode = ProductFormValidator.generateUniqueBarcode(
                                     existingProducts = existingProducts,
                                     extraExcluded = excluded
@@ -2083,7 +2140,7 @@ fun AddEditProductFormContent(
                             onGenerateExtraBulkBarcode = { idx ->
                                 if (idx in extraBulkTiers.indices) {
                                     val otherExtra = extraBulkTiers.filterIndexed { i, _ -> i != idx }.map { it.barcode }
-                                    val excluded = (variants.map { it.barcode } + otherExtra + barcode + bulkBarcode).toSet()
+                                    val excluded = (variants.map { it.barcode } + otherExtra + barcode + bulkBarcode + secondaryBarcode).toSet()
                                     extraBulkTiers[idx] = extraBulkTiers[idx].copy(
                                         barcode = ProductFormValidator.generateUniqueBarcode(
                                             existingProducts = existingProducts,
@@ -2151,7 +2208,7 @@ fun AddEditProductFormContent(
                                     val extraCodes = extraBulkTiers.map { it.barcode }
                                     val newCode = ProductFormValidator.generateUniqueBarcode(
                                         existingProducts = existingProducts,
-                                        extraExcluded = (otherVariantCodes + extraCodes + barcode + bulkBarcode).toSet()
+                                        extraExcluded = (otherVariantCodes + extraCodes + barcode + bulkBarcode + secondaryBarcode).toSet()
                                     )
                                     variants[idx] = variants[idx].copy(barcode = newCode)
                                 }
@@ -2159,7 +2216,7 @@ fun AddEditProductFormContent(
                             onGenerateNewVariantBarcode = {
                                 val excluded = (variants.map { it.barcode } +
                                     extraBulkTiers.map { it.barcode } +
-                                    barcode + bulkBarcode).toSet()
+                                    barcode + bulkBarcode + secondaryBarcode).toSet()
                                 ProductFormValidator.generateUniqueBarcode(
                                     existingProducts = existingProducts,
                                     extraExcluded = excluded

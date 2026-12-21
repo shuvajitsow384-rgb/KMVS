@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import android.app.TimePickerDialog
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -24,9 +25,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccessTime
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.activity.compose.BackHandler
@@ -36,8 +40,11 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DatePicker
+import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -49,6 +56,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -78,14 +86,31 @@ import com.example.ui.theme.adaptiveDialogSurface
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
 import com.example.util.BillPhotoHelper
+import com.example.util.CashPocketEngine
 import com.example.util.ExpiryDetailHelper
 import com.example.util.HardwareScannerManager
 import com.example.util.ProductPriceUpdate
 import com.example.util.PurchaseBillHelper
 import com.example.util.PurchaseBillLineDraft
+import com.example.util.SupplierCashPaymentPlan
+import com.example.util.SupplierCashSource
+import com.example.util.SupplierPaymentModeHelper
 import com.example.util.SupplierPurchaseBillDraftState
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.UUID
 
+private data class PendingPurchaseBillSubmit(
+    val purchase: Purchase,
+    val items: List<PurchaseItem>,
+    val supplierPaymentAmt: Double,
+    val priceUpdates: Map<String, ProductPriceUpdate>
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SupplierPurchaseBillDialog(
     suppliers: List<Supplier>,
@@ -100,9 +125,19 @@ fun SupplierPurchaseBillDialog(
     onClearDraft: () -> Unit = {},
     managedCategories: List<String>? = null,
     isSaving: Boolean = false,
+    drawerAvailable: Double? = null,
+    reserveAvailable: Double? = null,
     onSaveNewProduct: ((Product, (Result<Unit>) -> Unit) -> Unit)? = null,
     onDismissRequest: () -> Unit,
     onOpenNewProduct: (Product) -> Unit = {},
+    onSavePurchaseBillWithCashPlan: ((
+        purchase: Purchase,
+        items: List<PurchaseItem>,
+        supplierPaymentAmt: Double,
+        priceUpdates: Map<String, ProductPriceUpdate>,
+        cashSourcePlan: SupplierCashPaymentPlan?,
+        includeOwnerAddedCash: Boolean
+    ) -> Unit)? = null,
     onSavePurchaseBill: (
         purchase: Purchase,
         items: List<PurchaseItem>,
@@ -120,6 +155,11 @@ fun SupplierPurchaseBillDialog(
     var supplierDropdownExpanded by remember { mutableStateOf(false) }
     var showBarcodeScanner by remember { mutableStateOf(false) }
     var showDiscardConfirmDialog by remember { mutableStateOf(false) }
+    var showBillDatePicker by remember { mutableStateOf(false) }
+    var selectedCashSource by remember(stableBillId) { mutableStateOf(SupplierCashSource.DRAWER) }
+    var pendingShortfallSubmit by remember {
+        mutableStateOf<Pair<PendingPurchaseBillSubmit, SupplierCashPaymentPlan>?>(null)
+    }
 
     val selectedSupplier = remember(
         suppliers,
@@ -150,7 +190,16 @@ fun SupplierPurchaseBillDialog(
 
     val billLines = draftState.billLines
     val deliveryCharges = PurchaseBillHelper.parseDecimalOrZero(draftState.deliveryChargesInput)
-    val prevCreditDue = selectedSupplier?.balance ?: 0.0
+    val rawSupplierBalance = selectedSupplier?.balance ?: 0.0
+    val prevCreditDue = if (
+        draftState.isEditMode &&
+        !draftState.editingOriginalSupplierId.isNullOrBlank() &&
+        selectedSupplier?.id == draftState.editingOriginalSupplierId
+    ) {
+        PurchaseBillHelper.roundCurrency(rawSupplierBalance - draftState.editingOriginalBillNetDue)
+    } else {
+        rawSupplierBalance
+    }
     val paidNowAmount = PurchaseBillHelper.parseDecimalOrZero(draftState.paidNowInput)
 
     val totals = remember(billLines, deliveryCharges, prevCreditDue, paidNowAmount) {
@@ -194,6 +243,33 @@ fun SupplierPurchaseBillDialog(
         BackHandler(enabled = isSaving) {
             // Block hardware/gesture back press while purchase bill is saving
         }
+        pendingShortfallSubmit?.let { (pending, plan) ->
+            SupplierCashShortfallConfirmDialog(
+                plan = plan,
+                isBn = isBn,
+                onDismiss = { pendingShortfallSubmit = null },
+                onConfirm = { confirmedPlan, includeOwnerAdded ->
+                    pendingShortfallSubmit = null
+                    if (onSavePurchaseBillWithCashPlan != null) {
+                        onSavePurchaseBillWithCashPlan(
+                            pending.purchase,
+                            pending.items,
+                            pending.supplierPaymentAmt,
+                            pending.priceUpdates,
+                            confirmedPlan,
+                            includeOwnerAdded
+                        )
+                    } else {
+                        onSavePurchaseBill(
+                            pending.purchase,
+                            pending.items,
+                            pending.supplierPaymentAmt,
+                            pending.priceUpdates
+                        )
+                    }
+                }
+            )
+        }
         if (showBarcodeScanner) {
             BarcodeScannerDialog(
                 onDismissRequest = { showBarcodeScanner = false },
@@ -202,12 +278,37 @@ fun SupplierPurchaseBillDialog(
                     val cleanCode = scannedCode.trim()
                     val match = com.example.util.HardwareScannerManager.findProductByBarcode(products, cleanCode)
                     if (match != null) {
-                        onDraftChange { PurchaseBillHelper.applySelectedProductToDraft(it, match.product) }
-                        Toast.makeText(
-                            context,
-                            if (isBn) "পাওয়া গেছে: ${match.product.nameEn.ifBlank { match.product.nameBn }}" else "Matched: ${match.product.nameEn.ifBlank { match.product.nameBn }}",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        val matchedRecord = if (match.variantBarcode.isNotBlank()) {
+                            com.example.util.ProductVariantParser.findMatchingRecord(match.product, variantBarcode = match.variantBarcode)
+                        } else null
+                        val packQtyMultiplier = when {
+                            matchedRecord?.isSecondaryTier == true -> {
+                                if (match.product.secondaryUnitRatio > 0.0) match.product.secondaryUnitRatio
+                                else matchedRecord.effectivePackQty()
+                            }
+                            matchedRecord?.isBulkTier == true -> matchedRecord.effectivePackQty()
+                            else -> null
+                        }
+                        onDraftChange {
+                            PurchaseBillHelper.applySelectedProductToDraft(
+                                draft = it,
+                                product = match.product,
+                                initialQtyOverride = packQtyMultiplier
+                            )
+                        }
+                        val prodName = match.product.nameEn.ifBlank { match.product.nameBn }
+                        val msg = if (matchedRecord?.isSecondaryTier == true && packQtyMultiplier != null) {
+                            val qtyLabel = com.example.util.ProductFormValidator.formatCleanNumber(packQtyMultiplier)
+                            val baseUnit = match.product.unitType.ifBlank { "piece" }
+                            if (isBn) {
+                                "প্যাক স্ক্যান হয়েছে: $prodName (${match.unitType} = $qtyLabel $baseUnit)"
+                            } else {
+                                "Matched pack: $prodName (${match.unitType} = $qtyLabel $baseUnit)"
+                            }
+                        } else {
+                            if (isBn) "পাওয়া গেছে: $prodName" else "Matched: $prodName"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                     } else {
                         Toast.makeText(
                             context,
@@ -251,6 +352,56 @@ fun SupplierPurchaseBillDialog(
                     onDraftChange { it.copy(pendingNewProductDraft = null) }
                 }
             )
+        }
+
+        if (showBillDatePicker) {
+            val activeMillis = draftState.billDateMillis.takeIf { it > 0L } ?: System.currentTimeMillis()
+            val initialUtcMillis = remember(activeMillis) {
+                val localCal = Calendar.getInstance().apply { timeInMillis = activeMillis }
+                Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+                    clear()
+                    set(
+                        localCal.get(Calendar.YEAR),
+                        localCal.get(Calendar.MONTH),
+                        localCal.get(Calendar.DAY_OF_MONTH),
+                        0,
+                        0,
+                        0
+                    )
+                }.timeInMillis
+            }
+            val datePickerState = rememberDatePickerState(initialSelectedDateMillis = initialUtcMillis)
+            DatePickerDialog(
+                onDismissRequest = { showBillDatePicker = false },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            datePickerState.selectedDateMillis?.let { pickedUtcMillis ->
+                                val utcCal = Calendar.getInstance(TimeZone.getTimeZone("UTC")).apply {
+                                    timeInMillis = pickedUtcMillis
+                                }
+                                val mergedCal = Calendar.getInstance().apply {
+                                    timeInMillis = activeMillis
+                                    set(Calendar.YEAR, utcCal.get(Calendar.YEAR))
+                                    set(Calendar.MONTH, utcCal.get(Calendar.MONTH))
+                                    set(Calendar.DAY_OF_MONTH, utcCal.get(Calendar.DAY_OF_MONTH))
+                                }
+                                onDraftChange { it.copy(billDateMillis = mergedCal.timeInMillis) }
+                            }
+                            showBillDatePicker = false
+                        }
+                    ) {
+                        Text(if (isBn) "নির্বাচন" else "Select")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showBillDatePicker = false }) {
+                        Text(if (isBn) "বাতিল" else "Cancel")
+                    }
+                }
+            ) {
+                DatePicker(state = datePickerState)
+            }
         }
 
         if (showDiscardConfirmDialog) {
@@ -330,20 +481,40 @@ fun SupplierPurchaseBillDialog(
                             modifier = Modifier.weight(1f)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.ReceiptLong,
+                                imageVector = if (draftState.isEditMode) Icons.Default.Edit else Icons.Default.ReceiptLong,
                                 contentDescription = null,
                                 tint = appColors.accentMaroon,
                                 modifier = Modifier.size(24.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = if (isBn) "মহাজন ক্রয়ের বিল (Supplier Bill)" else "Supplier Purchase Bill",
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = appColors.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Column {
+                                Text(
+                                    text = if (draftState.isEditMode) {
+                                        val billShort = stableBillId.takeLast(6).uppercase(Locale.ROOT)
+                                        if (isBn) "বিল সম্পাদনা #$billShort" else "Edit Purchase Bill #$billShort"
+                                    } else {
+                                        if (isBn) "মহাজন ক্রয়ের বিল (Supplier Bill)" else "Supplier Purchase Bill"
+                                    },
+                                    fontSize = 17.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = appColors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (draftState.isEditMode) {
+                                    Text(
+                                        text = if (isBn) {
+                                            "স্টক ও মহাজনের খাতা স্বয়ংক্রিয়ভাবে আপডেট হবে"
+                                        } else {
+                                            "Stock qty delta & supplier balance adjust automatically"
+                                        },
+                                        fontSize = 11.sp,
+                                        color = appColors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
 
                         IconButton(
@@ -447,6 +618,86 @@ fun SupplierPurchaseBillDialog(
                                                 }
                                             )
                                         }
+                                    }
+                                }
+
+                                Spacer(modifier = Modifier.height(10.dp))
+
+                                val activeBillMillis = draftState.billDateMillis.takeIf { it > 0L } ?: System.currentTimeMillis()
+                                val dateStr = remember(activeBillMillis) {
+                                    SimpleDateFormat("dd MMM yyyy", Locale.getDefault()).format(Date(activeBillMillis))
+                                }
+                                val timeStr = remember(activeBillMillis) {
+                                    SimpleDateFormat("hh:mm a", Locale.getDefault()).format(Date(activeBillMillis))
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { showBillDatePicker = true },
+                                        enabled = !isSaving,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("purchase_bill_date_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.CalendarToday,
+                                            contentDescription = if (isBn) "তারিখ পরিবর্তন" else "Change Date",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = dateStr,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+
+                                    OutlinedButton(
+                                        onClick = {
+                                            val cal = Calendar.getInstance().apply { timeInMillis = activeBillMillis }
+                                            TimePickerDialog(
+                                                context,
+                                                { _, hourOfDay, minute ->
+                                                    val updatedCal = Calendar.getInstance().apply {
+                                                        timeInMillis = activeBillMillis
+                                                        set(Calendar.HOUR_OF_DAY, hourOfDay)
+                                                        set(Calendar.MINUTE, minute)
+                                                        set(Calendar.SECOND, 0)
+                                                        set(Calendar.MILLISECOND, 0)
+                                                    }
+                                                    onDraftChange { it.copy(billDateMillis = updatedCal.timeInMillis) }
+                                                },
+                                                cal.get(Calendar.HOUR_OF_DAY),
+                                                cal.get(Calendar.MINUTE),
+                                                false
+                                            ).show()
+                                        },
+                                        enabled = !isSaving,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .weight(0.85f)
+                                            .heightIn(min = 48.dp)
+                                            .testTag("purchase_bill_time_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.AccessTime,
+                                            contentDescription = if (isBn) "সময় পরিবর্তন" else "Change Time",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = timeStr,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                     }
                                 }
                             }
@@ -755,7 +1006,32 @@ fun SupplierPurchaseBillDialog(
                                     )
                                 )
 
-                                Spacer(modifier = Modifier.height(4.dp))
+                                if (totals.paidNowAmount > 0.005) {
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    SupplierPaymentModeSelector(
+                                        selectedMode = draftState.paidVia,
+                                        splitCashInput = draftState.splitCashInput,
+                                        totalPaid = totals.paidNowAmount,
+                                        isBn = isBn,
+                                        includeBank = true,
+                                        enabled = !isSaving,
+                                        testTagPrefix = "purchase_bill_pay",
+                                        selectedCashSource = selectedCashSource,
+                                        drawerAvailable = drawerAvailable,
+                                        reserveAvailable = reserveAvailable,
+                                        onCashSourceSelected = if (!draftState.isEditMode) {
+                                            { selectedCashSource = it }
+                                        } else null,
+                                        onModeSelected = { nextMode ->
+                                            onDraftChange { it.copy(paidVia = nextMode) }
+                                        },
+                                        onSplitCashChange = { nextCash ->
+                                            onDraftChange { it.copy(splitCashInput = nextCash) }
+                                        }
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.height(6.dp))
                                 Text(
                                     text = "Remaining Supplier Due: ₹${PurchaseBillHelper.formatCurrency(totals.remainingSupplierDue)}",
                                     fontSize = 11.sp,
@@ -834,6 +1110,48 @@ fun SupplierPurchaseBillDialog(
                                     ).show()
                                     return@Button
                                 }
+                                val canonicalMode = if (totals.paidNowAmount <= 0.005) {
+                                    SupplierPaymentModeHelper.MODE_CREDIT
+                                } else {
+                                    SupplierPaymentModeHelper.normalizeCanonicalMode(draftState.paidVia)
+                                }
+                                val finalPaidVia = if (totals.paidNowAmount <= 0.005) {
+                                    SupplierPaymentModeHelper.MODE_CREDIT
+                                } else if (canonicalMode == SupplierPaymentModeHelper.MODE_SPLIT) {
+                                    val splitBreakdown = SupplierPaymentModeHelper.computeSplitFromCash(
+                                        totalPaid = totals.paidNowAmount,
+                                        cashInput = draftState.splitCashInput
+                                    )
+                                    if (splitBreakdown.isSplitBlank) {
+                                        Toast.makeText(
+                                            context,
+                                            if (isBn) "স্প্লিট পেমেন্টের জন্য নগদ টাকার পরিমাণ লিখুন" else "Please enter the Cash amount for Split payment",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                        return@Button
+                                    }
+                                    if (splitBreakdown.isCashExceedingTotal) {
+                                        Toast.makeText(
+                                            context,
+                                            if (isBn) "নগদ টাকা মোট পরিশোধের বেশি হতে পারবে না" else "Cash amount cannot exceed total paid",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                        return@Button
+                                    }
+                                    SupplierPaymentModeHelper.formatPaidViaStorage(
+                                        selectedMode = canonicalMode,
+                                        totalPaid = totals.paidNowAmount,
+                                        cashAmount = splitBreakdown.cashAmount
+                                    )
+                                } else {
+                                    canonicalMode
+                                }
+                                val finalPaymentMode = if (totals.billDueAmount > 0.005) {
+                                    SupplierPaymentModeHelper.MODE_CREDIT
+                                } else {
+                                    canonicalMode
+                                }
+
                                 val purchaseId = stableBillId
                                 val purchaseObj = Purchase(
                                     id = purchaseId,
@@ -842,10 +1160,10 @@ fun SupplierPurchaseBillDialog(
                                     supplierName = sup.name,
                                     totalAmount = totals.todayBillTotal,
                                     amountPaid = totals.paidNowAmount,
-                                    paidVia = "CASH",
+                                    paidVia = finalPaidVia,
                                     dueAmount = totals.billDueAmount,
                                     previousBalance = totals.prevCreditDue,
-                                    paymentMode = "CASH",
+                                    paymentMode = finalPaymentMode,
                                     notes = draftState.invoiceNoInput,
                                     billPhotosJson = BillPhotoHelper.encodePhotosToJson(draftState.billPhotos)
                                 )
@@ -860,7 +1178,50 @@ fun SupplierPurchaseBillDialog(
                                         mfgDate = line.mfgDate
                                     )
                                 }
-                                onSavePurchaseBill(purchaseObj, itemsWithPurchaseId, totals.paidNowAmount, priceUpdates)
+                                val cashPayout = SupplierPaymentModeHelper.extractCashPayout(
+                                    paidVia = finalPaidVia,
+                                    totalPaid = totals.paidNowAmount
+                                )
+                                if (!draftState.isEditMode && cashPayout > 0.005 && drawerAvailable != null && reserveAvailable != null) {
+                                    val plan = CashPocketEngine.planSupplierCashPayment(
+                                        requestedCash = cashPayout,
+                                        drawerAvailable = drawerAvailable,
+                                        reserveAvailable = reserveAvailable,
+                                        preferredSource = selectedCashSource
+                                    )
+                                    if (plan.needsReserveConfirm || plan.needsOwnerAddedOption) {
+                                        pendingShortfallSubmit = PendingPurchaseBillSubmit(
+                                            purchase = purchaseObj,
+                                            items = itemsWithPurchaseId,
+                                            supplierPaymentAmt = totals.paidNowAmount,
+                                            priceUpdates = priceUpdates
+                                        ) to plan
+                                        return@Button
+                                    }
+                                    if (onSavePurchaseBillWithCashPlan != null) {
+                                        onSavePurchaseBillWithCashPlan(
+                                            purchaseObj,
+                                            itemsWithPurchaseId,
+                                            totals.paidNowAmount,
+                                            priceUpdates,
+                                            plan,
+                                            false
+                                        )
+                                        return@Button
+                                    }
+                                }
+                                if (onSavePurchaseBillWithCashPlan != null) {
+                                    onSavePurchaseBillWithCashPlan(
+                                        purchaseObj,
+                                        itemsWithPurchaseId,
+                                        totals.paidNowAmount,
+                                        priceUpdates,
+                                        null,
+                                        false
+                                    )
+                                } else {
+                                    onSavePurchaseBill(purchaseObj, itemsWithPurchaseId, totals.paidNowAmount, priceUpdates)
+                                }
                             },
                             enabled = !isSaving,
                             modifier = Modifier
@@ -878,7 +1239,11 @@ fun SupplierPurchaseBillDialog(
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = if (isBn) "সংরক্ষণ হচ্ছে…" else "Saving…",
+                                    text = if (draftState.isEditMode) {
+                                        if (isBn) "আপডেট হচ্ছে…" else "Updating…"
+                                    } else {
+                                        if (isBn) "সংরক্ষণ হচ্ছে…" else "Saving…"
+                                    },
                                     fontSize = adaptiveBodySize(14.sp),
                                     fontWeight = FontWeight.Bold,
                                     color = Color.White,
@@ -887,7 +1252,12 @@ fun SupplierPurchaseBillDialog(
                                 )
                             } else {
                                 Text(
-                                    text = "Save Purchase Bill (₹${PurchaseBillHelper.formatCurrency(totals.todayBillTotal)})",
+                                    text = if (draftState.isEditMode) {
+                                        val amt = PurchaseBillHelper.formatCurrency(totals.todayBillTotal)
+                                        if (isBn) "বিল আপডেট করুন (₹$amt)" else "Update Bill (₹$amt)"
+                                    } else {
+                                        "Save Purchase Bill (₹${PurchaseBillHelper.formatCurrency(totals.todayBillTotal)})"
+                                    },
                                     fontSize = adaptiveBodySize(14.sp),
                                     fontWeight = FontWeight.Bold,
                                     color = Color.White,

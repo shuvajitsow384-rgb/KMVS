@@ -360,6 +360,7 @@ object BackupExporter {
                     put("quantity", e.quantity)
                     put("unitType", e.unitType)
                     put("stockOutNotes", e.stockOutNotes)
+                    put("paymentMode", e.paymentMode.ifBlank { "CASH" })
                 })
             }
         })
@@ -756,6 +757,7 @@ object BackupExporter {
                             quantity = o.optDouble("quantity", 0.0).let { if (it.isNaN()) 0.0 else it },
                             unitType = o.optString("unitType"),
                             stockOutNotes = o.optString("stockOutNotes"),
+                            paymentMode = o.optString("paymentMode", "CASH").ifBlank { "CASH" },
                             needsSync = true
                         )
                     )
