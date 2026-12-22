@@ -470,8 +470,8 @@ fun ProductPurchaseHistoryDialog(
                     Text("Supplier: ${p.supplierName}", fontWeight = FontWeight.Bold)
                     Text("Product: ${product.nameEn}")
                     Text("Restocked Quantity: ${item.quantity} ${product.unitType}")
-                    Text("Cost Rate: ₹${item.unitCost}")
-                    Text("Total Item Bill: ₹${item.subtotal}", fontWeight = FontWeight.Bold, color = appColors.dangerAccent)
+                    Text("Cost Rate: ₹${com.example.utils.LedgerCalculator.formatMoney(item.unitCost)}")
+                    Text("Total Item Bill: ₹${com.example.utils.LedgerCalculator.formatMoney(item.subtotal)}", fontWeight = FontWeight.Bold, color = appColors.dangerAccent)
                     if (item.batchNumber.isNotBlank()) {
                         Text("Batch Number: ${item.batchNumber}")
                     }

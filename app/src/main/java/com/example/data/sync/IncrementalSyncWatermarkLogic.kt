@@ -18,7 +18,10 @@ object IncrementalSyncWatermarkLogic {
         CASH_REGISTER_CLOSINGS("cash_register_closings"),
         CASH_DRAWER_MOVEMENTS("cash_drawer_movements"),
         REWARD_COUPONS("reward_coupons"),
-        LOYALTY_TRANSACTIONS("loyalty_transactions")
+        LOYALTY_TRANSACTIONS("loyalty_transactions"),
+        STOCK_TRANSFERS("stock_transfers"),
+        SHOP2_PAYMENTS("shop2_payments"),
+        SHOP2_SHORTAGES("shop2_shortages")
     }
 
     data class IncrementalQueryPlan(

@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NorthEast
 import androidx.compose.material.icons.filled.Notifications
@@ -209,6 +210,7 @@ fun KhataScreen(
     val cashLedgerEntries by viewModel.cashLedgerEntries.collectAsState()
     val cashRegisterClosings by viewModel.cashRegisterClosings.collectAsState()
     val cashDrawerMovements by viewModel.cashDrawerMovements.collectAsState()
+    val shop2Summary by viewModel.shop2AccountSummary.collectAsState()
     val reserveAvailable = cashBalances?.reserveBalance ?: 0.0
     val drawerAvailable = remember(
         cashLedgerEntries,
@@ -255,6 +257,7 @@ fun KhataScreen(
     var showAddSupplierDialog by remember { mutableStateOf(false) }
     var supplierToEdit by remember { mutableStateOf<Supplier?>(null) }
     var showSupplierPurchaseBillDialog by rememberSaveable { mutableStateOf(false) }
+    var showShop2HubDialog by rememberSaveable { mutableStateOf(false) }
     var selectedSupplierForHistoryId by remember { mutableStateOf<String?>(null) }
     var supplierHistoryInitialTab by remember { mutableIntStateOf(0) }
     var customerPendingLinkRegen by remember { mutableStateOf<Customer?>(null) }
@@ -634,6 +637,67 @@ fun KhataScreen(
             contentPadding = PaddingValues(top = 8.dp, bottom = 96.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
+            // Top-right Shop 2 Stock Transfer shortcut
+            item(key = "khata_shop2_shortcut_bar") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val shop2Badge = when {
+                        shop2Summary.inTransitCount > 0 -> "${shop2Summary.inTransitCount} In Transit"
+                        shop2Summary.dueAmount > 0.005 -> "Due ₹${com.example.util.StockTransferEngine.formatRupees(shop2Summary.dueAmount)}"
+                        shop2Summary.advanceLeft > 0.005 -> "Adv ₹${com.example.util.StockTransferEngine.formatRupees(shop2Summary.advanceLeft)}"
+                        else -> ""
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.appColors.bottomBarSelectedPill,
+                        border = BorderStroke(1.dp, MaterialTheme.appColors.navyPrimary.copy(alpha = 0.25f)),
+                        modifier = Modifier
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { showShop2HubDialog = true }
+                            .testTag("khata_shop2_transfer_button")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.LocalShipping,
+                                contentDescription = "Open Shop 2 Transfer",
+                                tint = MaterialTheme.appColors.navyPrimary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = if (isBn) "দোকান ২" else "Shop 2 Transfer",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.appColors.navyPrimary
+                            )
+                            if (shop2Badge.isNotBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.appColors.primaryButtonBg
+                                ) {
+                                    Text(
+                                        text = shop2Badge,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 1. Compact Top Summary Card (To Collect / To Pay) — scrolls smoothly with page
             item(key = "khata_top_summary") {
                 Card(
@@ -2036,6 +2100,14 @@ fun KhataScreen(
                 customPaymentSupplier = null
             },
             onSavePayment = { _, _, _, _ -> }
+        )
+    }
+
+    if (showShop2HubDialog) {
+        Shop2TransferHubDialog(
+            viewModel = viewModel,
+            isBn = isBn,
+            onDismissRequest = { showShop2HubDialog = false }
         )
     }
 

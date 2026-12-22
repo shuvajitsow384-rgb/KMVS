@@ -240,10 +240,16 @@ object FirestoreServiceAccountReader {
                 runningCount += suppliers.size
 
                 onProgress("purchases", runningCount)
-                fetchCollectionDocuments(projectId, dbId, "purchases", accessToken, httpClient)
-                    .mapNotNullTo(purchases) { (id, data) -> FirestoreDocMappers.mapToPurchase(id, data) }
+                val purchaseDocs = fetchCollectionDocuments(projectId, dbId, "purchases", accessToken, httpClient)
+                for ((id, data) in purchaseDocs) {
+                    val purch = FirestoreDocMappers.mapToPurchase(id, data) ?: continue
+                    purchases.add(purch)
+                    purchaseItems.addAll(FirestoreDocMappers.extractEmbeddedPurchaseItemsFromMap(data, purch.id))
+                }
+                val embeddedPurchaseItemIds = purchaseItems.map { it.id }.toSet()
                 fetchCollectionDocuments(projectId, dbId, "purchase_items", accessToken, httpClient)
-                    .mapNotNullTo(purchaseItems) { (id, data) -> FirestoreDocMappers.mapToPurchaseItem(id, data) }
+                    .mapNotNull { (id, data) -> FirestoreDocMappers.mapToPurchaseItem(id, data) }
+                    .filterTo(purchaseItems) { it.id !in embeddedPurchaseItemIds }
                 runningCount += purchases.size + purchaseItems.size
 
                 onProgress("expenses", runningCount)

@@ -17,9 +17,14 @@ import com.example.data.model.RewardCoupon
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.model.SaleReturn
+import com.example.data.model.Shop2Payment
+import com.example.data.model.Shop2ShortageItem
 import com.example.data.model.StockOutEntry
+import com.example.data.model.StockTransfer
 import com.example.data.model.Supplier
 import com.example.util.BillPhotoHelper
+import com.example.util.StockTransferEngine
+import com.example.util.StockTransferItemLine
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentSnapshot
 import java.text.SimpleDateFormat
@@ -254,18 +259,59 @@ internal object FirestoreDocMappers {
     fun docToPurchaseItem(doc: DocumentSnapshot): PurchaseItem? =
         doc.data?.let { mapToPurchaseItem(doc.id, it) }
 
-    fun mapToPurchaseItem(rawId: String, data: Map<String, Any?>): PurchaseItem? {
-        val id = rawId.trim()
+    fun extractEmbeddedPurchaseItems(doc: DocumentSnapshot, purchaseId: String): List<PurchaseItem> =
+        extractEmbeddedPurchaseItemsFromMap(doc.data, purchaseId)
+
+    fun extractEmbeddedPurchaseItemsFromMap(data: Map<String, Any?>?, purchaseId: String): List<PurchaseItem> {
+        val rawItems = (data?.get("items") as? List<*>)
+            ?: (data?.get("purchaseItems") as? List<*>)
+            ?: return emptyList()
+        return rawItems.mapIndexedNotNull { idx, raw ->
+            val rawMap = raw as? Map<*, *> ?: return@mapIndexedNotNull null
+            val typedMap = rawMap.entries.associate { (k, v) -> k.toString() to v }
+            mapToPurchaseItem(
+                fallbackId = "${purchaseId}_pi_$idx",
+                fallbackPurchaseId = purchaseId,
+                data = typedMap
+            )
+        }
+    }
+
+    fun mapToPurchaseItem(rawId: String, data: Map<String, Any?>): PurchaseItem? =
+        mapToPurchaseItem(
+            fallbackId = rawId,
+            fallbackPurchaseId = data["purchaseId"]?.toString() ?: "",
+            data = data
+        )
+
+    fun mapToPurchaseItem(
+        fallbackId: String,
+        fallbackPurchaseId: String,
+        data: Map<String, Any?>
+    ): PurchaseItem? {
+        val id = (data["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() }) ?: fallbackId.trim()
         if (id.isBlank()) return null
+        val resolvedPurchaseId = (data["purchaseId"]?.toString()?.trim()?.takeIf { it.isNotBlank() }) ?: fallbackPurchaseId.trim()
+        val qty = asDouble(data["quantity"]) ?: asDouble(data["qty"]) ?: 0.0
+        val unitCost = asDouble(data["unitCost"]) ?: asDouble(data["costPrice"]) ?: asDouble(data["rate"]) ?: 0.0
+        val rawSubtotal = asDouble(data["subtotal"])
+        val subtotal = when {
+            rawSubtotal != null -> rawSubtotal
+            qty > 0.0 && unitCost > 0.0 -> com.example.util.PurchaseBillHelper.computeLineSubtotal(qty, unitCost)
+            else -> 0.0
+        }
 
         return PurchaseItem(
             id = id,
-            purchaseId = data["purchaseId"]?.toString() ?: "",
+            purchaseId = resolvedPurchaseId,
             productId = data["productId"]?.toString() ?: "",
-            productName = data["productName"]?.toString() ?: "",
-            quantity = asDouble(data["quantity"]) ?: 0.0,
-            unitCost = asDouble(data["unitCost"]) ?: 0.0,
-            subtotal = asDouble(data["subtotal"]) ?: 0.0,
+            productName = data["productName"]?.toString()
+                ?: data["nameEn"]?.toString()
+                ?: data["name"]?.toString()
+                ?: "",
+            quantity = qty,
+            unitCost = unitCost,
+            subtotal = subtotal,
             batchNumber = data["batchNumber"]?.toString() ?: "",
             expiryDate = data["expiryDate"]?.toString() ?: ""
         )
@@ -804,6 +850,144 @@ internal object FirestoreDocMappers {
             note = data["note"]?.toString() ?: "",
             staffId = data["staffId"]?.toString() ?: "",
             staffName = data["staffName"]?.toString() ?: "",
+            updatedAt = updatedAt,
+            isDeleted = asBoolean(data["isDeleted"]) ?: false,
+            deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
+            needsSync = false
+        )
+    }
+
+    fun docToStockTransfer(doc: DocumentSnapshot): StockTransfer? =
+        doc.data?.let { mapToStockTransfer(doc.id, it) }
+
+    fun mapToStockTransfer(rawId: String, data: Map<String, Any?>): StockTransfer? {
+        val id = rawId.trim()
+        if (id.isBlank()) return null
+        val now = System.currentTimeMillis()
+        val createdAt = extractTimestampMillis(data["createdAt"]) ?: now
+        val updatedAt = extractTimestampMillis(data["updatedAt"]) ?: createdAt
+        val rawItems = data["items"] as? List<*>
+        val parsedLines = if (rawItems != null) {
+            rawItems.mapIndexedNotNull { idx, rawItem ->
+                val map = rawItem as? Map<*, *> ?: return@mapIndexedNotNull null
+                val productId = map["productId"]?.toString()?.trim().orEmpty()
+                val productName = map["productName"]?.toString()?.trim().orEmpty()
+                if (productId.isBlank() && productName.isBlank()) return@mapIndexedNotNull null
+                val sentQty = StockTransferEngine.roundQty(asDouble(map["sentQty"]) ?: 0.0)
+                val unitPrice = StockTransferEngine.roundMoney(asDouble(map["unitPrice"]) ?: 0.0)
+                val receivedQty = StockTransferEngine.roundQty(asDouble(map["receivedQty"]) ?: sentQty)
+                val shortQty = StockTransferEngine.roundQty(
+                    (asDouble(map["shortQty"]) ?: (sentQty - receivedQty)).coerceAtLeast(0.0)
+                )
+                StockTransferItemLine(
+                    lineId = map["lineId"]?.toString()?.trim()?.ifBlank { "line_$idx" } ?: "line_$idx",
+                    productId = productId,
+                    productName = productName,
+                    unitType = map["unitType"]?.toString()?.trim()?.ifBlank { "pcs" } ?: "pcs",
+                    sentQty = sentQty,
+                    receivedQty = receivedQty,
+                    shortQty = shortQty,
+                    unitPrice = unitPrice,
+                    sentTotal = StockTransferEngine.roundMoney(asDouble(map["sentTotal"]) ?: (sentQty * unitPrice)),
+                    receivedTotal = StockTransferEngine.roundMoney(asDouble(map["receivedTotal"]) ?: (receivedQty * unitPrice)),
+                    shortTotal = StockTransferEngine.roundMoney(asDouble(map["shortTotal"]) ?: (shortQty * unitPrice))
+                )
+            }
+        } else {
+            emptyList()
+        }
+        val resolvedItemsJson = when {
+            parsedLines.isNotEmpty() -> StockTransferEngine.itemsToJson(parsedLines)
+            else -> data["itemsJson"]?.toString()?.takeIf { it.isNotBlank() } ?: "[]"
+        }
+        return StockTransfer(
+            id = (data["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() }) ?: id,
+            transferNumber = data["transferNumber"]?.toString()?.trim() ?: "",
+            status = data["status"]?.toString()?.trim()?.ifBlank { "IN_TRANSIT" } ?: "IN_TRANSIT",
+            itemsJson = resolvedItemsJson,
+            sentTotalAmount = asDouble(data["sentTotalAmount"]) ?: 0.0,
+            receivedTotalAmount = asDouble(data["receivedTotalAmount"]) ?: 0.0,
+            shortTotalAmount = asDouble(data["shortTotalAmount"]) ?: 0.0,
+            advanceAppliedAmount = asDouble(data["advanceAppliedAmount"]) ?: 0.0,
+            paidCashAmount = asDouble(data["paidCashAmount"]) ?: 0.0,
+            paidUpiAmount = asDouble(data["paidUpiAmount"]) ?: 0.0,
+            creditDueAmount = asDouble(data["creditDueAmount"]) ?: 0.0,
+            paymentChoice = data["paymentChoice"]?.toString()?.trim() ?: "",
+            note = data["note"]?.toString() ?: "",
+            staffId = data["staffId"]?.toString() ?: "",
+            staffName = data["staffName"]?.toString() ?: "",
+            createdAt = createdAt,
+            receivedAt = extractTimestampMillis(data["receivedAt"]) ?: 0L,
+            cancelledAt = extractTimestampMillis(data["cancelledAt"]) ?: 0L,
+            cancelReason = data["cancelReason"]?.toString() ?: "",
+            updatedAt = updatedAt,
+            isDeleted = asBoolean(data["isDeleted"]) ?: false,
+            deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
+            needsSync = false
+        )
+    }
+
+    fun docToShop2Payment(doc: DocumentSnapshot): Shop2Payment? =
+        doc.data?.let { mapToShop2Payment(doc.id, it) }
+
+    fun mapToShop2Payment(rawId: String, data: Map<String, Any?>): Shop2Payment? {
+        val id = rawId.trim()
+        if (id.isBlank()) return null
+        val now = System.currentTimeMillis()
+        val datetime = extractTimestampMillis(data["datetime"]) ?: now
+        val updatedAt = extractTimestampMillis(data["updatedAt"]) ?: datetime
+        return Shop2Payment(
+            id = (data["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() }) ?: id,
+            amount = asDouble(data["amount"]) ?: 0.0,
+            paymentMode = data["paymentMode"]?.toString()?.trim()?.ifBlank { "CASH" } ?: "CASH",
+            paymentKind = data["paymentKind"]?.toString()?.trim()?.ifBlank { "ADVANCE" } ?: "ADVANCE",
+            transferId = data["transferId"]?.toString()?.trim() ?: "",
+            transferNumber = data["transferNumber"]?.toString()?.trim() ?: "",
+            gallaMovementId = data["gallaMovementId"]?.toString()?.trim() ?: "",
+            cashLedgerId = data["cashLedgerId"]?.toString()?.trim() ?: "",
+            shiftId = data["shiftId"]?.toString()?.trim() ?: "",
+            note = data["note"]?.toString() ?: "",
+            staffId = data["staffId"]?.toString() ?: "",
+            staffName = data["staffName"]?.toString() ?: "",
+            datetime = datetime,
+            isReversed = asBoolean(data["isReversed"]) ?: false,
+            reversedAt = extractTimestampMillis(data["reversedAt"]) ?: 0L,
+            reverseReason = data["reverseReason"]?.toString() ?: "",
+            reversedByName = data["reversedByName"]?.toString() ?: "",
+            updatedAt = updatedAt,
+            isDeleted = asBoolean(data["isDeleted"]) ?: false,
+            deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
+            needsSync = false
+        )
+    }
+
+    fun docToShop2ShortageItem(doc: DocumentSnapshot): Shop2ShortageItem? =
+        doc.data?.let { mapToShop2ShortageItem(doc.id, it) }
+
+    fun mapToShop2ShortageItem(rawId: String, data: Map<String, Any?>): Shop2ShortageItem? {
+        val id = rawId.trim()
+        if (id.isBlank()) return null
+        val now = System.currentTimeMillis()
+        val createdAt = extractTimestampMillis(data["createdAt"]) ?: now
+        val updatedAt = extractTimestampMillis(data["updatedAt"]) ?: createdAt
+        return Shop2ShortageItem(
+            id = (data["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() }) ?: id,
+            transferId = data["transferId"]?.toString()?.trim() ?: "",
+            transferNumber = data["transferNumber"]?.toString()?.trim() ?: "",
+            productId = data["productId"]?.toString()?.trim() ?: "",
+            productName = data["productName"]?.toString() ?: "",
+            unitType = data["unitType"]?.toString()?.trim()?.ifBlank { "pcs" } ?: "pcs",
+            sentQty = asDouble(data["sentQty"]) ?: 0.0,
+            receivedQty = asDouble(data["receivedQty"]) ?: 0.0,
+            shortQty = asDouble(data["shortQty"]) ?: 0.0,
+            unitPrice = asDouble(data["unitPrice"]) ?: 0.0,
+            lossAmount = asDouble(data["lossAmount"]) ?: 0.0,
+            resolutionStatus = data["resolutionStatus"]?.toString()?.trim()?.ifBlank { "PENDING" } ?: "PENDING",
+            resolutionNote = data["resolutionNote"]?.toString() ?: "",
+            linkedStockOutId = data["linkedStockOutId"]?.toString()?.trim() ?: "",
+            resolvedAt = extractTimestampMillis(data["resolvedAt"]) ?: 0L,
+            resolvedByName = data["resolvedByName"]?.toString() ?: "",
+            createdAt = createdAt,
             updatedAt = updatedAt,
             isDeleted = asBoolean(data["isDeleted"]) ?: false,
             deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,

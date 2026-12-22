@@ -1602,7 +1602,7 @@ private fun LazyListScope.supplierPurchaseBillsTabItems(
                                             billItems.forEachIndexed { idx, item ->
                                                 val unitType = productsById[item.productId]?.unitType.orEmpty()
                                                 val qtyFormatted = SupplierKhataHelper.formatPurchaseQuantity(item.quantity, unitType)
-                                                val unitCostFormatted = SupplierKhataHelper.formatUnitCost(item.unitCost)
+                                                val unitCostFormatted = SupplierKhataHelper.formatUnitCostDisplay(item.unitCost)
                                                 Column(modifier = Modifier.fillMaxWidth()) {
                                                     Row(
                                                         modifier = Modifier.fillMaxWidth(),

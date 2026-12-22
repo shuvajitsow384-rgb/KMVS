@@ -382,8 +382,15 @@ object LegacyFirebaseReader {
                 runningCount += suppliers.size
 
                 onProgress("purchases", runningCount)
-                getDocsSafe("purchases").mapNotNullTo(purchases) { FirestoreDocMappers.docToPurchase(it) }
-                getDocsSafe("purchase_items").mapNotNullTo(purchaseItems) { FirestoreDocMappers.docToPurchaseItem(it) }
+                val purchaseDocs = getDocsSafe("purchases")
+                for (doc in purchaseDocs) {
+                    val purch = FirestoreDocMappers.docToPurchase(doc) ?: continue
+                    purchases.add(purch)
+                    purchaseItems.addAll(FirestoreDocMappers.extractEmbeddedPurchaseItems(doc, purch.id))
+                }
+                val embeddedPurchaseItemIds = purchaseItems.map { it.id }.toSet()
+                getDocsSafe("purchase_items").mapNotNull { FirestoreDocMappers.docToPurchaseItem(it) }
+                    .filterTo(purchaseItems) { it.id !in embeddedPurchaseItemIds }
                 runningCount += purchases.size + purchaseItems.size
 
                 onProgress("expenses", runningCount)

@@ -33,7 +33,10 @@ object StoreWipePolicy {
         "cash_register_closings",
         "cash_drawer_movements",
         "reward_coupons",
-        "loyalty_transactions"
+        "loyalty_transactions",
+        "stock_transfers",
+        "shop2_payments",
+        "shop2_shortages"
     )
 
     /**

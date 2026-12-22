@@ -28,7 +28,10 @@ import com.example.data.dao.RewardCouponDao
 import com.example.data.dao.SaleDao
 import com.example.data.dao.SaleItemDao
 import com.example.data.dao.SaleReturnDao
+import com.example.data.dao.Shop2PaymentDao
+import com.example.data.dao.Shop2ShortageDao
 import com.example.data.dao.StockOutDao
+import com.example.data.dao.StockTransferDao
 import com.example.data.dao.SupplierDao
 import com.example.data.model.CashBalancesEntity
 import com.example.data.model.CashDrawerMovement
@@ -54,7 +57,10 @@ import com.example.data.model.RewardCoupon
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.model.SaleReturn
+import com.example.data.model.Shop2Payment
+import com.example.data.model.Shop2ShortageItem
 import com.example.data.model.StockOutEntry
+import com.example.data.model.StockTransfer
 import com.example.data.model.Supplier
 
 @Database(
@@ -84,9 +90,12 @@ import com.example.data.model.Supplier
         CashLedgerEntry::class,
         CashBalancesEntity::class,
         RewardCoupon::class,
-        LoyaltyTransaction::class
+        LoyaltyTransaction::class,
+        StockTransfer::class,
+        Shop2Payment::class,
+        Shop2ShortageItem::class
     ],
-    version = 20,
+    version = 21,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -114,6 +123,9 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun cashBalancesDao(): CashBalancesDao
     abstract fun rewardCouponDao(): RewardCouponDao
     abstract fun loyaltyTransactionDao(): LoyaltyTransactionDao
+    abstract fun stockTransferDao(): StockTransferDao
+    abstract fun shop2PaymentDao(): Shop2PaymentDao
+    abstract fun shop2ShortageDao(): Shop2ShortageDao
 
     companion object {
         @Volatile
@@ -431,6 +443,94 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_20_21 = object : Migration(20, 21) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `stock_transfers` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `transferNumber` TEXT NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `itemsJson` TEXT NOT NULL,
+                        `sentTotalAmount` REAL NOT NULL,
+                        `receivedTotalAmount` REAL NOT NULL,
+                        `shortTotalAmount` REAL NOT NULL,
+                        `advanceAppliedAmount` REAL NOT NULL,
+                        `paidCashAmount` REAL NOT NULL,
+                        `paidUpiAmount` REAL NOT NULL,
+                        `creditDueAmount` REAL NOT NULL,
+                        `paymentChoice` TEXT NOT NULL,
+                        `note` TEXT NOT NULL,
+                        `staffId` TEXT NOT NULL,
+                        `staffName` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `receivedAt` INTEGER NOT NULL,
+                        `cancelledAt` INTEGER NOT NULL,
+                        `cancelReason` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `isDeleted` INTEGER NOT NULL,
+                        `deletedAt` INTEGER NOT NULL,
+                        `needsSync` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `shop2_payments` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `amount` REAL NOT NULL,
+                        `paymentMode` TEXT NOT NULL,
+                        `paymentKind` TEXT NOT NULL,
+                        `transferId` TEXT NOT NULL,
+                        `transferNumber` TEXT NOT NULL,
+                        `gallaMovementId` TEXT NOT NULL,
+                        `cashLedgerId` TEXT NOT NULL,
+                        `shiftId` TEXT NOT NULL,
+                        `note` TEXT NOT NULL,
+                        `staffId` TEXT NOT NULL,
+                        `staffName` TEXT NOT NULL,
+                        `datetime` INTEGER NOT NULL,
+                        `isReversed` INTEGER NOT NULL,
+                        `reversedAt` INTEGER NOT NULL,
+                        `reverseReason` TEXT NOT NULL,
+                        `reversedByName` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `isDeleted` INTEGER NOT NULL,
+                        `deletedAt` INTEGER NOT NULL,
+                        `needsSync` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `shop2_shortage_items` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `transferId` TEXT NOT NULL,
+                        `transferNumber` TEXT NOT NULL,
+                        `productId` TEXT NOT NULL,
+                        `productName` TEXT NOT NULL,
+                        `unitType` TEXT NOT NULL,
+                        `sentQty` REAL NOT NULL,
+                        `receivedQty` REAL NOT NULL,
+                        `shortQty` REAL NOT NULL,
+                        `unitPrice` REAL NOT NULL,
+                        `lossAmount` REAL NOT NULL,
+                        `resolutionStatus` TEXT NOT NULL,
+                        `resolutionNote` TEXT NOT NULL,
+                        `linkedStockOutId` TEXT NOT NULL,
+                        `resolvedAt` INTEGER NOT NULL,
+                        `resolvedByName` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `isDeleted` INTEGER NOT NULL,
+                        `deletedAt` INTEGER NOT NULL,
+                        `needsSync` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -457,7 +557,8 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_16_17,
                         MIGRATION_17_18,
                         MIGRATION_18_19,
-                        MIGRATION_19_20
+                        MIGRATION_19_20,
+                        MIGRATION_20_21
                     )
                     .fallbackToDestructiveMigration()
                     .build()

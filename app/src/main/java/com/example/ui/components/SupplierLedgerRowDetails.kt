@@ -212,7 +212,7 @@ private fun SupplierLinkedBillDetailsSection(
                     billItems.forEachIndexed { idx, item ->
                         val unitType = productsById[item.productId]?.unitType.orEmpty()
                         val qtyText = SupplierKhataHelper.formatPurchaseQuantity(item.quantity, unitType)
-                        val unitCostText = SupplierKhataHelper.formatUnitCost(item.unitCost)
+                        val unitCostText = SupplierKhataHelper.formatUnitCostDisplay(item.unitCost)
                         val lineAmount = if (item.subtotal > 0.0) item.subtotal else item.quantity * item.unitCost
 
                         Column(modifier = Modifier.fillMaxWidth()) {

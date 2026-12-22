@@ -1140,7 +1140,7 @@ fun PurchaseItemRowEditor(
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Text(prod.nameEn.ifBlank { prod.nameBn }, fontWeight = FontWeight.Bold)
-                                    Text("Cost: ₹${prod.costPrice}", style = MaterialTheme.typography.labelSmall)
+                                    Text("Cost: ₹${com.example.utils.LedgerCalculator.formatMoney(prod.costPrice)}", style = MaterialTheme.typography.labelSmall)
                                 }
                             },
                             onClick = {

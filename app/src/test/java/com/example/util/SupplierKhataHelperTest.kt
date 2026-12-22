@@ -254,6 +254,18 @@ class SupplierKhataHelperTest {
     }
 
     @Test
+    fun formatUnitCostDisplay_alwaysUsesTwoDecimalsForDisplayOnlyWithoutChangingTotals() {
+        assertEquals("0.00", SupplierKhataHelper.formatUnitCostDisplay(0.0))
+        assertEquals("0.00", SupplierKhataHelper.formatUnitCostDisplay(-5.0))
+        assertEquals("0.00", SupplierKhataHelper.formatUnitCostDisplay(Double.NaN))
+        assertEquals("4.17", SupplierKhataHelper.formatUnitCostDisplay(4.166666666))
+        assertEquals("12.00", SupplierKhataHelper.formatUnitCostDisplay(12.0))
+        assertEquals("12.50", SupplierKhataHelper.formatUnitCostDisplay(12.5))
+        // Stored unitCost & subtotal computation remain exact
+        assertEquals(50.0, PurchaseBillHelper.computeLineSubtotal(12.0, 4.166666666), 0.0001)
+    }
+
+    @Test
     fun formatPurchaseQuantity_removesPointZeroForWholeNumbersAndFormatsUnits() {
         assertEquals("12 pcs", SupplierKhataHelper.formatPurchaseQuantity(12.0, "pcs"))
         assertEquals("2.5 kg", SupplierKhataHelper.formatPurchaseQuantity(2.5, "kg"))

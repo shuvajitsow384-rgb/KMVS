@@ -383,7 +383,8 @@ service cloud.firestore {
           'suppliers', 'purchases', 'purchase_items', 'expenses', 'employees', 'employee_attendance',
           'employee_salary_dues', 'employee_salary_payments', 'employee_advances',
           'cloud_backups', 'cloud_backup_snapshots', 'financial_reports',
-          'cash_register_closings', 'cash_drawer_movements', 'reward_coupons', 'loyalty_transactions'
+          'cash_register_closings', 'cash_drawer_movements', 'reward_coupons', 'loyalty_transactions',
+          'stock_transfers', 'shop2_payments', 'shop2_shortages'
         ] && (
           (request.method == 'list' && col != 'public_bills') ||
           request.method == 'get' ||
@@ -418,7 +419,7 @@ service cloud.firestore {
             (col == 'cash_drawer_movements' &&
               (!('type' in request.resource.data) || request.resource.data.type in [
                 'FLOAT_IN', 'CASH_DROP', 'OWNER_DRAWING',
-                'CASH_ADDED', 'BANK_WITHDRAWAL', 'CUSTOMER_ADVANCE', 'SUPPLIER_REFUND',
+                'CASH_ADDED', 'BANK_WITHDRAWAL', 'CUSTOMER_ADVANCE', 'SUPPLIER_REFUND', 'SHOP2_CASH_IN',
                 'PERSONAL_WITHDRAWAL', 'BANK_DEPOSIT', 'CUSTOMER_REFUND', 'CREDIT_GIVEN', 'UDHAR_GIVEN', 'ADVANCE_RETURNED'
               ]) &&
               (!('pocket' in request.resource.data) || request.resource.data.pocket in ['DRAWER', 'RESERVE', 'BANK']) &&
@@ -432,7 +433,25 @@ service cloud.firestore {
             (col == 'loyalty_transactions' &&
               (!('type' in request.resource.data) || request.resource.data.type in ['EARN', 'REDEEM', 'REVERSE', 'BONUS']) &&
               (!('pointsDelta' in request.resource.data) || request.resource.data.pointsDelta is number)) ||
-            !(col in ['product_full_images', 'public_catalog', 'products', 'ledger_entries', 'held_bills', 'sales', 'cash_register_closings', 'cash_drawer_movements', 'reward_coupons', 'loyalty_transactions'])
+            (col == 'stock_transfers' &&
+              (!('status' in request.resource.data) || request.resource.data.status in ['IN_TRANSIT', 'RECEIVED', 'CANCELLED']) &&
+              (!('items' in request.resource.data) || request.resource.data.items == null || (request.resource.data.items is list && request.resource.data.items.size() <= 150)) &&
+              (!('sentTotalAmount' in request.resource.data) || (request.resource.data.sentTotalAmount is number && request.resource.data.sentTotalAmount >= 0)) &&
+              (!('receivedTotalAmount' in request.resource.data) || (request.resource.data.receivedTotalAmount is number && request.resource.data.receivedTotalAmount >= 0)) &&
+              (!('isDeleted' in request.resource.data) || request.resource.data.isDeleted is bool) &&
+              (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is number || request.resource.data.updatedAt is timestamp)) ||
+            (col == 'shop2_payments' &&
+              (!('paymentMode' in request.resource.data) || request.resource.data.paymentMode in ['CASH', 'UPI']) &&
+              (!('amount' in request.resource.data) || (request.resource.data.amount is number && request.resource.data.amount >= 0)) &&
+              (!('isReversed' in request.resource.data) || request.resource.data.isReversed is bool) &&
+              (!('isDeleted' in request.resource.data) || request.resource.data.isDeleted is bool) &&
+              (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is number || request.resource.data.updatedAt is timestamp)) ||
+            (col == 'shop2_shortages' &&
+              (!('resolutionStatus' in request.resource.data) || request.resource.data.resolutionStatus in ['PENDING', 'WRITTEN_OFF', 'RETURNED_TO_STOCK']) &&
+              (!('shortQty' in request.resource.data) || (request.resource.data.shortQty is number && request.resource.data.shortQty >= 0)) &&
+              (!('isDeleted' in request.resource.data) || request.resource.data.isDeleted is bool) &&
+              (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is number || request.resource.data.updatedAt is timestamp)) ||
+            !(col in ['product_full_images', 'public_catalog', 'products', 'ledger_entries', 'held_bills', 'sales', 'cash_register_closings', 'cash_drawer_movements', 'reward_coupons', 'loyalty_transactions', 'stock_transfers', 'shop2_payments', 'shop2_shortages'])
           ))
         ))
       );

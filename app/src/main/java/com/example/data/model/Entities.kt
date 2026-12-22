@@ -536,3 +536,79 @@ data class LoyaltyTransaction(
     val needsSync: Boolean = false
 )
 
+@Entity(tableName = "stock_transfers")
+data class StockTransfer(
+    @PrimaryKey val id: String = "",
+    val transferNumber: String = "",
+    val status: String = "IN_TRANSIT", // IN_TRANSIT, RECEIVED, CANCELLED
+    val itemsJson: String = "[]",
+    val sentTotalAmount: Double = 0.0,
+    val receivedTotalAmount: Double = 0.0,
+    val shortTotalAmount: Double = 0.0,
+    val advanceAppliedAmount: Double = 0.0,
+    val paidCashAmount: Double = 0.0,
+    val paidUpiAmount: Double = 0.0,
+    val creditDueAmount: Double = 0.0,
+    val paymentChoice: String = "",
+    val note: String = "",
+    val staffId: String = "",
+    val staffName: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val receivedAt: Long = 0L,
+    val cancelledAt: Long = 0L,
+    val cancelReason: String = "",
+    val updatedAt: Long = System.currentTimeMillis(),
+    val isDeleted: Boolean = false,
+    val deletedAt: Long = 0L,
+    val needsSync: Boolean = false
+)
+
+@Entity(tableName = "shop2_payments")
+data class Shop2Payment(
+    @PrimaryKey val id: String = "",
+    val amount: Double = 0.0,
+    val paymentMode: String = "CASH", // CASH or UPI
+    val paymentKind: String = "ADVANCE", // AT_RECEIVE, ADVANCE, DUE_SETTLEMENT
+    val transferId: String = "",
+    val transferNumber: String = "",
+    val gallaMovementId: String = "",
+    val cashLedgerId: String = "",
+    val shiftId: String = "",
+    val note: String = "",
+    val staffId: String = "",
+    val staffName: String = "",
+    val datetime: Long = System.currentTimeMillis(),
+    val isReversed: Boolean = false,
+    val reversedAt: Long = 0L,
+    val reverseReason: String = "",
+    val reversedByName: String = "",
+    val updatedAt: Long = System.currentTimeMillis(),
+    val isDeleted: Boolean = false,
+    val deletedAt: Long = 0L,
+    val needsSync: Boolean = false
+)
+
+@Entity(tableName = "shop2_shortage_items")
+data class Shop2ShortageItem(
+    @PrimaryKey val id: String = "",
+    val transferId: String = "",
+    val transferNumber: String = "",
+    val productId: String = "",
+    val productName: String = "",
+    val unitType: String = "",
+    val sentQty: Double = 0.0,
+    val receivedQty: Double = 0.0,
+    val shortQty: Double = 0.0,
+    val unitPrice: Double = 0.0,
+    val lossAmount: Double = 0.0,
+    val resolutionStatus: String = "PENDING", // PENDING, WRITTEN_OFF, RETURNED_TO_STOCK
+    val resolutionNote: String = "",
+    val linkedStockOutId: String = "",
+    val resolvedAt: Long = 0L,
+    val resolvedByName: String = "",
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val isDeleted: Boolean = false,
+    val deletedAt: Long = 0L,
+    val needsSync: Boolean = false
+)

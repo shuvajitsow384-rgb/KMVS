@@ -36,14 +36,25 @@ import com.example.data.model.RewardCoupon
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.model.SaleReturn
+import com.example.data.model.Shop2Payment
+import com.example.data.model.Shop2ShortageItem
 import com.example.data.model.StockOutEntry
+import com.example.data.model.StockTransfer
 import com.example.data.model.Supplier
 import com.example.data.sync.DataSyncManager
 import com.example.data.sync.SyncStatus
 import com.example.util.PosCreditSaleLogic
 import com.example.util.SaleCostCalculator
+import com.example.util.Shop2PaymentKind
+import com.example.util.Shop2PaymentMode
+import com.example.util.Shop2ReceivePaymentOption
+import com.example.util.Shop2ShortageResolution
 import com.example.util.StockOutAccountingHelper
 import com.example.util.StockOutPlan
+import com.example.util.StockTransferEngine
+import com.example.util.StockTransferItemLine
+import com.example.util.StockTransferStatus
+import kotlinx.coroutines.flow.combine
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import com.example.util.CloudServerDiagnostics
@@ -94,6 +105,7 @@ class StoreRepository private constructor(
     private val syncLock = Any()
     private val syncExecutionMutex = Mutex()
     private val cashPocketMutex = Mutex()
+    private val shop2Mutex = Mutex()
     private val wipeMutex = Mutex()
     private val categoryMutex = Mutex()
     private val mediaCompactionMutex = Mutex()
@@ -227,6 +239,20 @@ class StoreRepository private constructor(
     val cashBalances: Flow<CashBalancesEntity?> = database.cashBalancesDao().observeMainBalances()
     val rewardCoupons: Flow<List<RewardCoupon>> = database.rewardCouponDao().getAllCoupons()
     val loyaltyTransactions: Flow<List<LoyaltyTransaction>> = database.loyaltyTransactionDao().getAllLoyaltyTransactions()
+    val stockTransfers: Flow<List<StockTransfer>> = database.stockTransferDao().getAllTransfers()
+    val shop2Payments: Flow<List<Shop2Payment>> = database.shop2PaymentDao().getAllPayments()
+    val shop2Shortages: Flow<List<Shop2ShortageItem>> = database.shop2ShortageDao().getAllShortages()
+    val shop2AccountSummary: Flow<com.example.util.Shop2AccountSummary> = combine(
+        stockTransfers,
+        shop2Payments,
+        shop2Shortages
+    ) { transfers, payments, shortages ->
+        StockTransferEngine.computeShop2AccountSummary(
+            transfers = transfers,
+            payments = payments,
+            shortages = shortages
+        )
+    }
 
     private val _onlineOrders = MutableStateFlow<List<OnlineOrder>>(emptyList())
     val onlineOrders: StateFlow<List<OnlineOrder>> = _onlineOrders.asStateFlow()
@@ -865,15 +891,16 @@ class StoreRepository private constructor(
             if (!canSyncWithFirestore()) return
             if (com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)) return
 
-            // Stream Recent Purchases (day-aligned 30-day live window)
+            // Stream Recent Purchases + embedded items array (day-aligned 30-day live window, zero extra reads)
             listenerJobs += scope.launch {
                 try {
-                    firestoreManager.streamPurchases(
+                    firestoreManager.streamPurchasesWithItems(
                         sinceMillis = recentWindowStartMs,
                         restartReason = restartReason
                     ).collect { snapshot ->
                         mergePurchasesIntoRoom(
-                            remotePurchases = snapshot.data,
+                            remotePurchases = snapshot.data.activePurchases,
+                            embeddedItems = snapshot.data.embeddedItems,
                             isFromCache = snapshot.isFromCache,
                             windowStartMs = recentWindowStartMs
                         )
@@ -1352,6 +1379,105 @@ class StoreRepository private constructor(
                 } catch (e: Exception) {
                     if (e !is kotlinx.coroutines.CancellationException) {
                         Log.w(TAG, "Error in loyalty_transactions sync: ${e.message}")
+                    }
+                }
+            }
+
+            // Stream Shop 2 Stock Transfers incrementally
+            listenerJobs += scope.launch {
+                try {
+                    val (uid, dbId) = currentSyncScopeKey()
+                    val col = com.example.data.sync.IncrementalSyncWatermarkLogic.SyncCollection.STOCK_TRANSFERS
+                    val plan = watermarkStore.getPlan(uid, dbId, col)
+                    val streamAfterMs = if (plan.requiresInitialSeed) {
+                        val seedStartMs = System.currentTimeMillis()
+                        val seed = firestoreManager.fetchStockTransfersInitialSeed().getOrThrow()
+                        mergeStockTransfersIntoRoom(seed.active, isFromCache = false, softDeletedIds = seed.deletedIds)
+                        val seedWm = com.example.data.sync.IncrementalSyncWatermarkLogic.computeSeedWatermark(
+                            seedStartedAtMs = seedStartMs,
+                            observedUpdatedAtMs = listOf(seed.maxUpdatedAtMs)
+                        )
+                        watermarkStore.markInitialSeedCompleted(uid, dbId, col, seedWm)
+                        seedWm
+                    } else {
+                        plan.storedWatermarkMs
+                    }
+                    firestoreManager.streamStockTransfersIncremental(streamAfterMs, restartReason).collect { snapshot ->
+                        val batch = snapshot.data
+                        mergeStockTransfersIntoRoom(batch.active, snapshot.isFromCache, batch.deletedIds)
+                        if (!snapshot.isFromCache && batch.maxUpdatedAtMs > 0L) {
+                            watermarkStore.advanceWatermark(uid, dbId, col, listOf(batch.maxUpdatedAtMs))
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (e !is kotlinx.coroutines.CancellationException) {
+                        Log.w(TAG, "Error in stock_transfers sync: ${e.message}")
+                    }
+                }
+            }
+
+            // Stream Shop 2 Payments incrementally
+            listenerJobs += scope.launch {
+                try {
+                    val (uid, dbId) = currentSyncScopeKey()
+                    val col = com.example.data.sync.IncrementalSyncWatermarkLogic.SyncCollection.SHOP2_PAYMENTS
+                    val plan = watermarkStore.getPlan(uid, dbId, col)
+                    val streamAfterMs = if (plan.requiresInitialSeed) {
+                        val seedStartMs = System.currentTimeMillis()
+                        val seed = firestoreManager.fetchShop2PaymentsInitialSeed().getOrThrow()
+                        mergeShop2PaymentsIntoRoom(seed.active, isFromCache = false, softDeletedIds = seed.deletedIds)
+                        val seedWm = com.example.data.sync.IncrementalSyncWatermarkLogic.computeSeedWatermark(
+                            seedStartedAtMs = seedStartMs,
+                            observedUpdatedAtMs = listOf(seed.maxUpdatedAtMs)
+                        )
+                        watermarkStore.markInitialSeedCompleted(uid, dbId, col, seedWm)
+                        seedWm
+                    } else {
+                        plan.storedWatermarkMs
+                    }
+                    firestoreManager.streamShop2PaymentsIncremental(streamAfterMs, restartReason).collect { snapshot ->
+                        val batch = snapshot.data
+                        mergeShop2PaymentsIntoRoom(batch.active, snapshot.isFromCache, batch.deletedIds)
+                        if (!snapshot.isFromCache && batch.maxUpdatedAtMs > 0L) {
+                            watermarkStore.advanceWatermark(uid, dbId, col, listOf(batch.maxUpdatedAtMs))
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (e !is kotlinx.coroutines.CancellationException) {
+                        Log.w(TAG, "Error in shop2_payments sync: ${e.message}")
+                    }
+                }
+            }
+
+            // Stream Shop 2 Short/Damaged items incrementally
+            listenerJobs += scope.launch {
+                try {
+                    val (uid, dbId) = currentSyncScopeKey()
+                    val col = com.example.data.sync.IncrementalSyncWatermarkLogic.SyncCollection.SHOP2_SHORTAGES
+                    val plan = watermarkStore.getPlan(uid, dbId, col)
+                    val streamAfterMs = if (plan.requiresInitialSeed) {
+                        val seedStartMs = System.currentTimeMillis()
+                        val seed = firestoreManager.fetchShop2ShortagesInitialSeed().getOrThrow()
+                        mergeShop2ShortagesIntoRoom(seed.active, isFromCache = false, softDeletedIds = seed.deletedIds)
+                        val seedWm = com.example.data.sync.IncrementalSyncWatermarkLogic.computeSeedWatermark(
+                            seedStartedAtMs = seedStartMs,
+                            observedUpdatedAtMs = listOf(seed.maxUpdatedAtMs)
+                        )
+                        watermarkStore.markInitialSeedCompleted(uid, dbId, col, seedWm)
+                        seedWm
+                    } else {
+                        plan.storedWatermarkMs
+                    }
+                    firestoreManager.streamShop2ShortagesIncremental(streamAfterMs, restartReason).collect { snapshot ->
+                        val batch = snapshot.data
+                        mergeShop2ShortagesIntoRoom(batch.active, snapshot.isFromCache, batch.deletedIds)
+                        if (!snapshot.isFromCache && batch.maxUpdatedAtMs > 0L) {
+                            watermarkStore.advanceWatermark(uid, dbId, col, listOf(batch.maxUpdatedAtMs))
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (e !is kotlinx.coroutines.CancellationException) {
+                        Log.w(TAG, "Error in shop2_shortages sync: ${e.message}")
                     }
                 }
             }
@@ -1964,29 +2090,43 @@ class StoreRepository private constructor(
 
     private suspend fun mergePurchasesIntoRoom(
         remotePurchases: List<Purchase>,
+        embeddedItems: List<PurchaseItem> = emptyList(),
         isFromCache: Boolean,
         windowStartMs: Long? = null,
         allowPrune: Boolean = true
     ) = withContext(Dispatchers.IO) {
         val purchaseDao = database.purchaseDao()
         val purchaseItemDao = database.purchaseItemDao()
+        val embeddedByPurchaseId = embeddedItems.groupBy { it.purchaseId }
         val toInsert = mutableListOf<Purchase>()
+        val itemsToReplace = mutableListOf<Pair<String, List<PurchaseItem>>>()
 
         for (remote in remotePurchases) {
             val local = purchaseDao.getPurchaseById(remote.id)
             if (local != null && local.needsSync) {
-                // Local purchase wins until pushed
-            } else {
-                val candidate = remote.copy(needsSync = false)
-                if (local != candidate) {
-                    toInsert.add(candidate)
+                // Local purchase (and its local items) wins until pushed
+                continue
+            }
+            val candidate = remote.copy(needsSync = false)
+            if (local != candidate) {
+                toInsert.add(candidate)
+            }
+            val incomingItems = embeddedByPurchaseId[remote.id].orEmpty()
+            if (incomingItems.isNotEmpty()) {
+                val existingItems = purchaseItemDao.getItemsForPurchaseSync(remote.id)
+                val action = com.example.data.sync.PurchaseSyncMergeHelper.planPurchaseItemsSyncForIncomingPurchase(
+                    localPurchase = local,
+                    localItems = existingItems,
+                    embeddedItems = incomingItems
+                )
+                if (action is com.example.data.sync.PurchaseItemsSyncAction.ReplaceItems) {
+                    itemsToReplace.add(remote.id to action.items)
                 }
             }
         }
 
-        if (toInsert.isNotEmpty()) {
-            purchaseDao.insertPurchases(toInsert)
-        }
+        val toPrune: List<String>
+        val orphanItemIds: List<String>
         if (!isFromCache && allowPrune) {
             val remoteIds = remotePurchases.map { it.id }.toSet()
             val syncedCandidates = if (windowStartMs != null) {
@@ -1994,27 +2134,49 @@ class StoreRepository private constructor(
             } else {
                 purchaseDao.getSyncedPurchaseIds()
             }
-            val toPrune = com.example.util.StoreWipePolicy.computeSyncedIdsToPrune(
+            toPrune = com.example.util.StoreWipePolicy.computeSyncedIdsToPrune(
                 syncedLocalIds = syncedCandidates,
                 remoteIds = remoteIds
             )
-            deleteInChunks(toPrune) { purchaseDao.deletePurchasesByIds(it) }
-
-            if (windowStartMs != null) {
+            orphanItemIds = if (windowStartMs != null) {
                 if (toPrune.isNotEmpty()) {
                     val prunedSet = toPrune.toSet()
-                    val orphanItemIds = purchaseItemDao.getAllPurchaseItemsSync()
+                    purchaseItemDao.getAllPurchaseItemsSync()
                         .filter { it.purchaseId in prunedSet }
                         .map { it.id }
-                    deleteInChunks(orphanItemIds) { purchaseItemDao.deletePurchaseItemsByIds(it) }
+                } else {
+                    emptyList()
                 }
             } else {
                 val pendingPurchaseIds = purchaseDao.getPurchasesNeedingSync().map { it.id }.toSet()
                 val keepPurchaseIds = remoteIds + pendingPurchaseIds
-                val orphanItemIds = purchaseItemDao.getAllPurchaseItemsSync()
+                purchaseItemDao.getAllPurchaseItemsSync()
                     .filter { it.purchaseId !in keepPurchaseIds }
                     .map { it.id }
-                deleteInChunks(orphanItemIds) { purchaseItemDao.deletePurchaseItemsByIds(it) }
+            }
+        } else {
+            toPrune = emptyList()
+            orphanItemIds = emptyList()
+        }
+
+        if (toInsert.isNotEmpty() || itemsToReplace.isNotEmpty() || toPrune.isNotEmpty() || orphanItemIds.isNotEmpty()) {
+            database.withTransaction {
+                if (toInsert.isNotEmpty()) {
+                    purchaseDao.insertPurchases(toInsert)
+                }
+                for ((purchaseId, newItems) in itemsToReplace) {
+                    // Replace only when incoming items are non-empty; empty/missing incoming never deletes local items.
+                    if (newItems.isNotEmpty()) {
+                        purchaseItemDao.deleteItemsForPurchase(purchaseId)
+                        purchaseItemDao.insertPurchaseItems(newItems)
+                    }
+                }
+                if (toPrune.isNotEmpty()) {
+                    deleteInChunks(toPrune) { purchaseDao.deletePurchasesByIds(it) }
+                }
+                if (orphanItemIds.isNotEmpty()) {
+                    deleteInChunks(orphanItemIds) { purchaseItemDao.deletePurchaseItemsByIds(it) }
+                }
             }
         }
         updatePendingSyncCount()
@@ -4725,6 +4887,7 @@ class StoreRepository private constructor(
     suspend fun deletePurchase(purchaseId: String) = withContext(Dispatchers.IO) {
         val nowMs = System.currentTimeMillis()
         val existingPurchase = database.purchaseDao().getPurchaseById(purchaseId)
+        val localItemIds = database.purchaseItemDao().getItemsForPurchaseSync(purchaseId).map { it.id }
         val linkedLedgerEntries = database.ledgerDao().getEntriesByReferenceId(purchaseId)
             .filter { it.partyType.equals("SUPPLIER", ignoreCase = true) || it.partyType.isBlank() }
         val linkedCashEntries = database.cashLedgerDao().getEntriesBySourceRefSync(purchaseId)
@@ -4759,7 +4922,8 @@ class StoreRepository private constructor(
                 purchaseId = purchaseId,
                 linkedLedgerEntries = linkedLedgerEntries,
                 updatedSupplier = updatedSupplier,
-                cashLedgerReversals = persistedCashReversals
+                cashLedgerReversals = persistedCashReversals,
+                deletedPurchaseItemIds = localItemIds
             )
             if (res.isSuccess) {
                 database.withTransaction {
@@ -6230,6 +6394,193 @@ class StoreRepository private constructor(
      * Verifies the server's `dataWipeEpoch` BEFORE pushing so a device reconnecting after
      * an Owner wipe clears stale queued rows instead of re-uploading them to cloud.
      */
+    private suspend fun applyCommittedMixedBatchToLocal(
+        committed: com.example.data.firestore.CommittedPendingBatch,
+        payload: com.example.data.firestore.PendingSyncPayload,
+        syncNowMs: Long
+    ) {
+        val productDao = database.productDao()
+        val batchDao = database.productBatchDao()
+        val customerDao = database.customerDao()
+        val saleDao = database.saleDao()
+        val expenseDao = database.expenseDao()
+        val ledgerDao = database.ledgerDao()
+        val stockOutDao = database.stockOutDao()
+        val supplierDao = database.supplierDao()
+        val purchaseDao = database.purchaseDao()
+        val saleReturnDao = database.saleReturnDao()
+        val cashClosingDao = database.cashRegisterClosingDao()
+        val cashMovementDao = database.cashDrawerMovementDao()
+        val cashLedgerDao = database.cashLedgerDao()
+        val rewardCouponDao = database.rewardCouponDao()
+        val loyaltyTxDao = database.loyaltyTransactionDao()
+        val stockTransferDao = database.stockTransferDao()
+        val shop2PaymentDao = database.shop2PaymentDao()
+        val shop2ShortageDao = database.shop2ShortageDao()
+
+        if (committed.productIds.isNotEmpty()) {
+            val byId = payload.products.associateBy { it.id }
+            val done = committed.productIds.mapNotNull { byId[it]?.copy(needsSync = false) }
+            if (done.isNotEmpty()) productDao.insertProducts(done)
+        }
+        if (committed.mirroredCatalogProductIds.isNotEmpty()) {
+            markCatalogSynced(committed.mirroredCatalogProductIds, syncNowMs)
+        }
+        if (committed.batchIds.isNotEmpty()) {
+            val byId = payload.batches.associateBy { it.id }
+            val done = committed.batchIds.mapNotNull { byId[it]?.copy(needsSync = false) }
+            if (done.isNotEmpty()) batchDao.insertBatches(done)
+        }
+        if (committed.customerIds.isNotEmpty()) {
+            val byId = payload.customers.associateBy { it.id }
+            val done = committed.customerIds.mapNotNull { byId[it]?.copy(needsSync = false) }
+            if (done.isNotEmpty()) customerDao.insertCustomers(done)
+        }
+        if (committed.saleIds.isNotEmpty()) {
+            val byId = payload.salesWithItems.associateBy({ it.first.id }, { it.first })
+            val locallyDeletedNow = saleDao.getDeletedSaleIdsSync().toSet()
+            val done = committed.saleIds
+                .filter { it !in deletedSaleIds && it !in locallyDeletedNow }
+                .mapNotNull { byId[it]?.copy(needsSync = false) }
+            if (done.isNotEmpty()) saleDao.insertSales(done)
+        }
+        if (committed.heldBillIds.isNotEmpty()) {
+            val byId = payload.heldBillsWithItems.associateBy({ it.first.id }, { it.first })
+            val done = committed.heldBillIds
+                .filter { it !in deletedHeldSaleIds && it !in pendingHeldDeleteIds }
+                .mapNotNull { byId[it]?.copy(needsSync = false) }
+            if (done.isNotEmpty()) saleDao.insertSales(done)
+        }
+        if (committed.expenseIds.isNotEmpty()) {
+            val byId = payload.expenses.associateBy { it.id }
+            val done = committed.expenseIds.mapNotNull { byId[it]?.copy(needsSync = false) }
+            if (done.isNotEmpty()) expenseDao.insertExpenses(done)
+        }
+        if (committed.ledgerIds.isNotEmpty()) {
+            val byId = payload.ledgerEntries.associateBy { it.id }
+            val done = committed.ledgerIds.mapNotNull { byId[it]?.copy(needsSync = false) }
+            if (done.isNotEmpty()) ledgerDao.insertLedgerEntries(done)
+        }
+        if (committed.stockOutIds.isNotEmpty()) {
+            val byId = payload.stockOuts.associateBy { it.id }
+            val done = committed.stockOutIds.mapNotNull { byId[it]?.copy(needsSync = false) }
+            if (done.isNotEmpty()) stockOutDao.insertStockOuts(done)
+        }
+        if (committed.supplierIds.isNotEmpty()) {
+            val byId = payload.suppliers.associateBy { it.id }
+            val done = committed.supplierIds.mapNotNull { byId[it]?.copy(needsSync = false) }
+            if (done.isNotEmpty()) supplierDao.insertSuppliers(done)
+        }
+        if (committed.purchaseIds.isNotEmpty()) {
+            val byId = payload.purchasesWithItems.associateBy({ it.first.id }, { it.first })
+            val done = committed.purchaseIds.mapNotNull { byId[it]?.copy(needsSync = false) }
+            if (done.isNotEmpty()) purchaseDao.insertPurchases(done)
+        }
+        if (committed.returnIds.isNotEmpty()) {
+            val byId = payload.returnsWithItems.associateBy({ it.first.id }, { it.first })
+            val done = committed.returnIds
+                .filter { it !in deletedReturnIds }
+                .mapNotNull { byId[it]?.copy(needsSync = false) }
+            if (done.isNotEmpty()) saleReturnDao.insertReturns(done)
+        }
+        if (committed.cashClosingIds.isNotEmpty()) {
+            val byId = payload.cashClosings.associateBy { it.id }
+            val toUpsert = mutableListOf<CashRegisterClosing>()
+            val toPurge = mutableListOf<String>()
+            committed.cashClosingIds.forEach { id ->
+                val row = byId[id] ?: return@forEach
+                if (row.isDeleted) toPurge.add(id) else toUpsert.add(row.copy(needsSync = false))
+            }
+            if (toUpsert.isNotEmpty()) cashClosingDao.insertClosings(toUpsert)
+            deleteInChunks(toPurge) { cashClosingDao.deleteClosingsByIdsFromSync(it) }
+        }
+        if (committed.cashMovementIds.isNotEmpty()) {
+            val byId = payload.cashMovements.associateBy { it.id }
+            val toUpsert = mutableListOf<CashDrawerMovement>()
+            val toPurge = mutableListOf<String>()
+            committed.cashMovementIds.forEach { id ->
+                val row = byId[id] ?: return@forEach
+                if (row.isDeleted) toPurge.add(id) else toUpsert.add(row.copy(needsSync = false))
+            }
+            if (toUpsert.isNotEmpty()) cashMovementDao.insertMovements(toUpsert)
+            deleteInChunks(toPurge) { cashMovementDao.deleteMovementsByIdsFromSync(it) }
+        }
+        if (committed.cashLedgerIds.isNotEmpty()) {
+            val byId = payload.cashLedgers.associateBy { it.id }
+            val toUpsert = mutableListOf<CashLedgerEntry>()
+            val toPurge = mutableListOf<String>()
+            committed.cashLedgerIds.forEach { id ->
+                val row = byId[id] ?: return@forEach
+                if (row.isDeleted) {
+                    toPurge.add(id)
+                } else {
+                    toUpsert.add(row.copy(needsSync = false, pendingBalanceDelta = 0.0))
+                }
+            }
+            if (toUpsert.isNotEmpty()) cashLedgerDao.insertEntries(toUpsert)
+            deleteInChunks(toPurge) { cashLedgerDao.deleteEntriesByIdsFromSync(it) }
+            reconcileLocalCashBalancesInTx(committed.committedCashBalances)
+        } else if (committed.committedCashBalances != null) {
+            reconcileLocalCashBalancesInTx(committed.committedCashBalances)
+        }
+        if (committed.rewardCouponIds.isNotEmpty()) {
+            val byId = payload.rewardCoupons.associateBy { it.id }
+            val toUpsert = mutableListOf<RewardCoupon>()
+            val toPurge = mutableListOf<String>()
+            committed.rewardCouponIds.forEach { id ->
+                val row = byId[id] ?: return@forEach
+                if (row.isDeleted) toPurge.add(id) else toUpsert.add(row.copy(needsSync = false))
+            }
+            if (toUpsert.isNotEmpty()) rewardCouponDao.insertCoupons(toUpsert)
+            deleteInChunks(toPurge) { rewardCouponDao.deleteCouponsByIdsFromSync(it) }
+        }
+        if (committed.loyaltyTransactionIds.isNotEmpty()) {
+            val byId = payload.loyaltyTransactions.associateBy { it.id }
+            val toUpsert = mutableListOf<LoyaltyTransaction>()
+            val toPurge = mutableListOf<String>()
+            committed.loyaltyTransactionIds.forEach { id ->
+                val row = byId[id] ?: return@forEach
+                if (row.isDeleted) toPurge.add(id) else toUpsert.add(row.copy(needsSync = false))
+            }
+            if (toUpsert.isNotEmpty()) loyaltyTxDao.insertTransactions(toUpsert)
+            deleteInChunks(toPurge) { loyaltyTxDao.deleteTransactionsByIdsFromSync(it) }
+        }
+        if (committed.stockTransferIds.isNotEmpty()) {
+            val byId = payload.stockTransfers.associateBy { it.id }
+            val toUpsert = mutableListOf<StockTransfer>()
+            val toPurge = mutableListOf<String>()
+            committed.stockTransferIds.forEach { id ->
+                val row = byId[id] ?: return@forEach
+                if (row.isDeleted) toPurge.add(id) else toUpsert.add(row.copy(needsSync = false))
+            }
+            if (toUpsert.isNotEmpty()) stockTransferDao.insertTransfers(toUpsert)
+            deleteInChunks(toPurge) { stockTransferDao.deleteTransfersByIdsFromSync(it) }
+        }
+        if (committed.shop2PaymentIds.isNotEmpty()) {
+            val byId = payload.shop2Payments.associateBy { it.id }
+            val toUpsert = mutableListOf<Shop2Payment>()
+            val toPurge = mutableListOf<String>()
+            committed.shop2PaymentIds.forEach { id ->
+                val row = byId[id] ?: return@forEach
+                if (row.isDeleted) toPurge.add(id) else toUpsert.add(row.copy(needsSync = false))
+            }
+            if (toUpsert.isNotEmpty()) shop2PaymentDao.insertPayments(toUpsert)
+            deleteInChunks(toPurge) { shop2PaymentDao.deletePaymentsByIdsFromSync(it) }
+        }
+        if (committed.shop2ShortageIds.isNotEmpty()) {
+            val byId = payload.shop2Shortages.associateBy { it.id }
+            val toUpsert = mutableListOf<Shop2ShortageItem>()
+            val toPurge = mutableListOf<String>()
+            committed.shop2ShortageIds.forEach { id ->
+                val row = byId[id] ?: return@forEach
+                if (row.isDeleted) toPurge.add(id) else toUpsert.add(row.copy(needsSync = false))
+            }
+            if (toUpsert.isNotEmpty()) shop2ShortageDao.insertShortages(toUpsert)
+            deleteInChunks(toPurge) { shop2ShortageDao.deleteShortagesByIdsFromSync(it) }
+        }
+        com.example.util.QuotaCircuitBreaker.recordBackgroundWrites(context, committed.writeOpsCount)
+    }
+
     suspend fun pushPendingLocalChanges(): Boolean = withContext(Dispatchers.IO) {
         if (!canSyncWithFirestore()) {
             updatePendingSyncCount()
@@ -6353,6 +6704,22 @@ class StoreRepository private constructor(
             held to items
         }
 
+        // One-time migration: re-upload existing local purchase bills that have local items
+        // so their embedded "items" array reaches Firestore without touching stock, balances, or ledgers.
+        if (!com.example.ui.screens.StorePreferences.isPurchaseItemsEmbedMigrationDone(context)) {
+            database.withTransaction {
+                val migratedPurchases = com.example.data.sync.PurchaseSyncMergeHelper
+                    .selectExistingPurchasesForOneTimeEmbedMigration(
+                        allPurchases = purchaseDao.getAllPurchasesSync(),
+                        allPurchaseItems = purchaseItemDao.getAllPurchaseItemsSync()
+                    )
+                if (migratedPurchases.isNotEmpty()) {
+                    purchaseDao.insertPurchases(migratedPurchases)
+                }
+            }
+            com.example.ui.screens.StorePreferences.setPurchaseItemsEmbedMigrationDone(context, true)
+        }
+
         val pendingPurchases = purchaseDao.getPurchasesNeedingSync()
         val pendingPurchasesWithItems = pendingPurchases.map { purch ->
             purch to purchaseItemDao.getItemsForPurchaseSync(purch.id)
@@ -6368,6 +6735,9 @@ class StoreRepository private constructor(
         val cashLedgerDao = database.cashLedgerDao()
         val rewardCouponDao = database.rewardCouponDao()
         val loyaltyTxDao = database.loyaltyTransactionDao()
+        val stockTransferDao = database.stockTransferDao()
+        val shop2PaymentDao = database.shop2PaymentDao()
+        val shop2ShortageDao = database.shop2ShortageDao()
 
         val pendingCashClosings = cashClosingDao.getClosingsNeedingSync() +
             cashClosingDao.getDeletedClosingsNeedingSync()
@@ -6379,6 +6749,12 @@ class StoreRepository private constructor(
             rewardCouponDao.getDeletedCouponsNeedingSync()
         val pendingLoyaltyTransactions = loyaltyTxDao.getLoyaltyTransactionsNeedingSync() +
             loyaltyTxDao.getDeletedLoyaltyTransactionsNeedingSync()
+        val pendingStockTransfers = stockTransferDao.getTransfersNeedingSync() +
+            stockTransferDao.getDeletedTransfersNeedingSync()
+        val pendingShop2Payments = shop2PaymentDao.getPaymentsNeedingSync() +
+            shop2PaymentDao.getDeletedPaymentsNeedingSync()
+        val pendingShop2Shortages = shop2ShortageDao.getShortagesNeedingSync() +
+            shop2ShortageDao.getDeletedShortagesNeedingSync()
 
         val payload = com.example.data.firestore.PendingSyncPayload(
             products = pendingProducts,
@@ -6397,144 +6773,23 @@ class StoreRepository private constructor(
             cashMovements = pendingCashMovements,
             cashLedgers = pendingCashLedgers,
             rewardCoupons = pendingRewardCoupons,
-            loyaltyTransactions = pendingLoyaltyTransactions
+            loyaltyTransactions = pendingLoyaltyTransactions,
+            stockTransfers = pendingStockTransfers,
+            shop2Payments = pendingShop2Payments,
+            shop2Shortages = pendingShop2Shortages
         )
 
         val remainingDailyWrites = com.example.util.QuotaCircuitBreaker.remainingDailyBackgroundWrites(context)
-        val productsById = pendingProducts.associateBy { it.id }
-        val batchesById = pendingBatches.associateBy { it.id }
-        val customersById = pendingCustomers.associateBy { it.id }
-        val salesById = pendingSales.associateBy { it.id }
-        val heldSalesById = pendingHeldSales.associateBy { it.id }
-        val expensesById = pendingExpenses.associateBy { it.id }
-        val ledgerById = pendingLedger.associateBy { it.id }
-        val stockOutById = pendingStockOut.associateBy { it.id }
-        val suppliersById = pendingSuppliers.associateBy { it.id }
-        val purchasesById = pendingPurchases.associateBy { it.id }
-        val returnsById = pendingReturns.associateBy { it.id }
-        val cashClosingsById = pendingCashClosings.associateBy { it.id }
-        val cashMovementsById = pendingCashMovements.associateBy { it.id }
-        val cashLedgersById = pendingCashLedgers.associateBy { it.id }
-        val rewardCouponsById = pendingRewardCoupons.associateBy { it.id }
-        val loyaltyTxById = pendingLoyaltyTransactions.associateBy { it.id }
-
         val batchResult = if (payload.totalPendingEntities > 0) {
             firestoreManager.pushPendingRecordsInMixedBatches(
                 payload = payload,
                 maxWritesBudget = remainingDailyWrites,
                 onBatchCommitted = { committed ->
-                    if (committed.productIds.isNotEmpty()) {
-                        val done = committed.productIds.mapNotNull { productsById[it]?.copy(needsSync = false) }
-                        if (done.isNotEmpty()) productDao.insertProducts(done)
-                    }
-                    if (committed.mirroredCatalogProductIds.isNotEmpty()) {
-                        markCatalogSynced(committed.mirroredCatalogProductIds, syncNowMs)
-                    }
-                    if (committed.batchIds.isNotEmpty()) {
-                        val done = committed.batchIds.mapNotNull { batchesById[it]?.copy(needsSync = false) }
-                        if (done.isNotEmpty()) batchDao.insertBatches(done)
-                    }
-                    if (committed.customerIds.isNotEmpty()) {
-                        val done = committed.customerIds.mapNotNull { customersById[it]?.copy(needsSync = false) }
-                        if (done.isNotEmpty()) customerDao.insertCustomers(done)
-                    }
-                    if (committed.saleIds.isNotEmpty()) {
-                        val locallyDeletedNow = saleDao.getDeletedSaleIdsSync().toSet()
-                        val done = committed.saleIds
-                            .filter { it !in deletedSaleIds && it !in locallyDeletedNow }
-                            .mapNotNull { salesById[it]?.copy(needsSync = false) }
-                        if (done.isNotEmpty()) saleDao.insertSales(done)
-                    }
-                    if (committed.heldBillIds.isNotEmpty()) {
-                        val done = committed.heldBillIds
-                            .filter { it !in deletedHeldSaleIds && it !in pendingHeldDeleteIds }
-                            .mapNotNull { heldSalesById[it]?.copy(needsSync = false) }
-                        if (done.isNotEmpty()) saleDao.insertSales(done)
-                    }
-                    if (committed.expenseIds.isNotEmpty()) {
-                        val done = committed.expenseIds.mapNotNull { expensesById[it]?.copy(needsSync = false) }
-                        if (done.isNotEmpty()) expenseDao.insertExpenses(done)
-                    }
-                    if (committed.ledgerIds.isNotEmpty()) {
-                        val done = committed.ledgerIds.mapNotNull { ledgerById[it]?.copy(needsSync = false) }
-                        if (done.isNotEmpty()) ledgerDao.insertLedgerEntries(done)
-                    }
-                    if (committed.stockOutIds.isNotEmpty()) {
-                        val done = committed.stockOutIds.mapNotNull { stockOutById[it]?.copy(needsSync = false) }
-                        if (done.isNotEmpty()) stockOutDao.insertStockOuts(done)
-                    }
-                    if (committed.supplierIds.isNotEmpty()) {
-                        val done = committed.supplierIds.mapNotNull { suppliersById[it]?.copy(needsSync = false) }
-                        if (done.isNotEmpty()) supplierDao.insertSuppliers(done)
-                    }
-                    if (committed.purchaseIds.isNotEmpty()) {
-                        val done = committed.purchaseIds.mapNotNull { purchasesById[it]?.copy(needsSync = false) }
-                        if (done.isNotEmpty()) purchaseDao.insertPurchases(done)
-                    }
-                    if (committed.returnIds.isNotEmpty()) {
-                        val done = committed.returnIds
-                            .filter { it !in deletedReturnIds }
-                            .mapNotNull { returnsById[it]?.copy(needsSync = false) }
-                        if (done.isNotEmpty()) saleReturnDao.insertReturns(done)
-                    }
-                    if (committed.cashClosingIds.isNotEmpty()) {
-                        val toUpsert = mutableListOf<CashRegisterClosing>()
-                        val toPurge = mutableListOf<String>()
-                        committed.cashClosingIds.forEach { id ->
-                            val row = cashClosingsById[id] ?: return@forEach
-                            if (row.isDeleted) toPurge.add(id) else toUpsert.add(row.copy(needsSync = false))
-                        }
-                        if (toUpsert.isNotEmpty()) cashClosingDao.insertClosings(toUpsert)
-                        deleteInChunks(toPurge) { cashClosingDao.deleteClosingsByIdsFromSync(it) }
-                    }
-                    if (committed.cashMovementIds.isNotEmpty()) {
-                        val toUpsert = mutableListOf<CashDrawerMovement>()
-                        val toPurge = mutableListOf<String>()
-                        committed.cashMovementIds.forEach { id ->
-                            val row = cashMovementsById[id] ?: return@forEach
-                            if (row.isDeleted) toPurge.add(id) else toUpsert.add(row.copy(needsSync = false))
-                        }
-                        if (toUpsert.isNotEmpty()) cashMovementDao.insertMovements(toUpsert)
-                        deleteInChunks(toPurge) { cashMovementDao.deleteMovementsByIdsFromSync(it) }
-                    }
-                    if (committed.cashLedgerIds.isNotEmpty()) {
-                        val toUpsert = mutableListOf<CashLedgerEntry>()
-                        val toPurge = mutableListOf<String>()
-                        committed.cashLedgerIds.forEach { id ->
-                            val row = cashLedgersById[id] ?: return@forEach
-                            if (row.isDeleted) {
-                                toPurge.add(id)
-                            } else {
-                                toUpsert.add(row.copy(needsSync = false, pendingBalanceDelta = 0.0))
-                            }
-                        }
-                        if (toUpsert.isNotEmpty()) cashLedgerDao.insertEntries(toUpsert)
-                        deleteInChunks(toPurge) { cashLedgerDao.deleteEntriesByIdsFromSync(it) }
-                        reconcileLocalCashBalancesInTx(committed.committedCashBalances)
-                    } else if (committed.committedCashBalances != null) {
-                        reconcileLocalCashBalancesInTx(committed.committedCashBalances)
-                    }
-                    if (committed.rewardCouponIds.isNotEmpty()) {
-                        val toUpsert = mutableListOf<RewardCoupon>()
-                        val toPurge = mutableListOf<String>()
-                        committed.rewardCouponIds.forEach { id ->
-                            val row = rewardCouponsById[id] ?: return@forEach
-                            if (row.isDeleted) toPurge.add(id) else toUpsert.add(row.copy(needsSync = false))
-                        }
-                        if (toUpsert.isNotEmpty()) rewardCouponDao.insertCoupons(toUpsert)
-                        deleteInChunks(toPurge) { rewardCouponDao.deleteCouponsByIdsFromSync(it) }
-                    }
-                    if (committed.loyaltyTransactionIds.isNotEmpty()) {
-                        val toUpsert = mutableListOf<LoyaltyTransaction>()
-                        val toPurge = mutableListOf<String>()
-                        committed.loyaltyTransactionIds.forEach { id ->
-                            val row = loyaltyTxById[id] ?: return@forEach
-                            if (row.isDeleted) toPurge.add(id) else toUpsert.add(row.copy(needsSync = false))
-                        }
-                        if (toUpsert.isNotEmpty()) loyaltyTxDao.insertTransactions(toUpsert)
-                        deleteInChunks(toPurge) { loyaltyTxDao.deleteTransactionsByIdsFromSync(it) }
-                    }
-                    com.example.util.QuotaCircuitBreaker.recordBackgroundWrites(context, committed.writeOpsCount)
+                    applyCommittedMixedBatchToLocal(
+                        committed = committed,
+                        payload = payload,
+                        syncNowMs = syncNowMs
+                    )
                 }
             )
         } else {
@@ -6805,6 +7060,9 @@ class StoreRepository private constructor(
         val cashLedgersPending = database.cashLedgerDao().countPendingSync()
         val couponsPending = database.rewardCouponDao().countPendingSync()
         val loyaltyPending = database.loyaltyTransactionDao().countPendingSync()
+        val shop2TransfersPending = database.stockTransferDao().countPendingSync()
+        val shop2PaymentsPending = database.shop2PaymentDao().countPendingSync()
+        val shop2ShortagesPending = database.shop2ShortageDao().countPendingSync()
         val localDeletedProductIds = database.productDao().getDeletedProductIdsSync().toSet()
         val delProd = deletedProductIds.count { it !in localDeletedProductIds }
         val delHeld = pendingHeldDeleteIds.size
@@ -6814,6 +7072,7 @@ class StoreRepository private constructor(
 
         val total = p + b + c + s + r + e + l + so + sup + pur +
             closingsPending + movementsPending + cashLedgersPending + couponsPending + loyaltyPending +
+            shop2TransfersPending + shop2PaymentsPending + shop2ShortagesPending +
             delProd + delHeld + delSale + catPending
         DataSyncManager.setPendingCount(total)
         total
@@ -7208,6 +7467,15 @@ class StoreRepository private constructor(
         firestoreManager.fetchLoyaltyTransactionsInitialSeed().onSuccess { batch ->
             mergeLoyaltyTransactionsIntoRoom(batch.active, isFromCache = false, softDeletedIds = batch.deletedIds)
         }
+        firestoreManager.fetchStockTransfersInitialSeed().onSuccess { batch ->
+            mergeStockTransfersIntoRoom(batch.active, isFromCache = false, softDeletedIds = batch.deletedIds)
+        }
+        firestoreManager.fetchShop2PaymentsInitialSeed().onSuccess { batch ->
+            mergeShop2PaymentsIntoRoom(batch.active, isFromCache = false, softDeletedIds = batch.deletedIds)
+        }
+        firestoreManager.fetchShop2ShortagesInitialSeed().onSuccess { batch ->
+            mergeShop2ShortagesIntoRoom(batch.active, isFromCache = false, softDeletedIds = batch.deletedIds)
+        }
         refreshOrders()
 
         val safeWatermark = com.example.data.sync.IncrementalSyncWatermarkLogic.computeSeedWatermark(
@@ -7313,7 +7581,10 @@ class StoreRepository private constructor(
                         database.cashRegisterClosingDao().markAllClosingsNeedsSync() +
                         database.cashDrawerMovementDao().markAllMovementsNeedsSync() +
                         database.rewardCouponDao().markAllCouponsNeedsSync() +
-                        database.loyaltyTransactionDao().markAllLoyaltyTransactionsNeedsSync()
+                        database.loyaltyTransactionDao().markAllLoyaltyTransactionsNeedsSync() +
+                        database.stockTransferDao().markAllTransfersNeedsSync() +
+                        database.shop2PaymentDao().markAllPaymentsNeedsSync() +
+                        database.shop2ShortageDao().markAllShortagesNeedsSync()
                 }
                 updatePendingSyncCount()
 
@@ -7640,6 +7911,9 @@ class StoreRepository private constructor(
             database.cashBalancesDao().deleteAllBalances()
             database.rewardCouponDao().deleteAllCoupons()
             database.loyaltyTransactionDao().deleteAllLoyaltyTransactions()
+            database.stockTransferDao().deleteAllTransfers()
+            database.shop2PaymentDao().deleteAllPayments()
+            database.shop2ShortageDao().deleteAllShortages()
         }
 
         lastServerCashBalances = null
@@ -8398,6 +8672,99 @@ class StoreRepository private constructor(
             if (local != candidate) toInsert.add(candidate)
         }
         if (toInsert.isNotEmpty()) dao.insertTransactions(toInsert)
+        updatePendingSyncCount()
+    }
+
+    private suspend fun mergeStockTransfersIntoRoom(
+        remoteRows: List<StockTransfer>,
+        isFromCache: Boolean,
+        softDeletedIds: Set<String> = emptySet()
+    ) = withContext(Dispatchers.IO) {
+        val dao = database.stockTransferDao()
+        val remoteDeleted = linkedSetOf<String>().apply {
+            addAll(softDeletedIds)
+            remoteRows.filter { it.isDeleted }.forEach { add(it.id) }
+        }
+        val purgeIds = mutableListOf<String>()
+        for (delId in remoteDeleted) {
+            val local = dao.getTransferByIdIncludingDeleted(delId) ?: continue
+            if (local.isDeleted && local.needsSync && isFromCache) continue
+            purgeIds.add(delId)
+        }
+        deleteInChunks(purgeIds) { dao.deleteTransfersByIdsFromSync(it) }
+
+        val localDeletedIds = dao.getDeletedTransferIdsSync().toSet()
+        val toInsert = mutableListOf<StockTransfer>()
+        for (remote in remoteRows) {
+            if (remote.isDeleted || remote.id in remoteDeleted || remote.id in localDeletedIds) continue
+            val local = dao.getTransferByIdIncludingDeleted(remote.id)
+            if (local != null && (local.needsSync || local.isDeleted)) continue
+            val candidate = remote.copy(isDeleted = false, deletedAt = 0L, needsSync = false)
+            if (local != candidate) toInsert.add(candidate)
+        }
+        if (toInsert.isNotEmpty()) dao.insertTransfers(toInsert)
+        updatePendingSyncCount()
+    }
+
+    private suspend fun mergeShop2PaymentsIntoRoom(
+        remoteRows: List<Shop2Payment>,
+        isFromCache: Boolean,
+        softDeletedIds: Set<String> = emptySet()
+    ) = withContext(Dispatchers.IO) {
+        val dao = database.shop2PaymentDao()
+        val remoteDeleted = linkedSetOf<String>().apply {
+            addAll(softDeletedIds)
+            remoteRows.filter { it.isDeleted }.forEach { add(it.id) }
+        }
+        val purgeIds = mutableListOf<String>()
+        for (delId in remoteDeleted) {
+            val local = dao.getPaymentByIdIncludingDeleted(delId) ?: continue
+            if (local.isDeleted && local.needsSync && isFromCache) continue
+            purgeIds.add(delId)
+        }
+        deleteInChunks(purgeIds) { dao.deletePaymentsByIdsFromSync(it) }
+
+        val localDeletedIds = dao.getDeletedPaymentIdsSync().toSet()
+        val toInsert = mutableListOf<Shop2Payment>()
+        for (remote in remoteRows) {
+            if (remote.isDeleted || remote.id in remoteDeleted || remote.id in localDeletedIds) continue
+            val local = dao.getPaymentByIdIncludingDeleted(remote.id)
+            if (local != null && (local.needsSync || local.isDeleted)) continue
+            val candidate = remote.copy(isDeleted = false, deletedAt = 0L, needsSync = false)
+            if (local != candidate) toInsert.add(candidate)
+        }
+        if (toInsert.isNotEmpty()) dao.insertPayments(toInsert)
+        updatePendingSyncCount()
+    }
+
+    private suspend fun mergeShop2ShortagesIntoRoom(
+        remoteRows: List<Shop2ShortageItem>,
+        isFromCache: Boolean,
+        softDeletedIds: Set<String> = emptySet()
+    ) = withContext(Dispatchers.IO) {
+        val dao = database.shop2ShortageDao()
+        val remoteDeleted = linkedSetOf<String>().apply {
+            addAll(softDeletedIds)
+            remoteRows.filter { it.isDeleted }.forEach { add(it.id) }
+        }
+        val purgeIds = mutableListOf<String>()
+        for (delId in remoteDeleted) {
+            val local = dao.getShortageByIdIncludingDeleted(delId) ?: continue
+            if (local.isDeleted && local.needsSync && isFromCache) continue
+            purgeIds.add(delId)
+        }
+        deleteInChunks(purgeIds) { dao.deleteShortagesByIdsFromSync(it) }
+
+        val localDeletedIds = dao.getDeletedShortageIdsSync().toSet()
+        val toInsert = mutableListOf<Shop2ShortageItem>()
+        for (remote in remoteRows) {
+            if (remote.isDeleted || remote.id in remoteDeleted || remote.id in localDeletedIds) continue
+            val local = dao.getShortageByIdIncludingDeleted(remote.id)
+            if (local != null && (local.needsSync || local.isDeleted)) continue
+            val candidate = remote.copy(isDeleted = false, deletedAt = 0L, needsSync = false)
+            if (local != candidate) toInsert.add(candidate)
+        }
+        if (toInsert.isNotEmpty()) dao.insertShortages(toInsert)
         updatePendingSyncCount()
     }
 
@@ -10230,6 +10597,988 @@ class StoreRepository private constructor(
             }
         }
         Result.success(updatedCust)
+    }
+
+    // -------------------------------------------------------------------------
+    // Shop 2 Stock Transfers, Payments & Short/Damaged Workflows
+    // -------------------------------------------------------------------------
+
+    /**
+     * Sends stock from Main Shop to Shop 2 (status = IN_TRANSIT).
+     * Atomically reduces Main Shop stock + FEFO batches once and persists both locally and in Firestore.
+     * Uses caller-provided deterministic [transferId] so rapid double-taps can never create duplicates.
+     */
+    suspend fun sendStockTransfer(
+        transferId: String,
+        draftLines: List<StockTransferItemLine>,
+        note: String,
+        staffId: String,
+        staffName: String
+    ): Result<StockTransfer> = withContext(Dispatchers.IO) {
+        val cleanTransferId = transferId.trim().ifBlank { UUID.randomUUID().toString() }
+        shop2Mutex.withLock {
+            try {
+                val existing = database.stockTransferDao().getTransferByIdIncludingDeleted(cleanTransferId)
+                if (existing != null && !existing.isDeleted) {
+                    return@withLock Result.success(existing)
+                }
+                val now = System.currentTimeMillis()
+                val productIds = draftLines.map { it.productId.trim() }.filter { it.isNotBlank() }.distinct()
+                val productsById = database.productDao().getProductsByIds(productIds).associateBy { it.id }
+
+                val validationError = StockTransferEngine.validateDraftLinesAgainstStock(draftLines, productsById)
+                if (validationError != null) {
+                    return@withLock Result.failure(IllegalArgumentException(validationError))
+                }
+
+                val normalizedLines = draftLines.mapIndexed { idx, raw ->
+                    val prod = productsById[raw.productId]
+                    val qty = StockTransferEngine.roundQty(raw.sentQty)
+                    val unitPrice = StockTransferEngine.roundMoney(raw.unitPrice.coerceAtLeast(0.0))
+                    val sentTotal = StockTransferEngine.roundMoney(qty * unitPrice)
+                    StockTransferItemLine(
+                        lineId = raw.lineId.trim().ifBlank { "line_${idx + 1}_${raw.productId.takeLast(6)}" },
+                        productId = raw.productId.trim(),
+                        productName = raw.productName.trim().ifBlank {
+                            prod?.nameEn?.ifBlank { prod.nameBn }.orEmpty().ifBlank { "Product" }
+                        },
+                        unitType = raw.unitType.trim().ifBlank { prod?.unitType?.ifBlank { "pcs" } ?: "pcs" },
+                        sentQty = qty,
+                        receivedQty = qty,
+                        shortQty = 0.0,
+                        unitPrice = unitPrice,
+                        sentTotal = sentTotal,
+                        receivedTotal = 0.0,
+                        shortTotal = 0.0
+                    )
+                }
+
+                val totalQtyByProduct = linkedMapOf<String, Double>()
+                for (line in normalizedLines) {
+                    totalQtyByProduct[line.productId] = StockTransferEngine.roundQty(
+                        (totalQtyByProduct[line.productId] ?: 0.0) + line.sentQty
+                    )
+                }
+
+                val updatedProducts = mutableListOf<Product>()
+                val updatedBatches = mutableListOf<ProductBatch>()
+                val mirrorCatalogProducts = mutableListOf<Product>()
+
+                for ((productId, deductQty) in totalQtyByProduct) {
+                    val prod = productsById[productId]
+                        ?: return@withLock Result.failure(IllegalStateException("Product not found"))
+                    if (deductQty > prod.currentStock + 1e-4) {
+                        return@withLock Result.failure(
+                            IllegalArgumentException("Insufficient stock for ${prod.nameEn.ifBlank { prod.nameBn }}")
+                        )
+                    }
+                    val nextStock = StockTransferEngine.roundQty((prod.currentStock - deductQty).coerceAtLeast(0.0))
+                    val existingBatches = database.productBatchDao().getBatchesForProductSync(productId)
+                    val fefo = com.example.util.ExpiryBatchFefoEngine.deductFromBatches(
+                        batches = existingBatches,
+                        deductQty = deductQty,
+                        nowMillis = now
+                    )
+                    val nextExpiry = fefo.nextActiveExpiryDate ?: prod.expiryDate
+                    val updatedProd = prod.copy(
+                        currentStock = nextStock,
+                        expiryDate = nextExpiry,
+                        needsSync = true
+                    )
+                    updatedProducts += updatedProd
+                    updatedBatches += fefo.updatedBatches.map { it.copy(needsSync = true) }
+                    if (shouldMirrorStockChange(productId, prod.currentStock, nextStock, now)) {
+                        mirrorCatalogProducts += updatedProd
+                    }
+                }
+
+                val transfer = StockTransfer(
+                    id = cleanTransferId,
+                    transferNumber = StockTransferEngine.generateTransferNumber(now),
+                    status = StockTransferStatus.IN_TRANSIT,
+                    itemsJson = StockTransferEngine.itemsToJson(normalizedLines),
+                    sentTotalAmount = StockTransferEngine.roundMoney(normalizedLines.sumOf { it.sentTotal }),
+                    receivedTotalAmount = 0.0,
+                    shortTotalAmount = 0.0,
+                    advanceAppliedAmount = 0.0,
+                    paidCashAmount = 0.0,
+                    paidUpiAmount = 0.0,
+                    creditDueAmount = 0.0,
+                    paymentChoice = "",
+                    note = note.trim(),
+                    staffId = staffId,
+                    staffName = staffName,
+                    createdAt = now,
+                    receivedAt = 0L,
+                    cancelledAt = 0L,
+                    cancelReason = "",
+                    updatedAt = now,
+                    isDeleted = false,
+                    deletedAt = 0L,
+                    needsSync = firestoreManager.isInitialized
+                )
+
+                val syncedNow = canSyncWithFirestore() &&
+                    isNetworkConnected() &&
+                    !com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)
+
+                val finalTransfer = if (syncedNow) {
+                    val cloudProducts = updatedProducts.map { it.copy(needsSync = false) }
+                    val cloudBatches = updatedBatches.map { it.copy(needsSync = false) }
+                    val cloudTransfer = transfer.copy(needsSync = false)
+                    val cloudRes = firestoreManager.commitStockTransferSendOrCancelAtomically(
+                        transfer = cloudTransfer,
+                        updatedProducts = cloudProducts,
+                        updatedBatches = cloudBatches,
+                        catalogMirrorProducts = mirrorCatalogProducts.map { it.copy(needsSync = false) }
+                    )
+                    if (cloudRes.isFailure) {
+                        return@withLock Result.failure(
+                            cloudRes.exceptionOrNull() ?: IllegalStateException("Failed to sync stock transfer to cloud")
+                        )
+                    }
+                    if (mirrorCatalogProducts.isNotEmpty()) {
+                        markCatalogSynced(mirrorCatalogProducts.map { it.id }, now)
+                    }
+                    database.withTransaction {
+                        database.stockTransferDao().insertTransfer(cloudTransfer)
+                        database.productDao().insertProducts(cloudProducts)
+                        if (cloudBatches.isNotEmpty()) database.productBatchDao().insertBatches(cloudBatches)
+                    }
+                    cloudTransfer
+                } else {
+                    database.withTransaction {
+                        database.stockTransferDao().insertTransfer(transfer)
+                        database.productDao().insertProducts(updatedProducts)
+                        if (updatedBatches.isNotEmpty()) database.productBatchDao().insertBatches(updatedBatches)
+                    }
+                    if (firestoreManager.isInitialized) {
+                        com.example.data.sync.SyncWorker.enqueueOneTimeSync(context)
+                    }
+                    transfer
+                }
+
+                updatePendingSyncCount()
+                Result.success(finalTransfer)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.e(TAG, "sendStockTransfer failed", e)
+                Result.failure(e)
+            }
+        }
+    }
+
+    /**
+     * Cancels an IN_TRANSIT transfer before Shop 2 receives it, atomically returning all sent stock.
+     */
+    suspend fun cancelStockTransfer(
+        transferId: String,
+        cancelReason: String = ""
+    ): Result<StockTransfer> = withContext(Dispatchers.IO) {
+        val cleanId = transferId.trim()
+        if (cleanId.isBlank()) return@withContext Result.failure(IllegalArgumentException("Invalid transfer ID"))
+        shop2Mutex.withLock {
+            try {
+                val transfer = database.stockTransferDao().getTransferById(cleanId)
+                    ?: return@withLock Result.failure(IllegalStateException("Transfer not found"))
+                if (transfer.status == StockTransferStatus.CANCELLED) {
+                    return@withLock Result.success(transfer)
+                }
+                if (transfer.status != StockTransferStatus.IN_TRANSIT) {
+                    return@withLock Result.failure(IllegalStateException("Only In-Transit transfers can be cancelled"))
+                }
+
+                val now = System.currentTimeMillis()
+                val lines = StockTransferEngine.itemsFromJson(transfer.itemsJson)
+                val qtyByProduct = linkedMapOf<String, Double>()
+                for (line in lines) {
+                    if (line.productId.isNotBlank() && line.sentQty > 0.0005) {
+                        qtyByProduct[line.productId] = StockTransferEngine.roundQty(
+                            (qtyByProduct[line.productId] ?: 0.0) + line.sentQty
+                        )
+                    }
+                }
+
+                val productsById = database.productDao().getProductsByIds(qtyByProduct.keys.toList()).associateBy { it.id }
+                val restoredProducts = mutableListOf<Product>()
+                val restoredBatches = mutableListOf<ProductBatch>()
+                val mirrorCatalogProducts = mutableListOf<Product>()
+
+                for ((productId, returnQty) in qtyByProduct) {
+                    val prod = productsById[productId] ?: continue
+                    val nextStock = StockTransferEngine.roundQty(prod.currentStock + returnQty)
+                    val existingBatches = database.productBatchDao().getBatchesForProductSync(productId)
+                    val batchRestores = StockTransferEngine.restoreToBatches(existingBatches, returnQty)
+                    val updatedProd = prod.copy(currentStock = nextStock, needsSync = true)
+                    restoredProducts += updatedProd
+                    restoredBatches += batchRestores
+                    if (shouldMirrorStockChange(productId, prod.currentStock, nextStock, now)) {
+                        mirrorCatalogProducts += updatedProd
+                    }
+                }
+
+                val cancelledTransfer = transfer.copy(
+                    status = StockTransferStatus.CANCELLED,
+                    cancelledAt = now,
+                    cancelReason = cancelReason.trim(),
+                    updatedAt = now,
+                    needsSync = firestoreManager.isInitialized
+                )
+
+                val syncedNow = canSyncWithFirestore() &&
+                    isNetworkConnected() &&
+                    !com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)
+
+                val finalTransfer = if (syncedNow) {
+                    val cloudProducts = restoredProducts.map { it.copy(needsSync = false) }
+                    val cloudBatches = restoredBatches.map { it.copy(needsSync = false) }
+                    val cloudTransfer = cancelledTransfer.copy(needsSync = false)
+                    val cloudRes = firestoreManager.commitStockTransferSendOrCancelAtomically(
+                        transfer = cloudTransfer,
+                        updatedProducts = cloudProducts,
+                        updatedBatches = cloudBatches,
+                        catalogMirrorProducts = mirrorCatalogProducts.map { it.copy(needsSync = false) }
+                    )
+                    if (cloudRes.isFailure) {
+                        return@withLock Result.failure(
+                            cloudRes.exceptionOrNull() ?: IllegalStateException("Failed to cancel stock transfer in cloud")
+                        )
+                    }
+                    if (mirrorCatalogProducts.isNotEmpty()) {
+                        markCatalogSynced(mirrorCatalogProducts.map { it.id }, now)
+                    }
+                    database.withTransaction {
+                        database.stockTransferDao().insertTransfer(cloudTransfer)
+                        if (cloudProducts.isNotEmpty()) database.productDao().insertProducts(cloudProducts)
+                        if (cloudBatches.isNotEmpty()) database.productBatchDao().insertBatches(cloudBatches)
+                    }
+                    cloudTransfer
+                } else {
+                    database.withTransaction {
+                        database.stockTransferDao().insertTransfer(cancelledTransfer)
+                        if (restoredProducts.isNotEmpty()) database.productDao().insertProducts(restoredProducts)
+                        if (restoredBatches.isNotEmpty()) database.productBatchDao().insertBatches(restoredBatches)
+                    }
+                    if (firestoreManager.isInitialized) {
+                        com.example.data.sync.SyncWorker.enqueueOneTimeSync(context)
+                    }
+                    cancelledTransfer
+                }
+
+                updatePendingSyncCount()
+                Result.success(finalTransfer)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.e(TAG, "cancelStockTransfer failed", e)
+                Result.failure(e)
+            }
+        }
+    }
+
+    /**
+     * Marks an IN_TRANSIT transfer as RECEIVED with editable received quantities per line.
+     * Charges Shop 2 ONLY for receivedQty, saves shortfalls as PENDING Shop2ShortageItems (without
+     * returning to stock), applies Shop 2's pre-existing Advance FIRST, and records Cash (Galla)
+     * or UPI (Bank) once for any additional payment.
+     */
+    suspend fun receiveStockTransfer(
+        transferId: String,
+        receivedQtyByLineId: Map<String, Double>,
+        paymentOption: Shop2ReceivePaymentOption,
+        partPayAmount: Double,
+        note: String,
+        staffId: String,
+        staffName: String
+    ): Result<StockTransfer> = withContext(Dispatchers.IO) {
+        val cleanId = transferId.trim()
+        if (cleanId.isBlank()) return@withContext Result.failure(IllegalArgumentException("Invalid transfer ID"))
+        shop2Mutex.withLock {
+            cashPocketMutex.withLock {
+                try {
+                    val transfer = database.stockTransferDao().getTransferById(cleanId)
+                        ?: return@withLock Result.failure(IllegalStateException("Transfer not found"))
+                    if (transfer.status == StockTransferStatus.RECEIVED) {
+                        return@withLock Result.success(transfer)
+                    }
+                    if (transfer.status != StockTransferStatus.IN_TRANSIT) {
+                        return@withLock Result.failure(IllegalStateException("Only In-Transit transfers can be marked Received"))
+                    }
+
+                    val now = System.currentTimeMillis()
+                    val draft = StockTransferEngine.buildReceiveDraftResult(
+                        transfer = transfer,
+                        receivedQtyByLineId = receivedQtyByLineId,
+                        nowMs = now
+                    )
+                    if (!draft.isValid) {
+                        return@withLock Result.failure(IllegalArgumentException(draft.errorMessage ?: "Invalid received quantities"))
+                    }
+
+                    val allTransfers = database.stockTransferDao().getAllTransfersSync()
+                    val allPayments = database.shop2PaymentDao().getAllPaymentsSync()
+                    val allShortages = database.shop2ShortageDao().getAllShortagesSync()
+                    val accountBefore = StockTransferEngine.computeShop2AccountSummary(allTransfers, allPayments, allShortages)
+
+                    val settlement = StockTransferEngine.computeAdvanceFirstSettlement(
+                        billTotal = draft.receivedTotalAmount,
+                        advanceAvailable = accountBefore.advanceLeft,
+                        option = paymentOption,
+                        partPayAmountInput = partPayAmount
+                    )
+                    if (!settlement.isValid) {
+                        return@withLock Result.failure(IllegalArgumentException(settlement.errorMessage ?: "Invalid payment split"))
+                    }
+
+                    val shiftId = currentActiveShiftIdSync()
+                    val deviceId = com.example.ui.screens.StorePreferences.getOrCreateDeviceId(context)
+                    val deviceName = com.example.ui.screens.StorePreferences.getDeviceDisplayName()
+                    val paymentId = "s2p_rec_${transfer.id}"
+
+                    var payment: Shop2Payment? = null
+                    var gallaMovement: CashDrawerMovement? = null
+                    var cashLedgerEntries: List<CashLedgerEntry> = emptyList()
+
+                    if (settlement.cashPaid > 0.005) {
+                        val mvId = StockTransferEngine.gallaMovementIdForPayment(paymentId)
+                        val ledgerId = com.example.util.CashLedgerIds.shop2PaymentCash(paymentId)
+                        payment = Shop2Payment(
+                            id = paymentId,
+                            amount = settlement.cashPaid,
+                            paymentMode = Shop2PaymentMode.CASH,
+                            paymentKind = Shop2PaymentKind.AT_RECEIVE,
+                            transferId = transfer.id,
+                            transferNumber = transfer.transferNumber,
+                            gallaMovementId = mvId,
+                            cashLedgerId = ledgerId,
+                            shiftId = shiftId,
+                            note = note.trim().ifBlank { "Payment at receive (${transfer.transferNumber})" },
+                            staffId = staffId,
+                            staffName = staffName,
+                            datetime = now,
+                            updatedAt = now,
+                            needsSync = firestoreManager.isInitialized
+                        )
+                        val mv = CashDrawerMovement(
+                            id = mvId,
+                            datetime = now,
+                            type = com.example.util.GallaRegisterCalculator.MOVEMENT_SHOP2_CASH_IN,
+                            amount = settlement.cashPaid,
+                            note = "Shop 2 Transfer ${transfer.transferNumber}",
+                            customerId = "",
+                            customerName = "Shop 2",
+                            linkedLedgerId = paymentId,
+                            staffId = staffId,
+                            staffName = staffName,
+                            deviceId = deviceId,
+                            deviceName = deviceName,
+                            pocket = com.example.util.CashPocket.DRAWER.key,
+                            targetPocket = "",
+                            shiftId = shiftId,
+                            sourceRef = mvId,
+                            updatedAt = now,
+                            isDeleted = false,
+                            deletedAt = 0L,
+                            needsSync = firestoreManager.isInitialized
+                        )
+                        gallaMovement = mv
+                        cashLedgerEntries = buildMovementCashLedgerEntries(mv, shiftId)
+                    } else if (settlement.upiPaid > 0.005) {
+                        val ledgerId = com.example.util.CashLedgerIds.shop2PaymentBank(paymentId)
+                        payment = Shop2Payment(
+                            id = paymentId,
+                            amount = settlement.upiPaid,
+                            paymentMode = Shop2PaymentMode.UPI,
+                            paymentKind = Shop2PaymentKind.AT_RECEIVE,
+                            transferId = transfer.id,
+                            transferNumber = transfer.transferNumber,
+                            gallaMovementId = "",
+                            cashLedgerId = ledgerId,
+                            shiftId = shiftId,
+                            note = note.trim().ifBlank { "UPI payment at receive (${transfer.transferNumber})" },
+                            staffId = staffId,
+                            staffName = staffName,
+                            datetime = now,
+                            updatedAt = now,
+                            needsSync = firestoreManager.isInitialized
+                        )
+                        cashLedgerEntries = listOf(
+                            CashLedgerEntry(
+                                id = ledgerId,
+                                pocket = com.example.util.CashPocket.BANK.key,
+                                direction = com.example.util.LedgerDirection.IN.key,
+                                amount = settlement.upiPaid,
+                                type = "SHOP2_UPI_IN",
+                                note = "Shop 2 Transfer ${transfer.transferNumber}",
+                                shiftId = shiftId,
+                                createdAt = now,
+                                createdByName = staffName,
+                                sourceRef = paymentId,
+                                pendingBalanceDelta = settlement.upiPaid,
+                                updatedAt = now,
+                                needsSync = true
+                            )
+                        )
+                    }
+
+                    val updatedTransfer = transfer.copy(
+                        status = StockTransferStatus.RECEIVED,
+                        itemsJson = StockTransferEngine.itemsToJson(draft.finalizedLines),
+                        receivedTotalAmount = draft.receivedTotalAmount,
+                        shortTotalAmount = draft.shortTotalAmount,
+                        advanceAppliedAmount = settlement.advanceApplied,
+                        paidCashAmount = settlement.cashPaid,
+                        paidUpiAmount = settlement.upiPaid,
+                        creditDueAmount = settlement.creditDue,
+                        paymentChoice = settlement.paymentChoiceKey,
+                        note = note.trim().ifBlank { transfer.note },
+                        receivedAt = now,
+                        updatedAt = now,
+                        needsSync = firestoreManager.isInitialized
+                    )
+
+                    val syncedNow = canSyncWithFirestore() &&
+                        isNetworkConnected() &&
+                        !com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)
+
+                    val finalTransfer = if (syncedNow) {
+                        val cloudTransfer = updatedTransfer.copy(needsSync = false)
+                        val cloudShortages = draft.shortages.map { it.copy(needsSync = false) }
+                        val cloudPayment = payment?.copy(needsSync = false)
+                        val cloudMovement = gallaMovement?.copy(needsSync = false)
+
+                        val cloudRes = firestoreManager.commitStockTransferReceiveAtomically(
+                            transfer = cloudTransfer,
+                            shortages = cloudShortages,
+                            payment = cloudPayment,
+                            gallaMovement = cloudMovement,
+                            cashLedgerEntries = cashLedgerEntries,
+                            updatedByName = staffName
+                        )
+                        if (cloudRes.isFailure) {
+                            return@withLock Result.failure(
+                                cloudRes.exceptionOrNull() ?: IllegalStateException("Failed to sync Shop 2 receipt to cloud")
+                            )
+                        }
+                        val committedBalances = cloudRes.getOrNull()
+                        database.withTransaction {
+                            database.stockTransferDao().insertTransfer(cloudTransfer)
+                            if (cloudShortages.isNotEmpty()) database.shop2ShortageDao().insertShortages(cloudShortages)
+                            if (cloudPayment != null) database.shop2PaymentDao().insertPayment(cloudPayment)
+                            if (cloudMovement != null) database.cashDrawerMovementDao().insertMovement(cloudMovement)
+                            if (cashLedgerEntries.isNotEmpty()) {
+                                val persisted = persistCashLedgerEntriesInTx(cashLedgerEntries)
+                                markCashLedgerEntriesSyncedInTx(persisted, committedBalances)
+                            } else if (committedBalances != null) {
+                                reconcileLocalCashBalancesInTx(committedBalances)
+                            }
+                        }
+                        cloudTransfer
+                    } else {
+                        val localShortages = draft.shortages.map { it.copy(needsSync = firestoreManager.isInitialized) }
+                        database.withTransaction {
+                            database.stockTransferDao().insertTransfer(updatedTransfer)
+                            if (localShortages.isNotEmpty()) database.shop2ShortageDao().insertShortages(localShortages)
+                            if (payment != null) database.shop2PaymentDao().insertPayment(payment)
+                            if (gallaMovement != null) database.cashDrawerMovementDao().insertMovement(gallaMovement)
+                            if (cashLedgerEntries.isNotEmpty()) {
+                                persistCashLedgerEntriesInTx(cashLedgerEntries)
+                            }
+                        }
+                        if (firestoreManager.isInitialized) {
+                            com.example.data.sync.SyncWorker.enqueueOneTimeSync(context)
+                        }
+                        updatedTransfer
+                    }
+
+                    updatePendingSyncCount()
+                    Result.success(finalTransfer)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    Log.e(TAG, "receiveStockTransfer failed", e)
+                    Result.failure(e)
+                }
+            }
+        }
+    }
+
+    /**
+     * Records an advance or due settlement payment from Shop 2 (Cash or UPI).
+     * Updates Daily Galla Drawer once for Cash or Bank/UPI pocket once for UPI.
+     * Never creates any Customer Khata entry, Sale, or Income/Profit entry.
+     */
+    suspend fun recordShop2Payment(
+        paymentId: String,
+        amount: Double,
+        paymentMode: String,
+        note: String,
+        staffId: String,
+        staffName: String
+    ): Result<Shop2Payment> = withContext(Dispatchers.IO) {
+        val cleanId = paymentId.trim().ifBlank { UUID.randomUUID().toString() }
+        val safeAmount = StockTransferEngine.roundMoney(amount)
+        if (safeAmount <= 0.005) {
+            return@withContext Result.failure(IllegalArgumentException("Enter an amount greater than ₹0."))
+        }
+        val normMode = if (paymentMode.equals(Shop2PaymentMode.UPI, ignoreCase = true)) {
+            Shop2PaymentMode.UPI
+        } else {
+            Shop2PaymentMode.CASH
+        }
+
+        shop2Mutex.withLock {
+            cashPocketMutex.withLock {
+                try {
+                    val existing = database.shop2PaymentDao().getPaymentByIdIncludingDeleted(cleanId)
+                    if (existing != null && !existing.isDeleted) {
+                        return@withLock Result.success(existing)
+                    }
+
+                    val now = System.currentTimeMillis()
+                    val shiftId = currentActiveShiftIdSync()
+                    val deviceId = com.example.ui.screens.StorePreferences.getOrCreateDeviceId(context)
+                    val deviceName = com.example.ui.screens.StorePreferences.getDeviceDisplayName()
+
+                    val accountBefore = StockTransferEngine.computeShop2AccountSummary(
+                        transfers = database.stockTransferDao().getAllTransfersSync(),
+                        payments = database.shop2PaymentDao().getAllPaymentsSync(),
+                        shortages = database.shop2ShortageDao().getAllShortagesSync()
+                    )
+                    val paymentKind = if (accountBefore.dueAmount > 0.005) {
+                        Shop2PaymentKind.DUE_SETTLEMENT
+                    } else {
+                        Shop2PaymentKind.ADVANCE
+                    }
+
+                    val gallaMovementId = if (normMode == Shop2PaymentMode.CASH) {
+                        StockTransferEngine.gallaMovementIdForPayment(cleanId)
+                    } else ""
+                    val cashLedgerId = if (normMode == Shop2PaymentMode.CASH) {
+                        com.example.util.CashLedgerIds.shop2PaymentCash(cleanId)
+                    } else {
+                        com.example.util.CashLedgerIds.shop2PaymentBank(cleanId)
+                    }
+
+                    val cleanNote = note.trim().ifBlank {
+                        if (paymentKind == Shop2PaymentKind.ADVANCE) "Shop 2 Advance ($normMode)" else "Shop 2 Payment ($normMode)"
+                    }
+                    val payment = Shop2Payment(
+                        id = cleanId,
+                        amount = safeAmount,
+                        paymentMode = normMode,
+                        paymentKind = paymentKind,
+                        transferId = "",
+                        transferNumber = "",
+                        gallaMovementId = gallaMovementId,
+                        cashLedgerId = cashLedgerId,
+                        shiftId = shiftId,
+                        note = cleanNote,
+                        staffId = staffId,
+                        staffName = staffName,
+                        datetime = now,
+                        updatedAt = now,
+                        needsSync = firestoreManager.isInitialized
+                    )
+
+                    val gallaMovement = if (normMode == Shop2PaymentMode.CASH) {
+                        CashDrawerMovement(
+                            id = gallaMovementId,
+                            datetime = now,
+                            type = com.example.util.GallaRegisterCalculator.MOVEMENT_SHOP2_CASH_IN,
+                            amount = safeAmount,
+                            note = cleanNote,
+                            customerId = "",
+                            customerName = "Shop 2",
+                            linkedLedgerId = cleanId,
+                            staffId = staffId,
+                            staffName = staffName,
+                            deviceId = deviceId,
+                            deviceName = deviceName,
+                            pocket = com.example.util.CashPocket.DRAWER.key,
+                            targetPocket = "",
+                            shiftId = shiftId,
+                            sourceRef = gallaMovementId,
+                            updatedAt = now,
+                            isDeleted = false,
+                            deletedAt = 0L,
+                            needsSync = firestoreManager.isInitialized
+                        )
+                    } else null
+
+                    val cashLedgerEntries = if (gallaMovement != null) {
+                        buildMovementCashLedgerEntries(gallaMovement, shiftId)
+                    } else {
+                        listOf(
+                            CashLedgerEntry(
+                                id = cashLedgerId,
+                                pocket = com.example.util.CashPocket.BANK.key,
+                                direction = com.example.util.LedgerDirection.IN.key,
+                                amount = safeAmount,
+                                type = "SHOP2_UPI_IN",
+                                note = cleanNote,
+                                shiftId = shiftId,
+                                createdAt = now,
+                                createdByName = staffName,
+                                sourceRef = cleanId,
+                                pendingBalanceDelta = safeAmount,
+                                updatedAt = now,
+                                needsSync = true
+                            )
+                        )
+                    }
+
+                    val syncedNow = canSyncWithFirestore() &&
+                        isNetworkConnected() &&
+                        !com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)
+
+                    val finalPayment = if (syncedNow) {
+                        val cloudPayment = payment.copy(needsSync = false)
+                        val cloudMovement = gallaMovement?.copy(needsSync = false)
+                        val cloudRes = firestoreManager.commitShop2PaymentAtomically(
+                            payment = cloudPayment,
+                            gallaMovement = cloudMovement,
+                            cashLedgerEntries = cashLedgerEntries,
+                            updatedByName = staffName
+                        )
+                        if (cloudRes.isFailure) {
+                            return@withLock Result.failure(
+                                cloudRes.exceptionOrNull() ?: IllegalStateException("Failed to sync Shop 2 payment to cloud")
+                            )
+                        }
+                        val committedBalances = cloudRes.getOrNull()
+                        database.withTransaction {
+                            database.shop2PaymentDao().insertPayment(cloudPayment)
+                            if (cloudMovement != null) database.cashDrawerMovementDao().insertMovement(cloudMovement)
+                            val persisted = persistCashLedgerEntriesInTx(cashLedgerEntries)
+                            markCashLedgerEntriesSyncedInTx(persisted, committedBalances)
+                        }
+                        cloudPayment
+                    } else {
+                        database.withTransaction {
+                            database.shop2PaymentDao().insertPayment(payment)
+                            if (gallaMovement != null) database.cashDrawerMovementDao().insertMovement(gallaMovement)
+                            persistCashLedgerEntriesInTx(cashLedgerEntries)
+                        }
+                        if (firestoreManager.isInitialized) {
+                            com.example.data.sync.SyncWorker.enqueueOneTimeSync(context)
+                        }
+                        payment
+                    }
+
+                    updatePendingSyncCount()
+                    Result.success(finalPayment)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    Log.e(TAG, "recordShop2Payment failed", e)
+                    Result.failure(e)
+                }
+            }
+        }
+    }
+
+    /**
+     * Reverses an erroneous Shop 2 payment after explicit confirmation.
+     * Marks payment reversed and soft-deletes/reverses its linked Galla Drawer or UPI/Bank ledger row atomically.
+     */
+    suspend fun reverseShop2Payment(
+        paymentId: String,
+        reverseReason: String,
+        reversedByName: String
+    ): Result<Shop2Payment> = withContext(Dispatchers.IO) {
+        val cleanId = paymentId.trim()
+        if (cleanId.isBlank()) return@withContext Result.failure(IllegalArgumentException("Invalid payment ID"))
+        shop2Mutex.withLock {
+            cashPocketMutex.withLock {
+                try {
+                    val existing = database.shop2PaymentDao().getPaymentById(cleanId)
+                        ?: return@withLock Result.failure(IllegalStateException("Payment not found"))
+                    if (existing.isReversed) {
+                        return@withLock Result.success(existing)
+                    }
+
+                    val now = System.currentTimeMillis()
+                    val reversedPayment = existing.copy(
+                        isReversed = true,
+                        reversedAt = now,
+                        reverseReason = reverseReason.trim().ifBlank { "Reversed" },
+                        reversedByName = reversedByName,
+                        updatedAt = now,
+                        needsSync = firestoreManager.isInitialized
+                    )
+
+                    val mvId = existing.gallaMovementId.trim().ifBlank {
+                        if (existing.paymentMode.equals(Shop2PaymentMode.CASH, ignoreCase = true)) {
+                            StockTransferEngine.gallaMovementIdForPayment(existing.id)
+                        } else ""
+                    }
+                    val existingMovement = if (mvId.isNotBlank()) {
+                        database.cashDrawerMovementDao().getMovementById(mvId)
+                    } else null
+                    val deletedMovement = existingMovement?.copy(
+                        isDeleted = true,
+                        deletedAt = now,
+                        updatedAt = now,
+                        needsSync = firestoreManager.isInitialized
+                    ) ?: if (mvId.isNotBlank()) {
+                        CashDrawerMovement(
+                            id = mvId,
+                            isDeleted = true,
+                            deletedAt = now,
+                            updatedAt = now,
+                            needsSync = firestoreManager.isInitialized
+                        )
+                    } else null
+
+                    val linkedCashEntries = buildList {
+                        if (existing.cashLedgerId.isNotBlank()) {
+                            database.cashLedgerDao().getEntryByIdIncludingDeleted(existing.cashLedgerId)
+                                ?.takeIf { !it.isDeleted }
+                                ?.let { add(it) }
+                        }
+                        if (mvId.isNotBlank()) {
+                            addAll(database.cashLedgerDao().getEntriesBySourceRefSync(mvId))
+                        }
+                        addAll(database.cashLedgerDao().getEntriesBySourceRefSync(existing.id))
+                    }.filter { !it.isDeleted }.distinctBy { it.id }
+
+                    val cloudCashReversals = linkedCashEntries.map { entry ->
+                        val oldSigned = if (entry.direction.equals("OUT", true)) -entry.amount else entry.amount
+                        val delta = when (entry.pocket.trim().uppercase()) {
+                            "RESERVE", "BANK" -> com.example.util.BillDiscountCalculator.round2(-oldSigned)
+                            else -> 0.0
+                        }
+                        entry.copy(
+                            isDeleted = true,
+                            deletedAt = now,
+                            updatedAt = now,
+                            pendingBalanceDelta = com.example.util.BillDiscountCalculator.round2(entry.pendingBalanceDelta + delta),
+                            needsSync = true
+                        )
+                    }
+
+                    val syncedNow = canSyncWithFirestore() &&
+                        isNetworkConnected() &&
+                        !com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)
+
+                    val finalPayment = if (syncedNow) {
+                        val cloudPayment = reversedPayment.copy(needsSync = false)
+                        val cloudRes = firestoreManager.reverseShop2PaymentAtomically(
+                            reversedPayment = cloudPayment,
+                            deletedMovement = deletedMovement,
+                            cashLedgerReversals = cloudCashReversals,
+                            updatedByName = reversedByName
+                        )
+                        if (cloudRes.isFailure) {
+                            return@withLock Result.failure(
+                                cloudRes.exceptionOrNull() ?: IllegalStateException("Failed to reverse Shop 2 payment in cloud")
+                            )
+                        }
+                        val committedBalances = cloudRes.getOrNull()
+                        database.withTransaction {
+                            database.shop2PaymentDao().insertPayment(cloudPayment)
+                            if (mvId.isNotBlank()) {
+                                database.cashDrawerMovementDao().deleteMovementFromSync(mvId)
+                            }
+                            if (linkedCashEntries.isNotEmpty()) {
+                                val persisted = reverseCashLedgerEntriesInTx(linkedCashEntries, now)
+                                markCashLedgerEntriesSyncedInTx(persisted, committedBalances)
+                            } else if (committedBalances != null) {
+                                reconcileLocalCashBalancesInTx(committedBalances)
+                            }
+                        }
+                        cloudPayment
+                    } else {
+                        database.withTransaction {
+                            database.shop2PaymentDao().insertPayment(reversedPayment)
+                            if (mvId.isNotBlank()) {
+                                database.cashDrawerMovementDao().softDeleteMovement(mvId, now)
+                            }
+                            if (linkedCashEntries.isNotEmpty()) {
+                                reverseCashLedgerEntriesInTx(linkedCashEntries, now)
+                            }
+                        }
+                        if (firestoreManager.isInitialized) {
+                            com.example.data.sync.SyncWorker.enqueueOneTimeSync(context)
+                        }
+                        reversedPayment
+                    }
+
+                    updatePendingSyncCount()
+                    Result.success(finalPayment)
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    Log.e(TAG, "reverseShop2Payment failed", e)
+                    Result.failure(e)
+                }
+            }
+        }
+    }
+
+    /**
+     * Resolves a PENDING Short/Damaged line from a received transfer:
+     * - [writeOffAsLoss] = true: logs StockOutEntry(Damaged) + Stock Loss Expense WITHOUT deducting Product.currentStock again.
+     * - [writeOffAsLoss] = false: returns the short quantity back to Main Shop Product.currentStock + batches.
+     */
+    suspend fun resolveShop2Shortage(
+        shortageId: String,
+        writeOffAsLoss: Boolean,
+        resolutionNote: String,
+        staffId: String,
+        staffName: String
+    ): Result<Shop2ShortageItem> = withContext(Dispatchers.IO) {
+        val cleanId = shortageId.trim()
+        if (cleanId.isBlank()) return@withContext Result.failure(IllegalArgumentException("Invalid shortage ID"))
+        shop2Mutex.withLock {
+            try {
+                val shortage = database.shop2ShortageDao().getShortageById(cleanId)
+                    ?: return@withLock Result.failure(IllegalStateException("Short/Damaged record not found"))
+                if (shortage.resolutionStatus != Shop2ShortageResolution.PENDING) {
+                    return@withLock Result.success(shortage)
+                }
+
+                val now = System.currentTimeMillis()
+                val noteTrim = resolutionNote.trim()
+
+                var updatedShortage: Shop2ShortageItem
+                var restoredProduct: Product? = null
+                var restoredBatches: List<ProductBatch> = emptyList()
+                var mirrorCatalog = false
+                var stockOutEntry: StockOutEntry? = null
+                var linkedExpense: Expense? = null
+
+                if (writeOffAsLoss) {
+                    val stockOutId = "stockout_shop2_${shortage.id}"
+                    val expenseId = "stockout_$stockOutId"
+                    val lossVal = StockTransferEngine.roundMoney(shortage.lossAmount)
+                    val descNote = noteTrim.ifBlank { "Shop 2 Short/Damaged (${shortage.transferNumber})" }
+                    val dateStr = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.US)
+                        .format(java.util.Date(now))
+
+                    stockOutEntry = StockOutEntry(
+                        id = stockOutId,
+                        productId = shortage.productId,
+                        productName = shortage.productName,
+                        quantity = shortage.shortQty,
+                        unitType = shortage.unitType,
+                        reason = com.example.util.StockOutReasonType.DAMAGED.enLabel,
+                        costPrice = shortage.unitPrice,
+                        costValue = lossVal,
+                        countAsExpense = lossVal > 0.0,
+                        linkedExpenseId = if (lossVal > 0.0) expenseId else "",
+                        note = descNote,
+                        datetime = now,
+                        staffId = staffId,
+                        staffName = staffName,
+                        needsSync = firestoreManager.isInitialized
+                    )
+                    if (lossVal > 0.0) {
+                        linkedExpense = Expense(
+                            id = expenseId,
+                            date = dateStr,
+                            category = StockOutAccountingHelper.CATEGORY_STOCK_LOSS,
+                            amount = lossVal,
+                            note = StockOutAccountingHelper.buildExpenseNote(
+                                userNotes = descNote,
+                                productName = shortage.productName,
+                                quantity = shortage.shortQty,
+                                unitType = shortage.unitType
+                            ),
+                            paymentMode = "STOCK_OUT",
+                            stockMovementId = stockOutId,
+                            subReason = com.example.util.StockOutReasonType.DAMAGED.enLabel,
+                            productId = shortage.productId,
+                            productName = shortage.productName,
+                            quantity = shortage.shortQty,
+                            unitType = shortage.unitType,
+                            stockOutNotes = descNote,
+                            needsSync = firestoreManager.isInitialized
+                        )
+                    }
+                    updatedShortage = shortage.copy(
+                        resolutionStatus = Shop2ShortageResolution.WRITTEN_OFF,
+                        resolutionNote = descNote,
+                        linkedStockOutId = stockOutId,
+                        resolvedAt = now,
+                        resolvedByName = staffName,
+                        updatedAt = now,
+                        needsSync = firestoreManager.isInitialized
+                    )
+                } else {
+                    val prod = database.productDao().getProductById(shortage.productId)
+                    if (prod != null) {
+                        val nextStock = StockTransferEngine.roundQty(prod.currentStock + shortage.shortQty)
+                        val existingBatches = database.productBatchDao().getBatchesForProductSync(prod.id)
+                        restoredBatches = StockTransferEngine.restoreToBatches(existingBatches, shortage.shortQty)
+                        restoredProduct = prod.copy(currentStock = nextStock, needsSync = firestoreManager.isInitialized)
+                        mirrorCatalog = shouldMirrorStockChange(prod.id, prod.currentStock, nextStock, now)
+                    }
+                    updatedShortage = shortage.copy(
+                        resolutionStatus = Shop2ShortageResolution.RETURNED_TO_STOCK,
+                        resolutionNote = noteTrim.ifBlank { "Returned to Main Shop stock" },
+                        linkedStockOutId = "",
+                        resolvedAt = now,
+                        resolvedByName = staffName,
+                        updatedAt = now,
+                        needsSync = firestoreManager.isInitialized
+                    )
+                }
+
+                val syncedNow = canSyncWithFirestore() &&
+                    isNetworkConnected() &&
+                    !com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)
+
+                val finalShortage = if (syncedNow) {
+                    val cloudShortage = updatedShortage.copy(needsSync = false)
+                    val cloudProd = restoredProduct?.copy(needsSync = false)
+                    val cloudBatches = restoredBatches.map { it.copy(needsSync = false) }
+                    val cloudStockOut = stockOutEntry?.copy(needsSync = false)
+                    val cloudExpense = linkedExpense?.copy(needsSync = false)
+
+                    val cloudRes = firestoreManager.resolveShop2ShortageAtomically(
+                        shortage = cloudShortage,
+                        restoredProduct = cloudProd,
+                        restoredBatches = cloudBatches,
+                        stockOutEntry = cloudStockOut,
+                        linkedExpense = cloudExpense,
+                        mirrorCatalog = mirrorCatalog
+                    )
+                    if (cloudRes.isFailure) {
+                        return@withLock Result.failure(
+                            cloudRes.exceptionOrNull() ?: IllegalStateException("Failed to sync shortage resolution to cloud")
+                        )
+                    }
+                    if (mirrorCatalog && cloudProd != null) {
+                        markCatalogSynced(listOf(cloudProd.id), now)
+                    }
+                    database.withTransaction {
+                        database.shop2ShortageDao().insertShortage(cloudShortage)
+                        if (cloudProd != null) database.productDao().insertProduct(cloudProd)
+                        if (cloudBatches.isNotEmpty()) database.productBatchDao().insertBatches(cloudBatches)
+                        if (cloudStockOut != null) database.stockOutDao().insertStockOut(cloudStockOut)
+                        if (cloudExpense != null) database.expenseDao().insertExpense(cloudExpense)
+                    }
+                    cloudShortage
+                } else {
+                    database.withTransaction {
+                        database.shop2ShortageDao().insertShortage(updatedShortage)
+                        if (restoredProduct != null) database.productDao().insertProduct(restoredProduct)
+                        if (restoredBatches.isNotEmpty()) database.productBatchDao().insertBatches(restoredBatches)
+                        if (stockOutEntry != null) database.stockOutDao().insertStockOut(stockOutEntry)
+                        if (linkedExpense != null) database.expenseDao().insertExpense(linkedExpense)
+                    }
+                    if (firestoreManager.isInitialized) {
+                        com.example.data.sync.SyncWorker.enqueueOneTimeSync(context)
+                    }
+                    updatedShortage
+                }
+
+                updatePendingSyncCount()
+                Result.success(finalShortage)
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.e(TAG, "resolveShop2Shortage failed", e)
+                Result.failure(e)
+            }
+        }
     }
 
     companion object {

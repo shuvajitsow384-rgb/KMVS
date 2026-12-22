@@ -108,6 +108,7 @@ object StorePreferences {
     private const val KEY_DELETED_HELD_SALE_IDS = "deleted_held_sale_ids_json"
     private const val KEY_PENDING_HELD_DELETE_IDS = "pending_held_delete_ids_json"
     private const val KEY_HELD_BILLS_MIGRATED_V1 = "held_bills_migrated_v1"
+    private const val KEY_PURCHASE_ITEMS_EMBED_MIGRATED_V1 = "purchase_items_embed_migrated_v1"
     private const val KEY_DEVICE_ID = "pos_device_unique_id"
 
     // Cloud & Google Drive Backup Settings
@@ -1433,6 +1434,16 @@ object StorePreferences {
     fun setHeldBillsMigrationDone(context: Context, done: Boolean) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_HELD_BILLS_MIGRATED_V1, done)
+            .apply()
+    }
+
+    fun isPurchaseItemsEmbedMigrationDone(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_PURCHASE_ITEMS_EMBED_MIGRATED_V1, false)
+
+    fun setPurchaseItemsEmbedMigrationDone(context: Context, done: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_PURCHASE_ITEMS_EMBED_MIGRATED_V1, done)
             .apply()
     }
 

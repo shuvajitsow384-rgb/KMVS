@@ -29,7 +29,10 @@ import com.example.data.model.RewardCoupon
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.model.SaleReturn
+import com.example.data.model.Shop2Payment
+import com.example.data.model.Shop2ShortageItem
 import com.example.data.model.StockOutEntry
+import com.example.data.model.StockTransfer
 import com.example.data.model.Supplier
 import kotlinx.coroutines.flow.Flow
 
@@ -1133,3 +1136,139 @@ interface CashBalancesDao {
     @Query("DELETE FROM cash_balances")
     suspend fun deleteAllBalances()
 }
+
+@Dao
+interface StockTransferDao {
+    @Query("SELECT * FROM stock_transfers WHERE isDeleted = 0 ORDER BY createdAt DESC")
+    fun getAllTransfers(): Flow<List<StockTransfer>>
+
+    @Query("SELECT * FROM stock_transfers WHERE isDeleted = 0 ORDER BY createdAt DESC")
+    suspend fun getAllTransfersSync(): List<StockTransfer>
+
+    @Query("SELECT * FROM stock_transfers WHERE id = :id AND isDeleted = 0 LIMIT 1")
+    suspend fun getTransferById(id: String): StockTransfer?
+
+    @Query("SELECT * FROM stock_transfers WHERE id = :id LIMIT 1")
+    suspend fun getTransferByIdIncludingDeleted(id: String): StockTransfer?
+
+    @Query("SELECT * FROM stock_transfers WHERE isDeleted = 0 AND needsSync = 1")
+    suspend fun getTransfersNeedingSync(): List<StockTransfer>
+
+    @Query("SELECT * FROM stock_transfers WHERE isDeleted = 1 AND needsSync = 1")
+    suspend fun getDeletedTransfersNeedingSync(): List<StockTransfer>
+
+    @Query("SELECT id FROM stock_transfers WHERE isDeleted = 1")
+    suspend fun getDeletedTransferIdsSync(): List<String>
+
+    @Query("SELECT COUNT(*) FROM stock_transfers WHERE needsSync = 1")
+    suspend fun countPendingSync(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTransfer(transfer: StockTransfer)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertTransfers(transfers: List<StockTransfer>)
+
+    @Query("DELETE FROM stock_transfers WHERE id = :id")
+    suspend fun deleteTransferFromSync(id: String)
+
+    @Query("DELETE FROM stock_transfers WHERE id IN (:ids)")
+    suspend fun deleteTransfersByIdsFromSync(ids: List<String>)
+
+    @Query("UPDATE stock_transfers SET needsSync = 1 WHERE isDeleted = 0")
+    suspend fun markAllTransfersNeedsSync(): Int
+
+    @Query("DELETE FROM stock_transfers")
+    suspend fun deleteAllTransfers()
+}
+
+@Dao
+interface Shop2PaymentDao {
+    @Query("SELECT * FROM shop2_payments WHERE isDeleted = 0 ORDER BY datetime DESC")
+    fun getAllPayments(): Flow<List<Shop2Payment>>
+
+    @Query("SELECT * FROM shop2_payments WHERE isDeleted = 0 ORDER BY datetime DESC")
+    suspend fun getAllPaymentsSync(): List<Shop2Payment>
+
+    @Query("SELECT * FROM shop2_payments WHERE id = :id AND isDeleted = 0 LIMIT 1")
+    suspend fun getPaymentById(id: String): Shop2Payment?
+
+    @Query("SELECT * FROM shop2_payments WHERE id = :id LIMIT 1")
+    suspend fun getPaymentByIdIncludingDeleted(id: String): Shop2Payment?
+
+    @Query("SELECT * FROM shop2_payments WHERE isDeleted = 0 AND needsSync = 1")
+    suspend fun getPaymentsNeedingSync(): List<Shop2Payment>
+
+    @Query("SELECT * FROM shop2_payments WHERE isDeleted = 1 AND needsSync = 1")
+    suspend fun getDeletedPaymentsNeedingSync(): List<Shop2Payment>
+
+    @Query("SELECT id FROM shop2_payments WHERE isDeleted = 1")
+    suspend fun getDeletedPaymentIdsSync(): List<String>
+
+    @Query("SELECT COUNT(*) FROM shop2_payments WHERE needsSync = 1")
+    suspend fun countPendingSync(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPayment(payment: Shop2Payment)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertPayments(payments: List<Shop2Payment>)
+
+    @Query("DELETE FROM shop2_payments WHERE id = :id")
+    suspend fun deletePaymentFromSync(id: String)
+
+    @Query("DELETE FROM shop2_payments WHERE id IN (:ids)")
+    suspend fun deletePaymentsByIdsFromSync(ids: List<String>)
+
+    @Query("UPDATE shop2_payments SET needsSync = 1 WHERE isDeleted = 0")
+    suspend fun markAllPaymentsNeedsSync(): Int
+
+    @Query("DELETE FROM shop2_payments")
+    suspend fun deleteAllPayments()
+}
+
+@Dao
+interface Shop2ShortageDao {
+    @Query("SELECT * FROM shop2_shortage_items WHERE isDeleted = 0 ORDER BY createdAt DESC")
+    fun getAllShortages(): Flow<List<Shop2ShortageItem>>
+
+    @Query("SELECT * FROM shop2_shortage_items WHERE isDeleted = 0 ORDER BY createdAt DESC")
+    suspend fun getAllShortagesSync(): List<Shop2ShortageItem>
+
+    @Query("SELECT * FROM shop2_shortage_items WHERE id = :id AND isDeleted = 0 LIMIT 1")
+    suspend fun getShortageById(id: String): Shop2ShortageItem?
+
+    @Query("SELECT * FROM shop2_shortage_items WHERE id = :id LIMIT 1")
+    suspend fun getShortageByIdIncludingDeleted(id: String): Shop2ShortageItem?
+
+    @Query("SELECT * FROM shop2_shortage_items WHERE isDeleted = 0 AND needsSync = 1")
+    suspend fun getShortagesNeedingSync(): List<Shop2ShortageItem>
+
+    @Query("SELECT * FROM shop2_shortage_items WHERE isDeleted = 1 AND needsSync = 1")
+    suspend fun getDeletedShortagesNeedingSync(): List<Shop2ShortageItem>
+
+    @Query("SELECT id FROM shop2_shortage_items WHERE isDeleted = 1")
+    suspend fun getDeletedShortageIdsSync(): List<String>
+
+    @Query("SELECT COUNT(*) FROM shop2_shortage_items WHERE needsSync = 1")
+    suspend fun countPendingSync(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertShortage(item: Shop2ShortageItem)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertShortages(items: List<Shop2ShortageItem>)
+
+    @Query("DELETE FROM shop2_shortage_items WHERE id = :id")
+    suspend fun deleteShortageFromSync(id: String)
+
+    @Query("DELETE FROM shop2_shortage_items WHERE id IN (:ids)")
+    suspend fun deleteShortagesByIdsFromSync(ids: List<String>)
+
+    @Query("UPDATE shop2_shortage_items SET needsSync = 1 WHERE isDeleted = 0")
+    suspend fun markAllShortagesNeedsSync(): Int
+
+    @Query("DELETE FROM shop2_shortage_items")
+    suspend fun deleteAllShortages()
+}
+

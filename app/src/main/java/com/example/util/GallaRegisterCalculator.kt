@@ -271,6 +271,7 @@ object GallaRegisterCalculator {
     const val MOVEMENT_CUSTOMER_ADVANCE = "CUSTOMER_ADVANCE"
     const val MOVEMENT_SUPPLIER_REFUND = "SUPPLIER_REFUND"
     const val MOVEMENT_FLOAT_IN = "FLOAT_IN"
+    const val MOVEMENT_SHOP2_CASH_IN = "SHOP2_CASH_IN"
 
     // Cash Out movement types
     const val MOVEMENT_PERSONAL_WITHDRAWAL = "PERSONAL_WITHDRAWAL"
@@ -306,7 +307,8 @@ object GallaRegisterCalculator {
             MOVEMENT_CASH_ADDED,
             MOVEMENT_BANK_WITHDRAWAL,
             MOVEMENT_CUSTOMER_ADVANCE,
-            MOVEMENT_SUPPLIER_REFUND -> true
+            MOVEMENT_SUPPLIER_REFUND,
+            MOVEMENT_SHOP2_CASH_IN -> true
             else -> false
         }
     }
@@ -334,6 +336,7 @@ object GallaRegisterCalculator {
             MOVEMENT_CUSTOMER_REFUND -> if (isBn) "কাস্টমার রিফান্ড (-)" else "Customer Refund (-)"
             MOVEMENT_UDHAR_GIVEN -> if (isBn) "নগদ ধার দেওয়া (-)" else "Cash Given / Udhar (-)"
             MOVEMENT_ADVANCE_RETURNED -> if (isBn) "অগ্রিম ফেরত (-)" else "Advance Returned (-)"
+            MOVEMENT_SHOP2_CASH_IN -> if (isBn) "দোকান ২ নগদ পেমেন্ট (+)" else "Shop 2 Cash Payment (+)"
             else -> type
         }
     }
@@ -1214,6 +1217,19 @@ object GallaRegisterCalculator {
                             category = GallaCategory.FLOAT_IN,
                             title = mv.note.trim().ifBlank { "Cash Added" },
                             subtitle = "Owner Cash Added$staffSuffix",
+                            timestampMillis = mv.datetime,
+                            amount = amt,
+                            isPositiveCashImpact = true
+                        )
+                    )
+                }
+                MOVEMENT_SHOP2_CASH_IN -> {
+                    floatInDrilldowns.add(
+                        GallaDrilldownItem(
+                            id = "mv_shop2_${mv.id}",
+                            category = GallaCategory.FLOAT_IN,
+                            title = mv.note.trim().ifBlank { "Shop 2 Cash Payment" },
+                            subtitle = "Shop 2 Cash In$staffSuffix",
                             timestampMillis = mv.datetime,
                             amount = amt,
                             isPositiveCashImpact = true

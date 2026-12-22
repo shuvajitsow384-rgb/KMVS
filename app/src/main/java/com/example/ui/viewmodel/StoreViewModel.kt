@@ -37,7 +37,10 @@ import com.example.data.model.RewardCoupon
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.model.SaleReturn
+import com.example.data.model.Shop2Payment
+import com.example.data.model.Shop2ShortageItem
 import com.example.data.model.StockOutEntry
+import com.example.data.model.StockTransfer
 import com.example.data.model.Supplier
 import com.example.data.repository.HeldBillResumeResult
 import com.example.data.repository.StoreRepository
@@ -102,8 +105,12 @@ import com.example.util.QuotaResetCalculator
 import com.example.util.RoundOffCalculator
 import com.example.util.RoundOffMode
 import com.example.util.SaleCostCalculator
+import com.example.util.Shop2AccountSummary
+import com.example.util.Shop2ReceivePaymentOption
 import com.example.util.SplitPaymentLogic
 import com.example.util.StaffAccessEngine
+import com.example.util.StockTransferEngine
+import com.example.util.StockTransferItemLine
 import com.example.util.SupplierCashPaymentPlan
 import com.example.util.SupplierPurchaseBillDraftState
 import com.example.util.TransferCloudCancelHandle
@@ -358,6 +365,21 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
 
     val loyaltyTransactions: StateFlow<List<LoyaltyTransaction>> = repository.loyaltyTransactions
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val stockTransfers: StateFlow<List<StockTransfer>> = repository.stockTransfers
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val shop2Payments: StateFlow<List<Shop2Payment>> = repository.shop2Payments
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val shop2Shortages: StateFlow<List<Shop2ShortageItem>> = repository.shop2Shortages
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val shop2AccountSummary: StateFlow<Shop2AccountSummary> = repository.shop2AccountSummary
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), Shop2AccountSummary())
+
+    private val _isShop2ActionInFlight = MutableStateFlow(false)
+    val isShop2ActionInFlight: StateFlow<Boolean> = _isShop2ActionInFlight.asStateFlow()
 
     private val _pinnedQuickProductIds = MutableStateFlow(
         StorePreferences.getPinnedQuickProductIds(application).toSet()
@@ -3357,6 +3379,191 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: Exception) {
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 onResult(Result.failure(e))
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Shop 2 Stock Transfers, Payments & Short/Damaged Actions
+    // -------------------------------------------------------------------------
+
+    fun sendStockTransfer(
+        transferId: String,
+        draftLines: List<StockTransferItemLine>,
+        note: String,
+        onResult: (Result<StockTransfer>) -> Unit = {}
+    ) {
+        if (_isShop2ActionInFlight.value) return
+        _isShop2ActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.sendStockTransfer(
+                    transferId = transferId,
+                    draftLines = draftLines,
+                    note = note,
+                    staffId = _activeStaffId.value,
+                    staffName = _activeStaffName.value
+                )
+                res.onSuccess { created ->
+                    val itemCount = StockTransferEngine.itemsFromJson(created.itemsJson).size
+                    logStaffActivity(
+                        "Sent Shop 2 transfer ${created.transferNumber} ($itemCount items, ₹${StockTransferEngine.formatRupees(created.sentTotalAmount)})",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _isShop2ActionInFlight.value = false
+            }
+        }
+    }
+
+    fun cancelStockTransfer(
+        transferId: String,
+        cancelReason: String = "",
+        onResult: (Result<StockTransfer>) -> Unit = {}
+    ) {
+        if (_isShop2ActionInFlight.value) return
+        _isShop2ActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.cancelStockTransfer(
+                    transferId = transferId,
+                    cancelReason = cancelReason
+                )
+                res.onSuccess { cancelled ->
+                    logStaffActivity(
+                        "Cancelled Shop 2 transfer ${cancelled.transferNumber} (stock returned)",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _isShop2ActionInFlight.value = false
+            }
+        }
+    }
+
+    fun receiveStockTransfer(
+        transferId: String,
+        receivedQtyByLineId: Map<String, Double>,
+        paymentOption: Shop2ReceivePaymentOption,
+        partPayAmount: Double,
+        note: String,
+        onResult: (Result<StockTransfer>) -> Unit = {}
+    ) {
+        if (_isShop2ActionInFlight.value) return
+        _isShop2ActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.receiveStockTransfer(
+                    transferId = transferId,
+                    receivedQtyByLineId = receivedQtyByLineId,
+                    paymentOption = paymentOption,
+                    partPayAmount = partPayAmount,
+                    note = note,
+                    staffId = _activeStaffId.value,
+                    staffName = _activeStaffName.value
+                )
+                res.onSuccess { received ->
+                    logStaffActivity(
+                        "Received Shop 2 transfer ${received.transferNumber}: Charged ₹${StockTransferEngine.formatRupees(received.receivedTotalAmount)} (Adv ₹${StockTransferEngine.formatRupees(received.advanceAppliedAmount)}, Cash ₹${StockTransferEngine.formatRupees(received.paidCashAmount)}, UPI ₹${StockTransferEngine.formatRupees(received.paidUpiAmount)}, Due ₹${StockTransferEngine.formatRupees(received.creditDueAmount)})",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _isShop2ActionInFlight.value = false
+            }
+        }
+    }
+
+    fun recordShop2Payment(
+        paymentId: String,
+        amount: Double,
+        paymentMode: String,
+        note: String,
+        onResult: (Result<Shop2Payment>) -> Unit = {}
+    ) {
+        if (_isShop2ActionInFlight.value) return
+        _isShop2ActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.recordShop2Payment(
+                    paymentId = paymentId,
+                    amount = amount,
+                    paymentMode = paymentMode,
+                    note = note,
+                    staffId = _activeStaffId.value,
+                    staffName = _activeStaffName.value
+                )
+                res.onSuccess { payment ->
+                    logStaffActivity(
+                        "Recorded Shop 2 ${payment.paymentKind} ₹${StockTransferEngine.formatRupees(payment.amount)} via ${payment.paymentMode}",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _isShop2ActionInFlight.value = false
+            }
+        }
+    }
+
+    fun reverseShop2Payment(
+        paymentId: String,
+        reverseReason: String,
+        onResult: (Result<Shop2Payment>) -> Unit = {}
+    ) {
+        if (_isShop2ActionInFlight.value) return
+        _isShop2ActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.reverseShop2Payment(
+                    paymentId = paymentId,
+                    reverseReason = reverseReason,
+                    reversedByName = _activeStaffName.value
+                )
+                res.onSuccess { reversed ->
+                    logStaffActivity(
+                        "Reversed Shop 2 ${reversed.paymentMode} payment ₹${StockTransferEngine.formatRupees(reversed.amount)} (${reversed.reverseReason})",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _isShop2ActionInFlight.value = false
+            }
+        }
+    }
+
+    fun resolveShop2Shortage(
+        shortageId: String,
+        writeOffAsLoss: Boolean,
+        resolutionNote: String,
+        onResult: (Result<Shop2ShortageItem>) -> Unit = {}
+    ) {
+        if (_isShop2ActionInFlight.value) return
+        _isShop2ActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.resolveShop2Shortage(
+                    shortageId = shortageId,
+                    writeOffAsLoss = writeOffAsLoss,
+                    resolutionNote = resolutionNote,
+                    staffId = _activeStaffId.value,
+                    staffName = _activeStaffName.value
+                )
+                res.onSuccess { resolved ->
+                    val actionWord = if (writeOffAsLoss) "Wrote off loss" else "Returned to stock"
+                    logStaffActivity(
+                        "$actionWord Shop 2 short/damaged: ${resolved.productName} (${resolved.shortQty} ${resolved.unitType}, ₹${StockTransferEngine.formatRupees(resolved.lossAmount)})",
+                        category = "INVENTORY"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _isShop2ActionInFlight.value = false
             }
         }
     }

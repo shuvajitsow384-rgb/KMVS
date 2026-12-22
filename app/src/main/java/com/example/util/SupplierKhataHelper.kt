@@ -278,6 +278,15 @@ object SupplierKhataHelper {
     }
 
     /**
+     * Display-only formatter for purchase unit prices with exactly 2 decimals
+     * (e.g., 4.166666666 -> "4.17", 12.0 -> "12.00") without altering stored precision.
+     */
+    fun formatUnitCostDisplay(cost: Double): String {
+        if (!cost.isFinite() || cost <= 0.0) return "0.00"
+        return LedgerCalculator.formatMoney(cost)
+    }
+
+    /**
      * Formats quantity with optional unit cleanly without trailing ".0" on whole numbers
      * (e.g., "12 pcs", "2.5 kg", "500 g", or "12" when unit is unknown).
      */

@@ -72,6 +72,7 @@ fun StockScreen(
     val allBatches by viewModel.allBatches.collectAsState()
     val syncStatus by viewModel.syncStatus.collectAsState()
     val lastSyncTime by viewModel.lastSyncTimestamp.collectAsState()
+    val shop2Summary by viewModel.shop2AccountSummary.collectAsState()
     val authCurrentUser by AuthManager.getInstance(context).currentUser.collectAsState()
     val currentUser = currentUserOverride ?: authCurrentUser
     val canViewCostPrice = currentUser?.canViewCostPrice != false
@@ -118,6 +119,7 @@ fun StockScreen(
     var showExpiryAlertDialog by remember { mutableStateOf(false) }
     var showOfflineSyncDialog by remember { mutableStateOf(false) }
     var showManageCategoriesDialog by remember { mutableStateOf(false) }
+    var showShop2HubDialog by rememberSaveable { mutableStateOf(false) }
     var categoryManagerFromProductForm by remember { mutableStateOf(false) }
     var categoryOverrideSignal by remember { mutableStateOf<Pair<Int, String>?>(null) }
     var categoryRenameSignal by remember { mutableStateOf<Triple<Int, String, String>?>(null) }
@@ -150,7 +152,8 @@ fun StockScreen(
         showEditPurchaseBillDialog ||
         showExpiryAlertDialog ||
         showOfflineSyncDialog ||
-        showManageCategoriesDialog
+        showManageCategoriesDialog ||
+        showShop2HubDialog
 
     DisposableEffect(isStockModalOpen) {
         HardwareScannerManager.setOtherTextFieldFocused("STOCK_MODAL", isStockModalOpen)
@@ -370,6 +373,14 @@ fun StockScreen(
             },
             onDeletePurchase = { pId -> viewModel.deletePurchase(pId) },
             onDismissRequest = { showPurchaseHistoryDialog = false }
+        )
+    }
+
+    if (showShop2HubDialog) {
+        Shop2TransferHubDialog(
+            viewModel = viewModel,
+            isBn = isBn,
+            onDismissRequest = { showShop2HubDialog = false }
         )
     }
 
@@ -1690,6 +1701,89 @@ fun StockScreen(
                                     selectedLabelColor = Color.White
                                 ),
                                 shape = RoundedCornerShape(12.dp)
+                            )
+                        }
+                    }
+                }
+
+                item { Spacer(modifier = Modifier.height(8.dp)) }
+
+                // Shop 2 Stock Transfer entry banner
+                item(key = "stock_shop2_transfer_entry") {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.appColors.cardSurface,
+                        border = BorderStroke(1.dp, MaterialTheme.appColors.cardBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp)
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { showShop2HubDialog = true }
+                            .testTag("stock_shop2_transfer_button")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = MaterialTheme.appColors.bottomBarSelectedPill,
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            Icons.Default.LocalShipping,
+                                            contentDescription = "Stock Transfer to Shop 2",
+                                            tint = MaterialTheme.appColors.navyPrimary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column {
+                                    Text(
+                                        text = if (isBn) "দোকান ২-এ স্টক ট্রান্সফার" else "Stock Transfer to Shop 2",
+                                        fontSize = adaptiveBodySize(13.sp, 14.sp),
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.appColors.navyPrimary
+                                    )
+                                    val subLine = buildList {
+                                        if (shop2Summary.inTransitCount > 0) {
+                                            add(if (isBn) "${shop2Summary.inTransitCount} টি পথে" else "${shop2Summary.inTransitCount} In Transit")
+                                        }
+                                        if (shop2Summary.pendingShortagesCount > 0) {
+                                            add(if (isBn) "${shop2Summary.pendingShortagesCount} টি ঘাটতি" else "${shop2Summary.pendingShortagesCount} Short/Dmg")
+                                        }
+                                        if (shop2Summary.dueAmount > 0.005) {
+                                            add("Due ₹${com.example.util.StockTransferEngine.formatRupees(shop2Summary.dueAmount)}")
+                                        } else if (shop2Summary.advanceLeft > 0.005) {
+                                            add("Adv ₹${com.example.util.StockTransferEngine.formatRupees(shop2Summary.advanceLeft)}")
+                                        }
+                                    }.joinToString(" • ").ifBlank {
+                                        if (isBn) "স্টক পাঠান, রিসিভ ও হিসাব দেখুন" else "Send stock, receive & manage Shop 2 account"
+                                    }
+                                    Text(
+                                        text = subLine,
+                                        fontSize = 11.sp,
+                                        color = MaterialTheme.appColors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowForward,
+                                contentDescription = "Open Shop 2 Transfer",
+                                tint = MaterialTheme.appColors.navyPrimary,
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }

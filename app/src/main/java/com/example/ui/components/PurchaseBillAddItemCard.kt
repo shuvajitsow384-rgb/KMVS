@@ -394,7 +394,7 @@ fun PurchaseBillAddItemCard(
                                         Spacer(modifier = Modifier.height(3.dp))
                                         val mrpText = if (prod.mrp > 0.0) "₹${ProductFormValidator.formatCleanNumber(prod.mrp)}" else "—"
                                         val sellText = if (prod.sellingPrice > 0.0) "₹${ProductFormValidator.formatCleanNumber(prod.sellingPrice)}" else "—"
-                                        val costText = if (prod.costPrice > 0.0) "₹${PurchaseBillHelper.formatCostNumber(prod.costPrice)}" else "—"
+                                        val costText = if (prod.costPrice > 0.0) "₹${com.example.utils.LedgerCalculator.formatMoney(prod.costPrice)}" else "—"
                                         Text(
                                             text = "Cost: $costText  •  MRP: $mrpText  •  Sell: $sellText",
                                             fontSize = 11.sp,
@@ -847,7 +847,7 @@ fun PurchaseBillAddItemCard(
                                     }
 
                                     val qtyLabel = PurchaseBillHelper.formatQtyInput(item.quantity, draft.unitType).ifEmpty { "0" }
-                                    val costLabel = PurchaseBillHelper.formatCostNumber(item.unitCost).ifEmpty { "0" }
+                                    val costLabel = com.example.utils.LedgerCalculator.formatMoney(item.unitCost)
                                     val mrpLabel = if (draft.newMrp > 0.0) "MRP ₹${PurchaseBillHelper.formatInputNumber(draft.newMrp)}" else null
                                     val sellLabel = if (draft.newSellingPrice > 0.0) "Sell ₹${PurchaseBillHelper.formatInputNumber(draft.newSellingPrice)}" else null
                                     val metaParts = listOfNotNull(

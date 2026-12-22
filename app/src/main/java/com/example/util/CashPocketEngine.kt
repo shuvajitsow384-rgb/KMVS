@@ -137,6 +137,12 @@ object CashLedgerIds {
 
     fun claimUpi(claimId: String): String =
         "claim_upi_${clean(claimId)}"
+
+    fun shop2PaymentCash(paymentId: String): String =
+        "shop2_cash_${clean(paymentId)}"
+
+    fun shop2PaymentBank(paymentId: String): String =
+        "shop2_bank_${clean(paymentId)}"
 }
 
 data class SupplierCashPaymentPlan(
