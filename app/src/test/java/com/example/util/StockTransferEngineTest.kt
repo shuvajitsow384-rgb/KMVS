@@ -4,6 +4,7 @@ import com.example.data.firestore.FirestoreDocMappers
 import com.example.data.model.CashDrawerMovement
 import com.example.data.model.Product
 import com.example.data.model.ProductBatch
+import com.example.data.model.Shop2Charge
 import com.example.data.model.Shop2Payment
 import com.example.data.model.Shop2ShortageItem
 import com.example.data.model.StockTransfer
@@ -323,5 +324,202 @@ class StockTransferEngineTest {
         )
         assertTrue(statement.contains("Net Due from Shop 2: ₹400"))
         assertTrue(statement.contains("ST-261221-ABCD"))
+    }
+
+    @Test
+    fun computeShop2AccountSummary_andTimeline_includeOpeningDueCashGivenAndRunningBalances() {
+        val tBase = 1_700_000_000_000L
+        val charges = listOf(
+            Shop2Charge(
+                id = "c-open",
+                entryKind = Shop2ChargeKind.OPENING_DUE,
+                sourcePocket = Shop2ChargeSource.NONE,
+                amount = 5000.0,
+                datetime = tBase,
+                note = "Old ledger"
+            ),
+            Shop2Charge(
+                id = "c-cash",
+                entryKind = Shop2ChargeKind.CASH_GIVEN,
+                sourcePocket = Shop2ChargeSource.DRAWER,
+                amount = 1000.0,
+                datetime = tBase + 20_000L,
+                note = "Change cash"
+            ),
+            Shop2Charge(
+                id = "c-rev",
+                entryKind = Shop2ChargeKind.CASH_GIVEN,
+                sourcePocket = Shop2ChargeSource.BANK,
+                amount = 999.0,
+                datetime = tBase + 25_000L,
+                isReversed = true,
+                reverseReason = "Mistake"
+            )
+        )
+        val transfers = listOf(
+            StockTransfer(
+                id = "t-rec",
+                transferNumber = "ST-101",
+                status = StockTransferStatus.RECEIVED,
+                sentTotalAmount = 2000.0,
+                receivedTotalAmount = 2000.0,
+                createdAt = tBase + 10_000L,
+                receivedAt = tBase + 10_000L
+            ),
+            StockTransfer(
+                id = "t-cancel",
+                transferNumber = "ST-102",
+                status = StockTransferStatus.CANCELLED,
+                sentTotalAmount = 600.0,
+                createdAt = tBase + 15_000L,
+                cancelledAt = tBase + 15_000L,
+                updatedAt = tBase + 15_000L
+            )
+        )
+        val payments = listOf(
+            Shop2Payment(
+                id = "p-1",
+                amount = 3500.0,
+                paymentMode = Shop2PaymentMode.CASH,
+                paymentKind = Shop2PaymentKind.DUE_SETTLEMENT,
+                datetime = tBase + 30_000L
+            )
+        )
+
+        val summary = StockTransferEngine.computeShop2AccountSummary(transfers, payments, emptyList(), charges)
+        assertEquals(5000.0, summary.totalOpeningDue, 0.001)
+        assertEquals(1000.0, summary.totalMoneyGiven, 0.001)
+        assertEquals(2000.0, summary.totalReceivedCharged, 0.001)
+        assertEquals(3500.0, summary.totalValidPayments, 0.001)
+        // 5000 + 2000 + 1000 - 3500 = 4500
+        assertEquals(4500.0, summary.dueAmount, 0.001)
+
+        val timeline = StockTransferEngine.buildShop2HistoryTimeline(
+            transfers = transfers,
+            payments = payments,
+            shortages = emptyList(),
+            charges = charges,
+            shop2Name = "Branch Two",
+            isBn = false
+        )
+        // Descending order: payment (30s) -> reversed charge (25s) -> cash given (20s) -> cancelled (15s) -> received (10s) -> opening (0s)
+        assertEquals(6, timeline.size)
+        assertEquals(4500.0, timeline[0].runningBalanceAfter!!, 0.001)
+        assertNull(timeline[1].runningBalanceAfter) // reversed charge doesn't affect running balance
+        assertEquals(8000.0, timeline[2].runningBalanceAfter!!, 0.001)
+        assertNull(timeline[3].runningBalanceAfter) // cancelled transfer doesn't affect running balance
+        assertEquals(7000.0, timeline[4].runningBalanceAfter!!, 0.001)
+        assertEquals(5000.0, timeline[5].runningBalanceAfter!!, 0.001)
+    }
+
+    @Test
+    fun gallaRegisterCalculator_deductsShop2CashOutFromExpectedCashOnly() {
+        val nowMs = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 21, 16, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        val dayStart = PnlCalculations.startOfTodayMillis(nowMs)
+
+        val cashIn = CashDrawerMovement(
+            id = "mv-in",
+            datetime = dayStart + 10_000L,
+            type = GallaRegisterCalculator.MOVEMENT_FLOAT_IN,
+            amount = 2000.0,
+            pocket = CashPocket.DRAWER.key
+        )
+        val shop2Out = CashDrawerMovement(
+            id = StockTransferEngine.gallaMovementIdForCharge("chg-1"),
+            datetime = dayStart + 20_000L,
+            type = GallaRegisterCalculator.MOVEMENT_SHOP2_CASH_OUT,
+            amount = 650.0,
+            note = "Given to Branch 2",
+            pocket = CashPocket.DRAWER.key
+        )
+
+        val summary = GallaRegisterCalculator.calculateLiveSummary(
+            sales = emptyList(),
+            saleItems = emptyList(),
+            saleReturns = emptyList(),
+            returnItems = emptyList(),
+            products = emptyList(),
+            ledgerEntries = emptyList(),
+            expenses = emptyList(),
+            purchases = emptyList(),
+            salaryPayments = emptyList(),
+            movements = listOf(cashIn, shop2Out),
+            closings = emptyList(),
+            nowMillis = nowMs
+        )
+
+        assertEquals(0.0, summary.cashExpensesTotal, 0.001)
+        assertEquals(650.0, summary.shop2CashOutTotal, 0.001)
+        assertEquals(650.0, summary.totalCashOut, 0.001)
+        assertEquals(1350.0, summary.expectedCash, 0.001)
+    }
+
+    @Test
+    fun dateRangePhoneNormalizationSingleSlipAndChargeMapper_workCorrectly() {
+        assertEquals("919876543210", StockTransferEngine.normalizeWhatsAppPhone("98765 43210"))
+        assertEquals("919876543210", StockTransferEngine.normalizeWhatsAppPhone("09876543210"))
+        assertEquals("", StockTransferEngine.normalizeWhatsAppPhone("12345"))
+
+        val nowMs = Calendar.getInstance().apply {
+            set(2026, Calendar.DECEMBER, 22, 12, 0, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+        assertTrue(StockTransferEngine.matchesDateRange(nowMs, Shop2DateFilter.TODAY, nowMs = nowMs))
+        assertFalse(StockTransferEngine.matchesDateRange(nowMs - 2L * 86_400_000L, Shop2DateFilter.TODAY, nowMs = nowMs))
+        assertTrue(StockTransferEngine.matchesDateRange(nowMs - 5L * 86_400_000L, Shop2DateFilter.LAST_7_DAYS, nowMs = nowMs))
+
+        val transfer = StockTransfer(
+            id = "tr-slip",
+            transferNumber = "ST-SLIP-1",
+            status = StockTransferStatus.RECEIVED,
+            itemsJson = StockTransferEngine.itemsToJson(
+                listOf(
+                    StockTransferItemLine(
+                        lineId = "l1",
+                        productId = "p1",
+                        productName = "Badam Tea",
+                        unitType = "piece",
+                        sentQty = 5.0,
+                        receivedQty = 4.0,
+                        shortQty = 1.0,
+                        unitPrice = 10.0,
+                        sentTotal = 50.0,
+                        receivedTotal = 40.0,
+                        shortTotal = 10.0
+                    )
+                )
+            ),
+            sentTotalAmount = 50.0,
+            receivedTotalAmount = 40.0,
+            shortTotalAmount = 10.0,
+            paidCashAmount = 40.0
+        )
+        val slip = StockTransferEngine.formatSingleTransferSlip(
+            storeName = "Kali Mata Store",
+            shop2Name = "Branch Cafe",
+            transfer = transfer
+        )
+        assertTrue(slip.contains("Kali Mata Store → Branch Cafe"))
+        assertTrue(slip.contains("ST-SLIP-1"))
+        assertTrue(slip.contains("Badam Tea"))
+        assertTrue(slip.contains("Received Bill: ₹40"))
+
+        val chargeMap = mapOf<String, Any?>(
+            "id" to "chg-map-1",
+            "entryKind" to Shop2ChargeKind.OPENING_DUE,
+            "sourcePocket" to Shop2ChargeSource.NONE,
+            "amount" to 1250.0,
+            "datetime" to 1700000000000L,
+            "note" to "Old khata",
+            "isReversed" to false,
+            "updatedAt" to 1700000001000L
+        )
+        val mapped = FirestoreDocMappers.mapToShop2Charge("chg-map-1", chargeMap)
+        assertNotNull(mapped)
+        assertEquals(1250.0, mapped!!.amount, 0.001)
+        assertEquals(Shop2ChargeKind.OPENING_DUE, mapped.entryKind)
     }
 }

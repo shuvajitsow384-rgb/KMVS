@@ -384,7 +384,7 @@ service cloud.firestore {
           'employee_salary_dues', 'employee_salary_payments', 'employee_advances',
           'cloud_backups', 'cloud_backup_snapshots', 'financial_reports',
           'cash_register_closings', 'cash_drawer_movements', 'reward_coupons', 'loyalty_transactions',
-          'stock_transfers', 'shop2_payments', 'shop2_shortages'
+          'stock_transfers', 'shop2_payments', 'shop2_shortages', 'shop2_charges'
         ] && (
           (request.method == 'list' && col != 'public_bills') ||
           request.method == 'get' ||
@@ -420,6 +420,7 @@ service cloud.firestore {
               (!('type' in request.resource.data) || request.resource.data.type in [
                 'FLOAT_IN', 'CASH_DROP', 'OWNER_DRAWING',
                 'CASH_ADDED', 'BANK_WITHDRAWAL', 'CUSTOMER_ADVANCE', 'SUPPLIER_REFUND', 'SHOP2_CASH_IN',
+                'SHOP2_CASH_OUT',
                 'PERSONAL_WITHDRAWAL', 'BANK_DEPOSIT', 'CUSTOMER_REFUND', 'CREDIT_GIVEN', 'UDHAR_GIVEN', 'ADVANCE_RETURNED'
               ]) &&
               (!('pocket' in request.resource.data) || request.resource.data.pocket in ['DRAWER', 'RESERVE', 'BANK']) &&
@@ -451,7 +452,14 @@ service cloud.firestore {
               (!('shortQty' in request.resource.data) || (request.resource.data.shortQty is number && request.resource.data.shortQty >= 0)) &&
               (!('isDeleted' in request.resource.data) || request.resource.data.isDeleted is bool) &&
               (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is number || request.resource.data.updatedAt is timestamp)) ||
-            !(col in ['product_full_images', 'public_catalog', 'products', 'ledger_entries', 'held_bills', 'sales', 'cash_register_closings', 'cash_drawer_movements', 'reward_coupons', 'loyalty_transactions', 'stock_transfers', 'shop2_payments', 'shop2_shortages'])
+            (col == 'shop2_charges' &&
+              (!('entryKind' in request.resource.data) || request.resource.data.entryKind in ['OPENING_DUE', 'CASH_GIVEN']) &&
+              (!('sourcePocket' in request.resource.data) || request.resource.data.sourcePocket in ['NONE', 'DRAWER', 'BANK', 'RESERVE', 'OUTSIDE']) &&
+              (!('amount' in request.resource.data) || (request.resource.data.amount is number && request.resource.data.amount >= 0)) &&
+              (!('isReversed' in request.resource.data) || request.resource.data.isReversed is bool) &&
+              (!('isDeleted' in request.resource.data) || request.resource.data.isDeleted is bool) &&
+              (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is number || request.resource.data.updatedAt is timestamp)) ||
+            !(col in ['product_full_images', 'public_catalog', 'products', 'ledger_entries', 'held_bills', 'sales', 'cash_register_closings', 'cash_drawer_movements', 'reward_coupons', 'loyalty_transactions', 'stock_transfers', 'shop2_payments', 'shop2_shortages', 'shop2_charges'])
           ))
         ))
       );

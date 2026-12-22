@@ -211,6 +211,8 @@ fun KhataScreen(
     val cashRegisterClosings by viewModel.cashRegisterClosings.collectAsState()
     val cashDrawerMovements by viewModel.cashDrawerMovements.collectAsState()
     val shop2Summary by viewModel.shop2AccountSummary.collectAsState()
+    val storeInfo by com.example.data.store.StoreInfoManager.state.collectAsState()
+    val shop2DisplayName = storeInfo.shop2Name.trim().ifBlank { if (isBn) "দোকান ২" else "Shop 2" }
     val reserveAvailable = cashBalances?.reserveBalance ?: 0.0
     val drawerAvailable = remember(
         cashLedgerEntries,
@@ -663,18 +665,18 @@ fun KhataScreen(
                             .testTag("khata_shop2_transfer_button")
                     ) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.LocalShipping,
-                                contentDescription = "Open Shop 2 Transfer",
+                                contentDescription = "Open $shop2DisplayName Transfer",
                                 tint = MaterialTheme.appColors.navyPrimary,
                                 modifier = Modifier.size(18.dp)
                             )
                             Text(
-                                text = if (isBn) "দোকান ২" else "Shop 2 Transfer",
+                                text = if (isBn) shop2DisplayName else "$shop2DisplayName Transfer",
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.appColors.navyPrimary

@@ -21,7 +21,8 @@ object IncrementalSyncWatermarkLogic {
         LOYALTY_TRANSACTIONS("loyalty_transactions"),
         STOCK_TRANSFERS("stock_transfers"),
         SHOP2_PAYMENTS("shop2_payments"),
-        SHOP2_SHORTAGES("shop2_shortages")
+        SHOP2_SHORTAGES("shop2_shortages"),
+        SHOP2_CHARGES("shop2_charges")
     }
 
     data class IncrementalQueryPlan(

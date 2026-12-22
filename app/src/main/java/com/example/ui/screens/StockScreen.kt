@@ -73,6 +73,8 @@ fun StockScreen(
     val syncStatus by viewModel.syncStatus.collectAsState()
     val lastSyncTime by viewModel.lastSyncTimestamp.collectAsState()
     val shop2Summary by viewModel.shop2AccountSummary.collectAsState()
+    val storeInfo by com.example.data.store.StoreInfoManager.state.collectAsState()
+    val shop2DisplayName = storeInfo.shop2Name.trim().ifBlank { if (isBn) "দোকান ২" else "Shop 2" }
     val authCurrentUser by AuthManager.getInstance(context).currentUser.collectAsState()
     val currentUser = currentUserOverride ?: authCurrentUser
     val canViewCostPrice = currentUser?.canViewCostPrice != false
@@ -1750,7 +1752,7 @@ fun StockScreen(
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Column {
                                     Text(
-                                        text = if (isBn) "দোকান ২-এ স্টক ট্রান্সফার" else "Stock Transfer to Shop 2",
+                                        text = if (isBn) "$shop2DisplayName-এ স্টক ট্রান্সফার" else "Stock Transfer to $shop2DisplayName",
                                         fontSize = adaptiveBodySize(13.sp, 14.sp),
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.appColors.navyPrimary
@@ -1768,7 +1770,7 @@ fun StockScreen(
                                             add("Adv ₹${com.example.util.StockTransferEngine.formatRupees(shop2Summary.advanceLeft)}")
                                         }
                                     }.joinToString(" • ").ifBlank {
-                                        if (isBn) "স্টক পাঠান, রিসিভ ও হিসাব দেখুন" else "Send stock, receive & manage Shop 2 account"
+                                        if (isBn) "স্টক পাঠান, রিসিভ ও হিসাব দেখুন" else "Send stock, receive & manage $shop2DisplayName account"
                                     }
                                     Text(
                                         text = subLine,

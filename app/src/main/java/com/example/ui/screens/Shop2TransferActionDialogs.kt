@@ -101,6 +101,7 @@ private data class DraftLineInput(
 @Composable
 fun NewStockTransferDialog(
     products: List<Product>,
+    shop2Name: String = "Shop 2",
     isBusy: Boolean,
     isBn: Boolean,
     onDismiss: () -> Unit,
@@ -237,7 +238,7 @@ fun NewStockTransferDialog(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (isBn) "দোকান ২-এ স্টক পাঠান" else "New Stock Transfer to Shop 2",
+                                text = if (isBn) "$shop2Name-এ স্টক পাঠান" else "New Stock Transfer to $shop2Name",
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.Bold,
                                 color = appColors.navyPrimary
@@ -395,8 +396,9 @@ fun NewStockTransferDialog(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column {
+                                    val itemUnit = if (draftInputs.size == 1) "item" else "items"
                                     Text(
-                                        text = if (isBn) "মোট (${draftInputs.size} আইটেম)" else "Total (${draftInputs.size} items)",
+                                        text = if (isBn) "মোট (${draftInputs.size} আইটেম)" else "Total (${draftInputs.size} $itemUnit)",
                                         fontSize = 12.sp,
                                         color = appColors.textSecondary
                                     )
@@ -1108,6 +1110,7 @@ fun ReceiveStockTransferDialog(
 @Composable
 fun RecordShop2PaymentDialog(
     accountSummary: Shop2AccountSummary,
+    shop2Name: String = "Shop 2",
     isBusy: Boolean,
     isBn: Boolean,
     onDismiss: () -> Unit,
@@ -1126,7 +1129,7 @@ fun RecordShop2PaymentDialog(
         onDismissRequest = { if (!isBusy) onDismiss() },
         title = {
             Text(
-                text = if (isBn) "দোকান ২ পেমেন্ট / অগ্রিম জমা" else "Shop 2 Payment / Advance",
+                text = if (isBn) "$shop2Name পেমেন্ট / অগ্রিম জমা" else "$shop2Name Payment / Advance",
                 fontWeight = FontWeight.Bold
             )
         },
@@ -1287,6 +1290,7 @@ fun CancelStockTransferConfirmDialog(
 @Composable
 fun ReverseShop2PaymentConfirmDialog(
     payment: Shop2Payment,
+    shop2Name: String = "Shop 2",
     isBusy: Boolean,
     isBn: Boolean,
     onDismiss: () -> Unit,
@@ -1300,9 +1304,9 @@ fun ReverseShop2PaymentConfirmDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = if (isBn) {
-                        "₹${StockTransferEngine.formatRupees(payment.amount)} (${payment.paymentMode}) রিভার্স করলে গল্লা/ব্যাংক ব্যালেন্স এবং দোকান ২-এর হিসাব আপডেট হবে।"
+                        "₹${StockTransferEngine.formatRupees(payment.amount)} (${payment.paymentMode}) রিভার্স করলে গল্লা/ব্যাংক ব্যালেন্স এবং $shop2Name-এর হিসাব আপডেট হবে।"
                     } else {
-                        "Reversing ₹${StockTransferEngine.formatRupees(payment.amount)} (${payment.paymentMode}) will undo its Daily Galla / UPI Bank entry and update Shop 2's balance."
+                        "Reversing ₹${StockTransferEngine.formatRupees(payment.amount)} (${payment.paymentMode}) will undo its Daily Galla / UPI Bank entry and update $shop2Name's balance."
                     },
                     fontSize = 13.sp
                 )

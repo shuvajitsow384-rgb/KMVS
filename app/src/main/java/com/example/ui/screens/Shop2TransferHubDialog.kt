@@ -2,45 +2,38 @@ package com.example.ui.screens
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.Payments
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Undo
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -48,6 +41,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -59,17 +53,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.data.model.Shop2Charge
 import com.example.data.model.Shop2Payment
 import com.example.data.model.Shop2ShortageItem
 import com.example.data.model.StockTransfer
@@ -79,17 +72,16 @@ import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
 import com.example.ui.viewmodel.StoreViewModel
 import com.example.util.Shop2AccountSummary
-import com.example.util.Shop2PaymentKind
-import com.example.util.Shop2PaymentMode
+import com.example.util.Shop2ChargeKind
+import com.example.util.Shop2DateFilter
 import com.example.util.Shop2ShortageResolution
-import com.example.util.StockOutAccountingHelper
 import com.example.util.StockTransferEngine
 import com.example.util.StockTransferStatus
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun Shop2TransferHubDialog(
     viewModel: StoreViewModel,
@@ -103,45 +95,178 @@ fun Shop2TransferHubDialog(
     val transfers by viewModel.stockTransfers.collectAsState()
     val payments by viewModel.shop2Payments.collectAsState()
     val shortages by viewModel.shop2Shortages.collectAsState()
+    val charges by viewModel.shop2Charges.collectAsState()
     val summary by viewModel.shop2AccountSummary.collectAsState()
     val products by viewModel.products.collectAsState()
+    val cashBalances by viewModel.cashBalances.collectAsState()
+    val cashLedgerEntries by viewModel.cashLedgerEntries.collectAsState()
+    val cashRegisterClosings by viewModel.cashRegisterClosings.collectAsState()
+    val cashDrawerMovements by viewModel.cashDrawerMovements.collectAsState()
+    val purchases by viewModel.purchases.collectAsState()
+    val expenses by viewModel.expenses.collectAsState()
+    val sales by viewModel.sales.collectAsState()
     val isBusy by viewModel.isShop2ActionInFlight.collectAsState()
     val storeInfo by StoreInfoManager.state.collectAsState()
 
-    var activeTab by remember { mutableIntStateOf(0) } // 0 = Transfers, 1 = Payments, 2 = Short/Damaged
+    val shop2Name = storeInfo.shop2Name.trim().ifBlank { if (isBn) "দোকান ২" else "Shop 2" }
+    val shop2Phone = storeInfo.shop2Phone.trim()
+    val drawerAvailable = remember(
+        cashLedgerEntries,
+        cashRegisterClosings,
+        cashDrawerMovements,
+        purchases,
+        expenses,
+        sales
+    ) {
+        viewModel.buildLiveGallaSummary().expectedCash
+    }
+    val bankAvailable = cashBalances?.bankBalance ?: 0.0
+    val reserveAvailable = cashBalances?.reserveBalance ?: 0.0
+
+    var activeTab by remember { mutableIntStateOf(0) } // 0=All History, 1=Transfers, 2=Pay & Cash, 3=Short/Dmg
     var transferStatusFilter by remember { mutableStateOf("ALL") }
+    var searchQuery by remember { mutableStateOf("") }
+    var dateFilter by remember { mutableStateOf(Shop2DateFilter.ALL) }
+    var customStartMs by remember { mutableStateOf<Long?>(null) }
+    var customEndMs by remember { mutableStateOf<Long?>(null) }
     var selectedTransferId by remember { mutableStateOf<String?>(null) }
 
     var showNewTransferDialog by remember { mutableStateOf(false) }
     var showPaymentDialog by remember { mutableStateOf(false) }
+    var showChargeDialog by remember { mutableStateOf(false) }
+    var showEditProfileDialog by remember { mutableStateOf(false) }
+    var showCustomDateDialog by remember { mutableStateOf(false) }
     var transferToReceive by remember { mutableStateOf<StockTransfer?>(null) }
     var transferToCancel by remember { mutableStateOf<StockTransfer?>(null) }
     var paymentToReverse by remember { mutableStateOf<Shop2Payment?>(null) }
+    var chargeToReverse by remember { mutableStateOf<Shop2Charge?>(null) }
     var shortageToResolve by remember { mutableStateOf<Shop2ShortageItem?>(null) }
 
-    val filteredTransfers = remember(transfers, transferStatusFilter) {
-        when (transferStatusFilter) {
-            StockTransferStatus.IN_TRANSIT -> transfers.filter { it.status == StockTransferStatus.IN_TRANSIT }
-            StockTransferStatus.RECEIVED -> transfers.filter { it.status == StockTransferStatus.RECEIVED }
-            StockTransferStatus.CANCELLED -> transfers.filter { it.status == StockTransferStatus.CANCELLED }
-            else -> transfers
+    val fullHistoryTimeline = remember(transfers, payments, shortages, charges, shop2Name, isBn) {
+        StockTransferEngine.buildShop2HistoryTimeline(
+            transfers = transfers,
+            payments = payments,
+            shortages = shortages,
+            charges = charges,
+            shop2Name = shop2Name,
+            isBn = isBn
+        )
+    }
+
+    val filteredHistory = remember(fullHistoryTimeline, searchQuery, dateFilter, customStartMs, customEndMs) {
+        val q = searchQuery.trim()
+        fullHistoryTimeline.filter { entry ->
+            val inDate = StockTransferEngine.matchesDateRange(
+                timestampMs = entry.timestampMs,
+                filter = dateFilter,
+                customStartMs = customStartMs,
+                customEndMs = customEndMs
+            )
+            if (!inDate) return@filter false
+            if (q.isBlank()) return@filter true
+            entry.title.contains(q, ignoreCase = true) ||
+                entry.subtitle.contains(q, ignoreCase = true) ||
+                entry.note.contains(q, ignoreCase = true) ||
+                entry.statusBadge.contains(q, ignoreCase = true) ||
+                entry.cashEffectLabel.contains(q, ignoreCase = true) ||
+                StockTransferEngine.formatRupees(abs(entry.signedDueDelta)).contains(q) ||
+                (entry.sourceTransfer?.let { tr ->
+                    StockTransferEngine.itemsFromJson(tr.itemsJson).any { it.productName.contains(q, ignoreCase = true) }
+                } == true)
         }
+    }
+
+    val filteredTransfers = remember(transfers, transferStatusFilter, searchQuery, dateFilter, customStartMs, customEndMs) {
+        val q = searchQuery.trim()
+        transfers.filter { tr ->
+            if (tr.isDeleted) return@filter false
+            val matchesStatus = when (transferStatusFilter) {
+                StockTransferStatus.IN_TRANSIT -> tr.status == StockTransferStatus.IN_TRANSIT
+                StockTransferStatus.RECEIVED -> tr.status == StockTransferStatus.RECEIVED
+                StockTransferStatus.CANCELLED -> tr.status == StockTransferStatus.CANCELLED
+                else -> true
+            }
+            if (!matchesStatus) return@filter false
+            val inDate = StockTransferEngine.matchesDateRange(tr.createdAt, dateFilter, customStartMs, customEndMs)
+            if (!inDate) return@filter false
+            if (q.isBlank()) return@filter true
+            tr.transferNumber.contains(q, ignoreCase = true) ||
+                tr.note.contains(q, ignoreCase = true) ||
+                tr.staffName.contains(q, ignoreCase = true) ||
+                StockTransferEngine.formatRupees(tr.sentTotalAmount).contains(q) ||
+                StockTransferEngine.itemsFromJson(tr.itemsJson).any { it.productName.contains(q, ignoreCase = true) }
+        }
+    }
+
+    val filteredMoneyRows = remember(payments, charges, searchQuery, dateFilter, customStartMs, customEndMs, isBn) {
+        val q = searchQuery.trim()
+        val pRows = payments.filter { !it.isDeleted }.mapNotNull { pay ->
+            if (!StockTransferEngine.matchesDateRange(pay.datetime, dateFilter, customStartMs, customEndMs)) return@mapNotNull null
+            if (q.isNotBlank()) {
+                val matches = pay.note.contains(q, ignoreCase = true) ||
+                    pay.transferNumber.contains(q, ignoreCase = true) ||
+                    pay.paymentMode.contains(q, ignoreCase = true) ||
+                    pay.staffName.contains(q, ignoreCase = true) ||
+                    StockTransferEngine.formatRupees(pay.amount).contains(q) ||
+                    "payment".contains(q, ignoreCase = true)
+                if (!matches) return@mapNotNull null
+            }
+            Shop2MoneyRow.PaymentIn(pay)
+        }
+        val cRows = charges.filter { !it.isDeleted }.mapNotNull { chg ->
+            if (!StockTransferEngine.matchesDateRange(chg.datetime, dateFilter, customStartMs, customEndMs)) return@mapNotNull null
+            if (q.isNotBlank()) {
+                val kindLabel = if (chg.entryKind.equals(Shop2ChargeKind.OPENING_DUE, ignoreCase = true)) {
+                    "opening due old balance"
+                } else {
+                    "money cash given"
+                }
+                val pocketLabel = StockTransferEngine.chargeSourceLabel(chg.sourcePocket, isBn)
+                val matches = chg.note.contains(q, ignoreCase = true) ||
+                    chg.staffName.contains(q, ignoreCase = true) ||
+                    pocketLabel.contains(q, ignoreCase = true) ||
+                    kindLabel.contains(q, ignoreCase = true) ||
+                    StockTransferEngine.formatRupees(chg.amount).contains(q)
+                if (!matches) return@mapNotNull null
+            }
+            Shop2MoneyRow.ChargeOut(chg)
+        }
+        (pRows + cRows).sortedByDescending { it.sortTimestamp }
+    }
+
+    val filteredShortages = remember(shortages, searchQuery) {
+        val q = searchQuery.trim()
+        shortages.filter { sh ->
+            if (sh.isDeleted) return@filter false
+            if (q.isBlank()) return@filter true
+            sh.productName.contains(q, ignoreCase = true) ||
+                sh.transferNumber.contains(q, ignoreCase = true) ||
+                sh.resolutionNote.contains(q, ignoreCase = true)
+        }.sortedWith(
+            compareBy<Shop2ShortageItem> { it.resolutionStatus != Shop2ShortageResolution.PENDING }
+                .thenByDescending { it.createdAt }
+        )
     }
 
     val selectedTransfer = remember(transfers, selectedTransferId, filteredTransfers) {
         transfers.firstOrNull { it.id == selectedTransferId } ?: filteredTransfers.firstOrNull()
     }
 
-    val sortedShortages = remember(shortages) {
-        shortages.sortedWith(
-            compareBy<Shop2ShortageItem> { it.resolutionStatus != Shop2ShortageResolution.PENDING }
-                .thenByDescending { it.createdAt }
+    val shareTransferSlip: (StockTransfer) -> Unit = { tr ->
+        val slip = StockTransferEngine.formatSingleTransferSlip(
+            storeName = storeInfo.storeName.ifBlank { "Main Shop" },
+            shop2Name = shop2Name,
+            transfer = tr,
+            accountSummary = summary,
+            isBn = isBn
         )
+        shareShop2WhatsAppText(context = context, text = slip, shop2Phone = shop2Phone)
     }
 
     if (showNewTransferDialog) {
         NewStockTransferDialog(
             products = products,
+            shop2Name = shop2Name,
             isBusy = isBusy,
             isBn = isBn,
             onDismiss = { showNewTransferDialog = false },
@@ -153,7 +278,7 @@ fun Shop2TransferHubDialog(
                         showNewTransferDialog = false
                         Toast.makeText(
                             context,
-                            if (isBn) "দোকান ২-এ স্টক পাঠানো হয়েছে" else "Stock sent to Shop 2",
+                            if (isBn) "$shop2Name-এ স্টক পাঠানো হয়েছে" else "Stock sent to $shop2Name",
                             Toast.LENGTH_SHORT
                         ).show()
                     } else {
@@ -205,6 +330,7 @@ fun Shop2TransferHubDialog(
     if (showPaymentDialog) {
         RecordShop2PaymentDialog(
             accountSummary = summary,
+            shop2Name = shop2Name,
             isBusy = isBusy,
             isBn = isBn,
             onDismiss = { showPaymentDialog = false },
@@ -214,7 +340,7 @@ fun Shop2TransferHubDialog(
                         showPaymentDialog = false
                         Toast.makeText(
                             context,
-                            if (isBn) "পেমেন্ট রেকর্ড হয়েছে" else "Shop 2 payment saved",
+                            if (isBn) "পেমেন্ট রেকর্ড হয়েছে" else "$shop2Name payment saved",
                             Toast.LENGTH_SHORT
                         ).show()
                     } else {
@@ -225,6 +351,97 @@ fun Shop2TransferHubDialog(
                         ).show()
                     }
                 }
+            }
+        )
+    }
+
+    if (showChargeDialog) {
+        RecordShop2ChargeDialog(
+            shop2Name = shop2Name,
+            drawerAvailable = drawerAvailable,
+            bankAvailable = bankAvailable,
+            reserveAvailable = reserveAvailable,
+            isBusy = isBusy,
+            isBn = isBn,
+            onDismiss = { showChargeDialog = false },
+            onSaveOpeningDue = { chargeId, amount, datetimeMs, note ->
+                viewModel.recordShop2OpeningDue(chargeId, amount, datetimeMs, note) { res ->
+                    if (res.isSuccess) {
+                        showChargeDialog = false
+                        Toast.makeText(
+                            context,
+                            if (isBn) "আগের বকেয়া সেভ হয়েছে" else "Opening Due saved",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        Toast.makeText(
+                            context,
+                            res.exceptionOrNull()?.message ?: "Failed to save opening due",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            },
+            onSaveCashGiven = { chargeId, amount, sourcePocket, note ->
+                viewModel.recordShop2CashGiven(chargeId, amount, sourcePocket, shop2Name, note) { res ->
+                    if (res.isSuccess) {
+                        showChargeDialog = false
+                        Toast.makeText(
+                            context,
+                            if (isBn) "$shop2Name-কে টাকা দেওয়া সেভ হয়েছে" else "Money given to $shop2Name saved",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        Toast.makeText(
+                            context,
+                            res.exceptionOrNull()?.message ?: "Failed to save entry",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        )
+    }
+
+    if (showEditProfileDialog) {
+        EditShop2ProfileDialog(
+            initialName = storeInfo.shop2Name,
+            initialPhone = storeInfo.shop2Phone,
+            isBusy = isBusy,
+            isBn = isBn,
+            onDismiss = { showEditProfileDialog = false },
+            onSave = { newName, newPhone ->
+                viewModel.updateShop2Profile(newName, newPhone) { res ->
+                    if (res.isSuccess) {
+                        showEditProfileDialog = false
+                        Toast.makeText(
+                            context,
+                            if (isBn) "দোকানের তথ্য আপডেট হয়েছে" else "Shop 2 details saved",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        Toast.makeText(
+                            context,
+                            res.exceptionOrNull()?.message ?: "Failed to update Shop 2 details",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        )
+    }
+
+    if (showCustomDateDialog) {
+        Shop2CustomDateRangeDialog(
+            initialStartMs = customStartMs,
+            initialEndMs = customEndMs,
+            isBn = isBn,
+            onDismiss = { showCustomDateDialog = false },
+            onApply = { low, high ->
+                customStartMs = low
+                customEndMs = high
+                dateFilter = Shop2DateFilter.CUSTOM
+                showCustomDateDialog = false
             }
         )
     }
@@ -259,6 +476,7 @@ fun Shop2TransferHubDialog(
     paymentToReverse?.let { target ->
         ReverseShop2PaymentConfirmDialog(
             payment = target,
+            shop2Name = shop2Name,
             isBusy = isBusy,
             isBn = isBn,
             onDismiss = { paymentToReverse = null },
@@ -275,6 +493,34 @@ fun Shop2TransferHubDialog(
                         Toast.makeText(
                             context,
                             res.exceptionOrNull()?.message ?: "Failed to reverse payment",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+        )
+    }
+
+    chargeToReverse?.let { target ->
+        ReverseShop2ChargeConfirmDialog(
+            charge = target,
+            shop2Name = shop2Name,
+            isBusy = isBusy,
+            isBn = isBn,
+            onDismiss = { chargeToReverse = null },
+            onConfirmReverse = { reason ->
+                viewModel.reverseShop2Charge(target.id, reason) { res ->
+                    if (res.isSuccess) {
+                        chargeToReverse = null
+                        Toast.makeText(
+                            context,
+                            if (isBn) "এন্ট্রি রিভার্স হয়েছে" else "Entry reversed & balance updated",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        Toast.makeText(
+                            context,
+                            res.exceptionOrNull()?.message ?: "Failed to reverse entry",
                             Toast.LENGTH_LONG
                         ).show()
                     }
@@ -337,12 +583,12 @@ fun Shop2TransferHubDialog(
                 color = appColors.background
             ) {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    // Header
+                    // Header with Editable Shop 2 Profile button
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(appColors.cardSurface)
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -355,44 +601,60 @@ fun Shop2TransferHubDialog(
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         Icons.Default.LocalShipping,
-                                        contentDescription = "Shop 2",
+                                        contentDescription = shop2Name,
                                         tint = appColors.navyPrimary
                                     )
                                 }
                             }
                             Spacer(modifier = Modifier.width(10.dp))
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (isBn) "দোকান ২ স্টক ট্রান্সফার ও হিসাব" else "Stock Transfer to Shop 2",
-                                    fontSize = 18.sp,
+                                    text = if (isBn) "$shop2Name ট্রান্সফার ও হিসাব" else "Stock Transfer — $shop2Name",
+                                    fontSize = 17.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = appColors.navyPrimary
+                                    color = appColors.navyPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
+                                val phoneBadge = shop2Phone.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
                                 Text(
-                                    text = if (isBn) "সেলস বা কাস্টমার খাতা থেকে আলাদা হিসাব" else "Separate from Sales, Profit & Customer Khata",
+                                    text = if (isBn) "সেলস বা কাস্টমার খাতা থেকে আলাদা$phoneBadge" else "Separate from Sales, Profit & Khata$phoneBadge",
                                     fontSize = 11.sp,
-                                    color = appColors.textSecondary
+                                    color = appColors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
-                        IconButton(
-                            onClick = { if (!isBusy) onDismissRequest() },
-                            enabled = !isBusy,
-                            modifier = Modifier.testTag("shop2_hub_close_button")
-                        ) {
-                            Icon(Icons.Default.Close, contentDescription = "Close", tint = appColors.textPrimary)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            IconButton(
+                                onClick = { showEditProfileDialog = true },
+                                enabled = !isBusy,
+                                modifier = Modifier.testTag("shop2_edit_profile_button")
+                            ) {
+                                Icon(Icons.Default.Edit, contentDescription = "Edit Shop 2 Name & Phone", tint = appColors.navyPrimary)
+                            }
+                            IconButton(
+                                onClick = { if (!isBusy) onDismissRequest() },
+                                enabled = !isBusy,
+                                modifier = Modifier.testTag("shop2_hub_close_button")
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Close", tint = appColors.textPrimary)
+                            }
                         }
                     }
 
                     HorizontalDivider(color = appColors.cardBorder)
 
-                    // Account Summary & Primary Actions Banner
+                    // Account Summary & Clean 2x2 / 4-across Action Banner
                     Shop2SummaryHeaderCard(
                         summary = summary,
+                        shop2Name = shop2Name,
                         isBn = isBn,
                         isTablet = isTablet,
                         onNewTransfer = { showNewTransferDialog = true },
                         onRecordPayment = { showPaymentDialog = true },
+                        onRecordCharge = { showChargeDialog = true },
                         onShareWhatsApp = {
                             val storeName = storeInfo.storeName.ifBlank { "Main Shop" }
                             val text = StockTransferEngine.formatWhatsAppStatement(
@@ -401,26 +663,50 @@ fun Shop2TransferHubDialog(
                                 transfers = transfers,
                                 payments = payments,
                                 shortages = shortages,
-                                isBn = isBn
+                                isBn = isBn,
+                                charges = charges,
+                                shop2Name = shop2Name
                             )
-                            shareShop2WhatsAppStatement(context, text)
+                            shareShop2WhatsAppText(context = context, text = text, shop2Phone = shop2Phone)
                         }
                     )
 
-                    // Sub-Tabs
-                    Row(
+                    HorizontalDivider(color = appColors.cardBorder)
+
+                    // Shared Search & Date Filters
+                    Shop2SearchAndDateBar(
+                        searchQuery = searchQuery,
+                        onSearchChange = { searchQuery = it },
+                        dateFilter = dateFilter,
+                        customStartMs = customStartMs,
+                        customEndMs = customEndMs,
+                        isBn = isBn,
+                        onSelectDateFilter = { chosen ->
+                            if (chosen == Shop2DateFilter.CUSTOM) {
+                                showCustomDateDialog = true
+                            } else {
+                                dateFilter = chosen
+                            }
+                        }
+                    )
+
+                    // Sub-Tabs (4 Tabs)
+                    val activePayCashCount = payments.count { !it.isDeleted && !it.isReversed } +
+                        charges.count { !it.isDeleted && !it.isReversed }
+                    val tabs = listOf(
+                        Triple(0, if (isBn) "সব হিসাব (${fullHistoryTimeline.size})" else "All History (${fullHistoryTimeline.size})", "shop2_tab_all_history"),
+                        Triple(1, if (isBn) "ট্রান্সফার (${transfers.count { !it.isDeleted }})" else "Transfers (${transfers.count { !it.isDeleted }})", "shop2_tab_transfers"),
+                        Triple(2, if (isBn) "পেমেন্ট ও নগদ ($activePayCashCount)" else "Pay & Cash ($activePayCashCount)", "shop2_tab_payments_cash"),
+                        Triple(3, if (isBn) "ঘাটতি (${summary.pendingShortagesCount})" else "Short/Dmg (${summary.pendingShortagesCount})", "shop2_tab_shortages")
+                    )
+                    LazyRow(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(appColors.cardSurface)
-                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        val tabs = listOf(
-                            0 to (if (isBn) "ট্রান্সফার (${transfers.size})" else "Transfers (${transfers.size})"),
-                            1 to (if (isBn) "পেমেন্ট (${payments.count { !it.isReversed }})" else "Payments (${payments.count { !it.isReversed }})"),
-                            2 to (if (isBn) "ঘাটতি (${summary.pendingShortagesCount})" else "Short/Dmg (${summary.pendingShortagesCount})")
-                        )
-                        tabs.forEach { (idx, label) ->
+                        items(tabs, key = { it.first }) { (idx, label, tag) ->
                             FilterChip(
                                 selected = activeTab == idx,
                                 onClick = { activeTab = idx },
@@ -437,8 +723,8 @@ fun Shop2TransferHubDialog(
                                     selectedLabelColor = Color.White
                                 ),
                                 modifier = Modifier
-                                    .weight(1f)
                                     .heightIn(min = 48.dp)
+                                    .testTag(tag)
                             )
                         }
                     }
@@ -458,16 +744,20 @@ fun Shop2TransferHubDialog(
                                     activeTab = activeTab,
                                     transferStatusFilter = transferStatusFilter,
                                     onFilterChange = { transferStatusFilter = it },
+                                    historyEntries = filteredHistory,
                                     filteredTransfers = filteredTransfers,
-                                    payments = payments,
-                                    shortages = sortedShortages,
+                                    moneyRows = filteredMoneyRows,
+                                    shortages = filteredShortages,
                                     selectedTransferId = selectedTransfer?.id,
+                                    shop2Name = shop2Name,
                                     isBusy = isBusy,
                                     isBn = isBn,
                                     onSelectTransfer = { selectedTransferId = it.id },
                                     onReceiveTransfer = { transferToReceive = it },
                                     onCancelTransfer = { transferToCancel = it },
+                                    onShareTransferSlip = shareTransferSlip,
                                     onReversePayment = { paymentToReverse = it },
+                                    onReverseCharge = { chargeToReverse = it },
                                     onResolveShortage = { shortageToResolve = it }
                                 )
                             }
@@ -480,10 +770,12 @@ fun Shop2TransferHubDialog(
                                 Shop2TabletInspectorPane(
                                     selectedTransfer = selectedTransfer,
                                     summary = summary,
+                                    shop2Name = shop2Name,
                                     isBusy = isBusy,
                                     isBn = isBn,
                                     onReceiveTransfer = { transferToReceive = it },
-                                    onCancelTransfer = { transferToCancel = it }
+                                    onCancelTransfer = { transferToCancel = it },
+                                    onShareTransferSlip = shareTransferSlip
                                 )
                             }
                         }
@@ -498,16 +790,20 @@ fun Shop2TransferHubDialog(
                                 activeTab = activeTab,
                                 transferStatusFilter = transferStatusFilter,
                                 onFilterChange = { transferStatusFilter = it },
+                                historyEntries = filteredHistory,
                                 filteredTransfers = filteredTransfers,
-                                payments = payments,
-                                shortages = sortedShortages,
+                                moneyRows = filteredMoneyRows,
+                                shortages = filteredShortages,
                                 selectedTransferId = selectedTransferId,
+                                shop2Name = shop2Name,
                                 isBusy = isBusy,
                                 isBn = isBn,
                                 onSelectTransfer = { selectedTransferId = it.id },
                                 onReceiveTransfer = { transferToReceive = it },
                                 onCancelTransfer = { transferToCancel = it },
+                                onShareTransferSlip = shareTransferSlip,
                                 onReversePayment = { paymentToReverse = it },
+                                onReverseCharge = { chargeToReverse = it },
                                 onResolveShortage = { shortageToResolve = it }
                             )
                         }
@@ -518,14 +814,15 @@ fun Shop2TransferHubDialog(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Shop2SummaryHeaderCard(
     summary: Shop2AccountSummary,
+    shop2Name: String,
     isBn: Boolean,
     isTablet: Boolean,
     onNewTransfer: () -> Unit,
     onRecordPayment: () -> Unit,
+    onRecordCharge: () -> Unit,
     onShareWhatsApp: () -> Unit
 ) {
     val appColors = MaterialTheme.appColors
@@ -537,17 +834,17 @@ private fun Shop2SummaryHeaderCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(0.9f)) {
                     val statusTitle = when {
-                        summary.dueAmount > 0.005 -> if (isBn) "দোকান ২ থেকে বাকি (Due)" else "Shop 2 Due"
-                        summary.advanceLeft > 0.005 -> if (isBn) "দোকান ২ অগ্রিম জমা (Advance)" else "Advance Left"
+                        summary.dueAmount > 0.005 -> if (isBn) "$shop2Name থেকে বাকি" else "$shop2Name Due"
+                        summary.advanceLeft > 0.005 -> if (isBn) "$shop2Name অগ্রিম জমা" else "Advance Left"
                         else -> if (isBn) "হিসাব সমান (Settled)" else "Account Settled"
                     }
                     val statusValue = when {
@@ -564,13 +861,25 @@ private fun Shop2SummaryHeaderCard(
                     Text(statusValue, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = statusColor)
                 }
 
-                Column(horizontalAlignment = Alignment.End) {
+                Column(horizontalAlignment = Alignment.End, modifier = Modifier.weight(1.1f)) {
                     Text(
-                        text = "${if (isBn) "মোট প্রাপ্ত:" else "Received:"} ₹${StockTransferEngine.formatRupees(summary.totalReceivedCharged)}",
+                        text = "${if (isBn) "গৃহীত মাল:" else "Goods Rec:"} ₹${StockTransferEngine.formatRupees(summary.totalReceivedCharged)}",
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = appColors.textPrimary
                     )
+                    if (summary.totalOpeningDue > 0.005 || summary.totalMoneyGiven > 0.005) {
+                        val extra = buildList {
+                            if (summary.totalOpeningDue > 0.005) add("${if (isBn) "আগের:" else "Old:"} ₹${StockTransferEngine.formatRupees(summary.totalOpeningDue)}")
+                            if (summary.totalMoneyGiven > 0.005) add("${if (isBn) "টাকা:" else "Cash Out:"} ₹${StockTransferEngine.formatRupees(summary.totalMoneyGiven)}")
+                        }.joinToString(" • ")
+                        Text(
+                            text = extra,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = appColors.accentMaroon
+                        )
+                    }
                     Text(
                         text = "${if (isBn) "জমা:" else "Paid:"} ₹${StockTransferEngine.formatRupees(summary.totalValidPayments)} (Cash ₹${StockTransferEngine.formatRupees(summary.totalPaidCash)} • UPI ₹${StockTransferEngine.formatRupees(summary.totalPaidUpi)})",
                         fontSize = 11.sp,
@@ -587,416 +896,38 @@ private fun Shop2SummaryHeaderCard(
                 }
             }
 
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Button(
-                    onClick = onNewTransfer,
-                    colors = ButtonDefaults.buttonColors(containerColor = appColors.primaryButtonBg, contentColor = Color.White),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("shop2_new_transfer_button")
+            if (isTablet) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (isBn) "নতুন ট্রান্সফার" else "New Transfer", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                }
-
-                OutlinedButton(
-                    onClick = onRecordPayment,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("shop2_record_payment_button")
-                ) {
-                    Icon(Icons.Default.Payments, contentDescription = null, modifier = Modifier.size(18.dp), tint = appColors.successGreen)
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (isBn) "পেমেন্ট / অগ্রিম" else "Pay / Advance", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = appColors.successGreen)
-                }
-
-                OutlinedButton(
-                    onClick = onShareWhatsApp,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("shop2_whatsapp_statement_button")
-                ) {
-                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(18.dp), tint = appColors.navyPrimary)
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (isBn) "WhatsApp হিসাব" else if (isTablet) "WhatsApp Statement" else "WhatsApp", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun Shop2ListPaneContent(
-    activeTab: Int,
-    transferStatusFilter: String,
-    onFilterChange: (String) -> Unit,
-    filteredTransfers: List<StockTransfer>,
-    payments: List<Shop2Payment>,
-    shortages: List<Shop2ShortageItem>,
-    selectedTransferId: String?,
-    isBusy: Boolean,
-    isBn: Boolean,
-    onSelectTransfer: (StockTransfer) -> Unit,
-    onReceiveTransfer: (StockTransfer) -> Unit,
-    onCancelTransfer: (StockTransfer) -> Unit,
-    onReversePayment: (Shop2Payment) -> Unit,
-    onResolveShortage: (Shop2ShortageItem) -> Unit
-) {
-    val appColors = MaterialTheme.appColors
-    val dateFmt = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.US) }
-
-    when (activeTab) {
-        0 -> {
-            Column(modifier = Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    val filters = listOf(
-                        "ALL" to (if (isBn) "সব" else "All"),
-                        StockTransferStatus.IN_TRANSIT to (if (isBn) "পথে আছে" else "In Transit"),
-                        StockTransferStatus.RECEIVED to (if (isBn) "গৃহীত" else "Received"),
-                        StockTransferStatus.CANCELLED to (if (isBn) "বাতিল" else "Cancelled")
+                    Shop2ActionButtonsRow1(
+                        isBn = isBn,
+                        onNewTransfer = onNewTransfer,
+                        onRecordPayment = onRecordPayment,
+                        modifier = Modifier.weight(2f)
                     )
-                    filters.forEach { (key, label) ->
-                        FilterChip(
-                            selected = transferStatusFilter == key,
-                            onClick = { onFilterChange(key) },
-                            label = { Text(label, fontSize = 11.sp) },
-                            modifier = Modifier.heightIn(min = 48.dp)
-                        )
-                    }
-                }
-
-                if (filteredTransfers.isEmpty()) {
-                    Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        Text(
-                            text = if (isBn) "কোনো স্টক ট্রান্সফার পাওয়া যায়নি" else "No stock transfers yet",
-                            color = appColors.textSecondary
-                        )
-                    }
-                } else {
-                    LazyColumn(
-                        modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(bottom = 12.dp)
-                    ) {
-                        items(filteredTransfers, key = { it.id }) { tr ->
-                            val lines = remember(tr.id, tr.itemsJson) { StockTransferEngine.itemsFromJson(tr.itemsJson) }
-                            val isSelected = selectedTransferId == tr.id
-                            val (statusText, statusBg, statusFg) = when (tr.status) {
-                                StockTransferStatus.IN_TRANSIT -> Triple(
-                                    if (isBn) "পথে আছে (In Transit)" else "In Transit",
-                                    appColors.lightGoldTint,
-                                    appColors.warningAccent
-                                )
-                                StockTransferStatus.RECEIVED -> Triple(
-                                    if (isBn) "গৃহীত (Received)" else "Received",
-                                    appColors.lightGreenTint,
-                                    appColors.successGreen
-                                )
-                                else -> Triple(
-                                    if (isBn) "বাতিল (Cancelled)" else "Cancelled",
-                                    appColors.lightRedTint,
-                                    appColors.dangerAccent
-                                )
-                            }
-
-                            Card(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .clickable { onSelectTransfer(tr) },
-                                colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
-                                border = BorderStroke(
-                                    if (isSelected) 2.dp else 1.dp,
-                                    if (isSelected) appColors.navyPrimary else appColors.cardBorder
-                                )
-                            ) {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = tr.transferNumber,
-                                                fontWeight = FontWeight.Bold,
-                                                fontSize = 15.sp,
-                                                color = appColors.navyPrimary
-                                            )
-                                            Text(
-                                                text = "${dateFmt.format(Date(tr.createdAt))} • ${lines.size} items",
-                                                fontSize = 11.sp,
-                                                color = appColors.textSecondary
-                                            )
-                                        }
-                                        Surface(color = statusBg, shape = RoundedCornerShape(8.dp)) {
-                                            Text(
-                                                text = statusText,
-                                                color = statusFg,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                            )
-                                        }
-                                    }
-
-                                    // Compact item lines preview
-                                    val preview = lines.take(3).joinToString(", ") { line ->
-                                        "${line.productName} (${StockOutAccountingHelper.formatCleanQty(if (tr.status == StockTransferStatus.RECEIVED) line.receivedQty else line.sentQty)} ${line.unitType})"
-                                    } + if (lines.size > 3) " +${lines.size - 3} more" else ""
-                                    if (preview.isNotBlank()) {
-                                        Text(
-                                            text = preview,
-                                            fontSize = 12.sp,
-                                            color = appColors.textSecondary,
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Text(
-                                            text = "${if (isBn) "পাঠানো:" else "Sent:"} ₹${StockTransferEngine.formatRupees(tr.sentTotalAmount)}",
-                                            fontSize = 13.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                        if (tr.status == StockTransferStatus.RECEIVED) {
-                                            Text(
-                                                text = "${if (isBn) "চার্জ:" else "Charged:"} ₹${StockTransferEngine.formatRupees(tr.receivedTotalAmount)}",
-                                                fontSize = 13.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = appColors.successGreen
-                                            )
-                                        }
-                                    }
-
-                                    if (tr.status == StockTransferStatus.RECEIVED) {
-                                        val parts = buildList {
-                                            if (tr.advanceAppliedAmount > 0.005) add("Adv ₹${StockTransferEngine.formatRupees(tr.advanceAppliedAmount)}")
-                                            if (tr.paidCashAmount > 0.005) add("Cash ₹${StockTransferEngine.formatRupees(tr.paidCashAmount)}")
-                                            if (tr.paidUpiAmount > 0.005) add("UPI ₹${StockTransferEngine.formatRupees(tr.paidUpiAmount)}")
-                                            if (tr.creditDueAmount > 0.005) add("Due ₹${StockTransferEngine.formatRupees(tr.creditDueAmount)}")
-                                            if (tr.shortTotalAmount > 0.005) add("Short ₹${StockTransferEngine.formatRupees(tr.shortTotalAmount)}")
-                                        }
-                                        if (parts.isNotEmpty()) {
-                                            Text(
-                                                text = parts.joinToString(" • "),
-                                                fontSize = 11.sp,
-                                                color = appColors.textSecondary
-                                            )
-                                        }
-                                    } else if (tr.status == StockTransferStatus.IN_TRANSIT) {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            OutlinedButton(
-                                                onClick = { onCancelTransfer(tr) },
-                                                enabled = !isBusy,
-                                                shape = RoundedCornerShape(10.dp),
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .heightIn(min = 48.dp)
-                                                    .testTag("cancel_transfer_btn_${tr.id}")
-                                            ) {
-                                                Text(if (isBn) "বাতিল" else "Cancel", color = appColors.dangerAccent, fontWeight = FontWeight.SemiBold)
-                                            }
-                                            Button(
-                                                onClick = { onReceiveTransfer(tr) },
-                                                enabled = !isBusy,
-                                                colors = ButtonDefaults.buttonColors(containerColor = appColors.successGreen, contentColor = Color.White),
-                                                shape = RoundedCornerShape(10.dp),
-                                                modifier = Modifier
-                                                    .weight(1.3f)
-                                                    .heightIn(min = 48.dp)
-                                                    .testTag("receive_transfer_btn_${tr.id}")
-                                            ) {
-                                                Icon(Icons.Default.CheckCircle, contentDescription = null, modifier = Modifier.size(16.dp))
-                                                Spacer(modifier = Modifier.width(6.dp))
-                                                Text(if (isBn) "রিসিভ করুন" else "Received", fontWeight = FontWeight.Bold)
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        1 -> {
-            if (payments.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(if (isBn) "এখনো কোনো পেমেন্ট নেই" else "No Shop 2 payments yet", color = appColors.textSecondary)
+                    Shop2ActionButtonsRow2(
+                        isBn = isBn,
+                        onRecordCharge = onRecordCharge,
+                        onShareWhatsApp = onShareWhatsApp,
+                        modifier = Modifier.weight(2f)
+                    )
                 }
             } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(bottom = 12.dp)
-                ) {
-                    items(payments, key = { it.id }) { pay ->
-                        val kindLabel = when (pay.paymentKind) {
-                            Shop2PaymentKind.AT_RECEIVE -> if (isBn) "রিসিভের সময়" else "At Receive"
-                            Shop2PaymentKind.ADVANCE -> if (isBn) "অগ্রিম" else "Advance"
-                            else -> if (isBn) "বাকি জমা" else "Due Payment"
-                        }
-                        Card(
-                            colors = CardDefaults.cardColors(
-                                containerColor = if (pay.isReversed) appColors.elevatedSurface.copy(alpha = 0.7f) else appColors.cardSurface
-                            ),
-                            border = BorderStroke(1.dp, appColors.cardBorder),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        Text(
-                                            text = "₹${StockTransferEngine.formatRupees(pay.amount)}",
-                                            fontSize = 16.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = if (pay.isReversed) appColors.textMuted else appColors.successGreen,
-                                            textDecoration = if (pay.isReversed) TextDecoration.LineThrough else TextDecoration.None
-                                        )
-                                        Surface(
-                                            color = if (pay.paymentMode == Shop2PaymentMode.UPI) appColors.bottomBarSelectedPill else appColors.lightGreenTint,
-                                            shape = RoundedCornerShape(6.dp)
-                                        ) {
-                                            Text(
-                                                text = pay.paymentMode,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                color = if (pay.paymentMode == Shop2PaymentMode.UPI) appColors.navyPrimary else appColors.successGreen,
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                            )
-                                        }
-                                        Text(kindLabel, fontSize = 11.sp, color = appColors.textSecondary)
-                                    }
-                                    Text(
-                                        text = "${dateFmt.format(Date(pay.datetime))} • ${pay.note}",
-                                        fontSize = 11.sp,
-                                        color = appColors.textSecondary
-                                    )
-                                    if (pay.isReversed) {
-                                        Text(
-                                            text = "${if (isBn) "রিভার্স:" else "Reversed:"} ${pay.reverseReason}",
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = appColors.dangerAccent
-                                        )
-                                    }
-                                }
-                                if (!pay.isReversed) {
-                                    OutlinedButton(
-                                        onClick = { onReversePayment(pay) },
-                                        enabled = !isBusy,
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier.heightIn(min = 48.dp)
-                                    ) {
-                                        Icon(Icons.Default.Undo, contentDescription = "Reverse payment", modifier = Modifier.size(16.dp), tint = appColors.dangerAccent)
-                                        Spacer(modifier = Modifier.width(4.dp))
-                                        Text(if (isBn) "রিভার্স" else "Reverse", fontSize = 12.sp, color = appColors.dangerAccent)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        else -> {
-            if (shortages.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text(if (isBn) "কোনো ঘাটতি বা নষ্ট আইটেম নেই" else "No Short/Damaged items recorded", color = appColors.textSecondary)
-                }
-            } else {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(bottom = 12.dp)
-                ) {
-                    items(shortages, key = { it.id }) { sh ->
-                        val isPending = sh.resolutionStatus == Shop2ShortageResolution.PENDING
-                        Card(
-                            colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
-                            border = BorderStroke(1.dp, if (isPending) appColors.warningAccent.copy(alpha = 0.6f) else appColors.cardBorder),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(sh.productName, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                                        Text(
-                                            text = "${sh.transferNumber} • ${if (isBn) "ঘাটতি:" else "Short:"} ${StockOutAccountingHelper.formatCleanQty(sh.shortQty)} ${sh.unitType} (₹${StockTransferEngine.formatRupees(sh.lossAmount)})",
-                                            fontSize = 12.sp,
-                                            color = appColors.warningAccent,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                    }
-                                    if (!isPending) {
-                                        val resLabel = if (sh.resolutionStatus == Shop2ShortageResolution.WRITTEN_OFF) {
-                                            if (isBn) "ক্ষতি (Loss)" else "Written Off"
-                                        } else {
-                                            if (isBn) "স্টকে ফেরত" else "Returned to Stock"
-                                        }
-                                        Surface(color = appColors.elevatedSurface, shape = RoundedCornerShape(6.dp)) {
-                                            Text(resLabel, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
-                                        }
-                                    }
-                                }
-                                if (sh.resolutionNote.isNotBlank()) {
-                                    Text(sh.resolutionNote, fontSize = 11.sp, color = appColors.textSecondary)
-                                }
-                                if (isPending) {
-                                    Button(
-                                        onClick = { onResolveShortage(sh) },
-                                        enabled = !isBusy,
-                                        colors = ButtonDefaults.buttonColors(containerColor = appColors.warningAccent, contentColor = Color.White),
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .heightIn(min = 48.dp)
-                                    ) {
-                                        Icon(Icons.Default.Warning, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(if (isBn) "সমাধান করুন (ক্ষতি / স্টকে ফেরত)" else "Resolve (Loss / Return Stock)", fontWeight = FontWeight.Bold)
-                                    }
-                                }
-                            }
-                        }
-                    }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Shop2ActionButtonsRow1(
+                        isBn = isBn,
+                        onNewTransfer = onNewTransfer,
+                        onRecordPayment = onRecordPayment,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Shop2ActionButtonsRow2(
+                        isBn = isBn,
+                        onRecordCharge = onRecordCharge,
+                        onShareWhatsApp = onShareWhatsApp,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 }
             }
         }
@@ -1004,133 +935,209 @@ private fun Shop2ListPaneContent(
 }
 
 @Composable
-private fun Shop2TabletInspectorPane(
-    selectedTransfer: StockTransfer?,
-    summary: Shop2AccountSummary,
-    isBusy: Boolean,
+private fun Shop2ActionButtonsRow1(
     isBn: Boolean,
-    onReceiveTransfer: (StockTransfer) -> Unit,
-    onCancelTransfer: (StockTransfer) -> Unit
+    onNewTransfer: () -> Unit,
+    onRecordPayment: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val appColors = MaterialTheme.appColors
-    if (selectedTransfer == null) {
-        Box(modifier = Modifier.fillMaxSize().padding(16.dp), contentAlignment = Alignment.Center) {
+    Row(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(
+            onClick = onNewTransfer,
+            colors = ButtonDefaults.buttonColors(containerColor = appColors.primaryButtonBg, contentColor = Color.White),
+            shape = RoundedCornerShape(10.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("shop2_new_transfer_button")
+        ) {
+            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(17.dp))
+            Spacer(modifier = Modifier.width(4.dp))
             Text(
-                text = if (isBn) "বিস্তারিত দেখতে একটি ট্রান্সফার নির্বাচন করুন" else "Select a transfer to inspect item lines",
-                color = appColors.textSecondary
+                text = if (isBn) "নতুন ট্রান্সফার" else "New Transfer",
+                fontWeight = FontWeight.Bold,
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
-        return
+        OutlinedButton(
+            onClick = onRecordPayment,
+            shape = RoundedCornerShape(10.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("shop2_record_payment_button")
+        ) {
+            Icon(Icons.Default.Payments, contentDescription = null, modifier = Modifier.size(17.dp), tint = appColors.successGreen)
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = if (isBn) "পেমেন্ট / অগ্রিম" else "Pay / Adv (In)",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 12.sp,
+                color = appColors.successGreen,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
-    val lines = remember(selectedTransfer.id, selectedTransfer.itemsJson) {
-        StockTransferEngine.itemsFromJson(selectedTransfer.itemsJson)
+}
+
+@Composable
+private fun Shop2ActionButtonsRow2(
+    isBn: Boolean,
+    onRecordCharge: () -> Unit,
+    onShareWhatsApp: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val appColors = MaterialTheme.appColors
+    Row(modifier = modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedButton(
+            onClick = onRecordCharge,
+            shape = RoundedCornerShape(10.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("shop2_give_money_or_due_button")
+        ) {
+            Icon(Icons.Default.AccountBalanceWallet, contentDescription = null, modifier = Modifier.size(17.dp), tint = appColors.accentMaroon)
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = if (isBn) "টাকা দিন / পুরনো বাকি" else "Give / Old Due",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 12.sp,
+                color = appColors.accentMaroon,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        OutlinedButton(
+            onClick = onShareWhatsApp,
+            shape = RoundedCornerShape(10.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .testTag("shop2_whatsapp_statement_button")
+        ) {
+            Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(17.dp), tint = appColors.navyPrimary)
+            Spacer(modifier = Modifier.width(4.dp))
+            Text(
+                text = if (isBn) "WhatsApp হিসাব" else "WhatsApp",
+                fontWeight = FontWeight.SemiBold,
+                fontSize = 12.sp,
+                color = appColors.navyPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
+}
+
+@Composable
+private fun Shop2SearchAndDateBar(
+    searchQuery: String,
+    onSearchChange: (String) -> Unit,
+    dateFilter: Shop2DateFilter,
+    customStartMs: Long?,
+    customEndMs: Long?,
+    isBn: Boolean,
+    onSelectDateFilter: (Shop2DateFilter) -> Unit
+) {
+    val appColors = MaterialTheme.appColors
+    val shortDateFmt = remember { SimpleDateFormat("dd MMM", Locale.US) }
+    val customLabel = if (dateFilter == Shop2DateFilter.CUSTOM && customStartMs != null && customEndMs != null) {
+        "${shortDateFmt.format(Date(customStartMs))}–${shortDateFmt.format(Date(customEndMs))}"
+    } else {
+        if (isBn) "তারিখ বাছাই" else "Custom"
+    }
+
     Column(
         modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .fillMaxWidth()
+            .background(appColors.cardSurface)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Text(
-            text = selectedTransfer.transferNumber,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold,
-            color = appColors.navyPrimary
-        )
-        Text(
-            text = "${if (isBn) "স্ট্যাটাস:" else "Status:"} ${selectedTransfer.status} • ${if (isBn) "কর্মী:" else "By:"} ${selectedTransfer.staffName.ifBlank { "Staff" }}",
-            fontSize = 12.sp,
-            color = appColors.textSecondary
-        )
-        if (selectedTransfer.note.isNotBlank()) {
-            Text(
-                text = "${if (isBn) "নোট:" else "Note:"} ${selectedTransfer.note}",
-                fontSize = 12.sp,
-                color = appColors.textPrimary
-            )
-        }
-        HorizontalDivider(color = appColors.cardBorder)
-        lines.forEach { line ->
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(line.productName, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                    val qtyDetail = if (selectedTransfer.status == StockTransferStatus.RECEIVED) {
-                        "Sent ${StockOutAccountingHelper.formatCleanQty(line.sentQty)} • Rec ${StockOutAccountingHelper.formatCleanQty(line.receivedQty)} ${line.unitType} @ ₹${StockTransferEngine.formatRupees(line.unitPrice)}"
-                    } else {
-                        "${StockOutAccountingHelper.formatCleanQty(line.sentQty)} ${line.unitType} @ ₹${StockTransferEngine.formatRupees(line.unitPrice)}"
-                    }
-                    Text(qtyDetail, fontSize = 11.sp, color = appColors.textSecondary)
-                }
+        OutlinedTextField(
+            value = searchQuery,
+            onValueChange = onSearchChange,
+            placeholder = {
                 Text(
-                    text = "₹${StockTransferEngine.formatRupees(if (selectedTransfer.status == StockTransferStatus.RECEIVED) line.receivedTotal else line.sentTotal)}",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp,
-                    color = appColors.navyPrimary
+                    text = if (isBn) "চালান নং, পণ্য, নোট বা টাকা খুঁজুন..." else "Search transfer, product, note, or ₹...",
+                    fontSize = 12.sp
                 )
-            }
-        }
-        HorizontalDivider(color = appColors.cardBorder)
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(if (isBn) "পাঠানো মোট:" else "Sent Total:", fontWeight = FontWeight.SemiBold)
-            Text("₹${StockTransferEngine.formatRupees(selectedTransfer.sentTotalAmount)}", fontWeight = FontWeight.Bold)
-        }
-        if (selectedTransfer.status == StockTransferStatus.RECEIVED) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(if (isBn) "প্রাপ্ত চার্জ:" else "Charged:", fontWeight = FontWeight.Bold, color = appColors.successGreen)
-                Text("₹${StockTransferEngine.formatRupees(selectedTransfer.receivedTotalAmount)}", fontWeight = FontWeight.Bold, color = appColors.successGreen)
-            }
-        } else if (selectedTransfer.status == StockTransferStatus.IN_TRANSIT) {
-            Spacer(modifier = Modifier.height(6.dp))
-            Button(
-                onClick = { onReceiveTransfer(selectedTransfer) },
-                enabled = !isBusy,
-                colors = ButtonDefaults.buttonColors(containerColor = appColors.successGreen, contentColor = Color.White),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-            ) {
-                Text(if (isBn) "মাল রিসিভ করুন" else "Mark Received", fontWeight = FontWeight.Bold)
-            }
-            OutlinedButton(
-                onClick = { onCancelTransfer(selectedTransfer) },
-                enabled = !isBusy,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-            ) {
-                Text(if (isBn) "বাতিল ও স্টক ফেরত" else "Cancel & Return Stock", color = appColors.dangerAccent)
-            }
-        }
+            },
+            leadingIcon = { Icon(Icons.Default.Search, contentDescription = "Search", modifier = Modifier.size(18.dp)) },
+            trailingIcon = {
+                if (searchQuery.isNotBlank()) {
+                    IconButton(onClick = { onSearchChange("") }) {
+                        Icon(Icons.Default.Close, contentDescription = "Clear search", modifier = Modifier.size(18.dp))
+                    }
+                }
+            },
+            singleLine = true,
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("shop2_search_input")
+        )
 
-        if (summary.advanceLeft > 0.005 || summary.dueAmount > 0.005) {
-            Spacer(modifier = Modifier.height(4.dp))
-            Surface(
-                color = appColors.elevatedSurface,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, appColors.cardBorder)
-            ) {
-                Text(
-                    text = if (summary.dueAmount > 0.005) {
-                        "Shop 2 Net Due: ₹${StockTransferEngine.formatRupees(summary.dueAmount)}"
-                    } else {
-                        "Shop 2 Advance Available: ₹${StockTransferEngine.formatRupees(summary.advanceLeft)}"
-                    },
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = if (summary.dueAmount > 0.005) appColors.accentMaroon else appColors.successGreen,
-                    modifier = Modifier.padding(10.dp)
+        val dateOptions = listOf(
+            Shop2DateFilter.ALL to (if (isBn) "সব তারিখ" else "All"),
+            Shop2DateFilter.TODAY to (if (isBn) "আজ" else "Today"),
+            Shop2DateFilter.LAST_7_DAYS to (if (isBn) "৭ দিন" else "7D"),
+            Shop2DateFilter.LAST_30_DAYS to (if (isBn) "৩০ দিন" else "30D"),
+            Shop2DateFilter.CUSTOM to customLabel
+        )
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(dateOptions) { (opt, label) ->
+                FilterChip(
+                    selected = dateFilter == opt,
+                    onClick = { onSelectDateFilter(opt) },
+                    label = { Text(label, fontSize = 11.sp, fontWeight = FontWeight.Medium) },
+                    modifier = Modifier.heightIn(min = 48.dp)
                 )
             }
         }
     }
 }
 
-private fun shareShop2WhatsAppStatement(context: Context, text: String) {
+private fun shareShop2WhatsAppText(
+    context: Context,
+    text: String,
+    shop2Phone: String
+) {
+    val normalizedPhone = StockTransferEngine.normalizeWhatsAppPhone(shop2Phone)
     val packages = listOf("com.whatsapp", "com.whatsapp.w4b")
+
+    if (normalizedPhone.isNotBlank()) {
+        val uri = Uri.parse("https://wa.me/$normalizedPhone?text=${Uri.encode(text)}")
+        for (pkg in packages) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    setPackage(pkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+                return
+            } catch (_: Exception) {
+            }
+        }
+        try {
+            val browserOrChooser = Intent(Intent.ACTION_VIEW, uri).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(browserOrChooser)
+            return
+        } catch (_: Exception) {
+        }
+    }
+
     for (pkg in packages) {
         try {
             val intent = Intent(Intent.ACTION_SEND).apply {

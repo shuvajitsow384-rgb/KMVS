@@ -2,12 +2,14 @@ package com.example.util
 
 import com.example.data.model.Product
 import com.example.data.model.ProductBatch
+import com.example.data.model.Shop2Charge
 import com.example.data.model.Shop2Payment
 import com.example.data.model.Shop2ShortageItem
 import com.example.data.model.StockTransfer
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
@@ -47,6 +49,55 @@ object Shop2ShortageResolution {
     const val RETURNED_TO_STOCK = "RETURNED_TO_STOCK"
 }
 
+object Shop2ChargeKind {
+    const val OPENING_DUE = "OPENING_DUE"
+    const val CASH_GIVEN = "CASH_GIVEN"
+}
+
+object Shop2ChargeSource {
+    const val NONE = "NONE"
+    const val DRAWER = "DRAWER"
+    const val BANK = "BANK"
+    const val RESERVE = "RESERVE"
+    const val OUTSIDE = "OUTSIDE"
+}
+
+enum class Shop2DateFilter {
+    ALL,
+    TODAY,
+    LAST_7_DAYS,
+    LAST_30_DAYS,
+    CUSTOM
+}
+
+enum class Shop2HistoryEntryType {
+    TRANSFER_SENT,
+    TRANSFER_RECEIVED,
+    TRANSFER_CANCELLED,
+    PAYMENT_IN,
+    OPENING_DUE,
+    CASH_GIVEN,
+    SHORTAGE_RESOLVED
+}
+
+data class Shop2HistoryEntry(
+    val id: String,
+    val type: Shop2HistoryEntryType,
+    val timestampMs: Long,
+    val title: String,
+    val subtitle: String,
+    val note: String = "",
+    val signedDueDelta: Double = 0.0,
+    val cashEffectLabel: String = "",
+    val statusBadge: String = "",
+    val isInactiveOrReversed: Boolean = false,
+    val runningBalanceAfter: Double? = null,
+    val sourceTransfer: StockTransfer? = null,
+    val sourcePayment: Shop2Payment? = null,
+    val sourceCharge: Shop2Charge? = null,
+    val sourceShortage: Shop2ShortageItem? = null
+)
+
 data class StockTransferItemLine(
     val lineId: String = UUID.randomUUID().toString(),
     val productId: String = "",
@@ -64,6 +115,8 @@ data class StockTransferItemLine(
 data class Shop2AccountSummary(
     val totalSentValue: Double = 0.0,
     val totalReceivedCharged: Double = 0.0,
+    val totalOpeningDue: Double = 0.0,
+    val totalMoneyGiven: Double = 0.0,
     val totalPaidCash: Double = 0.0,
     val totalPaidUpi: Double = 0.0,
     val totalValidPayments: Double = 0.0,
@@ -140,8 +193,67 @@ object StockTransferEngine {
     fun gallaMovementIdForPayment(paymentId: String): String =
         "shop2_mv_${paymentId.trim().replace(Regex("[^A-Za-z0-9_-]"), "_")}"
 
+    fun gallaMovementIdForCharge(chargeId: String): String =
+        "shop2_out_mv_${chargeId.trim().replace(Regex("[^A-Za-z0-9_-]"), "_")}"
+
     fun shortageIdForLine(transferId: String, lineId: String): String =
         "short_${transferId.trim()}_${lineId.trim()}"
+
+    fun normalizeWhatsAppPhone(raw: String?): String {
+        val digits = raw.orEmpty().filter { it.isDigit() }
+        if (digits.isBlank()) return ""
+        return when {
+            digits.length == 10 && digits.firstOrNull() in '6'..'9' -> "91$digits"
+            digits.length == 11 && digits.startsWith("0") && digits[1] in '6'..'9' -> "91${digits.drop(1)}"
+            digits.length in 10..15 -> digits
+            else -> ""
+        }
+    }
+
+    fun startOfDayMillis(timestampMs: Long): Long {
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = timestampMs
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        return cal.timeInMillis
+    }
+
+    fun endOfDayMillis(timestampMs: Long): Long {
+        val cal = Calendar.getInstance().apply {
+            timeInMillis = timestampMs
+            set(Calendar.HOUR_OF_DAY, 23)
+            set(Calendar.MINUTE, 59)
+            set(Calendar.SECOND, 59)
+            set(Calendar.MILLISECOND, 999)
+        }
+        return cal.timeInMillis
+    }
+
+    fun matchesDateRange(
+        timestampMs: Long,
+        filter: Shop2DateFilter,
+        customStartMs: Long? = null,
+        customEndMs: Long? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val todayStart = startOfDayMillis(nowMs)
+        return when (filter) {
+            Shop2DateFilter.ALL -> true
+            Shop2DateFilter.TODAY -> timestampMs >= todayStart && timestampMs <= endOfDayMillis(nowMs)
+            Shop2DateFilter.LAST_7_DAYS -> timestampMs >= (todayStart - 6L * 86_400_000L)
+            Shop2DateFilter.LAST_30_DAYS -> timestampMs >= (todayStart - 29L * 86_400_000L)
+            Shop2DateFilter.CUSTOM -> {
+                val startBound = customStartMs?.let { startOfDayMillis(it) } ?: Long.MIN_VALUE
+                val endBound = customEndMs?.let { endOfDayMillis(it) } ?: Long.MAX_VALUE
+                val low = minOf(startBound, endBound)
+                val high = maxOf(startBound, endBound)
+                timestampMs in low..high
+            }
+        }
+    }
 
     fun itemsToJson(items: List<StockTransferItemLine>): String {
         val arr = JSONArray()
@@ -239,11 +351,13 @@ object StockTransferEngine {
     fun computeShop2AccountSummary(
         transfers: List<StockTransfer>,
         payments: List<Shop2Payment>,
-        shortages: List<Shop2ShortageItem>
+        shortages: List<Shop2ShortageItem>,
+        charges: List<Shop2Charge> = emptyList()
     ): Shop2AccountSummary {
         val activeTransfers = transfers.filter { !it.isDeleted }.distinctBy { it.id }
         val activePayments = payments.filter { !it.isDeleted && !it.isReversed }.distinctBy { it.id }
         val activeShortages = shortages.filter { !it.isDeleted }.distinctBy { it.id }
+        val activeCharges = charges.filter { !it.isDeleted && !it.isReversed }.distinctBy { it.id }
 
         val inTransit = activeTransfers.filter { it.status.equals(StockTransferStatus.IN_TRANSIT, ignoreCase = true) }
         val received = activeTransfers.filter { it.status.equals(StockTransferStatus.RECEIVED, ignoreCase = true) }
@@ -251,6 +365,14 @@ object StockTransferEngine {
 
         val totalSentValue = roundMoney(inTransit.sumOf { it.sentTotalAmount } + received.sumOf { it.sentTotalAmount })
         val totalReceivedCharged = roundMoney(received.sumOf { it.receivedTotalAmount.coerceAtLeast(0.0) })
+        val totalOpeningDue = roundMoney(
+            activeCharges.filter { it.entryKind.equals(Shop2ChargeKind.OPENING_DUE, ignoreCase = true) }
+                .sumOf { it.amount.coerceAtLeast(0.0) }
+        )
+        val totalMoneyGiven = roundMoney(
+            activeCharges.filter { it.entryKind.equals(Shop2ChargeKind.CASH_GIVEN, ignoreCase = true) }
+                .sumOf { it.amount.coerceAtLeast(0.0) }
+        )
         val totalPaidCash = roundMoney(
             activePayments.filter { it.paymentMode.equals(Shop2PaymentMode.CASH, ignoreCase = true) }
                 .sumOf { it.amount.coerceAtLeast(0.0) }
@@ -260,7 +382,7 @@ object StockTransferEngine {
                 .sumOf { it.amount.coerceAtLeast(0.0) }
         )
         val totalValidPayments = roundMoney(totalPaidCash + totalPaidUpi)
-        val netBalance = roundMoney(totalReceivedCharged - totalValidPayments)
+        val netBalance = roundMoney(totalOpeningDue + totalReceivedCharged + totalMoneyGiven - totalValidPayments)
 
         val pendingShorts = activeShortages.filter {
             it.resolutionStatus.equals(Shop2ShortageResolution.PENDING, ignoreCase = true) && it.shortQty > 0.0005
@@ -269,6 +391,8 @@ object StockTransferEngine {
         return Shop2AccountSummary(
             totalSentValue = totalSentValue,
             totalReceivedCharged = totalReceivedCharged,
+            totalOpeningDue = totalOpeningDue,
+            totalMoneyGiven = totalMoneyGiven,
             totalPaidCash = totalPaidCash,
             totalPaidUpi = totalPaidUpi,
             totalValidPayments = totalValidPayments,
@@ -539,6 +663,276 @@ object StockTransferEngine {
         )
     }
 
+    fun chargeSourceLabel(sourcePocket: String, isBn: Boolean): String {
+        return when (sourcePocket.trim().uppercase(Locale.ROOT)) {
+            Shop2ChargeSource.DRAWER -> if (isBn) "দৈনিক গাল্লা ড্রয়ার" else "Daily Galla Drawer"
+            Shop2ChargeSource.BANK -> if (isBn) "UPI / ব্যাংক" else "UPI / Bank"
+            Shop2ChargeSource.RESERVE -> if (isBn) "ক্যাশ রিজার্ভ" else "Cash Reserve"
+            Shop2ChargeSource.OUTSIDE -> if (isBn) "বাইরের / ব্যক্তিগত টাকা" else "Outside / Personal"
+            else -> if (isBn) "আগের হিসাব" else "Opening Ledger"
+        }
+    }
+
+    fun buildShop2HistoryTimeline(
+        transfers: List<StockTransfer>,
+        payments: List<Shop2Payment>,
+        shortages: List<Shop2ShortageItem>,
+        charges: List<Shop2Charge>,
+        shop2Name: String = "Shop 2",
+        isBn: Boolean = false
+    ): List<Shop2HistoryEntry> {
+        val targetShop = shop2Name.trim().ifBlank { if (isBn) "দোকান ২" else "Shop 2" }
+        val entries = mutableListOf<Shop2HistoryEntry>()
+
+        for (t in transfers.filter { !it.isDeleted }.distinctBy { it.id }) {
+            val lines = itemsFromJson(t.itemsJson)
+            val countWord = if (lines.size == 1) {
+                if (isBn) "১টি আইটেম" else "1 item"
+            } else {
+                if (isBn) "${lines.size}টি আইটেম" else "${lines.size} items"
+            }
+            when (t.status.uppercase(Locale.ROOT)) {
+                StockTransferStatus.RECEIVED -> {
+                    val eventTs = t.receivedAt.takeIf { it > 0L } ?: t.createdAt
+                    val shortPart = if (t.shortTotalAmount > 0.005) {
+                        " • Short ₹${formatRupees(t.shortTotalAmount)}"
+                    } else ""
+                    entries += Shop2HistoryEntry(
+                        id = "hist_tr_${t.id}",
+                        type = Shop2HistoryEntryType.TRANSFER_RECEIVED,
+                        timestampMs = eventTs,
+                        title = if (isBn) "স্টক গৃহীত • ${t.transferNumber}" else "Stock Received • ${t.transferNumber}",
+                        subtitle = "$countWord • ${t.staffName.ifBlank { targetShop }}$shortPart",
+                        note = t.note.trim(),
+                        signedDueDelta = roundMoney(t.receivedTotalAmount.coerceAtLeast(0.0)),
+                        cashEffectLabel = if (t.shortTotalAmount > 0.005) "Short deducted" else "Inventory → $targetShop",
+                        statusBadge = if (isBn) "গৃহীত" else "RECEIVED",
+                        isInactiveOrReversed = false,
+                        sourceTransfer = t
+                    )
+                }
+                StockTransferStatus.CANCELLED -> {
+                    val eventTs = t.cancelledAt.takeIf { it > 0L } ?: t.updatedAt.takeIf { it > 0L } ?: t.createdAt
+                    entries += Shop2HistoryEntry(
+                        id = "hist_tr_${t.id}",
+                        type = Shop2HistoryEntryType.TRANSFER_CANCELLED,
+                        timestampMs = eventTs,
+                        title = if (isBn) "ট্রান্সফার বাতিল • ${t.transferNumber}" else "Transfer Cancelled • ${t.transferNumber}",
+                        subtitle = "$countWord • Sent ₹${formatRupees(t.sentTotalAmount)} (Returned to stock)",
+                        note = t.cancelReason.ifBlank { t.note }.trim(),
+                        signedDueDelta = 0.0,
+                        cashEffectLabel = if (isBn) "স্টক ফেরত" else "Stock Restored",
+                        statusBadge = if (isBn) "বাতিল" else "CANCELLED",
+                        isInactiveOrReversed = true,
+                        sourceTransfer = t
+                    )
+                }
+                else -> {
+                    entries += Shop2HistoryEntry(
+                        id = "hist_tr_${t.id}",
+                        type = Shop2HistoryEntryType.TRANSFER_SENT,
+                        timestampMs = t.createdAt,
+                        title = if (isBn) "পথে আছে (In Transit) • ${t.transferNumber}" else "Stock Sent (In Transit) • ${t.transferNumber}",
+                        subtitle = "$countWord • Value ₹${formatRupees(t.sentTotalAmount)} (Pending receive)",
+                        note = t.note.trim(),
+                        signedDueDelta = 0.0,
+                        cashEffectLabel = if (isBn) "রিসিভ বাকি" else "Awaiting Receive",
+                        statusBadge = if (isBn) "পথে" else "IN TRANSIT",
+                        isInactiveOrReversed = false,
+                        sourceTransfer = t
+                    )
+                }
+            }
+        }
+
+        for (p in payments.filter { !it.isDeleted }.distinctBy { it.id }) {
+            val isCash = p.paymentMode.equals(Shop2PaymentMode.CASH, ignoreCase = true)
+            val kindText = when (p.paymentKind) {
+                Shop2PaymentKind.AT_RECEIVE -> if (isBn) "রিসিভের সময়" else "At Receive"
+                Shop2PaymentKind.ADVANCE -> if (isBn) "অগ্রিম জমা" else "Advance In"
+                else -> if (isBn) "বাকি পরিশোধ" else "Due Settlement"
+            }
+            val refText = p.transferNumber.trim().takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+            val pocketLabel = if (isCash) {
+                if (isBn) "+গাল্লা ড্রয়ার" else "+Galla Drawer"
+            } else {
+                if (isBn) "+ব্যাংক/UPI" else "+Bank / UPI"
+            }
+            entries += Shop2HistoryEntry(
+                id = "hist_pay_${p.id}",
+                type = Shop2HistoryEntryType.PAYMENT_IN,
+                timestampMs = p.datetime,
+                title = if (isBn) "$targetShop পেমেন্ট ($kindText)" else "Payment from $targetShop ($kindText)",
+                subtitle = "${p.paymentMode}$refText • ${p.staffName.ifBlank { "Staff" }}",
+                note = if (p.isReversed) "Reversed: ${p.reverseReason}".trim() else p.note.trim(),
+                signedDueDelta = if (p.isReversed) 0.0 else -roundMoney(p.amount.coerceAtLeast(0.0)),
+                cashEffectLabel = if (p.isReversed) (if (isBn) "বাতিল" else "Reversed") else pocketLabel,
+                statusBadge = if (p.isReversed) (if (isBn) "রিভার্সড" else "REVERSED") else p.paymentMode,
+                isInactiveOrReversed = p.isReversed,
+                sourcePayment = p
+            )
+        }
+
+        for (c in charges.filter { !it.isDeleted }.distinctBy { it.id }) {
+            val isOpening = c.entryKind.equals(Shop2ChargeKind.OPENING_DUE, ignoreCase = true)
+            val pocketLabel = chargeSourceLabel(c.sourcePocket, isBn)
+            val cashTag = when (c.sourcePocket.trim().uppercase(Locale.ROOT)) {
+                Shop2ChargeSource.DRAWER -> if (isBn) "-গাল্লা ড্রয়ার" else "-Galla Drawer"
+                Shop2ChargeSource.BANK -> if (isBn) "-UPI/ব্যাংক" else "-Bank / UPI"
+                Shop2ChargeSource.RESERVE -> if (isBn) "-ক্যাশ রিজার্ভ" else "-Cash Reserve"
+                Shop2ChargeSource.OUTSIDE -> if (isBn) "বাইরের নগদ" else "Outside Cash"
+                else -> if (isBn) "নগদ পরিবর্তন নেই" else "No Cash Change"
+            }
+            entries += Shop2HistoryEntry(
+                id = "hist_chg_${c.id}",
+                type = if (isOpening) Shop2HistoryEntryType.OPENING_DUE else Shop2HistoryEntryType.CASH_GIVEN,
+                timestampMs = c.datetime,
+                title = if (isOpening) {
+                    if (isBn) "আগের বকেয়া (Opening Due)" else "Previous / Opening Due"
+                } else {
+                    if (isBn) "$targetShop-কে টাকা দেওয়া" else "Money Given to $targetShop"
+                },
+                subtitle = if (isOpening) {
+                    "${c.staffName.ifBlank { "Owner" }} • Opening Balance"
+                } else {
+                    "$pocketLabel • ${c.staffName.ifBlank { "Staff" }}"
+                },
+                note = if (c.isReversed) "Reversed: ${c.reverseReason}".trim() else c.note.trim(),
+                signedDueDelta = if (c.isReversed) 0.0 else roundMoney(c.amount.coerceAtLeast(0.0)),
+                cashEffectLabel = if (c.isReversed) (if (isBn) "রিভার্সড" else "Reversed") else cashTag,
+                statusBadge = if (c.isReversed) {
+                    if (isBn) "রিভার্সড" else "REVERSED"
+                } else if (isOpening) {
+                    if (isBn) "আগের বাকি" else "OPENING DUE"
+                } else {
+                    pocketLabel
+                },
+                isInactiveOrReversed = c.isReversed,
+                sourceCharge = c
+            )
+        }
+
+        for (s in shortages.filter {
+            !it.isDeleted && !it.resolutionStatus.equals(Shop2ShortageResolution.PENDING, ignoreCase = true)
+        }.distinctBy { it.id }) {
+            val eventTs = s.resolvedAt.takeIf { it > 0L } ?: s.updatedAt.takeIf { it > 0L } ?: s.createdAt
+            val isReturned = s.resolutionStatus.equals(Shop2ShortageResolution.RETURNED_TO_STOCK, ignoreCase = true)
+            entries += Shop2HistoryEntry(
+                id = "hist_sh_${s.id}",
+                type = Shop2HistoryEntryType.SHORTAGE_RESOLVED,
+                timestampMs = eventTs,
+                title = if (isBn) "ঘাটতি/নষ্ট সমাধান • ${s.productName}" else "Short/Dmg Resolved • ${s.productName}",
+                subtitle = "${s.transferNumber} • ${StockOutAccountingHelper.formatCleanQty(s.shortQty)} ${s.unitType} (₹${formatRupees(s.lossAmount)})",
+                note = s.resolutionNote.trim(),
+                signedDueDelta = 0.0,
+                cashEffectLabel = if (isReturned) {
+                    if (isBn) "স্টকে ফেরত" else "Returned to Stock"
+                } else {
+                    if (isBn) "ক্ষতি লেখা হয়েছে" else "Written Off"
+                },
+                statusBadge = if (isReturned) {
+                    if (isBn) "স্টকে ফেরত" else "RETURNED"
+                } else {
+                    if (isBn) "ক্ষতি (P&L)" else "WRITTEN OFF"
+                },
+                isInactiveOrReversed = false,
+                sourceShortage = s
+            )
+        }
+
+        val chrono = entries.sortedWith(compareBy<Shop2HistoryEntry> { it.timestampMs }.thenBy { it.id })
+        var runningBalance = 0.0
+        val withBalance = chrono.map { entry ->
+            val affectsBalance = !entry.isInactiveOrReversed && (
+                entry.type == Shop2HistoryEntryType.TRANSFER_RECEIVED ||
+                    entry.type == Shop2HistoryEntryType.PAYMENT_IN ||
+                    entry.type == Shop2HistoryEntryType.OPENING_DUE ||
+                    entry.type == Shop2HistoryEntryType.CASH_GIVEN
+                )
+            if (affectsBalance) {
+                runningBalance = roundMoney(runningBalance + entry.signedDueDelta)
+                entry.copy(runningBalanceAfter = runningBalance)
+            } else {
+                entry.copy(runningBalanceAfter = null)
+            }
+        }
+        return withBalance.sortedWith(compareByDescending<Shop2HistoryEntry> { it.timestampMs }.thenByDescending { it.id })
+    }
+
+    fun formatSingleTransferSlip(
+        storeName: String,
+        shop2Name: String,
+        transfer: StockTransfer,
+        accountSummary: Shop2AccountSummary? = null,
+        isBn: Boolean = false
+    ): String {
+        val mainShop = storeName.trim().ifBlank { "Main Shop" }
+        val targetShop = shop2Name.trim().ifBlank { "Shop 2" }
+        val dateFmt = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.US)
+        val lines = itemsFromJson(transfer.itemsJson)
+        val sb = StringBuilder()
+        sb.appendLine("*$mainShop → $targetShop*")
+        sb.appendLine(if (isBn) "স্টক ট্রান্সফার স্লিপ" else "Stock Transfer Slip")
+        sb.appendLine("${if (isBn) "চালান নং:" else "Transfer No:"} *${transfer.transferNumber}*")
+        sb.appendLine("${if (isBn) "তারিখ:" else "Date:"} ${dateFmt.format(Date(transfer.createdAt))}")
+        val statusText = when (transfer.status.uppercase(Locale.ROOT)) {
+            StockTransferStatus.RECEIVED -> if (isBn) "গৃহীত (Received)" else "RECEIVED"
+            StockTransferStatus.CANCELLED -> if (isBn) "বাতিল (Cancelled)" else "CANCELLED"
+            else -> if (isBn) "পথে আছে (In Transit)" else "IN TRANSIT"
+        }
+        sb.appendLine("${if (isBn) "স্ট্যাটাস:" else "Status:"} $statusText")
+        sb.appendLine("--------------------------------")
+        lines.forEachIndexed { idx, line ->
+            val sentQtyStr = StockOutAccountingHelper.formatCleanQty(line.sentQty)
+            val isRec = transfer.status.equals(StockTransferStatus.RECEIVED, ignoreCase = true)
+            if (isRec && line.shortQty > 0.0005) {
+                val recQtyStr = StockOutAccountingHelper.formatCleanQty(line.receivedQty)
+                val shortQtyStr = StockOutAccountingHelper.formatCleanQty(line.shortQty)
+                sb.appendLine("${idx + 1}. ${line.productName}")
+                sb.appendLine("   Sent $sentQtyStr ${line.unitType} • Rec $recQtyStr ${line.unitType} (Short $shortQtyStr) × ₹${formatRupees(line.unitPrice)} = ₹${formatRupees(line.receivedTotal)}")
+            } else {
+                val qtyStr = if (isRec) StockOutAccountingHelper.formatCleanQty(line.receivedQty) else sentQtyStr
+                val lineTot = if (isRec) line.receivedTotal else line.sentTotal
+                sb.appendLine("${idx + 1}. ${line.productName} — $qtyStr ${line.unitType} × ₹${formatRupees(line.unitPrice)} = ₹${formatRupees(lineTot)}")
+            }
+        }
+        sb.appendLine("--------------------------------")
+        sb.appendLine("${if (isBn) "পাঠানো মোট:" else "Sent Value:"} ₹${formatRupees(transfer.sentTotalAmount)}")
+        if (transfer.status.equals(StockTransferStatus.RECEIVED, ignoreCase = true)) {
+            sb.appendLine("*${if (isBn) "গৃহীত বিল:" else "Received Bill:"} ₹${formatRupees(transfer.receivedTotalAmount)}*")
+            if (transfer.shortTotalAmount > 0.005) {
+                sb.appendLine("${if (isBn) "ঘাটতি/নষ্ট:" else "Short/Damaged:"} ₹${formatRupees(transfer.shortTotalAmount)}")
+            }
+            if (transfer.advanceAppliedAmount > 0.005) {
+                sb.appendLine("${if (isBn) "অগ্রিম সমন্বয়:" else "Advance Applied:"} ₹${formatRupees(transfer.advanceAppliedAmount)}")
+            }
+            if (transfer.paidCashAmount > 0.005) {
+                sb.appendLine("${if (isBn) "নগদ জমা:" else "Paid Cash:"} ₹${formatRupees(transfer.paidCashAmount)}")
+            }
+            if (transfer.paidUpiAmount > 0.005) {
+                sb.appendLine("${if (isBn) "UPI জমা:" else "Paid UPI:"} ₹${formatRupees(transfer.paidUpiAmount)}")
+            }
+            if (transfer.creditDueAmount > 0.005) {
+                sb.appendLine("${if (isBn) "বাকি (Credit):" else "Credit Due:"} ₹${formatRupees(transfer.creditDueAmount)}")
+            }
+        }
+        if (transfer.note.isNotBlank()) {
+            sb.appendLine("${if (isBn) "নোট:" else "Note:"} ${transfer.note.trim()}")
+        }
+        if (accountSummary != null) {
+            sb.appendLine("--------------------------------")
+            when {
+                accountSummary.dueAmount > 0.005 ->
+                    sb.appendLine("*${if (isBn) "মোট বাকি ($targetShop):" else "Current Net Due ($targetShop):"} ₹${formatRupees(accountSummary.dueAmount)}*")
+                accountSummary.advanceLeft > 0.005 ->
+                    sb.appendLine("*${if (isBn) "অগ্রিম জমা:" else "Advance Left:"} ₹${formatRupees(accountSummary.advanceLeft)}*")
+                else ->
+                    sb.appendLine("*${if (isBn) "হিসাব:" else "Account Balance:"} Settled (₹0)*")
+            }
+        }
+        return sb.toString().trimEnd()
+    }
+
     fun formatWhatsAppStatement(
         storeName: String,
         summary: Shop2AccountSummary,
@@ -546,25 +940,34 @@ object StockTransferEngine {
         payments: List<Shop2Payment>,
         shortages: List<Shop2ShortageItem>,
         isBn: Boolean,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        charges: List<Shop2Charge> = emptyList(),
+        shop2Name: String = "Shop 2"
     ): String {
         val shopTitle = storeName.trim().ifBlank { "Main Shop" }
+        val targetShop = shop2Name.trim().ifBlank { "Shop 2" }
         val dateFmt = SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.US)
         val sb = StringBuilder()
-        sb.appendLine("*$shopTitle → Shop 2*")
-        sb.appendLine(if (isBn) "দোকান ২ স্টক ট্রান্সফার ও অ্যাকাউন্ট স্টেটমেন্ট" else "Shop 2 Stock Transfer & Account Statement")
+        sb.appendLine("*$shopTitle → $targetShop*")
+        sb.appendLine(if (isBn) "$targetShop স্টক ট্রান্সফার ও অ্যাকাউন্ট স্টেটমেন্ট" else "$targetShop Stock Transfer & Account Statement")
         sb.appendLine("${if (isBn) "তারিখ:" else "Date:"} ${dateFmt.format(Date(nowMs))}")
         sb.appendLine("--------------------------------")
         when {
             summary.dueAmount > 0.005 ->
-                sb.appendLine("*${if (isBn) "মোট বাকি (Due):" else "Net Due from Shop 2:"} ₹${formatRupees(summary.dueAmount)}*")
+                sb.appendLine("*${if (isBn) "মোট বাকি (Due):" else "Net Due from $targetShop:"} ₹${formatRupees(summary.dueAmount)}*")
             summary.advanceLeft > 0.005 ->
                 sb.appendLine("*${if (isBn) "অগ্রিম জমা (Advance Left):" else "Advance Left:"} ₹${formatRupees(summary.advanceLeft)}*")
             else ->
                 sb.appendLine("*${if (isBn) "অ্যাকাউন্ট হিসাব:" else "Account Balance:"} Settled (₹0)*")
         }
+        if (summary.totalOpeningDue > 0.005) {
+            sb.appendLine("${if (isBn) "আগের বকেয়া (Opening Due):" else "Opening Due:"} ₹${formatRupees(summary.totalOpeningDue)}")
+        }
         sb.appendLine("${if (isBn) "মোট গৃহীত মাল:" else "Total Goods Received:"} ₹${formatRupees(summary.totalReceivedCharged)}")
-        sb.appendLine("${if (isBn) "মোট পেমেন্ট:" else "Total Paid:"} ₹${formatRupees(summary.totalValidPayments)} (Cash ₹${formatRupees(summary.totalPaidCash)} | UPI ₹${formatRupees(summary.totalPaidUpi)})")
+        if (summary.totalMoneyGiven > 0.005) {
+            sb.appendLine("${if (isBn) "$targetShop-কে দেওয়া টাকা:" else "Money Given Out:"} ₹${formatRupees(summary.totalMoneyGiven)}")
+        }
+        sb.appendLine("${if (isBn) "মোট পেমেন্ট (জমা):" else "Total Paid In:"} ₹${formatRupees(summary.totalValidPayments)} (Cash ₹${formatRupees(summary.totalPaidCash)} | UPI ₹${formatRupees(summary.totalPaidUpi)})")
         if (summary.inTransitCount > 0) {
             sb.appendLine("${if (isBn) "পথে আছে (In Transit):" else "In Transit:"} ${summary.inTransitCount} (₹${formatRupees(summary.inTransitValue)})")
         }
@@ -586,7 +989,26 @@ object StockTransferEngine {
                     StockTransferStatus.IN_TRANSIT -> "In Transit ₹${formatRupees(t.sentTotalAmount)}"
                     else -> t.status
                 }
-                sb.appendLine("• ${t.transferNumber} (${dateFmt.format(Date(t.createdAt))}) — $statusLabel [${lines.size} items]")
+                val itemUnit = if (lines.size == 1) "item" else "items"
+                sb.appendLine("• ${t.transferNumber} (${dateFmt.format(Date(t.createdAt))}) — $statusLabel [${lines.size} $itemUnit]")
+            }
+        }
+
+        val recentCharges = charges
+            .filter { !it.isDeleted && !it.isReversed }
+            .sortedByDescending { it.datetime }
+            .take(6)
+        if (recentCharges.isNotEmpty()) {
+            sb.appendLine("--------------------------------")
+            sb.appendLine(if (isBn) "*আগের বকেয়া ও টাকা দেওয়া:*" else "*Opening Due & Cash Given:*")
+            for (c in recentCharges) {
+                val kind = if (c.entryKind.equals(Shop2ChargeKind.OPENING_DUE, ignoreCase = true)) {
+                    "Opening Due"
+                } else {
+                    "Cash Given (${chargeSourceLabel(c.sourcePocket, isBn)})"
+                }
+                val notePart = c.note.trim().takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+                sb.appendLine("• ₹${formatRupees(c.amount)} [$kind] — ${dateFmt.format(Date(c.datetime))}$notePart")
             }
         }
 

@@ -489,6 +489,14 @@ fun GallaClosingDetailDialog(
                                         prefix = "-"
                                     )
                                 }
+                                if (closing.shop2CashOutTotal > 0.005) {
+                                    GallaDetailLine(
+                                        label = if (isBn) "(-) দোকান ২ নগদ দেওয়া" else "(-) Shop 2 Cash Given",
+                                        amount = closing.shop2CashOutTotal,
+                                        color = appColors.dangerAccent,
+                                        prefix = "-"
+                                    )
+                                }
                                 HorizontalDivider(color = appColors.divider)
                                 GallaDetailLine(
                                     label = if (isBn) "প্রত্যাশিত নগদ" else "Expected Cash",

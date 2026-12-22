@@ -30,6 +30,7 @@ import com.example.data.model.RewardCoupon
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.model.SaleReturn
+import com.example.data.model.Shop2Charge
 import com.example.data.model.Shop2Payment
 import com.example.data.model.Shop2ShortageItem
 import com.example.data.model.StockOutEntry
@@ -148,7 +149,10 @@ data class StoreSettingsProfile(
     val hasPaymentModesMetadata: Boolean = false,
     val deliveryChargeEnabled: Boolean? = null,
     val deliveryChargePaise: Long? = null,
-    val freeDeliveryAbovePaise: Long? = null
+    val freeDeliveryAbovePaise: Long? = null,
+    val shop2Name: String = "",
+    val shop2Phone: String = "",
+    val hasShop2Metadata: Boolean = false
 )
 
 data class WipeCloudDataResult(
@@ -179,14 +183,15 @@ data class PendingSyncPayload(
     val loyaltyTransactions: List<LoyaltyTransaction> = emptyList(),
     val stockTransfers: List<StockTransfer> = emptyList(),
     val shop2Payments: List<Shop2Payment> = emptyList(),
-    val shop2Shortages: List<Shop2ShortageItem> = emptyList()
+    val shop2Shortages: List<Shop2ShortageItem> = emptyList(),
+    val shop2Charges: List<Shop2Charge> = emptyList()
 ) {
     val totalPendingEntities: Int
         get() = products.size + batches.size + customers.size + salesWithItems.size +
             heldBillsWithItems.size + expenses.size + ledgerEntries.size + stockOuts.size +
             suppliers.size + purchasesWithItems.size + returnsWithItems.size +
             cashClosings.size + cashMovements.size + cashLedgers.size + rewardCoupons.size + loyaltyTransactions.size +
-            stockTransfers.size + shop2Payments.size + shop2Shortages.size
+            stockTransfers.size + shop2Payments.size + shop2Shortages.size + shop2Charges.size
 }
 
 data class CommittedPendingBatch(
@@ -210,6 +215,7 @@ data class CommittedPendingBatch(
     val stockTransferIds: Set<String> = emptySet(),
     val shop2PaymentIds: Set<String> = emptySet(),
     val shop2ShortageIds: Set<String> = emptySet(),
+    val shop2ChargeIds: Set<String> = emptySet(),
     val writeOpsCount: Int = 0,
     val committedCashBalances: CashBalancesEntity? = null
 )
@@ -4325,6 +4331,35 @@ class FirestoreManager private constructor(private val appContext: Context) {
         }
     }
 
+    suspend fun pushShop2Profile(
+        shop2Name: String,
+        shop2Phone: String,
+        timeoutMs: Long = TransferBatchPolicy.BATCH_COMMIT_TIMEOUT_MS
+    ): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
+        return try {
+            val map = mapOf(
+                "shop2Name" to shop2Name.trim().take(120),
+                "shop2Phone" to shop2Phone.trim().take(40),
+                "updatedAt" to System.currentTimeMillis()
+            )
+            withTimeout(timeoutMs) {
+                firestore.collection("store_settings")
+                    .document("main_store_profile")
+                    .set(map, SetOptions.merge())
+                    .await()
+            }
+            Result.success(Unit)
+        } catch (e: TimeoutCancellationException) {
+            val msg = "Shop 2 profile sync timed out after ${timeoutMs / 1000}s"
+            Log.w(TAG, msg, e)
+            Result.failure(e)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Result.failure(e)
+        }
+    }
+
     /**
      * Streams the saved store profile (storeName, address, phone, upiVpa) from Firestore.
      * `upiVpa` is read STRICTLY ONLY from `store_settings/main_store_profile` (never from legacy docs)
@@ -4446,6 +4481,10 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 } else null
                 val parsedDeliveryChargePaise = (mainProfileDoc?.get("deliveryChargePaise") as? Number)?.toLong()?.coerceAtLeast(0L)
                 val parsedFreeDeliveryAbovePaise = (mainProfileDoc?.get("freeDeliveryAbovePaise") as? Number)?.toLong()?.coerceAtLeast(0L)
+                val hasShop2Metadata = mainProfileDoc?.contains("shop2Name") == true ||
+                    mainProfileDoc?.contains("shop2Phone") == true
+                val parsedShop2Name = mainProfileDoc?.getString("shop2Name")?.trim().orEmpty()
+                val parsedShop2Phone = mainProfileDoc?.getString("shop2Phone")?.trim().orEmpty()
 
                 val profile = StoreSettingsProfile(
                     storeName = firstNonBlank(listOf("storeName", "store_name", "shopName", "shop_name", "name")),
@@ -4464,7 +4503,10 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     hasPaymentModesMetadata = hasPaymentModesMetadata,
                     deliveryChargeEnabled = parsedDeliveryEnabled,
                     deliveryChargePaise = parsedDeliveryChargePaise,
-                    freeDeliveryAbovePaise = parsedFreeDeliveryAbovePaise
+                    freeDeliveryAbovePaise = parsedFreeDeliveryAbovePaise,
+                    shop2Name = parsedShop2Name,
+                    shop2Phone = parsedShop2Phone,
+                    hasShop2Metadata = hasShop2Metadata
                 )
                 trySend(profile)
             }
@@ -7845,6 +7887,39 @@ class FirestoreManager private constructor(private val appContext: Context) {
             if (list.isNotEmpty()) buckets.add(list)
         }
 
+        // 19. Shop 2 Charges (Opening Due & Money Given)
+        if (payload.shop2Charges.isNotEmpty()) {
+            val list = payload.shop2Charges.mapNotNull { ch ->
+                if (ch.id.isBlank()) return@mapNotNull null
+                val op = if (ch.isDeleted) {
+                    val deletedAtMs = ch.deletedAt.takeIf { it > 0L } ?: now
+                    RawOp(
+                        ref = firestore.collection("shop2_charges").document(ch.id),
+                        data = mapOf(
+                            "id" to ch.id,
+                            "isDeleted" to true,
+                            "deletedAt" to deletedAtMs,
+                            "updatedAt" to now
+                        ),
+                        merge = true
+                    )
+                } else {
+                    RawOp(
+                        ref = firestore.collection("shop2_charges").document(ch.id),
+                        data = shop2ChargeToMap(ch),
+                        merge = true
+                    )
+                }
+                AtomicUnit(
+                    kind = "shop2_charge",
+                    id = ch.id,
+                    ops = listOf(op),
+                    approxBytes = TransferBatchPolicy.BASE_DOC_OVERHEAD_BYTES
+                )
+            }
+            if (list.isNotEmpty()) buckets.add(list)
+        }
+
         // Cash ledger entries are NOT included in mixed WriteBatch; they sync via idempotent
         // Firestore transactions below so offline retries never double-increment cash_balances/main.
         val dedupedCashLedgers = payload.cashLedgers
@@ -7967,6 +8042,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     stockTransferIds = chunk.filter { it.kind == "stock_transfer" }.map { it.id }.toSet(),
                     shop2PaymentIds = chunk.filter { it.kind == "shop2_payment" }.map { it.id }.toSet(),
                     shop2ShortageIds = chunk.filter { it.kind == "shop2_shortage" }.map { it.id }.toSet(),
+                    shop2ChargeIds = chunk.filter { it.kind == "shop2_charge" }.map { it.id }.toSet(),
                     writeOpsCount = batchOps
                 )
                 onBatchCommitted(committed)
@@ -8368,6 +8444,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
         "varianceReason" to closing.varianceReason.take(200),
         "explainedDifferenceAmount" to closing.explainedDifferenceAmount,
         "manualCreditGoodsTotal" to closing.manualCreditGoodsTotal,
+        "shop2CashOutTotal" to closing.shop2CashOutTotal,
         "isDeleted" to closing.isDeleted,
         "deletedAt" to closing.deletedAt,
         "updatedAt" to System.currentTimeMillis()
@@ -9723,6 +9800,27 @@ class FirestoreManager private constructor(private val appContext: Context) {
         "updatedAt" to System.currentTimeMillis()
     )
 
+    private fun shop2ChargeToMap(charge: Shop2Charge): Map<String, Any?> = linkedMapOf(
+        "id" to charge.id,
+        "amount" to charge.amount,
+        "entryKind" to charge.entryKind,
+        "sourcePocket" to charge.sourcePocket,
+        "gallaMovementId" to charge.gallaMovementId.take(160),
+        "cashLedgerId" to charge.cashLedgerId.take(160),
+        "shiftId" to charge.shiftId.take(160),
+        "note" to charge.note.take(1000),
+        "staffId" to charge.staffId.take(160),
+        "staffName" to charge.staffName.take(200),
+        "datetime" to charge.datetime,
+        "isReversed" to charge.isReversed,
+        "reversedAt" to charge.reversedAt,
+        "reverseReason" to charge.reverseReason.take(500),
+        "reversedByName" to charge.reversedByName.take(200),
+        "isDeleted" to charge.isDeleted,
+        "deletedAt" to charge.deletedAt,
+        "updatedAt" to System.currentTimeMillis()
+    )
+
     suspend fun fetchStockTransfersInitialSeed(): Result<IncrementalDocBatch<StockTransfer>> {
         val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
         return try {
@@ -10143,6 +10241,177 @@ class FirestoreManager private constructor(private val appContext: Context) {
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             DataSyncManager.recordError("Shop 2 payment reverse error: ${e.message}", e.stackTraceToString(), e)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchShop2ChargesInitialSeed(): Result<IncrementalDocBatch<Shop2Charge>> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
+        return try {
+            ensureNetworkEnabled()
+            val snap = firestore.collection("shop2_charges")
+                .getQueryTracked(appContext, "shop2_charges", Source.SERVER)
+            val active = mutableListOf<Shop2Charge>()
+            val deletedIds = linkedSetOf<String>()
+            var maxUpdatedAtMs = 0L
+            for (doc in snap.documents) {
+                val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
+                if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                val row = FirestoreDocMappers.docToShop2Charge(doc) ?: continue
+                if (row.isDeleted) deletedIds.add(row.id) else active.add(row)
+            }
+            Result.success(IncrementalDocBatch(active = active, deletedIds = deletedIds, maxUpdatedAtMs = maxUpdatedAtMs))
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
+                QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
+            }
+            Result.failure(e)
+        }
+    }
+
+    fun streamShop2ChargesIncremental(
+        afterUpdatedAtMs: Long,
+        restartReason: ListenerRestartReason = ListenerRestartReason.APP_START
+    ): Flow<RemoteSnapshot<IncrementalDocBatch<Shop2Charge>>> = callbackFlow {
+        val firestore = db ?: run { close(); return@callbackFlow }
+        var hasServerSnapshot = false
+        FirestoreReadTelemetry.recordListenerRestart(appContext, "shop2_charges", restartReason)
+        val registration = firestore.collection("shop2_charges")
+            .whereGreaterThan("updatedAt", afterUpdatedAtMs)
+            .addSnapshotListener(snapshotExecutor, MetadataChanges.EXCLUDE) { snapshot, error ->
+                if (error != null) {
+                    if (handleListenerError("Shop2Charges", error)) {
+                        close()
+                        return@addSnapshotListener
+                    }
+                    DataSyncManager.recordError("Shop 2 charges sync error: ${error.message}")
+                    return@addSnapshotListener
+                }
+                if (snapshot != null) {
+                    hasServerSnapshot = recordStreamSnapshot("shop2_charges", snapshot, hasServerSnapshot)
+                    val active = mutableListOf<Shop2Charge>()
+                    val deletedIds = linkedSetOf<String>()
+                    var maxUpdatedAtMs = 0L
+                    for (doc in snapshot.documents) {
+                        val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
+                        if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                        val row = FirestoreDocMappers.docToShop2Charge(doc) ?: continue
+                        if (row.isDeleted) deletedIds.add(row.id) else active.add(row)
+                    }
+                    trySend(
+                        RemoteSnapshot(
+                            IncrementalDocBatch(active, deletedIds, maxUpdatedAtMs),
+                            snapshot.metadata.isFromCache
+                        )
+                    )
+                }
+            }
+        awaitClose { registration.remove() }
+    }
+
+    suspend fun commitShop2ChargeAtomically(
+        charge: Shop2Charge,
+        gallaMovement: CashDrawerMovement?,
+        cashLedgerEntries: List<CashLedgerEntry>,
+        updatedByName: String
+    ): Result<CashBalancesEntity?> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore not initialized"))
+        return try {
+            ensureNetworkEnabled()
+            if (cashLedgerEntries.isEmpty() && gallaMovement == null) {
+                firestore.collection("shop2_charges").document(charge.id)
+                    .set(shop2ChargeToMap(charge), SetOptions.merge())
+                    .await()
+                Result.success(null)
+            } else {
+                val committedBalances = firestore.runTransaction { tx ->
+                    val cashState = if (cashLedgerEntries.isNotEmpty()) {
+                        readCashLedgerTxState(firestore, tx, cashLedgerEntries)
+                    } else null
+                    tx.set(
+                        firestore.collection("shop2_charges").document(charge.id),
+                        shop2ChargeToMap(charge),
+                        SetOptions.merge()
+                    )
+                    if (gallaMovement != null) {
+                        tx.set(
+                            firestore.collection("cash_drawer_movements").document(gallaMovement.id),
+                            cashDrawerMovementToMap(gallaMovement),
+                            SetOptions.merge()
+                        )
+                    }
+                    if (cashState != null && cashLedgerEntries.isNotEmpty()) {
+                        writeCashLedgerTxState(
+                            firestore = firestore,
+                            tx = tx,
+                            prepared = cashState,
+                            incomingEntries = cashLedgerEntries,
+                            updatedByName = updatedByName
+                        )
+                    } else null
+                }.await()
+                Result.success(committedBalances)
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DataSyncManager.recordError("Shop 2 charge commit error: ${e.message}", e.stackTraceToString(), e)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun reverseShop2ChargeAtomically(
+        reversedCharge: Shop2Charge,
+        deletedMovement: CashDrawerMovement?,
+        cashLedgerReversals: List<CashLedgerEntry>,
+        updatedByName: String
+    ): Result<CashBalancesEntity?> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore not initialized"))
+        return try {
+            ensureNetworkEnabled()
+            val nowMs = System.currentTimeMillis()
+            if (deletedMovement == null && cashLedgerReversals.isEmpty()) {
+                firestore.collection("shop2_charges").document(reversedCharge.id)
+                    .set(shop2ChargeToMap(reversedCharge), SetOptions.merge())
+                    .await()
+                Result.success(null)
+            } else {
+                val committedBalances = firestore.runTransaction { tx ->
+                    val cashState = if (cashLedgerReversals.isNotEmpty()) {
+                        readCashLedgerTxState(firestore, tx, cashLedgerReversals)
+                    } else null
+                    tx.set(
+                        firestore.collection("shop2_charges").document(reversedCharge.id),
+                        shop2ChargeToMap(reversedCharge),
+                        SetOptions.merge()
+                    )
+                    if (deletedMovement != null && deletedMovement.id.isNotBlank()) {
+                        tx.set(
+                            firestore.collection("cash_drawer_movements").document(deletedMovement.id),
+                            mapOf(
+                                "id" to deletedMovement.id,
+                                "isDeleted" to true,
+                                "deletedAt" to (deletedMovement.deletedAt.takeIf { it > 0L } ?: nowMs),
+                                "updatedAt" to nowMs
+                            ),
+                            SetOptions.merge()
+                        )
+                    }
+                    if (cashState != null && cashLedgerReversals.isNotEmpty()) {
+                        writeCashLedgerTxState(
+                            firestore = firestore,
+                            tx = tx,
+                            prepared = cashState,
+                            incomingEntries = cashLedgerReversals,
+                            updatedByName = updatedByName
+                        )
+                    } else null
+                }.await()
+                Result.success(committedBalances)
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DataSyncManager.recordError("Shop 2 charge reverse error: ${e.message}", e.stackTraceToString(), e)
             Result.failure(e)
         }
     }

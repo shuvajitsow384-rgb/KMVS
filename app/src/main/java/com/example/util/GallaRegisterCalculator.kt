@@ -52,7 +52,8 @@ enum class GallaCategory {
     CREDIT_SALES,
     MANUAL_CREDIT_GOODS,
     UPI_PURCHASES,
-    UPI_EXPENSES
+    UPI_EXPENSES,
+    SHOP2_CASH_OUT
 }
 
 data class MissingGallaCreditCandidate(
@@ -197,7 +198,8 @@ data class GallaLedgerSummary(
     val bankDepositTotal: Double = 0.0,
     val upiExpensesTotal: Double = 0.0,
     val upiPurchasesTotal: Double = 0.0,
-    val manualCreditGoodsTotal: Double = 0.0
+    val manualCreditGoodsTotal: Double = 0.0,
+    val shop2CashOutTotal: Double = 0.0
 ) {
     val totalCashIn: Double
         get() = BillDiscountCalculator.round2(
@@ -217,7 +219,8 @@ data class GallaLedgerSummary(
                 cashExpensesTotal +
                 personalWithdrawalTotal +
                 bankDepositTotal +
-                cashPayrollTotal
+                cashPayrollTotal +
+                shop2CashOutTotal
         )
 
     val creditGivenTodayTotal: Double
@@ -281,6 +284,7 @@ object GallaRegisterCalculator {
     const val MOVEMENT_ADVANCE_RETURNED = "ADVANCE_RETURNED"
     const val MOVEMENT_CASH_DROP = "CASH_DROP"
     const val MOVEMENT_OWNER_DRAWING = "OWNER_DRAWING"
+    const val MOVEMENT_SHOP2_CASH_OUT = "SHOP2_CASH_OUT"
 
     // Non-cash Galla movement types (recorded in Galla & Customer Khata, do NOT alter drawer cash)
     const val MOVEMENT_CREDIT_GIVEN = "CREDIT_GIVEN"
@@ -337,6 +341,7 @@ object GallaRegisterCalculator {
             MOVEMENT_UDHAR_GIVEN -> if (isBn) "নগদ ধার দেওয়া (-)" else "Cash Given / Udhar (-)"
             MOVEMENT_ADVANCE_RETURNED -> if (isBn) "অগ্রিম ফেরত (-)" else "Advance Returned (-)"
             MOVEMENT_SHOP2_CASH_IN -> if (isBn) "দোকান ২ নগদ পেমেন্ট (+)" else "Shop 2 Cash Payment (+)"
+            MOVEMENT_SHOP2_CASH_OUT -> if (isBn) "দোকান ২ নগদ দেওয়া (-)" else "Shop 2 Cash Given (-)"
             else -> type
         }
     }
@@ -1179,6 +1184,7 @@ object GallaRegisterCalculator {
         val advanceReturnedDrilldowns = mutableListOf<GallaDrilldownItem>()
         val personalWithdrawalDrilldowns = mutableListOf<GallaDrilldownItem>()
         val bankDepositDrilldowns = mutableListOf<GallaDrilldownItem>()
+        val shop2CashOutDrilldowns = mutableListOf<GallaDrilldownItem>()
 
         cashPersonalExpenses.forEach { (exp, ts) ->
             personalWithdrawalDrilldowns.add(
@@ -1353,6 +1359,19 @@ object GallaRegisterCalculator {
                         )
                     )
                 }
+                MOVEMENT_SHOP2_CASH_OUT -> {
+                    shop2CashOutDrilldowns.add(
+                        GallaDrilldownItem(
+                            id = "mv_shop2_out_${mv.id}",
+                            category = GallaCategory.SHOP2_CASH_OUT,
+                            title = mv.customerName.trim().ifBlank { "Shop 2 Cash Given" },
+                            subtitle = mv.note.trim().ifBlank { "Cash sent to Shop 2 from Drawer$staffSuffix" },
+                            timestampMillis = mv.datetime,
+                            amount = amt,
+                            isPositiveCashImpact = false
+                        )
+                    )
+                }
             }
         }
 
@@ -1378,6 +1397,7 @@ object GallaRegisterCalculator {
             personalWithdrawalDrilldowns.sortedByDescending { it.timestampMillis }.sumOf { it.amount }
         )
         val bankDepositTotal = BillDiscountCalculator.round2(bankDepositDrilldowns.sumOf { it.amount })
+        val shop2CashOutTotal = BillDiscountCalculator.round2(shop2CashOutDrilldowns.sumOf { it.amount })
         // Keep cashDroppedTotal as derived sum of Personal Withdrawal + Bank Deposit for backward compat in Z-report/history
         val cashDroppedTotal = BillDiscountCalculator.round2(personalWithdrawalTotal + bankDepositTotal)
 
@@ -1396,7 +1416,8 @@ object GallaRegisterCalculator {
                 cashExpensesTotal +
                 personalWithdrawalTotal +
                 bankDepositTotal +
-                cashPayrollTotal
+                cashPayrollTotal +
+                shop2CashOutTotal
         )
         val expectedCash = BillDiscountCalculator.round2(
             openingFloat + totalCashInComputed - totalCashOutComputed
@@ -1416,6 +1437,7 @@ object GallaRegisterCalculator {
             GallaCategory.PERSONAL_WITHDRAWAL to personalWithdrawalDrilldowns.sortedByDescending { it.timestampMillis },
             GallaCategory.BANK_DEPOSIT to bankDepositDrilldowns,
             GallaCategory.CASH_PAYROLL to payrollDrilldowns,
+            GallaCategory.SHOP2_CASH_OUT to shop2CashOutDrilldowns,
             GallaCategory.UPI_SALES to upiSaleDrilldowns,
             GallaCategory.CREDIT_SALES to creditSaleDrilldowns,
             GallaCategory.MANUAL_CREDIT_GOODS to manualCreditGoodsDrilldowns,
@@ -1455,7 +1477,8 @@ object GallaRegisterCalculator {
             bankDepositTotal = bankDepositTotal,
             upiExpensesTotal = upiExpensesTotal,
             upiPurchasesTotal = upiPurchasesTotal,
-            manualCreditGoodsTotal = manualCreditGoodsTotal
+            manualCreditGoodsTotal = manualCreditGoodsTotal,
+            shop2CashOutTotal = shop2CashOutTotal
         )
     }
 
@@ -1763,6 +1786,9 @@ object GallaRegisterCalculator {
         if (closing.cashPayrollTotal > 0.005) {
             sb.appendLine("${if (isBn) "(-) কর্মী বেতন/অগ্রিম (নগদ):" else "(-) Staff Cash Paid:"} ${fmt(closing.cashPayrollTotal)}")
         }
+        if (closing.shop2CashOutTotal > 0.005) {
+            sb.appendLine("${if (isBn) "(-) দোকান ২ নগদ দেওয়া:" else "(-) Shop 2 Cash Given:"} ${fmt(closing.shop2CashOutTotal)}")
+        }
         sb.appendLine("--------------------------------")
         sb.appendLine("*${if (isBn) "হিসাব অনুযায়ী নগদ:" else "Expected Cash:"} ${fmt(closing.expectedCash)}*")
         sb.appendLine("*${if (isBn) "গোনা নগদ টাকা:" else "Counted Cash:"} ${fmt(closing.countedCash)}*")
@@ -1874,7 +1900,8 @@ object GallaRegisterCalculator {
             GallaCategory.CASH_EXPENSES to "SHOP_EXPENSE",
             GallaCategory.PERSONAL_WITHDRAWAL to "PERSONAL_WITHDRAWAL",
             GallaCategory.BANK_DEPOSIT to "BANK_DEPOSIT",
-            GallaCategory.CASH_PAYROLL to "STAFF_PAYROLL"
+            GallaCategory.CASH_PAYROLL to "STAFF_PAYROLL",
+            GallaCategory.SHOP2_CASH_OUT to "SHOP2_CASH_OUT"
         )
 
         val shiftItems = mutableListOf<CashLedgerEntry>()
@@ -2151,6 +2178,7 @@ object GallaRegisterCalculator {
             upiExpensesTotal = recalculatedSummary.upiExpensesTotal,
             upiPurchasesTotal = recalculatedSummary.upiPurchasesTotal,
             manualCreditGoodsTotal = recalculatedSummary.manualCreditGoodsTotal,
+            shop2CashOutTotal = recalculatedSummary.shop2CashOutTotal,
             explainedDifferenceAmount = 0.0,
             updatedAt = updatedAtMillis,
             needsSync = true

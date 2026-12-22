@@ -123,6 +123,7 @@ internal fun gallaCategoryLabel(category: GallaCategory, isBn: Boolean): String 
     GallaCategory.MANUAL_CREDIT_GOODS -> if (isBn) "বাকি দেওয়া (মাল / খাতা)" else "Goods Credit (Khata)"
     GallaCategory.UPI_PURCHASES -> if (isBn) "সাপ্লায়ার UPI / ব্যাংক" else "Supplier UPI / Bank"
     GallaCategory.UPI_EXPENSES -> if (isBn) "খরচ UPI / ব্যাংক" else "Expenses UPI / Bank"
+    GallaCategory.SHOP2_CASH_OUT -> if (isBn) "দোকান ২ নগদ দেওয়া" else "Shop 2 Cash Given"
 }
 
 /**
@@ -1129,7 +1130,8 @@ fun GallaClosingHistoryTabPane(
                         closing.advanceReturnedTotal +
                         closing.cashExpensesTotal +
                         effectiveDrops +
-                        closing.cashPayrollTotal
+                        closing.cashPayrollTotal +
+                        closing.shop2CashOutTotal
                 )
                 val isMidnightSuspect = remember(closing) {
                     GallaRegisterCalculator.isLikelyMidnightCutoffClosing(closing)

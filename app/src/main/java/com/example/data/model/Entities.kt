@@ -438,7 +438,8 @@ data class CashRegisterClosing(
     val movedToReserveAmount: Double = 0.0,
     val varianceReason: String = "",
     val explainedDifferenceAmount: Double = 0.0,
-    val manualCreditGoodsTotal: Double = 0.0
+    val manualCreditGoodsTotal: Double = 0.0,
+    val shop2CashOutTotal: Double = 0.0
 )
 
 @Entity(tableName = "cash_drawer_movements")
@@ -612,3 +613,27 @@ data class Shop2ShortageItem(
     val deletedAt: Long = 0L,
     val needsSync: Boolean = false
 )
+
+@Entity(tableName = "shop2_charges")
+data class Shop2Charge(
+    @PrimaryKey val id: String = "",
+    val entryKind: String = "OPENING_DUE", // OPENING_DUE or CASH_GIVEN
+    val sourcePocket: String = "NONE", // NONE (Opening Due), DRAWER, BANK, RESERVE, OUTSIDE
+    val amount: Double = 0.0,
+    val datetime: Long = System.currentTimeMillis(),
+    val note: String = "",
+    val gallaMovementId: String = "",
+    val cashLedgerId: String = "",
+    val shiftId: String = "",
+    val staffId: String = "",
+    val staffName: String = "",
+    val isReversed: Boolean = false,
+    val reversedAt: Long = 0L,
+    val reverseReason: String = "",
+    val reversedByName: String = "",
+    val updatedAt: Long = System.currentTimeMillis(),
+    val isDeleted: Boolean = false,
+    val deletedAt: Long = 0L,
+    val needsSync: Boolean = false
+)
+

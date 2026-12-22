@@ -33,7 +33,9 @@ data class StoreInfoState(
     val productCategories: List<String> = emptyList(),
     val categoriesCustomized: Boolean = false,
     val paymentModes: List<com.example.data.model.PaymentModeOption> = com.example.data.model.PaymentModeRegistry.BUILT_IN_MODES,
-    val paymentModeBehaviorHistory: Map<String, String> = emptyMap()
+    val paymentModeBehaviorHistory: Map<String, String> = emptyMap(),
+    val shop2Name: String = "",
+    val shop2Phone: String = ""
 )
 
 /**
@@ -57,6 +59,8 @@ object StoreInfoManager {
     private val KEY_CATEGORIES_CUSTOMIZED = booleanPreferencesKey("categories_customized")
     private val KEY_PAYMENT_MODES_JSON = stringPreferencesKey("payment_modes_json")
     private val KEY_PAYMENT_MODE_BEHAVIOR_HISTORY_JSON = stringPreferencesKey("payment_mode_behavior_history_json")
+    private val KEY_SHOP2_NAME = stringPreferencesKey("shop2_name")
+    private val KEY_SHOP2_PHONE = stringPreferencesKey("shop2_phone")
 
     private val _state = MutableStateFlow(StoreInfoState())
     val state: StateFlow<StoreInfoState> = _state.asStateFlow()
@@ -118,6 +122,9 @@ object StoreInfoManager {
             modes = storedPaymentModes
         )
 
+        val storedShop2Name = (prefs[KEY_SHOP2_NAME] ?: "").trim()
+        val storedShop2Phone = (prefs[KEY_SHOP2_PHONE] ?: "").trim()
+
         val loaded = StoreInfoState(
             storeName = storedName,
             storeNameBn = storedNameBn,
@@ -132,7 +139,9 @@ object StoreInfoManager {
             productCategories = storedCategories,
             categoriesCustomized = storedCustomized,
             paymentModes = storedPaymentModes,
-            paymentModeBehaviorHistory = storedBehaviorHistory
+            paymentModeBehaviorHistory = storedBehaviorHistory,
+            shop2Name = storedShop2Name,
+            shop2Phone = storedShop2Phone
         )
         _state.value = loaded
         syncToLegacyPrefs(appCtx, loaded)
@@ -174,6 +183,9 @@ object StoreInfoManager {
             modes = nextPaymentModes
         )
 
+        val nextShop2Name = if (profile.hasShop2Metadata) profile.shop2Name.trim() else _state.value.shop2Name
+        val nextShop2Phone = if (profile.hasShop2Metadata) profile.shop2Phone.trim() else _state.value.shop2Phone
+
         appCtx.storeInfoDataStore.edit { prefs ->
             prefs[KEY_STORE_NAME] = cleanName
             prefs[KEY_STORE_NAME_BN] = cleanNameBn
@@ -190,6 +202,10 @@ object StoreInfoManager {
                 prefs[KEY_PAYMENT_MODE_BEHAVIOR_HISTORY_JSON] =
                     com.example.data.model.PaymentModeRegistry.encodeBehaviorHistoryJson(nextBehaviorHistory)
             }
+            if (profile.hasShop2Metadata) {
+                prefs[KEY_SHOP2_NAME] = nextShop2Name
+                prefs[KEY_SHOP2_PHONE] = nextShop2Phone
+            }
         }
 
         val updated = _state.value.copy(
@@ -202,7 +218,9 @@ object StoreInfoManager {
             productCategories = nextCategories,
             categoriesCustomized = nextCustomized,
             paymentModes = nextPaymentModes,
-            paymentModeBehaviorHistory = nextBehaviorHistory
+            paymentModeBehaviorHistory = nextBehaviorHistory,
+            shop2Name = nextShop2Name,
+            shop2Phone = nextShop2Phone
         )
         _state.value = updated
         if (profile.deliveryChargeEnabled != null) {
@@ -246,6 +264,27 @@ object StoreInfoManager {
         val updated = _state.value.copy(
             paymentModes = normalized,
             paymentModeBehaviorHistory = mergedHistory,
+            dataStoreLoaded = true
+        )
+        _state.value = updated
+        return updated
+    }
+
+    suspend fun saveLocalShop2Profile(
+        context: Context,
+        shop2Name: String,
+        shop2Phone: String
+    ): StoreInfoState {
+        val appCtx = context.applicationContext
+        val cleanName = shop2Name.trim()
+        val cleanPhone = shop2Phone.trim()
+        appCtx.storeInfoDataStore.edit { prefs ->
+            prefs[KEY_SHOP2_NAME] = cleanName
+            prefs[KEY_SHOP2_PHONE] = cleanPhone
+        }
+        val updated = _state.value.copy(
+            shop2Name = cleanName,
+            shop2Phone = cleanPhone,
             dataStoreLoaded = true
         )
         _state.value = updated

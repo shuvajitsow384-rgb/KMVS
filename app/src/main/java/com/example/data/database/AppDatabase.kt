@@ -28,6 +28,7 @@ import com.example.data.dao.RewardCouponDao
 import com.example.data.dao.SaleDao
 import com.example.data.dao.SaleItemDao
 import com.example.data.dao.SaleReturnDao
+import com.example.data.dao.Shop2ChargeDao
 import com.example.data.dao.Shop2PaymentDao
 import com.example.data.dao.Shop2ShortageDao
 import com.example.data.dao.StockOutDao
@@ -57,6 +58,7 @@ import com.example.data.model.RewardCoupon
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.model.SaleReturn
+import com.example.data.model.Shop2Charge
 import com.example.data.model.Shop2Payment
 import com.example.data.model.Shop2ShortageItem
 import com.example.data.model.StockOutEntry
@@ -93,9 +95,10 @@ import com.example.data.model.Supplier
         LoyaltyTransaction::class,
         StockTransfer::class,
         Shop2Payment::class,
-        Shop2ShortageItem::class
+        Shop2ShortageItem::class,
+        Shop2Charge::class
     ],
-    version = 21,
+    version = 22,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -126,6 +129,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun stockTransferDao(): StockTransferDao
     abstract fun shop2PaymentDao(): Shop2PaymentDao
     abstract fun shop2ShortageDao(): Shop2ShortageDao
+    abstract fun shop2ChargeDao(): Shop2ChargeDao
 
     companion object {
         @Volatile
@@ -531,6 +535,37 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_21_22 = object : Migration(21, 22) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE cash_register_closings ADD COLUMN shop2CashOutTotal REAL NOT NULL DEFAULT 0.0")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `shop2_charges` (
+                        `id` TEXT NOT NULL PRIMARY KEY,
+                        `entryKind` TEXT NOT NULL,
+                        `sourcePocket` TEXT NOT NULL,
+                        `amount` REAL NOT NULL,
+                        `datetime` INTEGER NOT NULL,
+                        `note` TEXT NOT NULL,
+                        `gallaMovementId` TEXT NOT NULL,
+                        `cashLedgerId` TEXT NOT NULL,
+                        `shiftId` TEXT NOT NULL,
+                        `staffId` TEXT NOT NULL,
+                        `staffName` TEXT NOT NULL,
+                        `isReversed` INTEGER NOT NULL,
+                        `reversedAt` INTEGER NOT NULL,
+                        `reverseReason` TEXT NOT NULL,
+                        `reversedByName` TEXT NOT NULL,
+                        `updatedAt` INTEGER NOT NULL,
+                        `isDeleted` INTEGER NOT NULL,
+                        `deletedAt` INTEGER NOT NULL,
+                        `needsSync` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getDatabase(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -558,7 +593,8 @@ abstract class AppDatabase : RoomDatabase() {
                         MIGRATION_17_18,
                         MIGRATION_18_19,
                         MIGRATION_19_20,
-                        MIGRATION_20_21
+                        MIGRATION_20_21,
+                        MIGRATION_21_22
                     )
                     .fallbackToDestructiveMigration()
                     .build()

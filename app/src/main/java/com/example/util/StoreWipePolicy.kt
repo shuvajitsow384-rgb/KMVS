@@ -36,7 +36,8 @@ object StoreWipePolicy {
         "loyalty_transactions",
         "stock_transfers",
         "shop2_payments",
-        "shop2_shortages"
+        "shop2_shortages",
+        "shop2_charges"
     )
 
     /**

@@ -831,6 +831,14 @@ fun GallaReviewStepPane(
                     isBn = isBn,
                     onClick = { onInspectCategory(GallaCategory.CASH_PAYROLL) }
                 )
+                GallaTappableLedgerRow(
+                    category = GallaCategory.SHOP2_CASH_OUT,
+                    amount = summary.shop2CashOutTotal,
+                    count = summary.itemsFor(GallaCategory.SHOP2_CASH_OUT).size,
+                    isPositive = false,
+                    isBn = isBn,
+                    onClick = { onInspectCategory(GallaCategory.SHOP2_CASH_OUT) }
+                )
             }
         }
 

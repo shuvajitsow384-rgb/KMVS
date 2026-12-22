@@ -1847,6 +1847,9 @@ object ThermalPrintingService {
             if (closing.cashPayrollTotal > 0.005) {
                 add(Triple(if (isBengali) "(-) বেতন/অগ্রিম" else "(-) Staff Cash", fmt(closing.cashPayrollTotal), false))
             }
+            if (closing.shop2CashOutTotal > 0.005) {
+                add(Triple(if (isBengali) "(-) দোকান ২ নগদ" else "(-) Shop 2 Cash", fmt(closing.shop2CashOutTotal), false))
+            }
             add(Triple("DIVIDER", "", false))
             add(Triple(if (isBengali) "হিসাব অনুযায়ী নগদ" else "Expected Cash", fmt(closing.expectedCash), true))
             add(Triple(if (isBengali) "গোনা নগদ টাকা" else "Counted Cash", fmt(closing.countedCash), true))

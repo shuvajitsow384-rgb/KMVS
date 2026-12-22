@@ -29,6 +29,7 @@ import com.example.data.model.RewardCoupon
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.model.SaleReturn
+import com.example.data.model.Shop2Charge
 import com.example.data.model.Shop2Payment
 import com.example.data.model.Shop2ShortageItem
 import com.example.data.model.StockOutEntry
@@ -1271,4 +1272,50 @@ interface Shop2ShortageDao {
     @Query("DELETE FROM shop2_shortage_items")
     suspend fun deleteAllShortages()
 }
+
+@Dao
+interface Shop2ChargeDao {
+    @Query("SELECT * FROM shop2_charges WHERE isDeleted = 0 ORDER BY datetime DESC")
+    fun getAllCharges(): Flow<List<Shop2Charge>>
+
+    @Query("SELECT * FROM shop2_charges WHERE isDeleted = 0 ORDER BY datetime DESC")
+    suspend fun getAllChargesSync(): List<Shop2Charge>
+
+    @Query("SELECT * FROM shop2_charges WHERE id = :id AND isDeleted = 0 LIMIT 1")
+    suspend fun getChargeById(id: String): Shop2Charge?
+
+    @Query("SELECT * FROM shop2_charges WHERE id = :id LIMIT 1")
+    suspend fun getChargeByIdIncludingDeleted(id: String): Shop2Charge?
+
+    @Query("SELECT * FROM shop2_charges WHERE isDeleted = 0 AND needsSync = 1")
+    suspend fun getChargesNeedingSync(): List<Shop2Charge>
+
+    @Query("SELECT * FROM shop2_charges WHERE isDeleted = 1 AND needsSync = 1")
+    suspend fun getDeletedChargesNeedingSync(): List<Shop2Charge>
+
+    @Query("SELECT id FROM shop2_charges WHERE isDeleted = 1")
+    suspend fun getDeletedChargeIdsSync(): List<String>
+
+    @Query("SELECT COUNT(*) FROM shop2_charges WHERE needsSync = 1")
+    suspend fun countPendingSync(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCharge(charge: Shop2Charge)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCharges(charges: List<Shop2Charge>)
+
+    @Query("DELETE FROM shop2_charges WHERE id = :id")
+    suspend fun deleteChargeFromSync(id: String)
+
+    @Query("DELETE FROM shop2_charges WHERE id IN (:ids)")
+    suspend fun deleteChargesByIdsFromSync(ids: List<String>)
+
+    @Query("UPDATE shop2_charges SET needsSync = 1 WHERE isDeleted = 0")
+    suspend fun markAllChargesNeedsSync(): Int
+
+    @Query("DELETE FROM shop2_charges")
+    suspend fun deleteAllCharges()
+}
+
 

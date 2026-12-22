@@ -37,6 +37,7 @@ import com.example.data.model.RewardCoupon
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.model.SaleReturn
+import com.example.data.model.Shop2Charge
 import com.example.data.model.Shop2Payment
 import com.example.data.model.Shop2ShortageItem
 import com.example.data.model.StockOutEntry
@@ -373,6 +374,9 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val shop2Shortages: StateFlow<List<Shop2ShortageItem>> = repository.shop2Shortages
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val shop2Charges: StateFlow<List<Shop2Charge>> = repository.shop2Charges
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val shop2AccountSummary: StateFlow<Shop2AccountSummary> = repository.shop2AccountSummary
@@ -3559,6 +3563,120 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                     logStaffActivity(
                         "$actionWord Shop 2 short/damaged: ${resolved.productName} (${resolved.shortQty} ${resolved.unitType}, ₹${StockTransferEngine.formatRupees(resolved.lossAmount)})",
                         category = "INVENTORY"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _isShop2ActionInFlight.value = false
+            }
+        }
+    }
+
+    fun updateShop2Profile(
+        shop2Name: String,
+        shop2Phone: String,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        if (_isShop2ActionInFlight.value) return
+        _isShop2ActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.updateShop2Profile(shop2Name, shop2Phone)
+                res.onSuccess {
+                    val label = shop2Name.trim().ifBlank { "Shop 2" }
+                    logStaffActivity("Updated Shop 2 profile ($label)", category = "OPERATIONS")
+                }
+                onResult(res)
+            } finally {
+                _isShop2ActionInFlight.value = false
+            }
+        }
+    }
+
+    fun recordShop2OpeningDue(
+        chargeId: String,
+        amount: Double,
+        datetimeMs: Long,
+        note: String,
+        onResult: (Result<Shop2Charge>) -> Unit = {}
+    ) {
+        if (_isShop2ActionInFlight.value) return
+        _isShop2ActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.recordShop2OpeningDue(
+                    chargeId = chargeId,
+                    amount = amount,
+                    datetimeMs = datetimeMs,
+                    note = note,
+                    staffId = _activeStaffId.value,
+                    staffName = _activeStaffName.value
+                )
+                res.onSuccess { created ->
+                    logStaffActivity(
+                        "Added Shop 2 opening due ₹${StockTransferEngine.formatRupees(created.amount)}",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _isShop2ActionInFlight.value = false
+            }
+        }
+    }
+
+    fun recordShop2CashGiven(
+        chargeId: String,
+        amount: Double,
+        sourcePocket: String,
+        shop2DisplayName: String,
+        note: String,
+        onResult: (Result<Shop2Charge>) -> Unit = {}
+    ) {
+        if (_isShop2ActionInFlight.value) return
+        _isShop2ActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.recordShop2CashGiven(
+                    chargeId = chargeId,
+                    amount = amount,
+                    sourcePocket = sourcePocket,
+                    shop2DisplayName = shop2DisplayName,
+                    note = note,
+                    staffId = _activeStaffId.value,
+                    staffName = _activeStaffName.value
+                )
+                res.onSuccess { created ->
+                    logStaffActivity(
+                        "Gave ₹${StockTransferEngine.formatRupees(created.amount)} to ${shop2DisplayName.ifBlank { "Shop 2" }} from ${created.sourcePocket}",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _isShop2ActionInFlight.value = false
+            }
+        }
+    }
+
+    fun reverseShop2Charge(
+        chargeId: String,
+        reverseReason: String,
+        onResult: (Result<Shop2Charge>) -> Unit = {}
+    ) {
+        if (_isShop2ActionInFlight.value) return
+        _isShop2ActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.reverseShop2Charge(
+                    chargeId = chargeId,
+                    reverseReason = reverseReason,
+                    reversedByName = _activeStaffName.value
+                )
+                res.onSuccess { reversed ->
+                    logStaffActivity(
+                        "Reversed Shop 2 ${reversed.entryKind} ₹${StockTransferEngine.formatRupees(reversed.amount)} (${reversed.reverseReason})",
+                        category = "OPERATIONS"
                     )
                 }
                 onResult(res)

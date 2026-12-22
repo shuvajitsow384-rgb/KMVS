@@ -143,6 +143,9 @@ object CashLedgerIds {
 
     fun shop2PaymentBank(paymentId: String): String =
         "shop2_bank_${clean(paymentId)}"
+
+    fun shop2ChargeOut(chargeId: String): String =
+        "shop2_out_${clean(chargeId)}"
 }
 
 data class SupplierCashPaymentPlan(

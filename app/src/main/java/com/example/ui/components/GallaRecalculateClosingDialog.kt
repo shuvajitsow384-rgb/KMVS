@@ -119,7 +119,8 @@ fun GallaRecalculateClosingDialog(
             preview.advanceReturnedTotal +
             preview.cashExpensesTotal +
             effectiveDrops +
-            preview.cashPayrollTotal
+            preview.cashPayrollTotal +
+            preview.shop2CashOutTotal
     )
 
     Dialog(

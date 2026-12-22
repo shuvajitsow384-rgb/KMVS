@@ -400,6 +400,7 @@ fun GallaRegisterDialog(
             bankDepositTotal = liveSummary.bankDepositTotal,
             upiExpensesTotal = liveSummary.upiExpensesTotal,
             upiPurchasesTotal = liveSummary.upiPurchasesTotal,
+            shop2CashOutTotal = liveSummary.shop2CashOutTotal,
             retainedFloatForNextDay = closingAllocation.keepInDrawer,
             movedToReserveAmount = closingAllocation.moveToReserve,
             handedOverAmount = closingAllocation.handToOwner,
@@ -451,6 +452,7 @@ fun GallaRegisterDialog(
             GallaCategory.MANUAL_CREDIT_GOODS -> liveSummary.manualCreditGoodsTotal
             GallaCategory.UPI_PURCHASES -> liveSummary.upiPurchasesTotal
             GallaCategory.UPI_EXPENSES -> liveSummary.upiExpensesTotal
+            GallaCategory.SHOP2_CASH_OUT -> liveSummary.shop2CashOutTotal
         }
         GallaCategoryDrilldownDialog(
             category = cat,
@@ -467,6 +469,7 @@ fun GallaRegisterDialog(
                     GallaCategory.UDHAR_GIVEN -> GallaRegisterCalculator.MOVEMENT_UDHAR_GIVEN
                     GallaCategory.ADVANCE_RETURNED -> GallaRegisterCalculator.MOVEMENT_ADVANCE_RETURNED
                     GallaCategory.CASH_REFUNDS -> GallaRegisterCalculator.MOVEMENT_CUSTOMER_REFUND
+                    GallaCategory.SHOP2_CASH_OUT -> GallaRegisterCalculator.MOVEMENT_SHOP2_CASH_OUT
                     else -> GallaRegisterCalculator.MOVEMENT_CASH_ADDED
                 }
                 selectedTab = 1

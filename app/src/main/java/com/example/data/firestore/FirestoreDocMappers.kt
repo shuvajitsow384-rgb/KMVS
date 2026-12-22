@@ -17,6 +17,7 @@ import com.example.data.model.RewardCoupon
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.model.SaleReturn
+import com.example.data.model.Shop2Charge
 import com.example.data.model.Shop2Payment
 import com.example.data.model.Shop2ShortageItem
 import com.example.data.model.StockOutEntry
@@ -718,7 +719,8 @@ internal object FirestoreDocMappers {
             movedToReserveAmount = asDouble(data["movedToReserveAmount"]) ?: 0.0,
             varianceReason = data["varianceReason"]?.toString() ?: "",
             explainedDifferenceAmount = asDouble(data["explainedDifferenceAmount"]) ?: 0.0,
-            manualCreditGoodsTotal = asDouble(data["manualCreditGoodsTotal"]) ?: 0.0
+            manualCreditGoodsTotal = asDouble(data["manualCreditGoodsTotal"]) ?: 0.0,
+            shop2CashOutTotal = asDouble(data["shop2CashOutTotal"]) ?: 0.0
         )
     }
 
@@ -988,6 +990,38 @@ internal object FirestoreDocMappers {
             resolvedAt = extractTimestampMillis(data["resolvedAt"]) ?: 0L,
             resolvedByName = data["resolvedByName"]?.toString() ?: "",
             createdAt = createdAt,
+            updatedAt = updatedAt,
+            isDeleted = asBoolean(data["isDeleted"]) ?: false,
+            deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
+            needsSync = false
+        )
+    }
+
+    fun docToShop2Charge(doc: DocumentSnapshot): Shop2Charge? =
+        doc.data?.let { mapToShop2Charge(doc.id, it) }
+
+    fun mapToShop2Charge(rawId: String, data: Map<String, Any?>): Shop2Charge? {
+        val id = rawId.trim()
+        if (id.isBlank()) return null
+        val now = System.currentTimeMillis()
+        val datetime = extractTimestampMillis(data["datetime"]) ?: now
+        val updatedAt = extractTimestampMillis(data["updatedAt"]) ?: datetime
+        return Shop2Charge(
+            id = (data["id"]?.toString()?.trim()?.takeIf { it.isNotBlank() }) ?: id,
+            amount = asDouble(data["amount"]) ?: 0.0,
+            entryKind = data["entryKind"]?.toString()?.trim()?.ifBlank { "CASH_GIVEN" } ?: "CASH_GIVEN",
+            sourcePocket = data["sourcePocket"]?.toString()?.trim()?.ifBlank { "NONE" } ?: "NONE",
+            gallaMovementId = data["gallaMovementId"]?.toString()?.trim() ?: "",
+            cashLedgerId = data["cashLedgerId"]?.toString()?.trim() ?: "",
+            shiftId = data["shiftId"]?.toString()?.trim() ?: "",
+            note = data["note"]?.toString() ?: "",
+            staffId = firstNonBlankString(data["staffId"], data["createdById"]),
+            staffName = firstNonBlankString(data["staffName"], data["createdByName"]),
+            datetime = datetime,
+            isReversed = asBoolean(data["isReversed"]) ?: false,
+            reversedAt = extractTimestampMillis(data["reversedAt"]) ?: 0L,
+            reverseReason = data["reverseReason"]?.toString() ?: "",
+            reversedByName = data["reversedByName"]?.toString() ?: "",
             updatedAt = updatedAt,
             isDeleted = asBoolean(data["isDeleted"]) ?: false,
             deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
