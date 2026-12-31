@@ -326,7 +326,7 @@ object LegacyFirebaseReader {
                     FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED,
                     FirebaseFirestoreException.Code.UNAVAILABLE -> {
                         throw IllegalStateException(
-                            "Firebase daily Spark quota exceeded on '${config.projectId}' (${e.code}). Wait for the daily reset timer below (00:00 US Pacific) or extract offline via the Backup / Phone tab.",
+                            "Firebase cloud quota or rate limit exceeded on '${config.projectId}' (${e.code}). Wait for reset or check billing/budgets, or extract offline via the Backup / Phone tab.",
                             e
                         )
                     }

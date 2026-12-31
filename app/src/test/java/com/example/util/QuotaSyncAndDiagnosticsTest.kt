@@ -156,10 +156,9 @@ class QuotaSyncAndDiagnosticsTest {
             bytesOf = { 2_048 }
         )
         assertFalse("Unbounded migration batching should not truncate on client count", pacedTruncated)
-        assertEquals(3, pacedChunks.size)
+        assertEquals(2, pacedChunks.size)
         assertEquals(TransferBatchPolicy.PACED_BATCH_MAX_OPS, pacedChunks[0].size)
-        assertEquals(TransferBatchPolicy.PACED_BATCH_MAX_OPS, pacedChunks[1].size)
-        assertEquals(100 - (2 * TransferBatchPolicy.PACED_BATCH_MAX_OPS), pacedChunks[2].size)
+        assertEquals(100 - TransferBatchPolicy.PACED_BATCH_MAX_OPS, pacedChunks[1].size)
 
         val items = (1..500).map { idx -> idx }
         val (chunks, truncated) = QuotaBudgetEngine.chunkWithWriteBudget(

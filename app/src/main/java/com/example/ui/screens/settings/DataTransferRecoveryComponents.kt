@@ -105,9 +105,9 @@ internal fun QuotaResetCountdownCard(
                     )
                     Text(
                         text = if (isBn) {
-                            "Spark ফ্রি প্ল্যানে প্রতিদিন ৫০,০০০ রিড শেষ হলে রিসেট পর্যন্ত অপেক্ষা করতে হয়।"
+                            "ফায়ারবেস ক্লাউড কোটা / রেট সীমা পূর্ণ হওয়ায় নিরাপত্তার জন্য সিঙ্ক সাময়িক বিরতিতে আছে।"
                         } else {
-                            "Free Spark daily Firestore reads are exhausted until the next reset."
+                            "Cloud Firestore quota or rate limit was reached; sync paused safely until reset."
                         },
                         fontSize = 11.5.sp,
                         color = SettingsPalette.TextPrimary

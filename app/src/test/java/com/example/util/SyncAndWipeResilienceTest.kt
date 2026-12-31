@@ -40,7 +40,7 @@ class SyncAndWipeResilienceTest {
         assertTrue(result.isQuotaOrServerError)
         assertFalse(result.isOfflineOrUnreachable)
         assertTrue(result.canOfferLocalWipeFallback)
-        assertTrue(result.messageEn.contains("daily read/write limit", ignoreCase = true))
+        assertTrue(result.messageEn.contains("quota or rate limit", ignoreCase = true))
         assertTrue(result.messageEn.contains("Backup JSON"))
     }
 

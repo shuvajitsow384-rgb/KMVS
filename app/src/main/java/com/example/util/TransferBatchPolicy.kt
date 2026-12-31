@@ -18,14 +18,14 @@ object TransferBatchPolicy {
      */
     const val TRANSFER_MAX_BATCH_BYTES = 350_000
 
-    /** Paced background/migration batch ops limit (~40 ops per commit) for Spark rate friendliness. */
-    const val PACED_BATCH_MAX_OPS = 40
+    /** Paced background/migration batch ops limit (~80 ops per commit) for fast, smooth cloud writes. */
+    const val PACED_BATCH_MAX_OPS = 80
 
     /** Paced background/migration batch byte limit (~320 KB per commit). */
     const val PACED_BATCH_MAX_BYTES = 320_000
 
-    /** Inter-batch yield pause so paced commits never saturate Firestore or starve UI threads. */
-    const val PACED_BATCH_PAUSE_MS = 120L
+    /** Inter-batch yield pause so paced commits stay snappy without starving UI threads. */
+    const val PACED_BATCH_PAUSE_MS = 40L
 
     /**
      * Max inline image/media character count permitted in a single Firestore document field.

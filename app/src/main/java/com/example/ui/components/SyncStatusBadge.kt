@@ -1357,9 +1357,9 @@ fun DefaultDbMigrationProgressCard(
                 if (progress.isPausedForQuota) {
                     Text(
                         text = if (isBn) {
-                            "Spark সার্ভার কোটা সীমা পূর্ণ হওয়ায় আপলোড থেমে আছে। আপনার লোকাল ডেটা সুরক্ষিত আছে — কোটা রিসেটের পর এখান থেকে আবার শুরু করুন।"
+                            "ক্লাউড সার্ভার কোটা/রেট সীমা পূর্ণ হওয়ায় নিরাপত্তার জন্য আপলোড থেমে আছে। আপনার লোকাল ডেটা সুরক্ষিত আছে — রিসেটের পর এখান থেকে আবার শুরু করুন।"
                         } else {
-                            "Paused by Spark server quota limit. All local records stay safe — resume after server quota reset."
+                            "Paused safely by cloud server quota or rate limit. All local records stay safe — resume after reset."
                         },
                         fontSize = 11.sp,
                         lineHeight = 15.sp,

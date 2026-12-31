@@ -302,10 +302,10 @@ object FirestoreSyncErrorHelper {
 
         return when {
             isQuota -> FriendlyCloudError(
-                titleEn = "Firebase Daily Quota Limit Reached",
-                titleBn = "ফায়ারবেস দৈনিক কোটা সীমা পূর্ণ হয়েছে",
-                messageEn = "Firebase free Spark daily read/write limit was exceeded (resets in ${countdown.formattedHms} at ${countdown.localResetTimeFormatted}). You can clear this phone locally right now, or transfer store data offline using a Backup JSON (.json) file from your other device.",
-                messageBn = "ফায়ারবেস ফ্রি Spark দৈনিক রিড/রাইট সীমা পূর্ণ হয়েছে (${countdown.formattedHms} পর ${countdown.localResetTimeFormatted}-এ রিসেট হবে)। আপনি এখনই এই ফোনের ডেটা লোকালি মুছতে পারেন অথবা অন্য ডিভাইস থেকে Backup JSON (.json) দিয়ে অফলাইনে ডেটা আনতে পারেন।",
+                titleEn = "Cloud Quota or Rate Limit Reached",
+                titleBn = "ক্লাউড কোটা বা রেট সীমা পূর্ণ হয়েছে",
+                messageEn = "Firebase cloud quota or rate limit was exceeded (auto-retries after ${countdown.formattedHms} at ${countdown.localResetTimeFormatted}). Check Firebase billing/budgets if needed. You can clear this phone locally right now, or transfer store data offline using a Backup JSON (.json) file from your other device.",
+                messageBn = "ফায়ারবেস ক্লাউড কোটা বা রেট সীমা পূর্ণ হয়েছে (${countdown.formattedHms} পর ${countdown.localResetTimeFormatted}-এ আবার চেষ্টা হবে)। প্রয়োজনে Firebase বিলিং/বাজেট পরীক্ষা করুন। আপনি এখনই এই ফোনের ডেটা লোকালি মুছতে পারেন অথবা অন্য ডিভাইস থেকে Backup JSON (.json) দিয়ে অফলাইনে ডেটা আনতে পারেন।",
                 isQuotaOrServerError = true,
                 isOfflineOrUnreachable = false,
                 canOfferLocalWipeFallback = true
@@ -314,8 +314,8 @@ object FirestoreSyncErrorHelper {
             isServerSourceUnavailable -> FriendlyCloudError(
                 titleEn = "Cloud Server Unreachable or Quota Busy",
                 titleBn = "ক্লাউড সার্ভার সংযোগ পাওয়া যাচ্ছে না",
-                messageEn = "Could not reach Firebase Cloud server (internet paused, server timeout, or free Spark daily limit hit — resets in ${countdown.formattedHms} at ${countdown.localResetTimeFormatted}). You can still clear this phone locally using 'Clear Phone Data Only' or transfer data via Backup JSON (.json).",
-                messageBn = "ফায়ারবেস ক্লাউড সার্ভারে সংযোগ করা যায়নি (ইন্টারনেট সমস্যা, সার্ভার টাইমআউট অথবা দৈনিক Spark সীমা — ${countdown.formattedHms} পর ${countdown.localResetTimeFormatted}-এ রিসেট)। আপনি নিচের 'শুধু এই ফোনের ডেটা মুছুন' দিয়ে ফোন পরিষ্কার করতে পারেন বা Backup JSON (.json) দিয়ে ডেটা আনতে পারেন।",
+                messageEn = "Could not reach Firebase Cloud server (internet paused, server timeout, or cloud quota/rate limit hit — resets in ${countdown.formattedHms} at ${countdown.localResetTimeFormatted}). You can still clear this phone locally using 'Clear Phone Data Only' or transfer data via Backup JSON (.json).",
+                messageBn = "ফায়ারবেস ক্লাউড সার্ভারে সংযোগ করা যায়নি (ইন্টারনেট সমস্যা, সার্ভার টাইমআউট অথবা ক্লাউড কোটা/রেট সীমা — ${countdown.formattedHms} পর ${countdown.localResetTimeFormatted}-এ রিসেট)। আপনি নিচের 'শুধু এই ফোনের ডেটা মুছুন' দিয়ে ফোন পরিষ্কার করতে পারেন বা Backup JSON (.json) দিয়ে ডেটা আনতে পারেন।",
                 isQuotaOrServerError = true,
                 isOfflineOrUnreachable = true,
                 canOfferLocalWipeFallback = true

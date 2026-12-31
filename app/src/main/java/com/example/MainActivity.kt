@@ -17,6 +17,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
 import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -27,6 +28,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.auth.AuthManager
 import com.example.data.auth.AuthUiState
@@ -131,6 +135,22 @@ class MainActivity : ComponentActivity() {
                             SyncWorker.cancelPeriodicSync(this@MainActivity)
                             LowStockSummaryWorker.cancelDaily(this@MainActivity)
                         }
+                    }
+
+                    val lifecycleOwner = LocalLifecycleOwner.current
+                    DisposableEffect(lifecycleOwner, isInitialDone, authState) {
+                        val observer = LifecycleEventObserver { _, event ->
+                            if (event == Lifecycle.Event.ON_RESUME &&
+                                isInitialDone &&
+                                authState is AuthUiState.Authenticated &&
+                                authManager.isAuthorizedStaff()
+                            ) {
+                                StoreRepository.getInstance(this@MainActivity)
+                                    .refreshHistoricalDeltasIfStale(minIntervalMs = 2 * 60_000L)
+                            }
+                        }
+                        lifecycleOwner.lifecycle.addObserver(observer)
+                        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
                     }
 
                     if (showDiagnosticsModal) {

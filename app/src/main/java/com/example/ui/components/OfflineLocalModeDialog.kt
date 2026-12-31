@@ -268,7 +268,7 @@ fun OfflineLocalModeDialog(
                             "Firestore sync error occurred. Full raw details and Copy button are shown below."
                         }
                         isMigrationUploading -> defaultDbMigrationProgress?.currentStageLabel?.takeIf { it.isNotBlank() }
-                            ?: if (isBn) "Spark সীমার মধ্যে নিরাপদ ব্যাচে আপলোড চলছে..." else "Uploading safely in paced Spark batches..."
+                            ?: if (isBn) "নিরাপদ ব্যাচে ক্লাউডে আপলোড চলছে..." else "Uploading safely in paced cloud batches..."
                         isMigrationWaiting -> if (defaultDbMigrationProgress?.isTabletDevice == true) {
                             if (isBn) {
                                 "লোকাল ডাটাবেজে সব রেকর্ড নিরাপদ আছে। প্রথমে এক্সপোর্ট ও ১-রাইট/১-রিড পরীক্ষা করে Start চাপুন।"

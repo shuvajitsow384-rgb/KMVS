@@ -1,4 +1,4 @@
-name: Deploy Shop & Khata Web to Firebase Hosting
+name: Deploy Shop & Khata Web + Firestore Config
 
 on:
   push:
@@ -8,6 +8,8 @@ on:
       - "public/**"
       - "firebase.json"
       - ".firebaserc"
+      - "firestore.rules"
+      - "firestore.indexes.json"
       - ".github/workflows/deploy-web-hosting.yml"
   workflow_dispatch:
 
@@ -16,7 +18,7 @@ permissions:
 
 jobs:
   test_and_deploy:
-    name: Test & Deploy to Firebase Hosting
+    name: Test & Deploy Web Hosting, Rules & Indexes
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -30,10 +32,18 @@ jobs:
       - name: Run Web Unit Tests
         run: node --test public/shop/*.test.mjs public/shared/*.test.mjs
 
-      - name: Deploy to Firebase Hosting (Live)
-        uses: FirebaseExtended/action-hosting-deploy@v0
-        with:
-          repoToken: ${{ secrets.GITHUB_TOKEN }}
-          firebaseServiceAccount: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_KMVS_49221 }}
-          channelId: live
-          projectId: kmvs-49221
+      - name: Deploy Hosting, Firestore Rules & Indexes to kmvs-49221
+        env:
+          FIREBASE_SA_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_KMVS_49221 }}
+        run: |
+          if [ -z "$FIREBASE_SA_JSON" ]; then
+            echo "ERROR: Missing FIREBASE_SERVICE_ACCOUNT_KMVS_49221 secret in GitHub repo settings."
+            exit 1
+          fi
+          SA_FILE="$(mktemp)"
+          trap 'rm -f "$SA_FILE"' EXIT
+          printf '%s' "$FIREBASE_SA_JSON" > "$SA_FILE"
+          GOOGLE_APPLICATION_CREDENTIALS="$SA_FILE" npx --yes firebase-tools@13 deploy \
+            --only hosting,firestore:rules,firestore:indexes \
+            --project kmvs-49221 \
+            --non-interactive

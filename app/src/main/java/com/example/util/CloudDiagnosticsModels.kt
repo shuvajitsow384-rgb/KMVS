@@ -49,9 +49,9 @@ data class CloudServerDiagnostics(
             }
         } else {
             if (isBn) {
-                "দ্রষ্টব্য: আপনার ডেটা Firebase Console-এর '(default)' নয়, বরং নামযুক্ত ডাটাবেজ '$cleanDb'-এ আছে। ফ্রি Spark দৈনিক কোটা প্রজেক্ট '$projectId'-এর সব ডাটাবেজের মধ্যে ভাগ করা থাকে।"
+                "দ্রষ্টব্য: আপনার ডেটা Firebase Console-এর '(default)' নয়, বরং নামযুক্ত ডাটাবেজ '$cleanDb'-এ আছে। ক্লাউড কোটা সীমা প্রজেক্ট '$projectId'-এর সব ডাটাবেজের মধ্যে ভাগ করা থাকে।"
             } else {
-                "Note: Live data is stored in named database '$cleanDb', not '(default)' in Firebase Console. Free Spark daily limits are shared across all databases in '$projectId'."
+                "Note: Live data is stored in named database '$cleanDb', not '(default)' in Firebase Console. Cloud Firestore quota limits are shared across all databases in '$projectId'."
             }
         }
     }
@@ -128,8 +128,8 @@ object CloudDiagnosticsEvaluator {
             val countdown = QuotaResetCalculator.computeNextReset(nowMillis)
             return CloudDiagnosticGuidance(
                 kind = CloudDiagnosticGuidanceKind.CLOUD_QUOTA_PAUSED,
-                messageEn = "Cloud sync is paused because Firebase free Spark daily quota was reached (resets in ${countdown.formattedHms} at ${countdown.localResetTimeFormatted}). Billing continues offline on this device. To move all old bills between devices right now with 0 quota, use Settings → Cloud & Backup → Backup JSON (.json) transfer.",
-                messageBn = "ফায়ারবেস ফ্রি Spark দৈনিক কোটা পূর্ণ হওয়ায় ক্লাউড সিঙ্ক বিরতিতে আছে (${countdown.formattedHms} পর ${countdown.localResetTimeFormatted}-এ রিসেট হবে)। এই ডিভাইসে বিলিং অফলাইনে চালু থাকবে। ০ কোটায় পুরনো সব বিল এখনই অন্য ডিভাইসে নিতে Settings → Cloud & Backup → Backup JSON (.json) ব্যবহার করুন।"
+                messageEn = "Cloud sync is paused safely because a Firebase quota or rate limit was reached (auto-retries after ${countdown.formattedHms} at ${countdown.localResetTimeFormatted}). Billing continues offline on this device. To move all old bills between devices right now with 0 cloud reads, use Settings → Cloud & Backup → Backup JSON (.json) transfer.",
+                messageBn = "ফায়ারবেস ক্লাউড কোটা বা রেট সীমা পূর্ণ হওয়ায় নিরাপত্তার জন্য সিঙ্ক বিরতিতে আছে (${countdown.formattedHms} পর ${countdown.localResetTimeFormatted}-এ আবার চালু হবে)। এই ডিভাইসে বিলিং অফলাইনে চালু থাকবে। ০ রিডে পুরনো সব বিল এখনই অন্য ডিভাইসে নিতে Settings → Cloud & Backup → Backup JSON (.json) ব্যবহার করুন।"
             )
         }
 

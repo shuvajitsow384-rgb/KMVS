@@ -414,14 +414,9 @@ class StoreRepository private constructor(
                             val currentStatus = DataSyncManager.syncStatus.value
                             if (currentStatus == SyncStatus.OFFLINE || currentStatus == SyncStatus.ERROR) {
                                 triggerManualSync(restartReason = ListenerRestartReason.RECONNECT)
-                            } else if (isAutomaticBackgroundPushAllowed()) {
-                                // Listeners stayed active across a brief offline window — flush any queued offline mutations only when allowed.
-                                scope.launch {
-                                    if (countPendingLocalChanges() > 0) {
-                                        Log.i(TAG, "Network reconnected with pending local changes; flushing upload sync.")
-                                        pushPendingLocalChanges()
-                                    }
-                                }
+                            } else {
+                                // Listeners stayed active across a brief offline window — flush queued mutations and refresh back-office deltas.
+                                refreshHistoricalDeltasIfStale(minIntervalMs = 30_000L)
                             }
                         }
                     }
@@ -1144,9 +1139,9 @@ class StoreRepository private constructor(
                 }
             }
 
-            // Priority 2: Historical & transactional collections (staggered slightly after core catalog)
+            // Priority 2: Historical & transactional collections (brief stagger after core catalog)
             listenerJobs += scope.launch {
-                delay(650)
+                delay(150)
                 if (!canSyncWithFirestore()) return@launch
                 val (uid, dbId) = currentSyncScopeKey()
                 val anchoredWindowStartMs = watermarkStore.getOrAnchorRecentWindowStartMs(uid, dbId)
@@ -1607,6 +1602,27 @@ class StoreRepository private constructor(
     }
 
     private val historicalDeltaSyncMutex = kotlinx.coroutines.sync.Mutex()
+    @Volatile
+    private var lastHistoricalDeltaRefreshAtMs: Long = 0L
+
+    /**
+     * Lightweight cooldown-gated foreground/reconnect catch-up for pending local uploads
+     * and delta-only back-office collections (expenses, purchases, returns, stock-out, etc.).
+     */
+    fun refreshHistoricalDeltasIfStale(minIntervalMs: Long = 2 * 60_000L) {
+        if (!canSyncWithFirestore() || com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)) return
+        if (!isNetworkConnected()) return
+        scope.launch(Dispatchers.IO) {
+            if (isAutomaticBackgroundPushAllowed() && countPendingLocalChanges() > 0) {
+                Log.i(TAG, "Foreground/reconnect catch-up: pushing pending local changes.")
+                pushPendingLocalChanges()
+            }
+            val now = System.currentTimeMillis()
+            if (now - lastHistoricalDeltaRefreshAtMs >= minIntervalMs) {
+                syncHistoricalCollectionsDeltaOnce()
+            }
+        }
+    }
 
     private suspend fun <T> syncDeltaDocCollection(
         uid: String,
@@ -1675,6 +1691,7 @@ class StoreRepository private constructor(
         if (!canSyncWithFirestore() || com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)) return@withContext
         historicalDeltaSyncMutex.withLock {
             if (!canSyncWithFirestore() || com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)) return@withLock
+            lastHistoricalDeltaRefreshAtMs = System.currentTimeMillis()
             val (uid, dbId) = currentSyncScopeKey()
             val calibratedNowMs = firestoreManager.ensureServerClockCalibrated()
 
@@ -7682,7 +7699,7 @@ class StoreRepository private constructor(
             updatePendingSyncCount()
             refreshDefaultDbMigrationProgress(
                 isUploading = false,
-                stageLabel = "Paused for Spark quota",
+                stageLabel = "Paused for cloud quota",
                 lastError = batchResult.errorMessage
             )
             return@withContext false
@@ -9071,7 +9088,7 @@ class StoreRepository private constructor(
                     )
                     refreshDefaultDbMigrationProgress(
                         isUploading = false,
-                        stageLabel = "Paused for Spark daily quota",
+                        stageLabel = "Paused for cloud quota / rate limit",
                         lastError = friendly.messageEn
                     )
                     Result.failure(IllegalStateException(friendly.messageEn))
