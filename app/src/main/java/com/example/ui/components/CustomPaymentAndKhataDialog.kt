@@ -1,6 +1,5 @@
 package com.example.ui.components
 
-import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -9,7 +8,6 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -25,10 +23,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.ArrowUpward
-import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Payments
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -50,7 +47,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -65,7 +61,9 @@ import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.adaptiveDialogSurface
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
+import com.example.util.BillPhotoHelper
 import com.example.util.CashPocketEngine
+import com.example.util.CustomerCreditCashSource
 import com.example.util.SupplierCashPaymentPlan
 import com.example.util.SupplierCashSource
 import com.example.util.SupplierPaymentModeHelper
@@ -86,12 +84,20 @@ fun CustomPaymentAndKhataDialog(
         paymentMode: String,
         note: String,
         cashSourcePlan: SupplierCashPaymentPlan?,
-        includeOwnerAddedCash: Boolean
+        includeOwnerAddedCash: Boolean,
+        proofPhotoUri: String
     ) -> Unit)? = null,
-    onSavePayment: (amount: Double, isCreditGiven: Boolean, paymentMode: String, note: String) -> Unit,
-    onSaveAdjustment: ((amount: Double, note: String) -> Unit)? = null
+    onSavePaymentWithCashSource: ((
+        amount: Double,
+        isCreditGiven: Boolean,
+        paymentMode: String,
+        note: String,
+        cashSource: String,
+        proofPhotoUri: String
+    ) -> Unit)? = null,
+    onSavePayment: (amount: Double, isCreditGiven: Boolean, paymentMode: String, note: String, proofPhotoUri: String) -> Unit,
+    onSaveAdjustment: ((amount: Double, note: String, proofPhotoUri: String) -> Unit)? = null
 ) {
-    val context = LocalContext.current
     val isBn = LanguageManager.isBengali
 
     // Entry type: 0 = Payment Received / Made (- Due), 1 = Give Credit / Due Added (+ Due), 2 = Manual Adjustment (- Due)
@@ -103,7 +109,9 @@ fun CustomPaymentAndKhataDialog(
     var selectedPaymentMode by remember { mutableStateOf("CASH") }
     var splitCashInput by remember { mutableStateOf("") }
     var noteText by remember { mutableStateOf("") }
+    var attachedPhotos by remember { mutableStateOf<List<String>>(emptyList()) }
     var selectedCashSource by remember { mutableStateOf(SupplierCashSource.DRAWER) }
+    var selectedCustomerCreditSource by remember { mutableStateOf(CustomerCreditCashSource.DRAWER) }
     var pendingShortfallConfirm by remember {
         mutableStateOf<Triple<Double, String, SupplierCashPaymentPlan>?>(null)
     }
@@ -115,8 +123,29 @@ fun CustomPaymentAndKhataDialog(
         !isAdjustmentEntry &&
         SupplierPaymentModeHelper.normalizeCanonicalMode(selectedPaymentMode) == SupplierPaymentModeHelper.MODE_SPLIT
     val supplierSplitCheck = SupplierPaymentModeHelper.computeSplitFromCash(parsedAmount, splitCashInput)
+    val isCustomerCashCreditActive = !isSupplier &&
+        isCreditEntry &&
+        selectedPaymentMode.equals("CASH", ignoreCase = true)
+    val customerCreditValidation = remember(
+        isCustomerCashCreditActive,
+        selectedCustomerCreditSource,
+        parsedAmount,
+        drawerAvailable,
+        reserveAvailable
+    ) {
+        if (isCustomerCashCreditActive) {
+            CashPocketEngine.validateCustomerCreditCashSource(
+                source = selectedCustomerCreditSource,
+                amount = parsedAmount,
+                drawerAvailable = drawerAvailable,
+                reserveAvailable = reserveAvailable
+            )
+        } else null
+    }
+    val isCustomerCreditBlocked = customerCreditValidation?.isInsufficient == true
     val isSaveEnabled = isAmountValid &&
-        (!isSupplierSplitActive || (!supplierSplitCheck.isSplitBlank && !supplierSplitCheck.isCashExceedingTotal))
+        (!isSupplierSplitActive || (!supplierSplitCheck.isSplitBlank && !supplierSplitCheck.isCashExceedingTotal)) &&
+        !isCustomerCreditBlocked
 
     val formattedDue = com.example.utils.LedgerCalculator.formatMoney(currentDueBalance)
     val fullDueChipLabel = "Full Due (₹$formattedDue)"
@@ -134,6 +163,7 @@ fun CustomPaymentAndKhataDialog(
                 onDismiss = { pendingShortfallConfirm = null },
                 onConfirm = { confirmedPlan, includeOwnerAdded ->
                     pendingShortfallConfirm = null
+                    val encodedPhotos = BillPhotoHelper.encodePhotosToJson(attachedPhotos)
                     if (onSavePaymentWithPlan != null) {
                         onSavePaymentWithPlan(
                             amt,
@@ -141,10 +171,11 @@ fun CustomPaymentAndKhataDialog(
                             resolvedMode,
                             noteText,
                             confirmedPlan,
-                            includeOwnerAdded
+                            includeOwnerAdded,
+                            encodedPhotos
                         )
                     } else {
-                        onSavePayment(amt, false, resolvedMode, noteText)
+                        onSavePayment(amt, false, resolvedMode, noteText, encodedPhotos)
                     }
                 }
             )
@@ -185,11 +216,27 @@ fun CustomPaymentAndKhataDialog(
                     Spacer(modifier = Modifier.height(14.dp))
 
                     // Current Due Balance Banner Card
+                    val roundedCurrentBalance = com.example.utils.LedgerCalculator.roundMoney(currentDueBalance)
+                    val isAdvanceBalance = isSupplier && roundedCurrentBalance < 0.0
+                    val isSettledBalance = com.example.utils.LedgerCalculator.isSettled(roundedCurrentBalance)
                     Card(
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = appColors.lightRedTint),
-                        border = BorderStroke(1.dp, appColors.dangerAccent.copy(alpha = 0.4f))
+                        colors = CardDefaults.cardColors(
+                            containerColor = when {
+                                isAdvanceBalance -> appColors.infoTint
+                                isSettledBalance -> appColors.lightGreenTint
+                                else -> appColors.lightRedTint
+                            }
+                        ),
+                        border = BorderStroke(
+                            1.dp,
+                            when {
+                                isAdvanceBalance -> appColors.infoAccent.copy(alpha = 0.4f)
+                                isSettledBalance -> appColors.successGreen.copy(alpha = 0.4f)
+                                else -> appColors.dangerAccent.copy(alpha = 0.4f)
+                            }
+                        )
                     ) {
                         Row(
                             modifier = Modifier
@@ -200,16 +247,28 @@ fun CustomPaymentAndKhataDialog(
                         ) {
                             Column {
                                 Text(
-                                    text = if (isBn) "বর্তমান মোট বাকি:" else "Current Due Balance:",
+                                    text = when {
+                                        isAdvanceBalance -> if (isBn) "অগ্রিম জমা:" else "Advance Paid:"
+                                        isSettledBalance -> if (isBn) "পরিশোধিত:" else "Settled Balance:"
+                                        else -> if (isBn) "বর্তমান মোট বাকি:" else "Current Due Balance:"
+                                    },
                                     fontSize = 12.sp,
                                     color = appColors.textSecondary
                                 )
                                 Spacer(modifier = Modifier.height(2.dp))
                                 Text(
-                                    text = "₹$formattedDue",
+                                    text = if (isSupplier) {
+                                        com.example.util.SupplierKhataHelper.formatSupplierBalanceDisplay(roundedCurrentBalance)
+                                    } else {
+                                        "₹$formattedDue"
+                                    },
                                     fontSize = 18.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = appColors.accentMaroon
+                                    color = when {
+                                        isAdvanceBalance -> appColors.infoAccent
+                                        isSettledBalance -> appColors.successGreen
+                                        else -> appColors.accentMaroon
+                                    }
                                 )
                             }
 
@@ -514,63 +573,35 @@ fun CustomPaymentAndKhataDialog(
                                 )
                             }
                         }
+
+                        if (isCustomerCashCreditActive) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            CustomerCreditCashSourceSelector(
+                                selectedSource = selectedCustomerCreditSource,
+                                drawerAvailable = drawerAvailable,
+                                reserveAvailable = reserveAvailable,
+                                amount = parsedAmount,
+                                isBn = isBn,
+                                onSourceSelected = { selectedCustomerCreditSource = it }
+                            )
+                        }
                     }
 
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    // Bill / Receipt Photo (Camera / Gallery)
-                    Text(
-                        text = if (isBn) "বিল / রসিদ ছবি (ক্যামেরা / গ্যালারি):" else "Bill / Receipt Photo (Camera / Gallery):",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        color = appColors.textSecondary
+                    // Real Multi-Photo Bill / Receipt Attachment (Camera + Gallery, up to 4 photos)
+                    BillPhotoAttachmentsSection(
+                        photos = attachedPhotos,
+                        onPhotosChange = { attachedPhotos = it },
+                        isBn = isBn,
+                        labelText = if (isBn) {
+                            "বিল / রসিদের ছবি (ক্যামেরা / গ্যালারি):"
+                        } else {
+                            "Bill / Receipt Photos (Camera / Gallery):"
+                        },
+                        viewerTitlePrefix = if (isBn) "রসিদের ছবি" else "Receipt Photo",
+                        modifier = Modifier.testTag("khata_payment_photo_attachments")
                     )
-                    Spacer(modifier = Modifier.height(6.dp))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        OutlinedButton(
-                            onClick = {
-                                Toast.makeText(context, if (isBn) "ক্যামেরা ছবি তোলার ব্যবস্থা রয়েছে" else "Camera photo capture active", Toast.LENGTH_SHORT).show()
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = if (tabletWidth) TABLET_MIN_TOUCH_TARGET else 42.dp),
-                            shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = appColors.cardSurface,
-                                contentColor = appColors.navyPrimary
-                            ),
-                            border = BorderStroke(1.dp, appColors.cardBorder),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-                        ) {
-                            Icon(imageVector = Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (isBn) "ক্যামেরা" else "Camera", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
-
-                        OutlinedButton(
-                            onClick = {
-                                Toast.makeText(context, if (isBn) "গ্যালারি ছবি নির্বাচন" else "Gallery image selected", Toast.LENGTH_SHORT).show()
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = if (tabletWidth) TABLET_MIN_TOUCH_TARGET else 42.dp),
-                            shape = RoundedCornerShape(10.dp),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                containerColor = appColors.cardSurface,
-                                contentColor = appColors.navyPrimary
-                            ),
-                            border = BorderStroke(1.dp, appColors.cardBorder),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
-                        ) {
-                            Icon(imageVector = Icons.Default.Image, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (isBn) "গ্যালারি" else "Gallery", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        }
-                    }
 
                     Spacer(modifier = Modifier.height(14.dp))
 
@@ -616,8 +647,9 @@ fun CustomPaymentAndKhataDialog(
                                 if (amt <= 0.0) {
                                     return@Button
                                 }
+                                val encodedPhotos = BillPhotoHelper.encodePhotosToJson(attachedPhotos)
                                 if (isAdjustmentEntry && onSaveAdjustment != null) {
-                                    onSaveAdjustment(amt, noteText)
+                                    onSaveAdjustment(amt, noteText, encodedPhotos)
                                 } else {
                                     val resolvedMode = if (isSupplierSplitActive) {
                                         val check = SupplierPaymentModeHelper.computeSplitFromCash(amt, splitCashInput)
@@ -647,14 +679,36 @@ fun CustomPaymentAndKhataDialog(
                                             return@Button
                                         }
                                         if (onSavePaymentWithPlan != null) {
-                                            onSavePaymentWithPlan(amt, false, resolvedMode, noteText, plan, false)
+                                            onSavePaymentWithPlan(amt, false, resolvedMode, noteText, plan, false, encodedPhotos)
+                                            return@Button
+                                        }
+                                    }
+                                    if (isCustomerCashCreditActive) {
+                                        val check = CashPocketEngine.validateCustomerCreditCashSource(
+                                            source = selectedCustomerCreditSource,
+                                            amount = amt,
+                                            drawerAvailable = drawerAvailable,
+                                            reserveAvailable = reserveAvailable
+                                        )
+                                        if (check.isInsufficient) {
+                                            return@Button
+                                        }
+                                        if (onSavePaymentWithCashSource != null) {
+                                            onSavePaymentWithCashSource(
+                                                amt,
+                                                true,
+                                                resolvedMode,
+                                                noteText,
+                                                selectedCustomerCreditSource.key,
+                                                encodedPhotos
+                                            )
                                             return@Button
                                         }
                                     }
                                     if (onSavePaymentWithPlan != null) {
-                                        onSavePaymentWithPlan(amt, isCreditEntry, resolvedMode, noteText, null, false)
+                                        onSavePaymentWithPlan(amt, isCreditEntry, resolvedMode, noteText, null, false, encodedPhotos)
                                     } else {
-                                        onSavePayment(amt, isCreditEntry, resolvedMode, noteText)
+                                        onSavePayment(amt, isCreditEntry, resolvedMode, noteText, encodedPhotos)
                                     }
                                 }
                             },
@@ -677,6 +731,151 @@ fun CustomPaymentAndKhataDialog(
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun CustomerCreditCashSourceSelector(
+    selectedSource: CustomerCreditCashSource,
+    drawerAvailable: Double?,
+    reserveAvailable: Double?,
+    amount: Double,
+    isBn: Boolean,
+    drawerAddBack: Double = 0.0,
+    reserveAddBack: Double = 0.0,
+    testTagPrefix: String = "cust_credit_source",
+    onSourceSelected: (CustomerCreditCashSource) -> Unit
+) {
+    val appColors = MaterialTheme.appColors
+    val displayDrawer = drawerAvailable?.let { com.example.util.BillDiscountCalculator.round2(it + drawerAddBack) }
+    val displayReserve = reserveAvailable?.let { com.example.util.BillDiscountCalculator.round2(it + reserveAddBack) }
+    val validation = CashPocketEngine.validateCustomerCreditCashSource(
+        source = selectedSource,
+        amount = amount,
+        drawerAvailable = drawerAvailable,
+        reserveAvailable = reserveAvailable,
+        drawerAddBack = drawerAddBack,
+        reserveAddBack = reserveAddBack
+    )
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = if (isBn) "ক্যাশ কোথা থেকে নেওয়া হবে:" else "Take cash from:",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            color = appColors.textSecondary
+        )
+
+        val options = listOf(
+            Triple(CustomerCreditCashSource.DRAWER, displayDrawer, "${testTagPrefix}_drawer"),
+            Triple(CustomerCreditCashSource.RESERVE, displayReserve, "${testTagPrefix}_reserve"),
+            Triple(CustomerCreditCashSource.NONE, null, "${testTagPrefix}_none")
+        )
+
+        options.forEach { (option, bal, tag) ->
+            val isSelected = selectedSource == option
+            val optionInsufficient = option != CustomerCreditCashSource.NONE &&
+                bal != null &&
+                amount > 0.005 &&
+                amount > bal + 0.005
+            val borderColor = when {
+                isSelected && optionInsufficient -> appColors.dangerAccent
+                isSelected -> appColors.navyPrimary
+                else -> appColors.cardBorder
+            }
+            val bgColor = when {
+                isSelected && optionInsufficient -> appColors.lightRedTint
+                isSelected -> appColors.navyPrimary.copy(alpha = 0.10f)
+                else -> appColors.cardSurface
+            }
+
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = bgColor,
+                border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, borderColor),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clickable { onSourceSelected(option) }
+                    .testTag(tag)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        androidx.compose.material3.RadioButton(
+                            selected = isSelected,
+                            onClick = null,
+                            colors = androidx.compose.material3.RadioButtonDefaults.colors(
+                                selectedColor = if (optionInsufficient) appColors.dangerAccent else appColors.navyPrimary,
+                                unselectedColor = appColors.textSecondary
+                            )
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = option.label(isBn),
+                            fontSize = 13.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            color = if (isSelected && optionInsufficient) appColors.dangerAccent else appColors.textPrimary
+                        )
+                    }
+                    if (bal != null) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "₹${com.example.utils.LedgerCalculator.formatMoney(bal)}",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (optionInsufficient) appColors.dangerAccent else appColors.successGreen
+                        )
+                    }
+                }
+            }
+        }
+
+        if (validation.isInsufficient && validation.availableBalance != null) {
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = appColors.lightRedTint,
+                border = BorderStroke(1.dp, appColors.dangerAccent.copy(alpha = 0.5f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("${testTagPrefix}_insufficient_warning")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Warning,
+                        contentDescription = null,
+                        tint = appColors.dangerAccent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    val availText = com.example.utils.LedgerCalculator.formatMoney(validation.availableBalance)
+                    Text(
+                        text = if (isBn) {
+                            "${selectedSource.label(true)}-এ পর্যাপ্ত ব্যালেন্স নেই (উপলব্ধ: ₹$availText)।"
+                        } else {
+                            "Insufficient balance in ${selectedSource.label(false)}. Available: ₹$availText."
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = appColors.dangerAccent
+                    )
                 }
             }
         }

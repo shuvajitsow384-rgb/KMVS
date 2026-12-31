@@ -71,6 +71,7 @@ import com.example.data.model.LedgerEntry
 import com.example.data.model.SaleItem
 import com.example.data.model.Supplier
 import com.example.ui.components.LedgerBalanceTransitionStrip
+import com.example.ui.components.LedgerProofPhotoBadge
 import com.example.ui.i18n.LanguageManager
 import com.example.ui.theme.TABLET_MAX_CONTROL_WIDTH
 import com.example.ui.theme.adaptiveBodySize
@@ -212,9 +213,10 @@ fun rememberKhataTransactionHistoryState(
             if (!matchesParty) return@filter false
 
             val isPayment = KhataUtils.isPaymentEntry(entry)
+            val isSuppRefund = isSupp && com.example.util.SupplierKhataHelper.isSupplierRefundEntry(entry)
             val matchesEntry = when (state.selectedEntryFilter) {
                 "Payments In/Out" -> isPayment
-                "Credit Sales / Invoices" -> !isPayment
+                "Credit Sales / Invoices" -> !isPayment && !isSuppRefund
                 else -> true
             }
             if (!matchesEntry) return@filter false
@@ -253,8 +255,11 @@ fun rememberKhataTransactionHistoryState(
     }
     val supplierPaidTotal = remember(filteredEntries) {
         LedgerCalculator.roundMoney(
-            filteredEntries.filter { KhataUtils.isSupplierParty(it) && KhataUtils.isPaymentEntry(it) }
-                .sumOf { it.amount }
+            filteredEntries.filter {
+                KhataUtils.isSupplierParty(it) &&
+                    KhataUtils.isPaymentEntry(it) &&
+                    !com.example.util.SupplierKhataHelper.isSupplierRefundEntry(it)
+            }.sumOf { it.amount }
         )
     }
 
@@ -890,9 +895,13 @@ private fun LedgerTransactionRowCard(
         }
     }
 
-    val entryTypeLabel = remember(entry.type, isSupplier, isPayment) {
+    val isRefund = remember(entry.type, entry.referenceId, isSupplier) {
+        isSupplier && com.example.util.SupplierKhataHelper.isSupplierRefundEntry(entry)
+    }
+    val entryTypeLabel = remember(entry.type, isSupplier, isPayment, isRefund, isBn) {
         val t = entry.type.uppercase(Locale.US)
         when {
+            isRefund -> if (isBn) "সাপ্লায়ার থেকে রিফান্ড" else "Refund from Supplier"
             isSupplier && isPayment -> "Payment Made"
             isSupplier -> "Purchase Bill"
             t == "SALE_CREDIT" -> "Credit Sale"
@@ -904,8 +913,12 @@ private fun LedgerTransactionRowCard(
         }
     }
 
-    val amountColor = if (isPayment) MaterialTheme.appColors.successGreen else MaterialTheme.appColors.dangerAccent
-    val signedAmountText = "${if (isPayment) "-" else "+"} ₹${String.format(Locale.US, "%.2f", entry.amount)}"
+    val amountColor = when {
+        isRefund -> Color(0xFF0369A1)
+        isPayment -> MaterialTheme.appColors.successGreen
+        else -> MaterialTheme.appColors.dangerAccent
+    }
+    val signedAmountText = "${if (isPayment && !isRefund) "-" else "+"} ₹${String.format(Locale.US, "%.2f", entry.amount)}"
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -1009,6 +1022,14 @@ private fun LedgerTransactionRowCard(
                     text = entry.note,
                     fontSize = 12.sp,
                     color = MaterialTheme.appColors.textSecondary
+                )
+            }
+
+            if (entry.proofPhotoUri.isNotBlank()) {
+                LedgerProofPhotoBadge(
+                    proofPhotoUri = entry.proofPhotoUri,
+                    isBn = isBn,
+                    testTag = "khata_history_proof_${entry.id}"
                 )
             }
 

@@ -173,6 +173,8 @@ fun MainAppScreen(
     val pendingCount by storeViewModel.pendingSyncCount.collectAsState()
     val lastSyncTime by storeViewModel.lastSyncTimestamp.collectAsState()
     val lastError by storeViewModel.lastError.collectAsState()
+    val defaultDbMigrationProgress by storeViewModel.defaultDbMigrationProgress.collectAsState()
+    val isExportingFullLocalDb by storeViewModel.isExportingFullLocalDb.collectAsState()
     val syncLogs by storeViewModel.syncLogs.collectAsState()
 
     val paymentClaims by storeViewModel.paymentClaims.collectAsState()
@@ -576,7 +578,48 @@ fun MainAppScreen(
                                     lastError = lastError,
                                     logs = syncLogs,
                                     onTriggerSync = { storeViewModel.triggerManualSync() },
-                                    onClearError = { storeViewModel.clearSyncError() }
+                                    onClearError = { storeViewModel.clearSyncError() },
+                                    defaultDbMigrationProgress = defaultDbMigrationProgress,
+                                    onResumeDefaultDbMigration = {
+                                        storeViewModel.startOrResumeDefaultDbMigrationUpload { res ->
+                                            val msg = res.fold(
+                                                onSuccess = { it },
+                                                onFailure = { it.message ?: if (isBn) "আপলোড ব্যর্থ হয়েছে" else "Upload failed" }
+                                            )
+                                            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                                        }
+                                    },
+                                    onTestDefaultDbWriteRead = {
+                                        storeViewModel.testDefaultDbWriteAndRead { res ->
+                                            val msg = res.fold(
+                                                onSuccess = { probe ->
+                                                    if (isBn) {
+                                                        "${probe.databaseId} এ ১টি রাইট ও ১টি রিড সফল হয়েছে"
+                                                    } else {
+                                                        "1 write & 1 read succeeded on ${probe.databaseId}"
+                                                    }
+                                                },
+                                                onFailure = { it.message ?: if (isBn) "পরীক্ষা ব্যর্থ হয়েছে" else "Preflight test failed" }
+                                            )
+                                            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                                        }
+                                    },
+                                    onExportFullLocalDatabaseToUri = { uri ->
+                                        storeViewModel.exportFullLocalDatabaseToUri(uri = uri) { res ->
+                                            val msg = res.fold(
+                                                onSuccess = { summary ->
+                                                    if (isBn) {
+                                                        "সম্পূর্ণ লোকাল ডাটাবেজ সেভ হয়েছে: ${summary.tableCount}টি টেবিল, ${summary.totalRecords}টি রেকর্ড"
+                                                    } else {
+                                                        "Full local database saved: ${summary.totalRecords} records across ${summary.tableCount} tables"
+                                                    }
+                                                },
+                                                onFailure = { it.message ?: if (isBn) "এক্সপোর্ট ব্যর্থ হয়েছে" else "Full local DB export failed" }
+                                            )
+                                            android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                                        }
+                                    },
+                                    isExportingLocalDb = isExportingFullLocalDb
                                 )
 
                                 // English / Bengali Toggle Button

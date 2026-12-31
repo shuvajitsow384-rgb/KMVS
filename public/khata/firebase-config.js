@@ -1,5 +1,5 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-import { getFirestore } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+import { initializeFirestore } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
 export const firebaseConfig = {
   apiKey: "AIzaSyAuQmHOYA7HHSFvmSHpxCUZ3chylMr47-8",
@@ -10,8 +10,16 @@ export const firebaseConfig = {
   appId: "1:710058333475:android:775e96ff60c2eaae2c2896"
 };
 
-export const DATABASE_ID = "ai-studio-android-kalimata-37ec5cbc-d58b-47ac-b0be-8abf5ccd71fe";
+export const DATABASE_ID = "(default)";
+
+export const restConfig = {
+  projectId: firebaseConfig.projectId,
+  databaseId: DATABASE_ID,
+  apiKey: firebaseConfig.apiKey
+};
 
 export const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, DATABASE_ID);
-export const defaultDb = getFirestore(app);
+export const db = initializeFirestore(app, {
+  experimentalAutoDetectLongPolling: true
+});
+export const defaultDb = db;

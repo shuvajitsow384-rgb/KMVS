@@ -110,6 +110,8 @@ fun SettingsScreen(
     val lastSyncTime by viewModel.lastSyncTimestamp.collectAsState()
     val lastError by viewModel.lastError.collectAsState()
     val syncLogs by viewModel.syncLogs.collectAsState()
+    val missingBillsReport by viewModel.missingBillsReport.collectAsState()
+    val isCheckingMissingBills by viewModel.isCheckingMissingBills.collectAsState()
 
     val products by viewModel.products.collectAsState()
     val lowStockProducts by viewModel.lowStockProducts.collectAsState()
@@ -128,7 +130,8 @@ fun SettingsScreen(
     val legacySignedInAccount by viewModel.legacySignedInAccount.collectAsState()
     val legacyServiceAccount by viewModel.legacyServiceAccount.collectAsState()
     val isRepairingProducts by viewModel.isRepairingProducts.collectAsState()
-    val recoverableProductsCount by viewModel.recoverableProductsCount.collectAsState()
+    val recoveryInspection by viewModel.productRecoveryInspection.collectAsState()
+    val recoverableProductsCount = recoveryInspection.activeCount
 
     val employees by viewModel.employees.collectAsState()
     val attendance by viewModel.attendance.collectAsState()
@@ -185,6 +188,8 @@ fun SettingsScreen(
     var showInterestDialog by remember { mutableStateOf(false) }
     var interestSettingsVersion by remember { mutableIntStateOf(0) }
     var showOfflineSyncDetailsDialog by remember { mutableStateOf(false) }
+    var showRecoveryReviewDialog by remember { mutableStateOf(false) }
+    var recoveryInitialShowDismissed by remember { mutableStateOf(false) }
     var employeeToDelete by remember { mutableStateOf<Employee?>(null) }
 
     fun pushStoreCloud(
@@ -587,6 +592,8 @@ fun SettingsScreen(
 
                 SettingsSubTab.CLOUD_BACKUP -> {
                     val isDirectionalSyncBusy by viewModel.isDirectionalCloudSyncRunning.collectAsState()
+                    val defaultDbMigrationProgress by viewModel.defaultDbMigrationProgress.collectAsState()
+                    val isExportingFullLocalDb by viewModel.isExportingFullLocalDb.collectAsState()
                     CloudBackupTab(
                         isBn = isBn,
                         storeName = storeName,
@@ -675,8 +682,38 @@ fun SettingsScreen(
                         onResetTransferWizard = { viewModel.resetMigrationWizard(context) },
                         isRepairingProducts = isRepairingProducts,
                         recoverableProductsCount = recoverableProductsCount,
+                        dismissedRecoveryCount = recoveryInspection.dismissedCount,
+                        onOpenRecoveryReview = { openDismissed ->
+                            recoveryInitialShowDismissed = openDismissed
+                            showRecoveryReviewDialog = true
+                        },
                         onRepairBlankOrZeroProducts = { onRes ->
                             viewModel.repairBlankAndZeroStockProducts(onRes)
+                        },
+                        defaultDbMigrationProgress = defaultDbMigrationProgress,
+                        onResumeDefaultDbMigration = { onRes ->
+                            viewModel.startOrResumeDefaultDbMigrationUpload(onResult = onRes)
+                        },
+                        onTestDefaultDbWriteRead = { onRes ->
+                            viewModel.testDefaultDbWriteAndRead(onResult = onRes)
+                        },
+                        onExportFullLocalDatabaseToUri = { uri, onRes ->
+                            viewModel.exportFullLocalDatabaseToUri(uri = uri, storeName = storeName, onResult = onRes)
+                        },
+                        isExportingFullLocalDb = isExportingFullLocalDb,
+                        missingBillsReport = missingBillsReport,
+                        isCheckingMissingBills = isCheckingMissingBills,
+                        onCheckMissingBills = { onRes ->
+                            viewModel.checkMissingBillsAgainstCloud(onResult = onRes)
+                        },
+                        onUploadMissingBills = { ids, onRes ->
+                            viewModel.uploadVerifiedMissingBills(saleIds = ids, onResult = onRes)
+                        },
+                        onCheckTabletMigrationStatus = { onRes ->
+                            viewModel.checkTabletMigrationStatus(onResult = onRes)
+                        },
+                        onUnlockPhoneAfterTabletMigration = { onRes ->
+                            viewModel.unlockPhoneAfterTabletMigration(onResult = onRes)
                         }
                     )
                 }
@@ -701,6 +738,76 @@ fun SettingsScreen(
     }
 
     // Dialogs
+    if (showRecoveryReviewDialog) {
+        com.example.ui.components.ProductRecoveryReviewDialog(
+            inspection = recoveryInspection,
+            isBn = isBn,
+            isBusy = isRepairingProducts,
+            initialShowDismissed = recoveryInitialShowDismissed,
+            onApplyCandidateFix = { candidate, restoreStock ->
+                viewModel.applyProductRecoveryCandidate(
+                    candidate = candidate,
+                    restoreStockFromBatches = restoreStock
+                ) { res ->
+                    res.onSuccess { updated ->
+                        val msg = if (restoreStock && candidate.hasZeroStockWithBatch) {
+                            if (isBn) "${candidate.displayName}-এর স্টক ফেরত এসেছে" else "Restored stock for ${candidate.displayName}"
+                        } else {
+                            if (isBn) "${updated.nameEn.ifBlank { candidate.displayName }} মেরামত হয়েছে" else "Fixed ${candidate.displayName}"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "Fix failed", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onKeepZeroAndClearBatches = { candidate ->
+                viewModel.keepZeroStockAndClearBatches(candidate) { res ->
+                    res.onSuccess { cleared ->
+                        val msg = if (isBn) {
+                            "${candidate.displayName}-এর স্টক ০ রাখা হয়েছে ($cleared টি পুরনো ব্যাচ পরিষ্কার)"
+                        } else {
+                            "Kept 0 stock & cleared $cleared old batch(es) for ${candidate.displayName}"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "Failed to clear batches", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onEditProduct = null,
+            onDismissCandidate = { candidate ->
+                viewModel.dismissProductRecovery(candidate)
+                Toast.makeText(
+                    context,
+                    if (isBn) "${candidate.displayName} উপেক্ষা করা হয়েছে" else "Dismissed ${candidate.displayName}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onUndismissCandidate = { candidate ->
+                viewModel.undismissProductRecovery(candidate.productId)
+            },
+            onFixSafeAll = { safeCandidates ->
+                viewModel.repairSafeProductMetadata(safeCandidates) { res ->
+                    res.onSuccess { report ->
+                        Toast.makeText(context, report.toSummaryText(isBn), Toast.LENGTH_LONG).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "Repair failed", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onDismissAll = { candidates ->
+                viewModel.dismissAllProductRecoveries(candidates)
+                Toast.makeText(
+                    context,
+                    if (isBn) "${candidates.size} টি আইটেম উপেক্ষা করা হয়েছে" else "Dismissed ${candidates.size} item(s)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onDismissRequest = { showRecoveryReviewDialog = false }
+        )
+    }
+
     if (showEditStoreDialog) {
         EditStoreInformationDialog(
             isBn = isBn,
@@ -940,6 +1047,8 @@ fun SettingsScreen(
     if (showOfflineSyncDetailsDialog) {
         val cloudDiagnosticsState by viewModel.cloudDiagnosticsState.collectAsState()
         val isDirectionalSyncBusy by viewModel.isDirectionalCloudSyncRunning.collectAsState()
+        val defaultDbMigrationProgress by viewModel.defaultDbMigrationProgress.collectAsState()
+        val isExportingFullLocalDb by viewModel.isExportingFullLocalDb.collectAsState()
         OfflineLocalModeDialog(
             syncStatus = syncStatus,
             currentUser = currentUser,
@@ -964,9 +1073,9 @@ fun SettingsScreen(
                     val msg = res.fold(
                         onSuccess = { s ->
                             if (isBn) {
-                                "ক্লাউড থেকে আনা হয়েছে: ${s.products} পণ্য, ${s.batches} ব্যাচ, ${s.customers} গ্রাহক, ${s.sales} বিল"
+                                "ক্লাউড থেকে আনা হয়েছে: ${s.products} পণ্য, ${s.batches} ব্যাচ, ${s.customers} গ্রাহক, ${s.suppliers} মহাজন, ${s.sales} বিল, ${s.ledgers} খাতা এন্ট্রি"
                             } else {
-                                "Pulled from cloud: ${s.products} products, ${s.batches} batches, ${s.customers} customers, ${s.sales} bills"
+                                "Pulled from cloud: ${s.products} products, ${s.batches} batches, ${s.customers} customers, ${s.suppliers} suppliers, ${s.sales} bills, ${s.ledgers} ledgers"
                             }
                         },
                         onFailure = { it.message ?: if (isBn) "ডাউনলোড ব্যর্থ হয়েছে" else "Pull from cloud failed" }
@@ -974,7 +1083,73 @@ fun SettingsScreen(
                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 }
             },
-            isDirectionalSyncBusy = isDirectionalSyncBusy
+            isDirectionalSyncBusy = isDirectionalSyncBusy,
+            defaultDbMigrationProgress = defaultDbMigrationProgress,
+            onResumeDefaultDbMigration = {
+                viewModel.startOrResumeDefaultDbMigrationUpload { res ->
+                    val msg = res.fold(
+                        onSuccess = { it },
+                        onFailure = { it.message ?: if (isBn) "আপলোড ব্যর্থ হয়েছে" else "Upload failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onTestDefaultDbWriteRead = {
+                viewModel.testDefaultDbWriteAndRead { res ->
+                    val msg = res.fold(
+                        onSuccess = { probe ->
+                            if (isBn) {
+                                "${probe.databaseId} এ ১টি রাইট ও ১টি রিড সফল হয়েছে"
+                            } else {
+                                "1 write & 1 read succeeded on ${probe.databaseId}"
+                            }
+                        },
+                        onFailure = { it.message ?: if (isBn) "পরীক্ষা ব্যর্থ হয়েছে" else "Preflight test failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onExportFullLocalDatabaseToUri = { uri ->
+                viewModel.exportFullLocalDatabaseToUri(uri = uri, storeName = storeName) { res ->
+                    val msg = res.fold(
+                        onSuccess = { summary ->
+                            if (isBn) {
+                                "সম্পূর্ণ লোকাল ডাটাবেজ সেভ হয়েছে: ${summary.tableCount}টি টেবিল, ${summary.totalRecords}টি রেকর্ড"
+                            } else {
+                                "Full local database saved: ${summary.totalRecords} records across ${summary.tableCount} tables"
+                            }
+                        },
+                        onFailure = { it.message ?: if (isBn) "এক্সপোর্ট ব্যর্থ হয়েছে" else "Full local DB export failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onCheckTabletStatus = {
+                viewModel.checkTabletMigrationStatus { res ->
+                    val msg = res.fold(
+                        onSuccess = { unlocked ->
+                            if (unlocked) {
+                                if (isBn) "ট্যাবলেট মাইগ্রেশন নিশ্চিত হয়েছে! ফোন আনলক হয়েছে।" else "Tablet migration confirmed! Phone unlocked safely."
+                            } else {
+                                if (isBn) "ট্যাবলেট ফ্ল্যাগ এখনো পাওয়া যায়নি। ট্যাবলেটে Sync Now চাপুন অথবা ফোন আনলক করুন।" else "Tablet completion flag not found yet. Tap Sync Now on tablet or Unlock Phone."
+                            }
+                        },
+                        onFailure = { it.message ?: if (isBn) "স্ট্যাটাস যাচাই ব্যর্থ হয়েছে" else "Status check failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onUnlockPhoneAfterTabletMigration = {
+                viewModel.unlockPhoneAfterTabletMigration { res ->
+                    val msg = res.fold(
+                        onSuccess = { it },
+                        onFailure = { it.message ?: if (isBn) "ফোন আনলক ব্যর্থ হয়েছে" else "Unlock failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            isExportingLocalDb = isExportingFullLocalDb,
+            storeName = storeName
         )
     }
 }

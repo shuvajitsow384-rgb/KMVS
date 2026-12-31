@@ -68,6 +68,7 @@ import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.adaptiveDialogSurface
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
+import com.example.util.BillPhotoHelper
 import com.example.util.PurchaseBillHelper
 import com.example.util.SupplierKhataHelper
 import com.example.util.SupplierPaymentModeHelper
@@ -131,6 +132,9 @@ fun EditSupplierLedgerEntryDialog(
     var showDatePicker by remember { mutableStateOf(false) }
     var noteText by remember(entry.id) {
         mutableStateOf(if (initiallyDueIncrease) entry.note else initialPaymentInfo.cleanMemo)
+    }
+    var attachedPhotos by remember(entry.id, entry.proofPhotoUri) {
+        mutableStateOf(BillPhotoHelper.decodePhotosFromJson(entry.proofPhotoUri))
     }
     var errorMessage by remember(entry.id) { mutableStateOf<String?>(null) }
 
@@ -454,6 +458,19 @@ fun EditSupplierLedgerEntryDialog(
                         )
                     )
 
+                    BillPhotoAttachmentsSection(
+                        photos = attachedPhotos,
+                        onPhotosChange = { attachedPhotos = it },
+                        isBn = isBn,
+                        labelText = if (isBn) {
+                            "রসিদ / প্রমাণের ছবি (সর্বোচ্চ ৪টি):"
+                        } else {
+                            "Receipt / Proof Photos (Up to 4):"
+                        },
+                        viewerTitlePrefix = if (isBn) "রসিদের ছবি" else "Receipt Photo",
+                        modifier = Modifier.testTag("edit_supplier_ledger_photos_section")
+                    )
+
                     if (errorMessage != null) {
                         Text(
                             text = errorMessage!!,
@@ -529,6 +546,7 @@ fun EditSupplierLedgerEntryDialog(
                                 )
 
                                 val resolvedType = when {
+                                    entry.type.trim().equals("SUPPLIER_REFUND", ignoreCase = true) && isDueIncrease -> "SUPPLIER_REFUND"
                                     isDueIncrease && initiallyDueIncrease -> entry.type.ifBlank { "PURCHASE_CREDIT" }
                                     isDueIncrease -> "PURCHASE_CREDIT"
                                     else -> "PAYMENT_MADE"
@@ -540,6 +558,7 @@ fun EditSupplierLedgerEntryDialog(
                                         amount = parsedAmount,
                                         datetime = entryDateMillis,
                                         note = finalNote,
+                                        proofPhotoUri = BillPhotoHelper.encodePhotosToJson(attachedPhotos),
                                         needsSync = true
                                     )
                                 )
@@ -627,14 +646,22 @@ fun DeleteSupplierLedgerEntryDialog(
     val isDueIncrease = remember(entry.id, entry.type, entry.note) {
         SupplierKhataHelper.isSupplierDueIncrease(entry)
     }
+    val isRefund = remember(entry.id, entry.type) {
+        SupplierKhataHelper.isSupplierRefundEntry(entry)
+    }
     val formattedDate = remember(entry.datetime) {
         SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()).format(Date(entry.datetime))
     }
     val signedAmount = "${if (isDueIncrease) "+" else "-"}₹${String.format(Locale.US, "%.2f", entry.amount)}"
-    val typeLabel = if (isDueIncrease) {
-        if (isBn) "মাল ক্রয় / বাকি বৃদ্ধি" else "Purchase Credit / Due Added"
-    } else {
-        if (isBn) "মহাজনকে পরিশোধ" else "Payment Made to Supplier"
+    val typeLabel = when {
+        isRefund -> if (isBn) "সাপ্লায়ার থেকে রিফান্ড" else "Refund from Supplier"
+        isDueIncrease -> if (isBn) "মাল ক্রয় / বাকি বৃদ্ধি" else "Purchase Credit / Due Added"
+        else -> if (isBn) "মহাজনকে পরিশোধ" else "Payment Made to Supplier"
+    }
+    val amountColor = when {
+        isRefund -> Color(0xFF0369A1)
+        isDueIncrease -> appColors.accentMaroon
+        else -> appColors.successGreen
     }
 
     AlertDialog(
@@ -649,14 +676,24 @@ fun DeleteSupplierLedgerEntryDialog(
         },
         title = {
             Text(
-                text = if (isBn) "লেনদেন এন্ট্রি মুছে ফেলবেন?" else "Delete Ledger Entry?",
+                text = if (isRefund) {
+                    if (isBn) "রিফান্ড এন্ট্রি মুছে ফেলবেন?" else "Delete Supplier Refund?"
+                } else {
+                    if (isBn) "লেনদেন এন্ট্রি মুছে ফেলবেন?" else "Delete Ledger Entry?"
+                },
                 fontWeight = FontWeight.Bold
             )
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = if (isBn) {
+                    text = if (isRefund) {
+                        if (isBn) {
+                            "সতর্কতা: এই রিফান্ডটি মুছে ফেললে সাপ্লায়ারের ব্যালেন্স ও যুক্ত থাকা টাকার হিসাব উভয়ই আগের অবস্থায় ফিরে যাবে।"
+                        } else {
+                            "Warning: Deleting this refund will reverse the supplier balance and any linked money ledger entry automatically."
+                        }
+                    } else if (isBn) {
                         "সতর্কতা: এই এন্ট্রিটি স্থায়ীভাবে মুছে ফেলা হবে এবং মহাজনের বর্তমান ব্যালেন্স পুনরায় হিসাব করা হবে।"
                     } else {
                         "Warning: This entry will be permanently deleted and the supplier's balance will be recalculated automatically. This action cannot be undone."
@@ -689,7 +726,7 @@ fun DeleteSupplierLedgerEntryDialog(
                                 text = signedAmount,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp,
-                                color = if (isDueIncrease) appColors.accentMaroon else appColors.successGreen
+                                color = amountColor
                             )
                         }
                         if (entry.note.isNotBlank()) {

@@ -35,10 +35,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Payments
+import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Refresh
@@ -46,7 +49,13 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sms
 import androidx.compose.material.icons.filled.Stars
 import androidx.compose.material.icons.filled.Storefront
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -99,6 +108,9 @@ import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.adaptiveDialogSurface
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
+import com.example.util.BillPhotoHelper
+import com.example.util.CashPocketEngine
+import com.example.util.CustomerCreditCashSource
 import com.example.util.KhataStatementPartyType
 import com.example.util.KhataUtils
 import com.example.util.LoyaltyConfig
@@ -116,10 +128,10 @@ fun CustomerLedgerDialog(
     sales: List<Sale> = emptyList(),
     allSaleItems: List<SaleItem> = emptyList(),
     onDismiss: () -> Unit,
-    onRecordPayment: (Double, String, String) -> Unit,
-    onAddDebit: (Double, String) -> Unit,
+    onRecordPayment: (Double, String, String, String) -> Unit,
+    onAddDebit: (Double, String, String) -> Unit,
     onApplyInterest: (Double, String) -> Unit,
-    onAddAdjustment: ((Double, String) -> Unit)? = null,
+    onAddAdjustment: ((Double, String, String) -> Unit)? = null,
     onShareKhataLink: ((Customer) -> Unit)? = null,
     onRegenerateKhataLink: ((Customer) -> Unit)? = null,
     onSendSmsReminder: ((Customer) -> Unit)? = null,
@@ -128,7 +140,13 @@ fun CustomerLedgerDialog(
     onEnsureShareToken: ((String, (String?) -> Unit) -> Unit)? = null,
     loyaltyTransactions: List<LoyaltyTransaction> = emptyList(),
     loyaltyConfig: LoyaltyConfig = LoyaltyConfig(),
-    onAdjustLoyaltyPoints: ((Double, String, (Result<Customer>) -> Unit) -> Unit)? = null
+    onAdjustLoyaltyPoints: ((Double, String, (Result<Customer>) -> Unit) -> Unit)? = null,
+    drawerAvailable: Double? = null,
+    reserveAvailable: Double? = null,
+    onAddDebitWithCashSource: ((Double, String, String, String) -> Unit)? = null,
+    onEditCreditEntry: ((LedgerEntry) -> Unit)? = null,
+    onUpdateLedgerEntryPhotos: ((LedgerEntry) -> Unit)? = null,
+    onDeleteCreditEntry: ((LedgerEntry) -> Unit)? = null
 ) {
     val isTablet = isTabletWidth()
     Dialog(
@@ -172,7 +190,12 @@ fun CustomerLedgerDialog(
                     onEnsureShareToken = onEnsureShareToken,
                     loyaltyTransactions = loyaltyTransactions,
                     loyaltyConfig = loyaltyConfig,
-                    onAdjustLoyaltyPoints = onAdjustLoyaltyPoints
+                    onAdjustLoyaltyPoints = onAdjustLoyaltyPoints,
+                    drawerAvailable = drawerAvailable,
+                    reserveAvailable = reserveAvailable,
+                    onAddDebitWithCashSource = onAddDebitWithCashSource,
+                    onEditCreditEntry = onEditCreditEntry,
+                    onDeleteCreditEntry = onDeleteCreditEntry
                 )
             }
         }
@@ -188,10 +211,10 @@ fun CustomerLedgerPaneContent(
     allSaleItems: List<SaleItem> = emptyList(),
     isEmbeddedPane: Boolean = false,
     onDismiss: () -> Unit = {},
-    onRecordPayment: (Double, String, String) -> Unit,
-    onAddDebit: (Double, String) -> Unit = { _, _ -> },
+    onRecordPayment: (Double, String, String, String) -> Unit,
+    onAddDebit: (Double, String, String) -> Unit = { _, _, _ -> },
     onApplyInterest: (Double, String) -> Unit = { _, _ -> },
-    onAddAdjustment: ((Double, String) -> Unit)? = null,
+    onAddAdjustment: ((Double, String, String) -> Unit)? = null,
     onShareKhataLink: ((Customer) -> Unit)? = null,
     onRegenerateKhataLink: ((Customer) -> Unit)? = null,
     onSendSmsReminder: ((Customer) -> Unit)? = null,
@@ -200,7 +223,13 @@ fun CustomerLedgerPaneContent(
     onEnsureShareToken: ((String, (String?) -> Unit) -> Unit)? = null,
     loyaltyTransactions: List<LoyaltyTransaction> = emptyList(),
     loyaltyConfig: LoyaltyConfig = LoyaltyConfig(),
-    onAdjustLoyaltyPoints: ((Double, String, (Result<Customer>) -> Unit) -> Unit)? = null
+    onAdjustLoyaltyPoints: ((Double, String, (Result<Customer>) -> Unit) -> Unit)? = null,
+    drawerAvailable: Double? = null,
+    reserveAvailable: Double? = null,
+    onAddDebitWithCashSource: ((Double, String, String, String) -> Unit)? = null,
+    onEditCreditEntry: ((LedgerEntry) -> Unit)? = null,
+    onUpdateLedgerEntryPhotos: ((LedgerEntry) -> Unit)? = null,
+    onDeleteCreditEntry: ((LedgerEntry) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val isBn = LanguageManager.isBengali
@@ -214,6 +243,9 @@ fun CustomerLedgerPaneContent(
     var showPaymentDialog by remember { mutableStateOf(false) }
     var showPrintStatementDialog by remember(customer.id) { mutableStateOf(false) }
     var showLoyaltyDialog by remember(customer.id) { mutableStateOf(false) }
+    var creditEntryToEdit by remember(customer.id) { mutableStateOf<LedgerEntry?>(null) }
+    var entryToEditPhotos by remember(customer.id) { mutableStateOf<LedgerEntry?>(null) }
+    var creditEntryToDelete by remember(customer.id) { mutableStateOf<LedgerEntry?>(null) }
     var selectedSaleForReceipt by remember { mutableStateOf<Triple<Sale, List<SaleItem>, Double?>?>(null) }
     var selectedSaleForThermalPrint by remember { mutableStateOf<Triple<Sale, List<SaleItem>, Double?>?>(null) }
 
@@ -912,6 +944,114 @@ fun CustomerLedgerPaneContent(
                                                     color = appColors.textPrimary
                                                 )
 
+                                                if (entry.proofPhotoUri.isNotBlank()) {
+                                                    Spacer(modifier = Modifier.height(6.dp))
+                                                    LedgerProofPhotoBadge(
+                                                        proofPhotoUri = entry.proofPhotoUri,
+                                                        isBn = isBn,
+                                                        testTag = "customer_ledger_proof_${entry.id}"
+                                                    )
+                                                }
+
+                                                val entryCashSource = CustomerCreditCashSource.fromKeyOrNull(entry.cashSource)
+                                                val photoUpdateHandler = onUpdateLedgerEntryPhotos ?: onEditCreditEntry
+                                                if (!isPayment && entryCashSource != null) {
+                                                    Spacer(modifier = Modifier.height(4.dp))
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Surface(
+                                                            shape = RoundedCornerShape(6.dp),
+                                                            color = when (entryCashSource) {
+                                                                CustomerCreditCashSource.DRAWER -> appColors.warningAccent.copy(alpha = 0.14f)
+                                                                CustomerCreditCashSource.RESERVE -> appColors.infoTint
+                                                                CustomerCreditCashSource.NONE -> appColors.subtleSurface
+                                                            },
+                                                            border = BorderStroke(1.dp, appColors.cardBorder)
+                                                        ) {
+                                                            Text(
+                                                                text = entryCashSource.shortLabel(isBn),
+                                                                fontSize = 10.sp,
+                                                                fontWeight = FontWeight.Bold,
+                                                                color = appColors.textPrimary,
+                                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                                            )
+                                                        }
+                                                        if (onEditCreditEntry != null || onDeleteCreditEntry != null) {
+                                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                                if (onEditCreditEntry != null) {
+                                                                    IconButton(
+                                                                        onClick = { creditEntryToEdit = entry },
+                                                                        modifier = Modifier.testTag("edit_cust_credit_${entry.id}")
+                                                                    ) {
+                                                                        Icon(
+                                                                            imageVector = Icons.Default.Edit,
+                                                                            contentDescription = if (isBn) "সম্পাদনা" else "Edit credit entry",
+                                                                            tint = appColors.navyPrimary,
+                                                                            modifier = Modifier.size(18.dp)
+                                                                        )
+                                                                    }
+                                                                }
+                                                                if (onDeleteCreditEntry != null) {
+                                                                    IconButton(
+                                                                        onClick = { creditEntryToDelete = entry },
+                                                                        modifier = Modifier.testTag("delete_cust_credit_${entry.id}")
+                                                                    ) {
+                                                                        Icon(
+                                                                            imageVector = Icons.Default.Delete,
+                                                                            contentDescription = if (isBn) "মুছুন" else "Delete credit entry",
+                                                                            tint = appColors.dangerAccent,
+                                                                            modifier = Modifier.size(18.dp)
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                } else if (
+                                                    photoUpdateHandler != null &&
+                                                    KhataUtils.isManualCustomerLedgerPhotoEntry(
+                                                        entry = entry,
+                                                        hasLinkedSale = relatedSale != null
+                                                    )
+                                                ) {
+                                                    val photoCount = remember(entry.proofPhotoUri) {
+                                                        BillPhotoHelper.decodePhotosFromJson(entry.proofPhotoUri).size
+                                                    }
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.End
+                                                    ) {
+                                                        TextButton(
+                                                            onClick = { entryToEditPhotos = entry },
+                                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                                                            modifier = Modifier
+                                                                .minimumInteractiveComponentSize()
+                                                                .testTag("edit_cust_entry_photos_${entry.id}")
+                                                        ) {
+                                                            Icon(
+                                                                imageVector = Icons.Default.PhotoLibrary,
+                                                                contentDescription = null,
+                                                                tint = appColors.navyPrimary,
+                                                                modifier = Modifier.size(15.dp)
+                                                            )
+                                                            Spacer(modifier = Modifier.width(5.dp))
+                                                            Text(
+                                                                text = if (photoCount > 0) {
+                                                                    if (isBn) "ছবি পরিবর্তন ($photoCount)" else "Edit Photos ($photoCount)"
+                                                                } else {
+                                                                    if (isBn) "রসিদ ছবি যোগ করুন" else "Add Photo"
+                                                                },
+                                                                fontSize = 11.5.sp,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                                color = appColors.navyPrimary
+                                                            )
+                                                        }
+                                                    }
+                                                }
+
                                                 if (balanceSnapshot != null) {
                                                     Spacer(modifier = Modifier.height(6.dp))
                                                     LedgerBalanceTransitionStrip(
@@ -1531,23 +1671,113 @@ fun CustomerLedgerPaneContent(
                     partyName = customer.name,
                     currentDueBalance = customer.balance,
                     isSupplier = false,
+                    drawerAvailable = drawerAvailable,
+                    reserveAvailable = reserveAvailable,
                     onDismissRequest = { showPaymentDialog = false },
-                    onSavePayment = { amount, isCreditGiven, mode, note ->
+                    onSavePaymentWithCashSource = { amount, isCreditGiven, mode, note, cashSource, proofPhotoUri ->
                         if (amount > 0.0) {
                             if (isCreditGiven) {
-                                onAddDebit(amount, note)
+                                if (onAddDebitWithCashSource != null && cashSource.isNotBlank()) {
+                                    onAddDebitWithCashSource(amount, note, cashSource, proofPhotoUri)
+                                } else {
+                                    onAddDebit(amount, note, proofPhotoUri)
+                                }
                             } else {
-                                onRecordPayment(amount, mode, note)
+                                onRecordPayment(amount, mode, note, proofPhotoUri)
+                            }
+                            showPaymentDialog = false
+                        }
+                    },
+                    onSavePayment = { amount, isCreditGiven, mode, note, proofPhotoUri ->
+                        if (amount > 0.0) {
+                            if (isCreditGiven) {
+                                onAddDebit(amount, note, proofPhotoUri)
+                            } else {
+                                onRecordPayment(amount, mode, note, proofPhotoUri)
                             }
                             showPaymentDialog = false
                         }
                     },
                     onSaveAdjustment = onAddAdjustment?.let { handler ->
-                        { amount, note ->
+                        { amount, note, proofPhotoUri ->
                             if (amount > 0.0) {
-                                handler(amount, note)
+                                handler(amount, note, proofPhotoUri)
                                 showPaymentDialog = false
                             }
+                        }
+                    }
+                )
+            }
+
+            creditEntryToEdit?.let { target ->
+                EditCustomerCreditEntryDialog(
+                    entry = target,
+                    drawerAvailable = drawerAvailable,
+                    reserveAvailable = reserveAvailable,
+                    isBn = isBn,
+                    onDismiss = { creditEntryToEdit = null },
+                    onConfirm = { updated ->
+                        creditEntryToEdit = null
+                        onEditCreditEntry?.invoke(updated)
+                    }
+                )
+            }
+
+            entryToEditPhotos?.let { target ->
+                EditLedgerEntryPhotosDialog(
+                    entry = target,
+                    isBn = isBn,
+                    onDismiss = { entryToEditPhotos = null },
+                    onSavePhotos = { encodedPhotos ->
+                        entryToEditPhotos = null
+                        val updated = target.copy(
+                            proofPhotoUri = encodedPhotos,
+                            needsSync = true
+                        )
+                        (onUpdateLedgerEntryPhotos ?: onEditCreditEntry)?.invoke(updated)
+                    }
+                )
+            }
+
+            creditEntryToDelete?.let { target ->
+                val srcLabel = CustomerCreditCashSource.fromKeyOrNull(target.cashSource)?.label(isBn)
+                AlertDialog(
+                    onDismissRequest = { creditEntryToDelete = null },
+                    title = {
+                        Text(
+                            text = if (isBn) "বাকি এন্ট্রি মুছুন?" else "Delete Credit Entry?",
+                            fontWeight = FontWeight.Bold
+                        )
+                    },
+                    text = {
+                        val amtText = LedgerCalculator.formatMoney(target.amount)
+                        val detail = if (srcLabel != null) " ($srcLabel)" else ""
+                        Text(
+                            text = if (isBn) {
+                                "₹$amtText$detail মুছে ফেলবেন? কাস্টমার বাকি ও সংশ্লিষ্ট ক্যাশ পকেট আগের অবস্থায় ফিরে যাবে।"
+                            } else {
+                                "Delete ₹$amtText$detail? Customer due and the linked cash pocket will be reversed."
+                            }
+                        )
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { creditEntryToDelete = null }) {
+                            Text(if (isBn) "বাতিল" else "Cancel")
+                        }
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                creditEntryToDelete = null
+                                onDeleteCreditEntry?.invoke(target)
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.appColors.dangerAccent,
+                                contentColor = Color.White
+                            ),
+                            modifier = Modifier.testTag("confirm_delete_cust_credit_button")
+                        ) {
+                            Text(if (isBn) "মুছুন" else "Delete")
                         }
                     }
                 )
@@ -1613,3 +1843,128 @@ fun CustomerLedgerPaneContent(
                 )
             }
         }
+
+@Composable
+private fun EditCustomerCreditEntryDialog(
+    entry: LedgerEntry,
+    drawerAvailable: Double?,
+    reserveAvailable: Double?,
+    isBn: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (LedgerEntry) -> Unit
+) {
+    val appColors = MaterialTheme.appColors
+    val initialSource = CustomerCreditCashSource.fromKeyOrNull(entry.cashSource)
+        ?: CustomerCreditCashSource.NONE
+    var amountText by remember(entry.id) {
+        mutableStateOf(
+            if (entry.amount % 1.0 == 0.0) entry.amount.toInt().toString()
+            else String.format(Locale.US, "%.2f", entry.amount)
+        )
+    }
+    var noteText by remember(entry.id) { mutableStateOf(entry.note) }
+    var selectedSource by remember(entry.id) { mutableStateOf(initialSource) }
+    var attachedPhotos by remember(entry.id, entry.proofPhotoUri) {
+        mutableStateOf(BillPhotoHelper.decodePhotosFromJson(entry.proofPhotoUri))
+    }
+
+    val parsedAmount = amountText.trim().toDoubleOrNull() ?: 0.0
+    val drawerAddBack = if (initialSource == CustomerCreditCashSource.DRAWER) entry.amount else 0.0
+    val reserveAddBack = if (initialSource == CustomerCreditCashSource.RESERVE) entry.amount else 0.0
+    val validation = CashPocketEngine.validateCustomerCreditCashSource(
+        source = selectedSource,
+        amount = parsedAmount,
+        drawerAvailable = drawerAvailable,
+        reserveAvailable = reserveAvailable,
+        drawerAddBack = drawerAddBack,
+        reserveAddBack = reserveAddBack
+    )
+    val canSave = parsedAmount > 0.005 && !validation.isInsufficient
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = if (isBn) "বাকি এন্ট্রি সম্পাদনা" else "Edit Credit Entry",
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = amountText,
+                    onValueChange = { amountText = it },
+                    label = { Text(if (isBn) "পরিমাণ (₹)" else "Amount (₹)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("edit_cust_credit_amount_input")
+                )
+                CustomerCreditCashSourceSelector(
+                    selectedSource = selectedSource,
+                    drawerAvailable = drawerAvailable,
+                    reserveAvailable = reserveAvailable,
+                    amount = parsedAmount,
+                    isBn = isBn,
+                    drawerAddBack = drawerAddBack,
+                    reserveAddBack = reserveAddBack,
+                    testTagPrefix = "edit_cust_credit_source",
+                    onSourceSelected = { selectedSource = it }
+                )
+                OutlinedTextField(
+                    value = noteText,
+                    onValueChange = { noteText = it },
+                    label = { Text(if (isBn) "মন্তব্য" else "Note") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                BillPhotoAttachmentsSection(
+                    photos = attachedPhotos,
+                    onPhotosChange = { attachedPhotos = it },
+                    isBn = isBn,
+                    labelText = if (isBn) {
+                        "রসিদ / প্রমাণের ছবি (সর্বোচ্চ ৪টি):"
+                    } else {
+                        "Receipt / Proof Photos (Up to 4):"
+                    },
+                    viewerTitlePrefix = if (isBn) "রসিদের ছবি" else "Receipt Photo",
+                    modifier = Modifier.testTag("edit_cust_credit_photos_section")
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(if (isBn) "বাতিল" else "Cancel")
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (!canSave) return@Button
+                    onConfirm(
+                        entry.copy(
+                            amount = parsedAmount,
+                            note = noteText.trim(),
+                            cashSource = selectedSource.key,
+                            proofPhotoUri = BillPhotoHelper.encodePhotosToJson(attachedPhotos)
+                        )
+                    )
+                },
+                enabled = canSave,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = appColors.successGreen,
+                    contentColor = Color.White
+                ),
+                modifier = Modifier.testTag("confirm_edit_cust_credit_button")
+            ) {
+                Text(if (isBn) "আপডেট" else "Update")
+            }
+        }
+    )
+}

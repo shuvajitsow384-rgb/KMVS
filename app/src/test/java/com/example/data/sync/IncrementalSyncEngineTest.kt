@@ -87,6 +87,96 @@ class IncrementalSyncEngineTest {
     }
 
     @Test
+    fun queryPlan_coversHistoricalAndOperationalDeltaCollections() {
+        val now = 1_765_000_000_000L
+        val deltaCollections = listOf(
+            IncrementalSyncWatermarkLogic.SyncCollection.PRODUCT_BATCHES,
+            IncrementalSyncWatermarkLogic.SyncCollection.SUPPLIERS,
+            IncrementalSyncWatermarkLogic.SyncCollection.EXPENSES,
+            IncrementalSyncWatermarkLogic.SyncCollection.PURCHASES,
+            IncrementalSyncWatermarkLogic.SyncCollection.SALE_RETURNS,
+            IncrementalSyncWatermarkLogic.SyncCollection.STOCK_OUT_ENTRIES,
+            IncrementalSyncWatermarkLogic.SyncCollection.EMPLOYEES,
+            IncrementalSyncWatermarkLogic.SyncCollection.EMPLOYEE_ATTENDANCE,
+            IncrementalSyncWatermarkLogic.SyncCollection.EMPLOYEE_SALARY_DUES,
+            IncrementalSyncWatermarkLogic.SyncCollection.EMPLOYEE_SALARY_PAYMENTS,
+            IncrementalSyncWatermarkLogic.SyncCollection.EMPLOYEE_ADVANCES
+        )
+
+        for (col in deltaCollections) {
+            val initialPlan = IncrementalSyncWatermarkLogic.buildQueryPlan(
+                collection = col,
+                storedWatermarkMs = 0L,
+                initialSeedDone = false,
+                anchoredSalesWindowStartMs = 0L,
+                nowMs = now
+            )
+            assertTrue("Expected initial seed for ${col.firestoreName}", initialPlan.requiresInitialSeed)
+            assertNull(initialPlan.initialSeedSinceMs)
+
+            val deltaPlan = IncrementalSyncWatermarkLogic.buildQueryPlan(
+                collection = col,
+                storedWatermarkMs = now - 5_000L,
+                initialSeedDone = true,
+                anchoredSalesWindowStartMs = 0L,
+                nowMs = now
+            )
+            assertFalse("Expected incremental delta after seed for ${col.firestoreName}", deltaPlan.requiresInitialSeed)
+            val queryAfter = IncrementalSyncWatermarkLogic.computeIncrementalQueryAfterMs(
+                storedWatermarkMs = deltaPlan.storedWatermarkMs,
+                serverNowMs = now
+            )
+            assertEquals(now - 5_000L - IncrementalSyncWatermarkLogic.INCREMENTAL_LOOKBACK_MS, queryAfter)
+        }
+    }
+
+    @Test
+    fun salesWatermark_repairsFutureSkewAndAppliesLookbackOverlap() {
+        val serverNow = 1_765_000_000_000L
+        val skewedStoredWm = serverNow + 10L * 60L * 1000L
+
+        assertTrue(
+            IncrementalSyncWatermarkLogic.isFutureSkewedWatermark(
+                storedWatermarkMs = skewedStoredWm,
+                serverNowMs = serverNow
+            )
+        )
+
+        val repaired = IncrementalSyncWatermarkLogic.computeRepairedWatermark(
+            serverNowMs = serverNow,
+            observedUpdatedAtMs = listOf(serverNow - 15_000L, skewedStoredWm)
+        )
+        assertEquals(serverNow - 15_000L, repaired)
+
+        val queryAfterRepaired = IncrementalSyncWatermarkLogic.computeIncrementalQueryAfterMs(
+            storedWatermarkMs = repaired,
+            serverNowMs = serverNow
+        )
+        assertEquals(
+            serverNow - 15_000L - IncrementalSyncWatermarkLogic.INCREMENTAL_LOOKBACK_MS,
+            queryAfterRepaired
+        )
+
+        // Even if stored watermark was skewed when passed straight in, helper clamps to serverNow - lookback
+        val queryAfterSkewed = IncrementalSyncWatermarkLogic.computeIncrementalQueryAfterMs(
+            storedWatermarkMs = skewedStoredWm,
+            serverNowMs = serverNow
+        )
+        assertEquals(
+            serverNow - IncrementalSyncWatermarkLogic.INCREMENTAL_LOOKBACK_MS,
+            queryAfterSkewed
+        )
+
+        // Monotonic advance ignores future-skewed remote timestamps when serverNowMs is provided
+        val advanced = IncrementalSyncWatermarkLogic.advanceWatermark(
+            currentWatermarkMs = repaired,
+            observedUpdatedAtMs = listOf(serverNow - 5_000L, skewedStoredWm),
+            serverNowMs = serverNow
+        )
+        assertEquals(serverNow - 5_000L, advanced)
+    }
+
+    @Test
     fun singletonListenerGuard_startsOncePerScopeAndIgnoresScreenChangesAndResume() {
         val guard = SingletonListenerGuard()
         val scopeOwner = "owner@store.com|db-main"

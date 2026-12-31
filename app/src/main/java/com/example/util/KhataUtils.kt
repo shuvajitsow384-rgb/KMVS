@@ -222,7 +222,94 @@ object KhataUtils {
     }
 
     fun isCreditOrInvoiceEntry(entry: LedgerEntry): Boolean {
-        return !isPaymentEntry(entry)
+        return !isPaymentEntry(entry) && !SupplierKhataHelper.isSupplierRefundEntry(entry)
+    }
+
+    private val AUTOMATED_CUSTOMER_LEDGER_TYPES = setOf(
+        "SALE_CREDIT",
+        "INVOICE",
+        "REPLACEMENT_DUE",
+        "RETURN_REFUND",
+        "REFUND",
+        "PAYMENT_RECEIVED",
+        "INTEREST",
+        "INTEREST_ACCRUED",
+        "INTEREST_CHARGED"
+    )
+
+    private val OPENING_BALANCE_TYPES = setOf(
+        "OPENING_BALANCE",
+        "INITIAL_DUE",
+        "OPENING_DUE",
+        "OPENING_CREDIT"
+    )
+
+    private val MANUAL_CUSTOMER_DEBIT_TYPES = setOf(
+        "CREDIT_GIVEN",
+        "CREDIT",
+        "DEBIT",
+        "DUE"
+    )
+
+    /**
+     * Returns true ONLY for manual customer Khata entries where the owner/staff may
+     * attach or edit receipt/proof photos from Customer Ledger History:
+     * - Manual payments (excluding approved online claims & POS/order excess deposits)
+     * - Manual adjustments (CREDIT_REDUCED)
+     * - Opening due balances
+     * - Manual credits / debits
+     *
+     * Automatically generated entries (POS credit sales, excess deposits, online orders,
+     * returns/exchanges, approved online payment claims, and interest) return false.
+     */
+    fun isManualCustomerLedgerPhotoEntry(
+        entry: LedgerEntry,
+        hasLinkedSale: Boolean = false
+    ): Boolean {
+        if (!isCustomerParty(entry)) return false
+        if (hasLinkedSale) return false
+
+        val type = entry.type.trim().uppercase(Locale.US)
+        if (type in AUTOMATED_CUSTOMER_LEDGER_TYPES) return false
+
+        val ref = entry.referenceId.trim()
+        val noteLower = entry.note.trim().lowercase(Locale.US)
+
+        val hasAutomatedNote =
+            noteLower.startsWith("sale invoice #") ||
+                noteLower.startsWith("deposit extra from sale") ||
+                noteLower.startsWith("adjusted excess cash from") ||
+                noteLower.startsWith("online order #") ||
+                noteLower.startsWith("return refund") ||
+                noteLower.startsWith("exchange difference") ||
+                (noteLower.startsWith("claim #") && noteLower.contains("approved"))
+
+        if (hasAutomatedNote) return false
+
+        if (type in OPENING_BALANCE_TYPES || ref.equals("OPENING", ignoreCase = true)) {
+            return true
+        }
+
+        if (type == "CREDIT_REDUCED") {
+            return true
+        }
+
+        if (type == "PAYMENT") {
+            val isManualRef = ref.isBlank() ||
+                ref.startsWith("PAY_", ignoreCase = true) ||
+                ref.startsWith("MANUAL_", ignoreCase = true) ||
+                ref.equals(entry.id, ignoreCase = true)
+            return isManualRef
+        }
+
+        if (type in MANUAL_CUSTOMER_DEBIT_TYPES) {
+            if (type == "CREDIT" && (noteLower.contains("return") || noteLower.contains("refund"))) {
+                return false
+            }
+            return true
+        }
+
+        return false
     }
 
     private fun isCustomerDebitEntry(entry: LedgerEntry): Boolean {

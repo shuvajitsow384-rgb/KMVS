@@ -105,6 +105,7 @@ fun PosVariantBottomSheet(
                     )
                     Spacer(modifier = Modifier.height(2.dp))
                     val stockColor = when {
+                        product.lowStockDismissed && product.currentStock <= product.lowStockThreshold -> appColors.textSecondary
                         product.currentStock <= 0.0 -> appColors.dangerAccent
                         product.currentStock <= product.lowStockThreshold -> appColors.warningAccent
                         else -> appColors.successGreen
@@ -388,13 +389,16 @@ fun PosViewStockDialog(
 ) {
     val appColors = MaterialTheme.appColors
     val isOutOfStock = product.currentStock <= 0.0
-    val isLowStock = !isOutOfStock && product.currentStock <= product.lowStockThreshold
+    val isLowStock = !isOutOfStock && com.example.util.LowStockAlertPolicy.isActiveLowStockAlert(product)
+    val isDismissedLowStock = com.example.util.LowStockAlertPolicy.isDismissedLowStockAlert(product)
     val stockColor = when {
+        isDismissedLowStock -> appColors.textSecondary
         isOutOfStock -> appColors.dangerAccent
         isLowStock -> appColors.warningAccent
         else -> appColors.successGreen
     }
     val stockBg = when {
+        isDismissedLowStock -> appColors.elevatedSurface
         isOutOfStock -> appColors.lightRedTint
         isLowStock -> appColors.lightGoldTint
         else -> appColors.lightGreenTint

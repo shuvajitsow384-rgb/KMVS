@@ -549,6 +549,48 @@ fun DailySalesSummaryDialog(
                         }
                     }
 
+                    val periodUnsyncedSales = remember(filteredSales) {
+                        filteredSales.filter { it.needsSync }
+                    }
+                    if (periodUnsyncedSales.isNotEmpty()) {
+                        val unsyncedTotal = remember(periodUnsyncedSales) {
+                            periodUnsyncedSales.sumOf { it.finalAmount }
+                        }
+                        val isPhonePending = remember(context) {
+                            !com.example.util.DeviceRoleHelper.isTabletDevice(context) &&
+                                com.example.ui.screens.StorePreferences.isDefaultDbMigrationPending(context)
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = appColors.lightGoldTint,
+                            border = BorderStroke(1.dp, appColors.accentGold.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("daily_summary_unsynced_banner")
+                        ) {
+                            Text(
+                                text = if (isPhonePending) {
+                                    if (isBn) {
+                                        "${periodUnsyncedSales.size}টি বিল (${PnlCalculations.formatInr(unsyncedTotal)}) এই ফোনে নিরাপদে সেভ আছে — ট্যাবলেটের মাইগ্রেশন শেষ হলে আপলোড হবে।"
+                                    } else {
+                                        "${periodUnsyncedSales.size} bill(s) (${PnlCalculations.formatInr(unsyncedTotal)}) are saved safely on this phone — waiting for tablet migration to finish."
+                                    }
+                                } else {
+                                    if (isBn) {
+                                        "${periodUnsyncedSales.size}টি বিল (${PnlCalculations.formatInr(unsyncedTotal)}) এখনও ক্লাউডে আপলোড হয়নি।"
+                                    } else {
+                                        "${periodUnsyncedSales.size} bill(s) (${PnlCalculations.formatInr(unsyncedTotal)}) are waiting to sync to cloud."
+                                    }
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = appColors.textPrimary,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(14.dp))
 
                     // Two Cards: TOTAL REVENUE (green) & GROSS PROFIT (with Net: ₹x)

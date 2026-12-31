@@ -18,11 +18,26 @@ object TransferBatchPolicy {
      */
     const val TRANSFER_MAX_BATCH_BYTES = 350_000
 
+    /** Paced background/migration batch ops limit (~40 ops per commit) for Spark rate friendliness. */
+    const val PACED_BATCH_MAX_OPS = 40
+
+    /** Paced background/migration batch byte limit (~320 KB per commit). */
+    const val PACED_BATCH_MAX_BYTES = 320_000
+
+    /** Inter-batch yield pause so paced commits never saturate Firestore or starve UI threads. */
+    const val PACED_BATCH_PAUSE_MS = 120L
+
     /**
      * Max inline image/media character count permitted in a single Firestore document field.
      * Matches [OnlineCatalogPublisher.MAX_INLINE_IMAGE_CHARS] to stay safely under 1 MiB.
      */
     const val MAX_SINGLE_DOC_INLINE_MEDIA_CHARS = OnlineCatalogPublisher.MAX_INLINE_IMAGE_CHARS
+
+    /**
+     * Max inline multi-photo JSON array characters permitted in a single Firestore document
+     * (supports up to 4 balanced full-page Khata/bill photos under Firestore's 1 MiB cap).
+     */
+    const val MAX_MULTI_PHOTO_INLINE_MEDIA_CHARS = 700_000
 
     /** Per-batch commit timeout so a stalled gRPC write stream never freezes the transfer UI. */
     const val BATCH_COMMIT_TIMEOUT_MS = 25_000L

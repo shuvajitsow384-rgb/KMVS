@@ -32,6 +32,7 @@ data class Product(
     val bulkUnitType: String = "",
     val bulkQuantity: Double = 0.0,
     val bulkPrice: Double = 0.0,
+    val lowStockDismissed: Boolean = false,
     val isDeleted: Boolean = false,
     val deletedAt: Long = 0L,
     val needsSync: Boolean = false
@@ -215,6 +216,7 @@ data class Purchase(
     val paymentMode: String = "CASH",
     val notes: String = "",
     val billPhotosJson: String = "",
+    val cashPocket: String = "",
     val needsSync: Boolean = false
 )
 
@@ -249,7 +251,9 @@ data class LedgerEntry(
     val smsRetryCount: Int = 0,
     val isDeleted: Boolean = false,
     val deletedAt: Long = 0L,
-    val needsSync: Boolean = false
+    val needsSync: Boolean = false,
+    val cashSource: String = "", // "", "DRAWER", "RESERVE", "NONE" (customer cash credit source)
+    val proofPhotoUri: String = "" // Optional proof photo (base64/uri) e.g., previous deal proof on OPENING_BALANCE
 )
 
 @Entity(tableName = "expenses")

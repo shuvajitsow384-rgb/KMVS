@@ -6,7 +6,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Snapshot of the local Firebase Spark quota circuit breaker and daily background write budget.
+ * Snapshot of the local Firebase Spark quota circuit breaker and daily write telemetry.
+ * Writes are no longer throttled by an artificial client cap; instead batches are paced
+ * cleanly (~40 ops / ~320 KB with short inter-batch pauses) and only pause on real server
+ * `RESOURCE_EXHAUSTED` / HTTP 429 / billing responses.
  */
 data class QuotaCircuitState(
     val isQuotaPaused: Boolean = false,
@@ -16,27 +19,27 @@ data class QuotaCircuitState(
     val dailyBackgroundWritesUsed: Int = 0,
     val dailyBackgroundWriteBudget: Int = QuotaBudgetEngine.DEFAULT_DAILY_BACKGROUND_WRITE_BUDGET,
     val lastChunkSummary: String? = null,
-    val remainingPendingAfterLastRun: Int = 0
+    val remainingPendingAfterLastRun: Int = 0,
+    val scopeKey: String = ""
 ) {
     val remainingDailyBackgroundWrites: Int
-        get() = (dailyBackgroundWriteBudget - dailyBackgroundWritesUsed).coerceAtLeast(0)
+        get() = Int.MAX_VALUE
 
     val isDailyBudgetReached: Boolean
-        get() = remainingDailyBackgroundWrites <= 0
+        get() = false
 }
 
 /**
- * Pure Kotlin state-transition engine for Spark daily quota protection and round-robin
- * multi-collection batch planning. Kept framework-free for deterministic JVM unit tests.
+ * Pure Kotlin state-transition engine for Spark server-error quota pausing, DB-scoped write
+ * telemetry, and round-robin multi-collection batch planning. Kept framework-free for JVM tests.
  */
 object QuotaBudgetEngine {
 
     /**
-     * Per-device daily background backlog catch-up allowance (out of Spark's 20,000 writes/day
-     * project-wide limit). Even with phone + tablet syncing on the same day (11,000 writes),
-     * 9,000 writes/day remain reserved for live POS billing, stock edits, and Khata updates.
+     * Client-side daily write cap has been retired; kept as [Int.MAX_VALUE] for binary/test
+     * compatibility while actual uploads rely on batch pacing + real server quota responses.
      */
-    const val DEFAULT_DAILY_BACKGROUND_WRITE_BUDGET = 5_500
+    const val DEFAULT_DAILY_BACKGROUND_WRITE_BUDGET = Int.MAX_VALUE
 
     /**
      * Number of items taken per collection per round when interleaving pending records across
@@ -44,6 +47,12 @@ object QuotaBudgetEngine {
      * Returns, Stock-Out, and Suppliers advance together in small batches.
      */
     const val DEFAULT_INTERLEAVE_SLICE = 15
+
+    fun buildScopeKey(projectId: String, databaseId: String): String {
+        val proj = projectId.trim().ifBlank { "default_project" }
+        val db = databaseId.trim().ifBlank { "(default)" }
+        return "$proj|$db"
+    }
 
     fun normalizeForNow(
         state: QuotaCircuitState,
@@ -134,17 +143,17 @@ object QuotaBudgetEngine {
     }
 
     /**
-     * Partitions a sequence of weighted operations into Firestore-safe chunks bounded by
-     * [maxOpsPerBatch], [maxBytesPerBatch], and an overall [remainingWriteBudget].
+     * Partitions a sequence of weighted operations into Firestore-safe paced batches bounded by
+     * [maxOpsPerBatch], [maxBytesPerBatch], and optional [remainingWriteBudget].
      * Returns `(chunks, truncatedByBudget)`.
      */
     fun <T> chunkWithWriteBudget(
         items: List<T>,
-        remainingWriteBudget: Int,
+        remainingWriteBudget: Int = Int.MAX_VALUE,
         opsOf: (T) -> Int = { 1 },
         bytesOf: (T) -> Int = { TransferBatchPolicy.BASE_DOC_OVERHEAD_BYTES },
-        maxOpsPerBatch: Int = TransferBatchPolicy.TRANSFER_MAX_BATCH_OPS,
-        maxBytesPerBatch: Int = TransferBatchPolicy.TRANSFER_MAX_BATCH_BYTES
+        maxOpsPerBatch: Int = TransferBatchPolicy.PACED_BATCH_MAX_OPS,
+        maxBytesPerBatch: Int = TransferBatchPolicy.PACED_BATCH_MAX_BYTES
     ): Pair<List<List<T>>, Boolean> {
         if (items.isEmpty()) return emptyList<List<T>>() to false
         if (remainingWriteBudget <= 0) return emptyList<List<T>>() to true
@@ -164,8 +173,6 @@ object QuotaBudgetEngine {
             val itemBytes = bytesOf(item).coerceAtLeast(TransferBatchPolicy.BASE_DOC_OVERHEAD_BYTES)
 
             if (totalUsedOps + itemOps > remainingWriteBudget) {
-                // Allow at least one single atomic unit if nothing has been scheduled yet and
-                // remaining budget is positive (e.g. a customer with a share link = 2 ops)
                 if (totalUsedOps == 0 && remainingWriteBudget > 0 && itemOps <= safeMaxOps) {
                     // fall through to schedule this single unit
                 } else {
@@ -197,8 +204,8 @@ object QuotaBudgetEngine {
 }
 
 /**
- * Persistent Android coordinator for Firebase Spark daily quota pausing, daily write-budget
- * accounting, and one-time historical pull watermarks.
+ * Persistent Android coordinator for real Firebase Spark quota pausing, `(projectId, databaseId)`-scoped
+ * write telemetry, and one-time historical pull watermarks.
  */
 object QuotaCircuitBreaker {
 
@@ -214,52 +221,70 @@ object QuotaCircuitBreaker {
 
     private val lock = Any()
     @Volatile
-    private var initialized = false
+    private var initializedScopeKey: String? = null
 
     private val _state = MutableStateFlow(QuotaCircuitState())
     val state: StateFlow<QuotaCircuitState> = _state.asStateFlow()
 
+    private fun resolveActiveScopeKey(context: Context): String {
+        val projectId = runCatching {
+            com.example.data.firestore.FirestoreProvider.getConnectedProjectId()
+        }.getOrDefault("kmvs-49221")
+        val databaseId = runCatching {
+            com.example.data.firestore.FirestoreProvider.resolveDatabaseId(context)
+        }.getOrDefault("(default)")
+        return QuotaBudgetEngine.buildScopeKey(projectId, databaseId)
+    }
+
+    private fun scopedKey(baseKey: String, scopeKey: String): String {
+        val clean = scopeKey.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return "${baseKey}__${clean}"
+    }
+
     fun init(context: Context, nowMillis: Long = System.currentTimeMillis()) {
         synchronized(lock) {
+            val activeScope = resolveActiveScopeKey(context)
             val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val loaded = QuotaCircuitState(
-                isQuotaPaused = prefs.getBoolean(KEY_IS_PAUSED, false),
-                pausedUntilMillis = prefs.getLong(KEY_PAUSED_UNTIL_MS, 0L),
-                lastQuotaError = prefs.getString(KEY_LAST_ERROR, null),
-                billingDayKey = prefs.getString(KEY_BILLING_DAY, "") ?: "",
-                dailyBackgroundWritesUsed = prefs.getInt(KEY_WRITES_USED, 0),
-                lastChunkSummary = prefs.getString(KEY_LAST_CHUNK_SUMMARY, null),
-                remainingPendingAfterLastRun = prefs.getInt(KEY_REMAINING_PENDING, 0)
+                isQuotaPaused = prefs.getBoolean(scopedKey(KEY_IS_PAUSED, activeScope), false),
+                pausedUntilMillis = prefs.getLong(scopedKey(KEY_PAUSED_UNTIL_MS, activeScope), 0L),
+                lastQuotaError = prefs.getString(scopedKey(KEY_LAST_ERROR, activeScope), null),
+                billingDayKey = prefs.getString(scopedKey(KEY_BILLING_DAY, activeScope), "") ?: "",
+                dailyBackgroundWritesUsed = prefs.getInt(scopedKey(KEY_WRITES_USED, activeScope), 0),
+                lastChunkSummary = prefs.getString(scopedKey(KEY_LAST_CHUNK_SUMMARY, activeScope), null),
+                remainingPendingAfterLastRun = prefs.getInt(scopedKey(KEY_REMAINING_PENDING, activeScope), 0),
+                scopeKey = activeScope
             )
             val normalized = QuotaBudgetEngine.normalizeForNow(loaded, nowMillis)
             _state.value = normalized
-            persistLocked(context, normalized)
-            initialized = true
+            persistLocked(context, normalized, activeScope)
+            initializedScopeKey = activeScope
         }
     }
 
     private fun ensureInitLocked(context: Context, nowMillis: Long): QuotaCircuitState {
-        if (!initialized) {
+        val activeScope = resolveActiveScopeKey(context)
+        if (initializedScopeKey != activeScope) {
             init(context, nowMillis)
         }
         val normalized = QuotaBudgetEngine.normalizeForNow(_state.value, nowMillis)
         if (normalized != _state.value) {
             _state.value = normalized
-            persistLocked(context, normalized)
+            persistLocked(context, normalized, activeScope)
         }
         return normalized
     }
 
-    private fun persistLocked(context: Context, state: QuotaCircuitState) {
+    private fun persistLocked(context: Context, state: QuotaCircuitState, scopeKey: String) {
         val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         prefs.edit()
-            .putBoolean(KEY_IS_PAUSED, state.isQuotaPaused)
-            .putLong(KEY_PAUSED_UNTIL_MS, state.pausedUntilMillis)
-            .putString(KEY_LAST_ERROR, state.lastQuotaError)
-            .putString(KEY_BILLING_DAY, state.billingDayKey)
-            .putInt(KEY_WRITES_USED, state.dailyBackgroundWritesUsed)
-            .putString(KEY_LAST_CHUNK_SUMMARY, state.lastChunkSummary)
-            .putInt(KEY_REMAINING_PENDING, state.remainingPendingAfterLastRun)
+            .putBoolean(scopedKey(KEY_IS_PAUSED, scopeKey), state.isQuotaPaused)
+            .putLong(scopedKey(KEY_PAUSED_UNTIL_MS, scopeKey), state.pausedUntilMillis)
+            .putString(scopedKey(KEY_LAST_ERROR, scopeKey), state.lastQuotaError)
+            .putString(scopedKey(KEY_BILLING_DAY, scopeKey), state.billingDayKey)
+            .putInt(scopedKey(KEY_WRITES_USED, scopeKey), state.dailyBackgroundWritesUsed)
+            .putString(scopedKey(KEY_LAST_CHUNK_SUMMARY, scopeKey), state.lastChunkSummary)
+            .putInt(scopedKey(KEY_REMAINING_PENDING, scopeKey), state.remainingPendingAfterLastRun)
             .apply()
     }
 
@@ -277,7 +302,8 @@ object QuotaCircuitBreaker {
         context: Context,
         nowMillis: Long = System.currentTimeMillis()
     ): Int {
-        return currentState(context, nowMillis).remainingDailyBackgroundWrites
+        currentState(context, nowMillis)
+        return Int.MAX_VALUE
     }
 
     fun tripOnQuotaError(
@@ -289,7 +315,7 @@ object QuotaCircuitBreaker {
             val current = ensureInitLocked(context, nowMillis)
             val updated = QuotaBudgetEngine.tripQuotaPause(current, rawError, nowMillis)
             _state.value = updated
-            persistLocked(context, updated)
+            persistLocked(context, updated, updated.scopeKey.ifBlank { resolveActiveScopeKey(context) })
             return updated
         }
     }
@@ -302,7 +328,7 @@ object QuotaCircuitBreaker {
             val current = ensureInitLocked(context, nowMillis)
             val updated = QuotaBudgetEngine.clearQuotaPause(current, nowMillis)
             _state.value = updated
-            persistLocked(context, updated)
+            persistLocked(context, updated, updated.scopeKey.ifBlank { resolveActiveScopeKey(context) })
             return updated
         }
     }
@@ -317,7 +343,7 @@ object QuotaCircuitBreaker {
             val current = ensureInitLocked(context, nowMillis)
             val updated = QuotaBudgetEngine.recordWrites(current, writesCommitted, nowMillis)
             _state.value = updated
-            persistLocked(context, updated)
+            persistLocked(context, updated, updated.scopeKey.ifBlank { resolveActiveScopeKey(context) })
             return updated
         }
     }
@@ -335,7 +361,7 @@ object QuotaCircuitBreaker {
                 remainingPendingAfterLastRun = remainingPending.coerceAtLeast(0)
             )
             _state.value = updated
-            persistLocked(context, updated)
+            persistLocked(context, updated, updated.scopeKey.ifBlank { resolveActiveScopeKey(context) })
             return updated
         }
     }

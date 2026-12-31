@@ -105,20 +105,40 @@ class SyncWatermarkStore private constructor(private val context: Context) {
         uid: String,
         databaseId: String,
         collection: IncrementalSyncWatermarkLogic.SyncCollection,
-        observedUpdatedAtMs: Iterable<Long>
+        observedUpdatedAtMs: Iterable<Long>,
+        serverNowMs: Long? = null
     ): Long {
         return mutex.withLock {
             var updated = 0L
             context.syncWatermarkDataStore.edit { mutable ->
                 val key = watermarkKey(uid, databaseId, collection)
                 val cur = mutable[key] ?: 0L
-                updated = IncrementalSyncWatermarkLogic.advanceWatermark(cur, observedUpdatedAtMs)
+                updated = IncrementalSyncWatermarkLogic.advanceWatermark(
+                    currentWatermarkMs = cur,
+                    observedUpdatedAtMs = observedUpdatedAtMs,
+                    serverNowMs = serverNowMs
+                )
                 if (updated > cur) {
                     mutable[key] = updated
                     mutable[seedDoneKey(uid, databaseId, collection)] = true
                 }
             }
             updated
+        }
+    }
+
+    suspend fun repairWatermark(
+        uid: String,
+        databaseId: String,
+        collection: IncrementalSyncWatermarkLogic.SyncCollection,
+        repairedWatermarkMs: Long
+    ) {
+        val safeWm = repairedWatermarkMs.coerceAtLeast(1L)
+        mutex.withLock {
+            context.syncWatermarkDataStore.edit { mutable ->
+                mutable[watermarkKey(uid, databaseId, collection)] = safeWm
+                mutable[seedDoneKey(uid, databaseId, collection)] = true
+            }
         }
     }
 

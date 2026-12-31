@@ -42,6 +42,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -123,6 +124,7 @@ fun GallaRegisterDialog(
     val salaryPayments by viewModel.salaryPayments.collectAsState()
     val employeeAdvances by viewModel.employeeAdvances.collectAsState()
     val customers by viewModel.customers.collectAsState()
+    val suppliers by viewModel.suppliers.collectAsState()
     val cashDrawerMovements by viewModel.cashDrawerMovements.collectAsState()
     val cashRegisterClosings by viewModel.cashRegisterClosings.collectAsState()
     val cashLedgerEntries by viewModel.cashLedgerEntries.collectAsState()
@@ -164,6 +166,34 @@ fun GallaRegisterDialog(
     var movementToDelete by remember { mutableStateOf<CashDrawerMovement?>(null) }
     var showReconcileCreditsDialog by remember { mutableStateOf(false) }
     var isReconcilingCredits by remember { mutableStateOf(false) }
+    var showSupplierRefundDialog by remember { mutableStateOf(false) }
+    var isSavingSupplierRefund by remember { mutableStateOf(false) }
+    var editingSupplierRefundLedger by remember { mutableStateOf<com.example.data.model.LedgerEntry?>(null) }
+    var oldRefundCandidates by remember { mutableStateOf<List<com.example.util.OldSupplierRefundCandidate>>(emptyList()) }
+    var showOldRefundsDialog by remember { mutableStateOf(false) }
+    var brokenRefundCandidates by remember { mutableStateOf<List<com.example.util.BrokenSupplierRefundCandidate>>(emptyList()) }
+    var showBrokenRefundsDialog by remember { mutableStateOf(false) }
+    var isApplyingBrokenRefunds by remember { mutableStateOf(false) }
+    var refundScanTrigger by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(
+        refundScanTrigger,
+        cashDrawerMovements,
+        ledgerEntries,
+        cashLedgerEntries,
+        suppliers,
+        storeInfoState.reviewedOldSupplierRefundIds
+    ) {
+        oldRefundCandidates = runCatching { viewModel.findOldSupplierRefundCandidates() }.getOrDefault(emptyList())
+        brokenRefundCandidates = runCatching { viewModel.findBrokenSupplierRefundCandidates() }.getOrDefault(emptyList())
+    }
+
+    val visibleOldRefundCandidates = remember(
+        oldRefundCandidates,
+        storeInfoState.reviewedOldSupplierRefundIds
+    ) {
+        oldRefundCandidates.filter { it.id !in storeInfoState.reviewedOldSupplierRefundIds }
+    }
 
     // History filter, detail, edit & delete state
     var historySearchQuery by remember { mutableStateOf("") }
@@ -473,9 +503,153 @@ fun GallaRegisterDialog(
                     else -> GallaRegisterCalculator.MOVEMENT_CASH_ADDED
                 }
                 selectedTab = 1
-                showAddMovementDialog = true
+                if (cat == GallaCategory.SUPPLIER_REFUND) {
+                    editingSupplierRefundLedger = null
+                    showSupplierRefundDialog = true
+                } else {
+                    showAddMovementDialog = true
+                }
             },
             onDismiss = { inspectedCategory = null }
+        )
+    }
+
+    if (showSupplierRefundDialog) {
+        SupplierRefundDialog(
+            suppliers = suppliers,
+            initialLedgerEntry = editingSupplierRefundLedger,
+            isSaving = isSavingSupplierRefund || gallaActionInFlight,
+            isBn = isBn,
+            onSave = { refundId, supplierId, amount, pocket, note, datetimeMs ->
+                if (!isSavingSupplierRefund && !gallaActionInFlight) {
+                    isSavingSupplierRefund = true
+                    viewModel.saveSupplierRefund(
+                        refundId = refundId,
+                        supplierId = supplierId,
+                        amount = amount,
+                        pocket = pocket,
+                        note = note,
+                        datetimeMs = datetimeMs
+                    ) { res ->
+                        isSavingSupplierRefund = false
+                        res.onSuccess {
+                            showSupplierRefundDialog = false
+                            editingSupplierRefundLedger = null
+                            Toast.makeText(
+                                context,
+                                if (isBn) "সাপ্লায়ার রিফান্ড সংরক্ষিত হয়েছে" else "Supplier refund saved",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }.onFailure { err ->
+                            Toast.makeText(
+                                context,
+                                err.message ?: if (isBn) "সংরক্ষণ ব্যর্থ হয়েছে" else "Failed to save",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            },
+            onDismiss = {
+                if (!isSavingSupplierRefund) {
+                    showSupplierRefundDialog = false
+                    editingSupplierRefundLedger = null
+                }
+            }
+        )
+    }
+
+    if (showOldRefundsDialog) {
+        OldSupplierRefundsReviewDialog(
+            candidates = visibleOldRefundCandidates,
+            isBn = isBn,
+            suppliers = suppliers,
+            isLinking = gallaActionInFlight,
+            onLinkGallaRefundToSupplier = { movementId, supplierId ->
+                viewModel.linkOldGallaRefundToSupplier(movementId, supplierId) { res ->
+                    res.onSuccess {
+                        val remaining = oldRefundCandidates.filterNot {
+                            it.id == "mv_$movementId" || it.rawId == movementId
+                        }
+                        oldRefundCandidates = remaining
+                        refundScanTrigger++
+                        if (remaining.none { it.id !in storeInfoState.reviewedOldSupplierRefundIds }) {
+                            showOldRefundsDialog = false
+                        }
+                        Toast.makeText(
+                            context,
+                            if (isBn) "সাপ্লায়ার ব্যালেন্স আপডেট হয়েছে (টাকার ব্যালেন্স অপরিবর্তিত)" else "Linked to supplier (only supplier balance updated)",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            err.message ?: if (isBn) "লিঙ্ক ব্যর্থ হয়েছে" else "Failed to link",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            },
+            onMarkReviewed = { candidateId ->
+                viewModel.markOldSupplierRefundReviewed(candidateId) { res ->
+                    res.onSuccess { syncedNow ->
+                        val remaining = oldRefundCandidates.filterNot { it.id == candidateId }
+                        oldRefundCandidates = remaining
+                        refundScanTrigger++
+                        if (remaining.none { it.id !in storeInfoState.reviewedOldSupplierRefundIds }) {
+                            showOldRefundsDialog = false
+                        }
+                        Toast.makeText(
+                            context,
+                            if (syncedNow) {
+                                if (isBn) "সব ডিভাইস থেকে সতর্কতা লুকানো হয়েছে" else "Hidden from warning across all devices"
+                            } else {
+                                if (isBn) "স্থানীয়ভাবে লুকানো হয়েছে • অনলাইনে সব ডিভাইসে সিঙ্ক হবে" else "Hidden locally • Will sync to all devices when online"
+                            },
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            err.message ?: if (isBn) "চিহ্নিত করতে ব্যর্থ হয়েছে" else "Failed to mark as reviewed",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            },
+            onDismiss = { showOldRefundsDialog = false }
+        )
+    }
+
+    if (showBrokenRefundsDialog) {
+        BrokenSupplierRefundsReviewDialog(
+            candidates = brokenRefundCandidates,
+            isApplying = isApplyingBrokenRefunds || gallaActionInFlight,
+            isBn = isBn,
+            onApplyRepairs = { selections ->
+                if (!isApplyingBrokenRefunds && !gallaActionInFlight) {
+                    isApplyingBrokenRefunds = true
+                    viewModel.applySupplierRefundRepairs(selections) { res ->
+                        isApplyingBrokenRefunds = false
+                        res.onSuccess { count ->
+                            showBrokenRefundsDialog = false
+                            refundScanTrigger++
+                            Toast.makeText(
+                                context,
+                                if (isBn) "$count টি রিফান্ড সংশোধন করা হয়েছে" else "Fixed $count supplier refund(s)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }.onFailure { err ->
+                            Toast.makeText(
+                                context,
+                                err.message ?: if (isBn) "সংশোধন ব্যর্থ হয়েছে" else "Failed to fix refunds",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            },
+            onDismiss = { if (!isApplyingBrokenRefunds) showBrokenRefundsDialog = false }
         )
     }
 
@@ -512,7 +686,12 @@ fun GallaRegisterDialog(
                     }
                 }
             },
-            onDismiss = { showAddMovementDialog = false }
+            onDismiss = { showAddMovementDialog = false },
+            onOpenSupplierRefund = {
+                showAddMovementDialog = false
+                editingSupplierRefundLedger = null
+                showSupplierRefundDialog = true
+            }
         )
     }
 
@@ -593,17 +772,33 @@ fun GallaRegisterDialog(
 
     if (movementToDelete != null) {
         val target = movementToDelete!!
+        val isLinkedSupRefund = target.type.equals(GallaRegisterCalculator.MOVEMENT_SUPPLIER_REFUND, ignoreCase = true) &&
+            ledgerEntries.any {
+                !it.isDeleted &&
+                    com.example.util.SupplierKhataHelper.isSupplierRefundEntry(it) &&
+                    (it.id == target.linkedLedgerId || it.id == target.id)
+            }
         AlertDialog(
             onDismissRequest = { movementToDelete = null },
             title = {
                 Text(
-                    text = if (isBn) "লেনদেন মুছুন?" else "Delete Drawer Entry?",
+                    text = if (isLinkedSupRefund) {
+                        if (isBn) "সাপ্লায়ার রিফান্ড মুছুন?" else "Delete Supplier Refund?"
+                    } else {
+                        if (isBn) "লেনদেন মুছুন?" else "Delete Drawer Entry?"
+                    },
                     fontWeight = FontWeight.Bold
                 )
             },
             text = {
                 Text(
-                    text = if (isBn) {
+                    text = if (isLinkedSupRefund) {
+                        if (isBn) {
+                            "₹${formatGallaAmount(target.amount)} (${target.note.ifBlank { "Supplier Refund" }}) মুছে ফেললে সাপ্লায়ারের ব্যালেন্স ও টাকার হিসাব দুটোই আগের অবস্থায় ফিরে যাবে।"
+                        } else {
+                            "Removing ₹${formatGallaAmount(target.amount)} (${target.note.ifBlank { "Supplier Refund" }}) will reverse both Supplier Khata balance and the money ledger."
+                        }
+                    } else if (isBn) {
                         "₹${formatGallaAmount(target.amount)} (${target.note.ifBlank { target.type }}) মুছে ফেলতে চান?"
                     } else {
                         "Remove ₹${formatGallaAmount(target.amount)} (${target.note.ifBlank { target.type }}) from today's Galla log?"
@@ -901,6 +1096,28 @@ fun GallaRegisterDialog(
                                     contentDescription = if (isBn) "বন্ধ করুন" else "Close"
                                 )
                             }
+                        }
+                    }
+
+                    // Old unlinked & broken saved supplier refunds banners (read-only until user confirms)
+                    if (visibleOldRefundCandidates.isNotEmpty()) {
+                        Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)) {
+                            OldSupplierRefundsBanner(
+                                count = visibleOldRefundCandidates.size,
+                                isBn = isBn,
+                                onClick = { showOldRefundsDialog = true },
+                                testTag = "galla_old_supplier_refunds_banner"
+                            )
+                        }
+                    }
+                    if (brokenRefundCandidates.isNotEmpty()) {
+                        Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)) {
+                            BrokenSupplierRefundsBanner(
+                                count = brokenRefundCandidates.size,
+                                isBn = isBn,
+                                onClick = { showBrokenRefundsDialog = true },
+                                testTag = "galla_broken_supplier_refunds_banner"
+                            )
                         }
                     }
 
@@ -1227,7 +1444,24 @@ fun GallaRegisterDialog(
                                 onOpenReconcileCreditsDialog = {
                                     showReconcileCreditsDialog = true
                                 },
-                                onRequestEdit = { movementToEdit = it },
+                                onRequestEdit = { mv ->
+                                    if (mv.type.equals(GallaRegisterCalculator.MOVEMENT_SUPPLIER_REFUND, ignoreCase = true)) {
+                                        val linkedId = mv.linkedLedgerId.trim().ifBlank { mv.id }
+                                        val linkedLedger = ledgerEntries.firstOrNull {
+                                            !it.isDeleted &&
+                                                com.example.util.SupplierKhataHelper.isSupplierRefundEntry(it) &&
+                                                (it.id == linkedId || it.id == mv.id)
+                                        }
+                                        if (linkedLedger != null) {
+                                            editingSupplierRefundLedger = linkedLedger
+                                            showSupplierRefundDialog = true
+                                        } else {
+                                            movementToEdit = mv
+                                        }
+                                    } else {
+                                        movementToEdit = mv
+                                    }
+                                },
                                 onRequestDelete = { movementToDelete = it }
                             )
                         }

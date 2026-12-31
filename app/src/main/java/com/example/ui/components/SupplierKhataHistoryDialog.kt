@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Close
@@ -131,7 +132,8 @@ fun SupplierKhataHistoryDialog(
     onEditSupplierClick: ((Supplier) -> Unit)? = null,
     onEditLedgerEntryClick: ((LedgerEntry) -> Unit)? = null,
     onDeleteLedgerEntryClick: ((LedgerEntry) -> Unit)? = null,
-    onEditBillClick: ((Purchase, List<PurchaseItem>) -> Unit)? = null
+    onEditBillClick: ((Purchase, List<PurchaseItem>) -> Unit)? = null,
+    onRefundClick: ((Supplier) -> Unit)? = null
 ) {
     val isTablet = isTabletWidth()
     Dialog(
@@ -172,7 +174,8 @@ fun SupplierKhataHistoryDialog(
                     onEditSupplierClick = onEditSupplierClick,
                     onEditLedgerEntryClick = onEditLedgerEntryClick,
                     onDeleteLedgerEntryClick = onDeleteLedgerEntryClick,
-                    onEditBillClick = onEditBillClick
+                    onEditBillClick = onEditBillClick,
+                    onRefundClick = onRefundClick
                 )
             }
         }
@@ -195,7 +198,8 @@ fun SupplierKhataHistoryContent(
     onEditSupplierClick: ((Supplier) -> Unit)? = null,
     onEditLedgerEntryClick: ((LedgerEntry) -> Unit)? = null,
     onDeleteLedgerEntryClick: ((LedgerEntry) -> Unit)? = null,
-    onEditBillClick: ((Purchase, List<PurchaseItem>) -> Unit)? = null
+    onEditBillClick: ((Purchase, List<PurchaseItem>) -> Unit)? = null,
+    onRefundClick: ((Supplier) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val isBn = LanguageManager.isBengali
@@ -232,12 +236,8 @@ fun SupplierKhataHistoryContent(
         LedgerCalculator.calculateSupplierRunningBalances(supplier.id, allLedgerEntries)
     }
 
-    val liveBalance = remember(supplier.id, supplier.balance, supplierEntries, allLedgerEntries) {
-        if (supplierEntries.isNotEmpty()) {
-            LedgerCalculator.calculateSupplierBalance(supplier.id, allLedgerEntries)
-        } else {
-            supplier.balance
-        }
+    val liveBalance = remember(supplier, allLedgerEntries) {
+        SupplierKhataHelper.computeLiveSupplierBalance(supplier, allLedgerEntries)
     }
 
     val filteredLedgerEntries = remember(supplierEntries, selectedDateFilter) {
@@ -500,7 +500,7 @@ fun SupplierKhataHistoryContent(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         Text(
-                                            text = "₹${LedgerCalculator.formatMoney(kotlin.math.abs(liveBalance))}",
+                                            text = SupplierKhataHelper.formatSupplierBalanceDisplay(liveBalance),
                                             fontSize = adaptiveBodySize(19.sp, 22.sp),
                                             fontWeight = FontWeight.ExtraBold,
                                             maxLines = 1,
@@ -624,6 +624,30 @@ fun SupplierKhataHistoryContent(
                                             fontWeight = FontWeight.Bold,
                                             maxLines = 1
                                         )
+                                    }
+
+                                    if (onRefundClick != null) {
+                                        OutlinedButton(
+                                            onClick = { onRefundClick(supplier.copy(balance = liveBalance)) },
+                                            shape = RoundedCornerShape(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                            modifier = Modifier
+                                                .heightIn(min = if (isTablet) 48.dp else 38.dp)
+                                                .testTag("supplier_history_refund_btn")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.ArrowDownward,
+                                                contentDescription = null,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(5.dp))
+                                            Text(
+                                                text = if (isBn) "রিফান্ড" else "Refund",
+                                                fontSize = adaptiveBodySize(11.5.sp, 13.sp),
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1
+                                            )
+                                        }
                                     }
 
                                     OutlinedButton(
@@ -924,55 +948,90 @@ private fun LazyListScope.supplierLedgerHistoryTabItems(
 
     item(key = "supplier_ledger_summary") {
         val appColors = MaterialTheme.appColors
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Card(
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(12.dp),
-                colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
-                border = BorderStroke(1.dp, appColors.cardBorder)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                    Text(
-                        text = if (isBn) "মোট বাকি / ক্রয় যোগ" else "Credit / Billed (+)",
-                        fontSize = 10.sp,
-                        color = appColors.textSecondary,
-                        maxLines = 1
-                    )
-                    Text(
-                        text = "+₹${String.format(Locale.US, "%.2f", periodTotals.totalCreditAdded)}",
-                        fontSize = adaptiveBodySize(14.sp, 15.sp),
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        color = appColors.accentMaroon
-                    )
+                Card(
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+                    border = BorderStroke(1.dp, appColors.cardBorder)
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        Text(
+                            text = if (isBn) "মোট বাকি / ক্রয় যোগ" else "Credit / Billed (+)",
+                            fontSize = 10.sp,
+                            color = appColors.textSecondary,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = "+₹${String.format(Locale.US, "%.2f", periodTotals.totalCreditAdded)}",
+                            fontSize = adaptiveBodySize(14.sp, 15.sp),
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            color = appColors.accentMaroon
+                        )
+                    }
+                }
+
+                Card(
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+                    border = BorderStroke(1.dp, appColors.cardBorder)
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        Text(
+                            text = if (isBn) "মোট পরিশোধ" else "Payments Made (-)",
+                            fontSize = 10.sp,
+                            color = appColors.textSecondary,
+                            maxLines = 1
+                        )
+                        Text(
+                            text = "-₹${String.format(Locale.US, "%.2f", periodTotals.totalPaymentsMade)}",
+                            fontSize = adaptiveBodySize(14.sp, 15.sp),
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            color = appColors.successGreen
+                        )
+                    }
                 }
             }
 
-            Card(
-                modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(12.dp),
-                colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
-                border = BorderStroke(1.dp, appColors.cardBorder)
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
-                    Text(
-                        text = if (isBn) "মোট পরিশোধ" else "Payments Made (-)",
-                        fontSize = 10.sp,
-                        color = appColors.textSecondary,
-                        maxLines = 1
-                    )
-                    Text(
-                        text = "-₹${String.format(Locale.US, "%.2f", periodTotals.totalPaymentsMade)}",
-                        fontSize = adaptiveBodySize(14.sp, 15.sp),
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        color = appColors.successGreen
-                    )
+            if (periodTotals.totalRefundsFromSupplier > 0.005) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFF0F9FF)),
+                    border = BorderStroke(1.dp, Color(0xFFBAE6FD))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (isBn) "সাপ্লায়ার থেকে রিফান্ড" else "Refund from Supplier",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF0369A1)
+                        )
+                        Text(
+                            text = "+₹${String.format(Locale.US, "%.2f", periodTotals.totalRefundsFromSupplier)}",
+                            fontSize = adaptiveBodySize(13.5.sp, 14.5.sp),
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF0369A1)
+                        )
+                    }
                 }
             }
         }
@@ -1040,6 +1099,10 @@ private fun LazyListScope.supplierLedgerHistoryTabItems(
         items(entries, key = { "sup_ledger_${it.id}" }) { entry ->
             val appColors = MaterialTheme.appColors
             val isDueIncrease = SupplierKhataHelper.isSupplierDueIncrease(entry)
+            val isRefundEntry = SupplierKhataHelper.isSupplierRefundEntry(entry)
+            val refundPocketLabel = remember(entry.cashSource, isBn, isRefundEntry) {
+                if (isRefundEntry) SupplierKhataHelper.refundPocketLabel(entry.cashSource, isBn) else ""
+            }
             val runningSnapshot = runningBalancesByEntryId[entry.id]
             val formattedDate = remember(entry.datetime) {
                 dateTimeFormatter.format(Date(entry.datetime))
@@ -1050,7 +1113,7 @@ private fun LazyListScope.supplierLedgerHistoryTabItems(
             val linkedItems = linkedPurchase?.let { itemsByPurchaseId[it.id].orEmpty() }.orEmpty()
             val clearedBills = clearedBillsByPaymentId[entry.id].orEmpty()
             val isExpanded = expandedEntryIds[entry.id] == true
-            val hasRichDetails = linkedPurchase != null || !isDueIncrease
+            val hasRichDetails = linkedPurchase != null || !isDueIncrease || isRefundEntry || entry.proofPhotoUri.isNotBlank()
 
             Card(
                 modifier = Modifier
@@ -1083,14 +1146,26 @@ private fun LazyListScope.supplierLedgerHistoryTabItems(
                             ) {
                                 Surface(
                                     shape = CircleShape,
-                                    color = if (isDueIncrease) appColors.lightRedTint else appColors.lightGreenTint,
+                                    color = when {
+                                        isRefundEntry -> Color(0xFF0369A1).copy(alpha = 0.14f)
+                                        isDueIncrease -> appColors.lightRedTint
+                                        else -> appColors.lightGreenTint
+                                    },
                                     modifier = Modifier.size(34.dp)
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Icon(
-                                            imageVector = if (isDueIncrease) Icons.Default.NorthEast else Icons.Default.SouthWest,
+                                            imageVector = when {
+                                                isRefundEntry -> Icons.Default.ArrowDownward
+                                                isDueIncrease -> Icons.Default.NorthEast
+                                                else -> Icons.Default.SouthWest
+                                            },
                                             contentDescription = null,
-                                            tint = if (isDueIncrease) appColors.accentMaroon else appColors.successGreen,
+                                            tint = when {
+                                                isRefundEntry -> Color(0xFF0369A1)
+                                                isDueIncrease -> appColors.accentMaroon
+                                                else -> appColors.successGreen
+                                            },
                                             modifier = Modifier.size(16.dp)
                                         )
                                     }
@@ -1101,6 +1176,10 @@ private fun LazyListScope.supplierLedgerHistoryTabItems(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
                                         text = when {
+                                            isRefundEntry -> {
+                                                val base = if (isBn) "সাপ্লায়ার থেকে রিফান্ড" else "Refund from Supplier"
+                                                if (refundPocketLabel.isNotBlank()) "$base • $refundPocketLabel" else base
+                                            }
                                             entry.type.equals("OPENING_BALANCE", ignoreCase = true) ->
                                                 if (isBn) "প্রারম্ভিক বাকি (Opening Due)" else "Opening Due Balance"
                                             isDueIncrease ->
@@ -1123,6 +1202,14 @@ private fun LazyListScope.supplierLedgerHistoryTabItems(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
+                                    if (!isExpanded && entry.proofPhotoUri.isNotBlank()) {
+                                        Spacer(modifier = Modifier.height(6.dp))
+                                        LedgerProofPhotoBadge(
+                                            proofPhotoUri = entry.proofPhotoUri,
+                                            isBn = isBn,
+                                            testTag = "supplier_ledger_proof_${entry.id}"
+                                        )
+                                    }
                                 }
                             }
 
@@ -1134,7 +1221,11 @@ private fun LazyListScope.supplierLedgerHistoryTabItems(
                                 fontSize = adaptiveBodySize(14.sp, 15.sp),
                                 maxLines = 1,
                                 softWrap = false,
-                                color = if (isDueIncrease) appColors.accentMaroon else appColors.successGreen
+                                color = when {
+                                    isRefundEntry -> Color(0xFF0369A1)
+                                    isDueIncrease -> appColors.accentMaroon
+                                    else -> appColors.successGreen
+                                }
                             )
                         }
 
@@ -1168,11 +1259,13 @@ private fun LazyListScope.supplierLedgerHistoryTabItems(
                             }
 
                             if (runningSnapshot != null) {
+                                val beforeText = SupplierKhataHelper.formatSupplierBalanceDisplay(runningSnapshot.balanceBefore)
+                                val afterText = SupplierKhataHelper.formatSupplierBalanceDisplay(runningSnapshot.balanceAfter)
                                 Text(
                                     text = if (isBn) {
-                                        "ব্যালেন্স: ₹${LedgerCalculator.formatMoney(runningSnapshot.balanceBefore)} → ₹${LedgerCalculator.formatMoney(runningSnapshot.balanceAfter)}"
+                                        "ব্যালেন্স: $beforeText → $afterText"
                                     } else {
-                                        "Bal: ₹${LedgerCalculator.formatMoney(runningSnapshot.balanceBefore)} → ₹${LedgerCalculator.formatMoney(runningSnapshot.balanceAfter)}"
+                                        "Bal: $beforeText → $afterText"
                                     },
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,

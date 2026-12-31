@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -44,6 +45,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -397,45 +399,96 @@ fun SupplierPaymentModeSelector(
                 fontWeight = FontWeight.Bold,
                 color = appColors.textSecondary
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                SupplierCashSource.entries.forEach { source ->
-                    val chosen = selectedCashSource == source
-                    val avail = if (source == SupplierCashSource.DRAWER) drawerAvailable else reserveAvailable
-                    val labelText = buildString {
-                        append(source.label(isBn))
-                        if (avail != null) {
-                            append(" (₹${PurchaseBillHelper.formatCurrency(avail)})")
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val stackVertically = maxWidth < 290.dp
+                if (stackVertically) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        SupplierCashSource.entries.forEach { source ->
+                            val chosen = selectedCashSource == source
+                            val avail = if (source == SupplierCashSource.DRAWER) drawerAvailable else reserveAvailable
+                            val labelText = buildString {
+                                append(source.label(isBn))
+                                if (avail != null) {
+                                    append(" (₹${PurchaseBillHelper.formatCurrency(avail)})")
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (chosen) appColors.lightGoldTint else appColors.cardSurface,
+                                border = BorderStroke(
+                                    width = if (chosen) 1.5.dp else 1.dp,
+                                    color = if (chosen) appColors.warningAccent else appColors.cardBorder
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = enabled) { onCashSourceSelected(source) }
+                                    .testTag("${testTagPrefix}_source_${source.key}")
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp)
+                                ) {
+                                    Text(
+                                        text = labelText,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (chosen) FontWeight.Bold else FontWeight.SemiBold,
+                                        color = if (chosen) appColors.warningAccent else appColors.textPrimary,
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
                     }
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (chosen) appColors.lightGoldTint else appColors.cardSurface,
-                        border = BorderStroke(
-                            width = if (chosen) 1.5.dp else 1.dp,
-                            color = if (chosen) appColors.warningAccent else appColors.cardBorder
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(enabled = enabled) { onCashSourceSelected(source) }
-                            .testTag("${testTagPrefix}_source_${source.key}")
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
-                        ) {
-                            Text(
-                                text = labelText,
-                                fontSize = 12.sp,
-                                fontWeight = if (chosen) FontWeight.Bold else FontWeight.SemiBold,
-                                color = if (chosen) appColors.warningAccent else appColors.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                        SupplierCashSource.entries.forEach { source ->
+                            val chosen = selectedCashSource == source
+                            val avail = if (source == SupplierCashSource.DRAWER) drawerAvailable else reserveAvailable
+                            val labelText = buildString {
+                                append(source.label(isBn))
+                                if (avail != null) {
+                                    append(" (₹${PurchaseBillHelper.formatCurrency(avail)})")
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (chosen) appColors.lightGoldTint else appColors.cardSurface,
+                                border = BorderStroke(
+                                    width = if (chosen) 1.5.dp else 1.dp,
+                                    color = if (chosen) appColors.warningAccent else appColors.cardBorder
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable(enabled = enabled) { onCashSourceSelected(source) }
+                                    .testTag("${testTagPrefix}_source_${source.key}")
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+                                ) {
+                                    Text(
+                                        text = labelText,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (chosen) FontWeight.Bold else FontWeight.SemiBold,
+                                        color = if (chosen) appColors.warningAccent else appColors.textPrimary,
+                                        textAlign = TextAlign.Center,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -448,7 +501,9 @@ fun SupplierPaymentModeSelector(
                     reserveAvailable = reserveAvailable,
                     preferredSource = selectedCashSource
                 )
-                if (previewPlan.needsReserveConfirm || previewPlan.needsOwnerAddedOption) {
+                val reserveShortFallback = previewPlan.preferredSource == SupplierCashSource.RESERVE &&
+                    previewPlan.drawerPart > 0.005
+                if (previewPlan.needsReserveConfirm || previewPlan.needsOwnerAddedOption || reserveShortFallback) {
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = if (previewPlan.needsOwnerAddedOption) appColors.lightRedTint else appColors.lightGoldTint,
@@ -464,6 +519,11 @@ fun SupplierPaymentModeSelector(
                                 "ড্রয়ার (₹${PurchaseBillHelper.formatCurrency(drawerAvailable)}) + রিজার্ভ (₹${PurchaseBillHelper.formatCurrency(reserveAvailable)}) কম পড়ছে — বাকি ₹${PurchaseBillHelper.formatCurrency(previewPlan.ownerAddedPart)} মালিকের নগদ হিসেবে যোগ করতে হবে"
                             } else {
                                 "Drawer (₹${PurchaseBillHelper.formatCurrency(drawerAvailable)}) + Reserve (₹${PurchaseBillHelper.formatCurrency(reserveAvailable)}) short by ₹${PurchaseBillHelper.formatCurrency(previewPlan.ownerAddedPart)} — Owner added cash option will appear"
+                            }
+                            reserveShortFallback -> if (isBn) {
+                                "রিজার্ভ থেকে ₹${PurchaseBillHelper.formatCurrency(previewPlan.reservePart)} এবং বাকি ₹${PurchaseBillHelper.formatCurrency(previewPlan.drawerPart)} ড্রয়ার থেকে নেওয়া হবে"
+                            } else {
+                                "Reserve pays ₹${PurchaseBillHelper.formatCurrency(previewPlan.reservePart)}; remaining ₹${PurchaseBillHelper.formatCurrency(previewPlan.drawerPart)} will be taken from Drawer"
                             }
                             else -> if (isBn) {
                                 "ড্রয়ার থেকে ₹${PurchaseBillHelper.formatCurrency(previewPlan.drawerPart)} এবং বাকি ₹${PurchaseBillHelper.formatCurrency(previewPlan.reservePart)} রিজার্ভ থেকে নেওয়া হবে"
@@ -486,10 +546,11 @@ fun SupplierPaymentModeSelector(
         if (canonicalSelected != SupplierPaymentModeHelper.MODE_SPLIT && totalPaid > 0.005) {
             val totalFmt = SupplierPaymentModeHelper.formatCompactRupees(totalPaid)
             val isCashMode = canonicalSelected == SupplierPaymentModeHelper.MODE_CASH
+            val pocketLabel = selectedCashSource.label(isBn)
             Text(
                 text = when {
-                    isCashMode && isBn -> "দৈনিক গাল্লা / রিজার্ভ থেকে নগদ ₹$totalFmt বাদ যাবে"
-                    isCashMode -> "Deducts ₹$totalFmt from selected cash pocket"
+                    isCashMode && isBn -> "$pocketLabel থেকে নগদ ₹$totalFmt বাদ যাবে"
+                    isCashMode -> "Deducts ₹$totalFmt from $pocketLabel"
                     isBn -> "ডিজিটাল/ব্যাংক পেমেন্ট — ব্যাংক ব্যালেন্স থেকে বাদ যাবে"
                     else -> "Non-cash mode — deducts from UPI / Bank balance"
                 },
@@ -509,14 +570,17 @@ fun SupplierCashShortfallConfirmDialog(
 ) {
     if (plan == null) return
     val appColors = MaterialTheme.appColors
+    val isReserveShortFallback = !plan.needsOwnerAddedOption &&
+        plan.preferredSource == SupplierCashSource.RESERVE &&
+        plan.drawerPart > 0.005
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(
-                text = if (plan.needsOwnerAddedOption) {
-                    if (isBn) "ড্রয়ার ও রিজার্ভে নগদ কম আছে" else "Use Owner Added Cash?"
-                } else {
-                    if (isBn) "রিজার্ভ ক্যাশ ব্যবহার করবেন?" else "Take Shortfall from Reserve?"
+                text = when {
+                    plan.needsOwnerAddedOption -> if (isBn) "ড্রয়ার ও রিজার্ভে নগদ কম আছে" else "Use Owner Added Cash?"
+                    isReserveShortFallback -> if (isBn) "ড্রয়ার থেকে বাকি টাকা নেবেন?" else "Take Shortfall from Drawer?"
+                    else -> if (isBn) "রিজার্ভ ক্যাশ ব্যবহার করবেন?" else "Take Shortfall from Reserve?"
                 },
                 fontWeight = FontWeight.Bold
             )
@@ -524,14 +588,18 @@ fun SupplierCashShortfallConfirmDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = if (plan.needsOwnerAddedOption) {
-                        if (isBn) {
+                    text = when {
+                        plan.needsOwnerAddedOption -> if (isBn) {
                             "মোট নগদ পরিশোধ ₹${PurchaseBillHelper.formatCurrency(plan.requestedCash)}। ড্রয়ার (₹${PurchaseBillHelper.formatCurrency(plan.drawerPart)}) ও রিজার্ভ (₹${PurchaseBillHelper.formatCurrency(plan.reservePart)}) নেওয়ার পরও ₹${PurchaseBillHelper.formatCurrency(plan.ownerAddedPart)} কম পড়ছে। ড্রয়ার মাইনাসে না গিয়ে বাকি টাকা 'Owner added cash' হিসেবে যোগ করে পেমেন্ট করবেন?"
                         } else {
                             "Cash payment is ₹${PurchaseBillHelper.formatCurrency(plan.requestedCash)}. Drawer has ₹${PurchaseBillHelper.formatCurrency(plan.drawerAvailable)} and Reserve has ₹${PurchaseBillHelper.formatCurrency(plan.reserveAvailable)}, leaving ₹${PurchaseBillHelper.formatCurrency(plan.ownerAddedPart)} short. Add ₹${PurchaseBillHelper.formatCurrency(plan.ownerAddedPart)} as Owner added cash so Drawer never goes negative?"
                         }
-                    } else {
-                        if (isBn) {
+                        isReserveShortFallback -> if (isBn) {
+                            "রিজার্ভে আছে ₹${PurchaseBillHelper.formatCurrency(plan.reserveAvailable)}। রিজার্ভ থেকে ₹${PurchaseBillHelper.formatCurrency(plan.reservePart)} দিয়ে বাকি ₹${PurchaseBillHelper.formatCurrency(plan.drawerPart)} ড্রয়ার থেকে নিতে চান?"
+                        } else {
+                            "Reserve has ₹${PurchaseBillHelper.formatCurrency(plan.reserveAvailable)}. Pay ₹${PurchaseBillHelper.formatCurrency(plan.reservePart)} from Reserve and take the shortfall of ₹${PurchaseBillHelper.formatCurrency(plan.drawerPart)} from Drawer?"
+                        }
+                        else -> if (isBn) {
                             "ড্রয়ারে আছে ₹${PurchaseBillHelper.formatCurrency(plan.drawerAvailable)}। ড্রয়ার থেকে ₹${PurchaseBillHelper.formatCurrency(plan.drawerPart)} দিয়ে বাকি ₹${PurchaseBillHelper.formatCurrency(plan.reservePart)} রিজার্ভ ক্যাশ থেকে নিতে চান?"
                         } else {
                             "Drawer has ₹${PurchaseBillHelper.formatCurrency(plan.drawerAvailable)}. Pay ₹${PurchaseBillHelper.formatCurrency(plan.drawerPart)} from Drawer and take the shortfall of ₹${PurchaseBillHelper.formatCurrency(plan.reservePart)} from Reserve?"
@@ -556,14 +624,18 @@ fun SupplierCashShortfallConfirmDialog(
                 modifier = Modifier.testTag("supplier_shortfall_confirm_btn")
             ) {
                 Text(
-                    text = if (plan.needsOwnerAddedOption) {
-                        if (isBn) {
+                    text = when {
+                        plan.needsOwnerAddedOption -> if (isBn) {
                             "মালিকের ₹${PurchaseBillHelper.formatCurrency(plan.ownerAddedPart)} যোগ করে দিন"
                         } else {
                             "Owner Added Cash (₹${PurchaseBillHelper.formatCurrency(plan.ownerAddedPart)})"
                         }
-                    } else {
-                        if (isBn) {
+                        isReserveShortFallback -> if (isBn) {
+                            "ড্রয়ার থেকে ₹${PurchaseBillHelper.formatCurrency(plan.drawerPart)} নিন"
+                        } else {
+                            "Take ₹${PurchaseBillHelper.formatCurrency(plan.drawerPart)} from Drawer"
+                        }
+                        else -> if (isBn) {
                             "রিজার্ভ থেকে ₹${PurchaseBillHelper.formatCurrency(plan.reservePart)} নিন"
                         } else {
                             "Take ₹${PurchaseBillHelper.formatCurrency(plan.reservePart)} from Reserve"

@@ -1100,6 +1100,7 @@ fun AddEditProductFormContent(
             bulkUnitType = bulkUnitType.trim(),
             bulkQuantity = bulkQuantity.trim().toDoubleOrNull() ?: 0.0,
             bulkPrice = bulkPrice.trim().toDoubleOrNull() ?: 0.0,
+            lowStockDismissed = initialProduct?.takeIf { it.id == currentDraftId }?.lowStockDismissed ?: false,
             needsSync = true
         )
 

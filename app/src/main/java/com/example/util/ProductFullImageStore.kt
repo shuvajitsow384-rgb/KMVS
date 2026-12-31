@@ -256,6 +256,42 @@ object ProductFullImageStore {
         missingRemoteByKey["$productId|$fp"] = true
     }
 
+    fun requeueAllCachedImagesForMigrationUpload(
+        context: Context,
+        knownProductIds: Collection<String>
+    ): Int {
+        val dir = imageDir(context)
+        val existingFileNames = dir.listFiles()?.asSequence()
+            ?.filter { it.isFile && it.length() > 0L }
+            ?.map { it.name }
+            ?.toSet()
+            ?: emptySet()
+        if (existingFileNames.isEmpty()) return 0
+
+        val matchedIds = linkedSetOf<String>()
+        for (rawId in knownProductIds) {
+            val cleanId = rawId.trim()
+            if (cleanId.isNotEmpty() && safeFileName(cleanId) in existingFileNames) {
+                matchedIds.add(cleanId)
+            }
+        }
+        if (matchedIds.isEmpty()) return 0
+
+        val p = prefs(context)
+        val uploads = p.getStringSet(KEY_PENDING_UPLOADS, emptySet()).orEmpty().toMutableSet()
+        val deletes = p.getStringSet(KEY_PENDING_DELETES, emptySet()).orEmpty().toMutableSet()
+        var newlyAdded = 0
+        for (id in matchedIds) {
+            if (id !in deletes && uploads.add(id)) {
+                newlyAdded++
+            }
+        }
+        if (newlyAdded > 0) {
+            p.edit().putStringSet(KEY_PENDING_UPLOADS, uploads).apply()
+        }
+        return uploads.size
+    }
+
     fun clearSessionNegativeCache() {
         missingRemoteByKey.clear()
     }

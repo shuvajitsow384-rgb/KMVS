@@ -46,6 +46,7 @@ import com.example.ui.theme.isTabletWidth
 import com.example.ui.viewmodel.StoreViewModel
 import com.example.util.CashPocketEngine
 import com.example.util.PurchaseBillHelper
+import com.example.util.StockTransferEngine
 import com.example.util.SupplierCashPaymentPlan
 import com.example.util.SupplierCashSource
 import com.example.util.SupplierPaymentModeHelper
@@ -409,6 +410,8 @@ fun PurchasesTab(
             },
             managedCategories = managedCategories,
             isSaving = isSavingPurchaseBill,
+            drawerAvailable = drawerAvailable,
+            reserveAvailable = reserveAvailable,
             onSaveNewProduct = { newProd, onResult ->
                 viewModel.saveProduct(newProd, onResult)
             },
@@ -417,11 +420,13 @@ fun PurchasesTab(
                     showEditPurchaseBillDialog = false
                 }
             },
-            onSavePurchaseBill = { purchase, items, _, priceUpdates ->
+            onSavePurchaseBillWithCashPlan = { purchase, items, _, priceUpdates, cashPlan, includeOwnerAdded ->
                 viewModel.updatePurchase(
                     purchase = purchase,
                     items = items,
                     priceUpdates = priceUpdates,
+                    cashSourcePlan = cashPlan,
+                    includeOwnerAddedCash = includeOwnerAdded,
                     onError = { errMsg ->
                         Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
                     },
@@ -435,7 +440,8 @@ fun PurchasesTab(
                         ).show()
                     }
                 )
-            }
+            },
+            onSavePurchaseBill = { _, _, _, _ -> }
         )
     }
 
@@ -1140,7 +1146,7 @@ fun PurchaseItemRowEditor(
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
                                     Text(prod.nameEn.ifBlank { prod.nameBn }, fontWeight = FontWeight.Bold)
-                                    Text("Cost: ₹${com.example.utils.LedgerCalculator.formatMoney(prod.costPrice)}", style = MaterialTheme.typography.labelSmall)
+                                    Text("Cost: ₹${StockTransferEngine.formatUnitPrice(prod.costPrice)}", style = MaterialTheme.typography.labelSmall)
                                 }
                             },
                             onClick = {
@@ -1148,7 +1154,7 @@ fun PurchaseItemRowEditor(
                                     draft.copy(
                                         productId = prod.id,
                                         productName = prod.nameEn.ifBlank { prod.nameBn },
-                                        unitCostText = if (prod.costPrice > 0) prod.costPrice.toString() else draft.unitCostText
+                                        unitCostText = if (prod.costPrice > 0) PurchaseBillHelper.formatCostNumber(prod.costPrice) else draft.unitCostText
                                     )
                                 )
                                 isProductDropdownExpanded = false
@@ -1186,7 +1192,7 @@ fun PurchaseItemRowEditor(
                 OutlinedTextField(
                     value = draft.unitCostText,
                     onValueChange = {
-                        onUpdate(draft.copy(unitCostText = PurchaseBillHelper.sanitizeDecimalInput(it)))
+                        onUpdate(draft.copy(unitCostText = PurchaseBillHelper.sanitizeCostInput(it)))
                     },
                     label = { Text(if (isBn) "কেনা দর (₹)" else "Unit Cost (₹)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -1333,7 +1339,7 @@ fun PurchaseDetailsDialog(
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(item.productName, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.bodySmall)
                                     Text(
-                                        text = "${item.quantity} × ₹${String.format(Locale.US, "%.2f", item.unitCost)}",
+                                        text = "${item.quantity} × ₹${StockTransferEngine.formatUnitPrice(item.unitCost)}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -1580,7 +1586,7 @@ private fun PurchaseTabletDetailPane(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(item.productName, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             Text(
-                                text = "${item.quantity} × ₹${String.format(Locale.US, "%.2f", item.unitCost)}",
+                                text = "${item.quantity} × ₹${StockTransferEngine.formatUnitPrice(item.unitCost)}",
                                 fontSize = 14.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

@@ -7,9 +7,9 @@ import com.google.firebase.firestore.FirebaseFirestore
 
 /**
  * Single source of truth for resolving the active Cloud Firestore database instance.
- * Reads `R.string.firestore_database_id` from `firebase_applet_config.xml` so both
- * staff authentication (`AuthManager`) and store sync (`FirestoreManager`) target the
- * provisioned Enterprise AI Shared Quota database instead of the Spark-tier `(default)` DB.
+ * Reads `R.string.firestore_database_id` from `firebase_applet_config.xml` (configured to
+ * `(default)` for the Spark plan) so both staff authentication (`AuthManager`) and store sync
+ * (`FirestoreManager`) always bind to the same database instance.
  */
 object FirestoreProvider {
     const val DEFAULT_DATABASE_ID = "(default)"
@@ -33,12 +33,14 @@ object FirestoreProvider {
 
     fun formatDatabaseBadgeLabel(databaseId: String, isBn: Boolean = false): String {
         val clean = normalizeDatabaseId(databaseId)
-        if (clean == DEFAULT_DATABASE_ID) return DEFAULT_DATABASE_ID
+        if (clean == DEFAULT_DATABASE_ID) {
+            return if (isBn) "(default) • Spark" else "(default) • Spark"
+        }
         val shortSuffix = if (clean.length > 10) "…${clean.takeLast(7)}" else clean
         return if (isBn) {
-            "AI Shared Quota ($shortSuffix)"
+            "Named DB ($shortSuffix)"
         } else {
-            "AI Shared Quota ($shortSuffix)"
+            "Named DB ($shortSuffix)"
         }
     }
 

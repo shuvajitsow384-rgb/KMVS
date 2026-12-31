@@ -170,7 +170,7 @@ object LocalBusinessAdvisorGenerator {
         // All low-stock items sorted by 7-day sales speed descending
         val allLowStock = activeProducts
             .asSequence()
-            .filter { it.currentStock <= it.lowStockThreshold }
+            .filter { com.example.util.LowStockAlertPolicy.isActiveLowStockAlert(it) }
             .map { prod ->
                 LowStockSpeedItem(
                     product = prod,

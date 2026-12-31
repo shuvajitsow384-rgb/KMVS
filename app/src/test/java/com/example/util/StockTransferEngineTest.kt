@@ -522,4 +522,275 @@ class StockTransferEngineTest {
         assertEquals(1250.0, mapped!!.amount, 0.001)
         assertEquals(Shop2ChargeKind.OPENING_DUE, mapped.entryKind)
     }
+
+    @Test
+    fun formatUnitPrice_preservesAllDecimalsUpTo9AndPadsWholeNumbers() {
+        assertEquals("4.1666666", StockTransferEngine.formatUnitPrice(4.1666666))
+        assertEquals("3.3333333", StockTransferEngine.formatUnitPrice(3.3333333))
+        assertEquals("4.125", StockTransferEngine.formatUnitPrice(4.125))
+        assertEquals("5.00", StockTransferEngine.formatUnitPrice(5.0))
+        assertEquals("10.00", StockTransferEngine.formatUnitPrice(10.0))
+        assertEquals("0.00", StockTransferEngine.formatUnitPrice(0.0))
+        assertEquals("4.1667", StockTransferEngine.formatUnitPrice(4.1666666, maxDecimals = StockTransferEngine.THERMAL_NARROW_UNIT_PRICE_DECIMALS))
+        assertEquals("4.125", StockTransferEngine.formatUnitPrice(4.125, maxDecimals = StockTransferEngine.THERMAL_NARROW_UNIT_PRICE_DECIMALS))
+        assertEquals("5.00", StockTransferEngine.formatUnitPrice(5.0, maxDecimals = StockTransferEngine.THERMAL_NARROW_UNIT_PRICE_DECIMALS))
+    }
+
+    @Test
+    fun calculateLineTotal_roundsOnlyFinalLineTotalHalfUp() {
+        assertEquals(50.00, StockTransferEngine.calculateLineTotal(12.0, 4.1666666), 0.0)
+        assertEquals(29.17, StockTransferEngine.calculateLineTotal(7.0, 4.1666666), 0.0)
+        assertEquals(49.50, StockTransferEngine.calculateLineTotal(12.0, 4.125), 0.0)
+    }
+
+    @Test
+    fun fullPrecisionUnitCost_roundTripsRoomJsonAndFirestoreAndReceiveDraft() {
+        val highPrecisionCost = 4.1666666
+        val line12 = StockTransferItemLine(
+            lineId = "l-12",
+            productId = "p-high",
+            productName = "Naveen High Precision",
+            unitType = "pcs",
+            sentQty = 12.0,
+            receivedQty = 12.0,
+            shortQty = 0.0,
+            unitPrice = highPrecisionCost,
+            sentTotal = StockTransferEngine.calculateLineTotal(12.0, highPrecisionCost),
+            receivedTotal = 0.0,
+            shortTotal = 0.0
+        )
+        val line4125 = StockTransferItemLine(
+            lineId = "l-4125",
+            productId = "p-naveen",
+            productName = "Naveen 4.125",
+            unitType = "pcs",
+            sentQty = 12.0,
+            receivedQty = 12.0,
+            shortQty = 0.0,
+            unitPrice = 4.125,
+            sentTotal = StockTransferEngine.calculateLineTotal(12.0, 4.125),
+            receivedTotal = 0.0,
+            shortTotal = 0.0
+        )
+
+        // Room JSON round-trip
+        val json = StockTransferEngine.itemsToJson(listOf(line12, line4125))
+        val parsedFromRoom = StockTransferEngine.itemsFromJson(json)
+        assertEquals(2, parsedFromRoom.size)
+        assertEquals(4.1666666, parsedFromRoom[0].unitPrice, 0.0)
+        assertEquals(50.00, parsedFromRoom[0].sentTotal, 0.0)
+        assertEquals(4.125, parsedFromRoom[1].unitPrice, 0.0)
+        assertEquals(49.50, parsedFromRoom[1].sentTotal, 0.0)
+
+        // Firestore map round-trip
+        val firestoreData = mapOf<String, Any?>(
+            "id" to "tr-precision",
+            "transferNumber" to "ST-PREC-1",
+            "status" to StockTransferStatus.IN_TRANSIT,
+            "sentTotalAmount" to 99.50,
+            "items" to listOf(
+                mapOf(
+                    "lineId" to "l-12",
+                    "productId" to "p-high",
+                    "productName" to "Naveen High Precision",
+                    "unitType" to "pcs",
+                    "sentQty" to 12.0,
+                    "receivedQty" to 12.0,
+                    "shortQty" to 0.0,
+                    "unitPrice" to 4.1666666,
+                    "sentTotal" to 50.00
+                ),
+                mapOf(
+                    "lineId" to "l-4125",
+                    "productId" to "p-naveen",
+                    "productName" to "Naveen 4.125",
+                    "unitType" to "pcs",
+                    "sentQty" to 12.0,
+                    "receivedQty" to 12.0,
+                    "shortQty" to 0.0,
+                    "unitPrice" to 4.125
+                )
+            )
+        )
+        val mapped = FirestoreDocMappers.mapToStockTransfer("tr-precision", firestoreData)
+        assertNotNull(mapped)
+        val mappedLines = StockTransferEngine.itemsFromJson(mapped!!.itemsJson)
+        assertEquals(4.1666666, mappedLines[0].unitPrice, 0.0)
+        assertEquals(50.00, mappedLines[0].sentTotal, 0.0)
+        assertEquals(4.125, mappedLines[1].unitPrice, 0.0)
+        assertEquals(49.50, mappedLines[1].sentTotal, 0.0)
+
+        // Receive full qty -> 50.00 + 49.50 = 99.50
+        val fullReceive = StockTransferEngine.buildReceiveDraftResult(
+            transfer = mapped,
+            receivedQtyByLineId = mapOf("l-12" to 12.0, "l-4125" to 12.0)
+        )
+        assertTrue(fullReceive.isValid)
+        assertEquals(50.00, fullReceive.finalizedLines[0].receivedTotal, 0.0)
+        assertEquals(49.50, fullReceive.finalizedLines[1].receivedTotal, 0.0)
+        assertEquals(99.50, fullReceive.receivedTotalAmount, 0.0)
+        assertEquals(4.1666666, fullReceive.shortages.firstOrNull()?.unitPrice ?: 4.1666666, 0.0)
+
+        // Receive edited qty (7 pcs of 4.1666666 = 29.17, 12 pcs of 4.125 = 49.50 -> 78.67)
+        val partialReceive = StockTransferEngine.buildReceiveDraftResult(
+            transfer = mapped,
+            receivedQtyByLineId = mapOf("l-12" to 7.0, "l-4125" to 12.0)
+        )
+        assertTrue(partialReceive.isValid)
+        assertEquals(29.17, partialReceive.finalizedLines[0].receivedTotal, 0.0)
+        assertEquals(20.83, partialReceive.finalizedLines[0].shortTotal, 0.0)
+        assertEquals(49.50, partialReceive.finalizedLines[1].receivedTotal, 0.0)
+        assertEquals(78.67, partialReceive.receivedTotalAmount, 0.0)
+        assertEquals(4.1666666, partialReceive.shortages.single().unitPrice, 0.0)
+
+        // WhatsApp slip preserves full unit price
+        val slip = StockTransferEngine.formatSingleTransferSlip(
+            storeName = "Main Shop",
+            shop2Name = "Shop 2",
+            transfer = mapped.copy(
+                status = StockTransferStatus.RECEIVED,
+                itemsJson = StockTransferEngine.itemsToJson(fullReceive.finalizedLines),
+                receivedTotalAmount = fullReceive.receivedTotalAmount
+            )
+        )
+        assertTrue(slip.contains("₹4.1666666"))
+        assertTrue(slip.contains("₹4.125"))
+        assertTrue(slip.contains("₹50"))
+        assertTrue(slip.contains("₹49.50"))
+    }
+
+    @Test
+    fun multiUnitPacketTransfer_preservesFullCostValidatesBaseStockAndReceivesInPacketsOrPieces() {
+        val biscuit = Product(
+            id = "p-biscuit",
+            nameEn = "Tea Biscuit",
+            unitType = "piece",
+            secondaryUnitType = "packet",
+            secondaryUnitRatio = 6.0,
+            costPrice = 4.1666666,
+            sellingPrice = 6.0,
+            currentStock = 36.0
+        )
+        val catalog = mapOf(biscuit.id to biscuit)
+
+        // 1. Packet cost = piece cost * 6 without premature rounding (4.1666666 * 6 = 24.9999996)
+        val mult = StockTransferEngine.resolveUnitMultiplier(biscuit, "packet")
+        assertEquals(6.0, mult, 0.0)
+        val packetCost = StockTransferEngine.resolveTransferUnitCost(biscuit, "packet")
+        assertEquals(24.9999996, packetCost, 0.0)
+        assertEquals(50.00, StockTransferEngine.calculateLineTotal(2.0, packetCost), 0.0)
+
+        // 2. Stock validation checks in base pieces (7 packets = 42 pcs > 36 pcs -> blocked; 6 packets = 36 pcs -> valid)
+        val overLine = StockTransferItemLine(
+            lineId = "l-over",
+            productId = biscuit.id,
+            productName = biscuit.nameEn,
+            unitType = "packet",
+            baseUnitType = "piece",
+            unitMultiplier = 6.0,
+            sentQty = 7.0,
+            baseSentQty = 42.0,
+            unitPrice = packetCost,
+            sentTotal = StockTransferEngine.calculateLineTotal(7.0, packetCost)
+        )
+        val overErr = StockTransferEngine.validateDraftLinesAgainstStock(listOf(overLine), catalog)
+        assertNotNull(overErr)
+        assertTrue(overErr!!.contains("42 pcs"))
+        assertTrue(overErr.contains("36 pcs"))
+
+        val sendLine = StockTransferItemLine(
+            lineId = "l-pkt",
+            productId = biscuit.id,
+            productName = biscuit.nameEn,
+            unitType = "packet",
+            baseUnitType = "piece",
+            unitMultiplier = 6.0,
+            sentQty = 2.0,
+            receivedQty = 2.0,
+            baseSentQty = 12.0,
+            baseReceivedQty = 12.0,
+            unitPrice = packetCost,
+            sentTotal = StockTransferEngine.calculateLineTotal(2.0, packetCost)
+        )
+        assertNull(StockTransferEngine.validateDraftLinesAgainstStock(listOf(sendLine), catalog))
+        assertEquals("2 packet (12 pcs)", StockTransferEngine.formatLineQtyDisplay(2.0, sendLine))
+
+        // 3. Batch FEFO deduct (12 pcs) + cancel restore (12 pcs) restores exact pieces
+        val b1 = ProductBatch(id = "b1", productId = biscuit.id, expiryDate = "2026-12-30", quantity = 8.0)
+        val b2 = ProductBatch(id = "b2", productId = biscuit.id, expiryDate = "2027-02-15", quantity = 28.0)
+        val deductResult = ExpiryBatchFefoEngine.deductFromBatches(listOf(b2, b1), sendLine.effectiveBaseSentQty())
+        assertEquals(0.0, deductResult.updatedBatches.first { it.id == "b1" }.quantity, 0.001)
+        assertEquals(24.0, deductResult.updatedBatches.first { it.id == "b2" }.quantity, 0.001)
+        val restored = StockTransferEngine.restoreToBatches(deductResult.updatedBatches, sendLine.effectiveBaseSentQty())
+        val totalAfterRestore = deductResult.updatedBatches.associateBy { it.id }.toMutableMap().apply {
+            restored.forEach { put(it.id, it) }
+        }.values.sumOf { it.quantity }
+        assertEquals(36.0, totalAfterRestore, 0.001)
+
+        // 4. Room JSON & Firestore map round-trip + legacy transfer missing unitMultiplier compatibility
+        val json = StockTransferEngine.itemsToJson(listOf(sendLine))
+        val parsedRoom = StockTransferEngine.itemsFromJson(json)
+        assertEquals(1, parsedRoom.size)
+        assertEquals("packet", parsedRoom[0].unitType)
+        assertEquals("piece", parsedRoom[0].baseUnitType)
+        assertEquals(6.0, parsedRoom[0].unitMultiplier, 0.0)
+        assertEquals(12.0, parsedRoom[0].effectiveBaseSentQty(), 0.0)
+        assertEquals(24.9999996, parsedRoom[0].unitPrice, 0.0)
+
+        val legacyJson = """[{"lineId":"old1","productId":"p-old","productName":"Old Soap","unitType":"pcs","sentQty":5.0,"receivedQty":5.0,"unitPrice":12.0,"sentTotal":60.0}]"""
+        val legacyParsed = StockTransferEngine.itemsFromJson(legacyJson)
+        assertEquals(1, legacyParsed.size)
+        assertEquals(1.0, legacyParsed[0].effectiveUnitMultiplier(), 0.0)
+        assertEquals("pcs", legacyParsed[0].effectiveBaseUnitType())
+        assertEquals(5.0, legacyParsed[0].effectiveBaseSentQty(), 0.0)
+        assertFalse(legacyParsed[0].isMultiUnitLine())
+
+        val transfer = StockTransfer(
+            id = "tr-pkt-1",
+            transferNumber = "ST-PKT-01",
+            status = StockTransferStatus.IN_TRANSIT,
+            itemsJson = json,
+            sentTotalAmount = 50.00
+        )
+
+        // 5. Receive 1 packet out of 2 -> "1 packet (6 pcs) short", shortage saved in base pieces
+        val packetReceive = StockTransferEngine.buildReceiveDraftResult(
+            transfer = transfer,
+            receivedQtyByLineId = mapOf("l-pkt" to 1.0)
+        )
+        assertTrue(packetReceive.isValid)
+        assertEquals(25.00, packetReceive.receivedTotalAmount, 0.0)
+        assertEquals(25.00, packetReceive.shortTotalAmount, 0.0)
+        assertEquals("1 packet (6 pcs) short", StockTransferEngine.formatShortQtyLabel(packetReceive.finalizedLines.single()))
+        assertEquals("piece", packetReceive.shortages.single().unitType)
+        assertEquals(6.0, packetReceive.shortages.single().shortQty, 0.001)
+        assertEquals(4.1666666, packetReceive.shortages.single().unitPrice, 0.0000001)
+
+        // 6. Receive 9 pieces out of 12 pieces -> receivedTotal = 37.50, shortTotal = 12.50, 3 pcs short
+        val pieceReceive = StockTransferEngine.buildReceiveDraftResult(
+            transfer = transfer,
+            receivedQtyByLineId = mapOf("l-pkt" to 1.5),
+            receivedBaseQtyByLineId = mapOf("l-pkt" to 9.0)
+        )
+        assertTrue(pieceReceive.isValid)
+        assertEquals(37.50, pieceReceive.receivedTotalAmount, 0.0)
+        assertEquals(12.50, pieceReceive.shortTotalAmount, 0.0)
+        assertEquals("3 pcs short", StockTransferEngine.formatShortQtyLabel(pieceReceive.finalizedLines.single()))
+        assertEquals("piece", pieceReceive.shortages.single().unitType)
+        assertEquals(3.0, pieceReceive.shortages.single().shortQty, 0.001)
+
+        // 7. WhatsApp slip shows packet + base piece breakdown & short breakdown
+        val slip = StockTransferEngine.formatSingleTransferSlip(
+            storeName = "Main Shop",
+            shop2Name = "Home Shop",
+            transfer = transfer.copy(
+                status = StockTransferStatus.RECEIVED,
+                itemsJson = StockTransferEngine.itemsToJson(packetReceive.finalizedLines),
+                receivedTotalAmount = packetReceive.receivedTotalAmount,
+                shortTotalAmount = packetReceive.shortTotalAmount
+            )
+        )
+        assertTrue(slip.contains("2 packet (12 pcs)"))
+        assertTrue(slip.contains("1 packet (6 pcs) short"))
+    }
 }

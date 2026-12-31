@@ -8,6 +8,8 @@ import com.example.data.model.Shop2ShortageItem
 import com.example.data.model.StockTransfer
 import org.json.JSONArray
 import org.json.JSONObject
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -103,14 +105,47 @@ data class StockTransferItemLine(
     val productId: String = "",
     val productName: String = "",
     val unitType: String = "pcs",
+    val baseUnitType: String = "",
+    val unitMultiplier: Double = 1.0,
     val sentQty: Double = 0.0,
     val receivedQty: Double = 0.0,
     val shortQty: Double = 0.0,
+    val baseSentQty: Double = 0.0,
+    val baseReceivedQty: Double = 0.0,
+    val baseShortQty: Double = 0.0,
     val unitPrice: Double = 0.0,
     val sentTotal: Double = 0.0,
     val receivedTotal: Double = 0.0,
     val shortTotal: Double = 0.0
-)
+) {
+    fun effectiveBaseUnitType(): String =
+        baseUnitType.trim().ifBlank { unitType.trim().ifBlank { "pcs" } }
+
+    fun effectiveUnitMultiplier(): Double =
+        if (unitMultiplier.isFinite() && unitMultiplier > 0.0) unitMultiplier else 1.0
+
+    fun isMultiUnitLine(): Boolean {
+        val m = effectiveUnitMultiplier()
+        return abs(m - 1.0) > 1e-4 && !unitType.trim().equals(effectiveBaseUnitType(), ignoreCase = true)
+    }
+
+    fun effectiveBaseSentQty(): Double =
+        if (baseSentQty > 0.0) baseSentQty else StockTransferEngine.calculateBaseQty(sentQty, effectiveUnitMultiplier())
+
+    fun effectiveBaseReceivedQty(): Double =
+        if (baseReceivedQty > 0.0 || receivedQty <= 1e-6) {
+            baseReceivedQty.coerceAtLeast(0.0)
+        } else {
+            StockTransferEngine.calculateBaseQty(receivedQty, effectiveUnitMultiplier())
+        }
+
+    fun effectiveBaseShortQty(): Double =
+        if (baseShortQty > 0.0 || shortQty <= 1e-6) {
+            baseShortQty.coerceAtLeast(0.0)
+        } else {
+            StockTransferEngine.calculateBaseQty(shortQty, effectiveUnitMultiplier())
+        }
+}
 
 data class Shop2AccountSummary(
     val totalSentValue: Double = 0.0,
@@ -167,13 +202,193 @@ data class ReceiveTransferDraftResult(
 object StockTransferEngine {
 
     private const val QTY_EPS = 1e-6
+    const val MAX_UNIT_PRICE_DECIMALS = 9
+    const val THERMAL_NARROW_UNIT_PRICE_DECIMALS = 4
 
     fun roundQty(value: Double): Double {
         val r = round(value.coerceAtLeast(0.0) * 1000.0) / 1000.0
         return if (r < 0.0005) 0.0 else r
     }
 
-    fun roundMoney(value: Double): Double = BillDiscountCalculator.round2(value)
+    fun roundMoney(value: Double): Double {
+        if (!value.isFinite()) return 0.0
+        val rounded = BigDecimal(java.lang.Double.toString(value))
+            .setScale(2, RoundingMode.HALF_UP)
+            .toDouble()
+        return if (abs(rounded) < 1e-9) 0.0 else rounded
+    }
+
+    fun preserveUnitPrice(value: Double): Double {
+        if (!value.isFinite() || value <= 0.0) return 0.0
+        val bd = BigDecimal(java.lang.Double.toString(value))
+        val bounded = if (bd.scale() > MAX_UNIT_PRICE_DECIMALS) {
+            bd.setScale(MAX_UNIT_PRICE_DECIMALS, RoundingMode.HALF_UP)
+        } else {
+            bd
+        }
+        val cleaned = bounded.stripTrailingZeros().toDouble()
+        return if (cleaned <= 0.0 || abs(cleaned) < 1e-12) 0.0 else cleaned
+    }
+
+    fun preserveMultiplier(value: Double): Double {
+        if (!value.isFinite() || value <= 0.0) return 1.0
+        val bd = BigDecimal(java.lang.Double.toString(value))
+        val bounded = if (bd.scale() > 6) bd.setScale(6, RoundingMode.HALF_UP) else bd
+        val cleaned = bounded.stripTrailingZeros().toDouble()
+        return if (!cleaned.isFinite() || cleaned <= 0.0) 1.0 else cleaned
+    }
+
+    fun calculateBaseQty(qty: Double, multiplier: Double): Double {
+        if (!qty.isFinite() || qty <= 0.0) return 0.0
+        val safeMult = preserveMultiplier(multiplier)
+        val prod = BigDecimal(java.lang.Double.toString(qty))
+            .multiply(BigDecimal(java.lang.Double.toString(safeMult)))
+            .setScale(3, RoundingMode.HALF_UP)
+            .toDouble()
+        return if (prod < 0.0005) 0.0 else prod
+    }
+
+    fun resolveUnitMultiplier(product: Product, unitType: String): Double {
+        return preserveMultiplier(PosCartLogic.toBaseMultiplier(product, unitType))
+    }
+
+    fun resolveTransferUnitCost(product: Product, unitType: String): Double {
+        val baseCost = product.costPrice.coerceAtLeast(0.0)
+        if (!baseCost.isFinite() || baseCost <= 0.0) return 0.0
+        val mult = resolveUnitMultiplier(product, unitType)
+        val raw = BigDecimal(java.lang.Double.toString(baseCost))
+            .multiply(BigDecimal(java.lang.Double.toString(mult)))
+        val bounded = if (raw.scale() > MAX_UNIT_PRICE_DECIMALS) {
+            raw.setScale(MAX_UNIT_PRICE_DECIMALS, RoundingMode.HALF_UP)
+        } else {
+            raw
+        }
+        val cleaned = bounded.stripTrailingZeros().toDouble()
+        return if (cleaned <= 0.0 || abs(cleaned) < 1e-12) 0.0 else cleaned
+    }
+
+    fun resolveBaseUnitPrice(unitPrice: Double, unitMultiplier: Double): Double {
+        if (!unitPrice.isFinite() || unitPrice <= 0.0) return 0.0
+        val safeMult = preserveMultiplier(unitMultiplier)
+        if (abs(safeMult - 1.0) <= 1e-4) return preserveUnitPrice(unitPrice)
+        val divided = BigDecimal(java.lang.Double.toString(unitPrice))
+            .divide(BigDecimal(java.lang.Double.toString(safeMult)), MAX_UNIT_PRICE_DECIMALS, RoundingMode.HALF_UP)
+            .stripTrailingZeros()
+            .toDouble()
+        return if (divided <= 0.0 || abs(divided) < 1e-12) 0.0 else divided
+    }
+
+    fun calculateLineTotal(qty: Double, unitPrice: Double): Double {
+        if (!qty.isFinite() || !unitPrice.isFinite()) return 0.0
+        val safeQty = qty.coerceAtLeast(0.0)
+        val safePrice = unitPrice.coerceAtLeast(0.0)
+        if (safeQty == 0.0 || safePrice == 0.0) return 0.0
+        val total = BigDecimal(java.lang.Double.toString(safeQty))
+            .multiply(BigDecimal(java.lang.Double.toString(safePrice)))
+            .setScale(2, RoundingMode.HALF_UP)
+            .toDouble()
+        return if (abs(total) < 1e-9) 0.0 else total
+    }
+
+    fun calculateLineTotalFromBaseQty(baseQty: Double, unitMultiplier: Double, unitPrice: Double): Double {
+        if (!baseQty.isFinite() || !unitPrice.isFinite()) return 0.0
+        val safeBase = baseQty.coerceAtLeast(0.0)
+        val safePrice = unitPrice.coerceAtLeast(0.0)
+        if (safeBase == 0.0 || safePrice == 0.0) return 0.0
+        val safeMult = preserveMultiplier(unitMultiplier)
+        if (abs(safeMult - 1.0) <= 1e-4) {
+            return calculateLineTotal(safeBase, safePrice)
+        }
+        val total = BigDecimal(java.lang.Double.toString(safeBase))
+            .multiply(BigDecimal(java.lang.Double.toString(safePrice)))
+            .divide(BigDecimal(java.lang.Double.toString(safeMult)), 2, RoundingMode.HALF_UP)
+            .toDouble()
+        return if (abs(total) < 1e-9) 0.0 else total
+    }
+
+    fun shortBaseUnitLabel(baseUnitType: String): String {
+        val clean = baseUnitType.trim().ifBlank { "pcs" }
+        return if (clean.equals("piece", ignoreCase = true) || clean.equals("pieces", ignoreCase = true)) {
+            "pcs"
+        } else {
+            clean
+        }
+    }
+
+    fun formatQtyWithBase(
+        qty: Double,
+        unitType: String,
+        unitMultiplier: Double = 1.0,
+        baseUnitType: String = "",
+        explicitBaseQty: Double? = null
+    ): String {
+        val cleanUnit = unitType.trim().ifBlank { "pcs" }
+        val mult = preserveMultiplier(unitMultiplier)
+        val cleanBase = baseUnitType.trim().ifBlank { cleanUnit }
+        val baseShort = shortBaseUnitLabel(cleanBase)
+        val baseQty = roundQty(explicitBaseQty ?: calculateBaseQty(qty, mult))
+        if (abs(mult - 1.0) <= 1e-4 || cleanUnit.equals(cleanBase, ignoreCase = true)) {
+            return "${StockOutAccountingHelper.formatCleanQty(qty)} $cleanUnit"
+        }
+        if (mult > 1.0 + 1e-4 && !StockOutAccountingHelper.allowsDecimalQuantity(cleanUnit)) {
+            val wholePacks = kotlin.math.floor((baseQty + 1e-4) / mult).toLong().coerceAtLeast(0L)
+            val remBase = roundQty((baseQty - wholePacks * mult).coerceAtLeast(0.0))
+            val baseTotalStr = StockOutAccountingHelper.formatCleanQty(baseQty)
+            return when {
+                wholePacks > 0L && remBase <= 0.0005 -> "$wholePacks $cleanUnit ($baseTotalStr $baseShort)"
+                wholePacks > 0L -> "$wholePacks $cleanUnit + ${StockOutAccountingHelper.formatCleanQty(remBase)} $baseShort ($baseTotalStr $baseShort)"
+                else -> "$baseTotalStr $baseShort"
+            }
+        }
+        val unitQtyStr = StockOutAccountingHelper.formatCleanQty(qty)
+        val baseQtyStr = StockOutAccountingHelper.formatCleanQty(baseQty)
+        return "$unitQtyStr $cleanUnit ($baseQtyStr $baseShort)"
+    }
+
+    fun formatLineQtyDisplay(
+        qty: Double,
+        line: StockTransferItemLine,
+        useBaseQty: Double? = null
+    ): String = formatQtyWithBase(
+        qty = qty,
+        unitType = line.unitType,
+        unitMultiplier = line.effectiveUnitMultiplier(),
+        baseUnitType = line.effectiveBaseUnitType(),
+        explicitBaseQty = useBaseQty
+    )
+
+    fun formatShortQtyLabel(line: StockTransferItemLine): String {
+        val baseShort = line.effectiveBaseShortQty()
+        if (!line.isMultiUnitLine()) {
+            return "${StockOutAccountingHelper.formatCleanQty(line.shortQty)} ${line.unitType} short"
+        }
+        val text = formatQtyWithBase(
+            qty = line.shortQty,
+            unitType = line.unitType,
+            unitMultiplier = line.effectiveUnitMultiplier(),
+            baseUnitType = line.effectiveBaseUnitType(),
+            explicitBaseQty = baseShort
+        )
+        return "$text short"
+    }
+
+    fun formatUnitPrice(value: Double, maxDecimals: Int = MAX_UNIT_PRICE_DECIMALS): String {
+        if (!value.isFinite() || value <= 0.0) return "0.00"
+        val safeMax = maxDecimals.coerceIn(2, MAX_UNIT_PRICE_DECIMALS)
+        val bd = BigDecimal(java.lang.Double.toString(value))
+        val bounded = if (bd.scale() > safeMax) {
+            bd.setScale(safeMax, RoundingMode.HALF_UP)
+        } else {
+            bd
+        }
+        val stripped = bounded.stripTrailingZeros()
+        val finalBd = if (stripped.scale() < 2) {
+            stripped.setScale(2, RoundingMode.UNNECESSARY)
+        } else {
+            stripped
+        }
+        return finalBd.toPlainString()
+    }
 
     fun formatRupees(amount: Double): String {
         val rounded = roundMoney(amount)
@@ -259,14 +474,21 @@ object StockTransferEngine {
         val arr = JSONArray()
         for (line in items) {
             val obj = JSONObject()
+            val mult = preserveMultiplier(line.effectiveUnitMultiplier())
+            val baseUnit = line.effectiveBaseUnitType()
             obj.put("lineId", line.lineId)
             obj.put("productId", line.productId)
             obj.put("productName", line.productName)
             obj.put("unitType", line.unitType)
+            obj.put("baseUnitType", baseUnit)
+            obj.put("unitMultiplier", mult)
             obj.put("sentQty", roundQty(line.sentQty))
             obj.put("receivedQty", roundQty(line.receivedQty))
             obj.put("shortQty", roundQty(line.shortQty))
-            obj.put("unitPrice", roundMoney(line.unitPrice))
+            obj.put("baseSentQty", roundQty(line.effectiveBaseSentQty()))
+            obj.put("baseReceivedQty", roundQty(line.effectiveBaseReceivedQty()))
+            obj.put("baseShortQty", roundQty(line.effectiveBaseShortQty()))
+            obj.put("unitPrice", preserveUnitPrice(line.unitPrice))
             obj.put("sentTotal", roundMoney(line.sentTotal))
             obj.put("receivedTotal", roundMoney(line.receivedTotal))
             obj.put("shortTotal", roundMoney(line.shortTotal))
@@ -286,21 +508,55 @@ object StockTransferEngine {
                 val productId = obj.optString("productId").trim()
                 val productName = obj.optString("productName").trim()
                 val unitType = obj.optString("unitType").trim().ifBlank { "pcs" }
+                val baseUnitType = obj.optString("baseUnitType").trim().ifBlank { unitType }
+                val unitMultiplier = preserveMultiplier(obj.optDouble("unitMultiplier", 1.0))
                 val sentQty = roundQty(obj.optDouble("sentQty", 0.0))
                 val receivedQty = roundQty(obj.optDouble("receivedQty", sentQty))
-                val unitPrice = roundMoney(obj.optDouble("unitPrice", 0.0).coerceAtLeast(0.0))
+                val unitPrice = preserveUnitPrice(obj.optDouble("unitPrice", 0.0).coerceAtLeast(0.0))
                 val shortQty = roundQty((obj.optDouble("shortQty", sentQty - receivedQty)).coerceAtLeast(0.0))
-                val sentTotal = roundMoney(obj.optDouble("sentTotal", sentQty * unitPrice))
-                val receivedTotal = roundMoney(obj.optDouble("receivedTotal", receivedQty * unitPrice))
-                val shortTotal = roundMoney(obj.optDouble("shortTotal", shortQty * unitPrice))
+                val baseSentQty = if (obj.has("baseSentQty") && !obj.isNull("baseSentQty")) {
+                    roundQty(obj.optDouble("baseSentQty", 0.0))
+                } else {
+                    calculateBaseQty(sentQty, unitMultiplier)
+                }
+                val baseReceivedQty = if (obj.has("baseReceivedQty") && !obj.isNull("baseReceivedQty")) {
+                    roundQty(obj.optDouble("baseReceivedQty", 0.0))
+                } else {
+                    calculateBaseQty(receivedQty, unitMultiplier)
+                }
+                val baseShortQty = if (obj.has("baseShortQty") && !obj.isNull("baseShortQty")) {
+                    roundQty(obj.optDouble("baseShortQty", 0.0))
+                } else {
+                    calculateBaseQty(shortQty, unitMultiplier)
+                }
+                val sentTotal = if (obj.has("sentTotal") && !obj.isNull("sentTotal")) {
+                    roundMoney(obj.optDouble("sentTotal", 0.0))
+                } else {
+                    calculateLineTotal(sentQty, unitPrice)
+                }
+                val receivedTotal = if (obj.has("receivedTotal") && !obj.isNull("receivedTotal")) {
+                    roundMoney(obj.optDouble("receivedTotal", 0.0))
+                } else {
+                    calculateLineTotalFromBaseQty(baseReceivedQty, unitMultiplier, unitPrice)
+                }
+                val shortTotal = if (obj.has("shortTotal") && !obj.isNull("shortTotal")) {
+                    roundMoney(obj.optDouble("shortTotal", 0.0))
+                } else {
+                    calculateLineTotalFromBaseQty(baseShortQty, unitMultiplier, unitPrice)
+                }
                 out += StockTransferItemLine(
                     lineId = lineId,
                     productId = productId,
                     productName = productName,
                     unitType = unitType,
+                    baseUnitType = baseUnitType,
+                    unitMultiplier = unitMultiplier,
                     sentQty = sentQty,
                     receivedQty = receivedQty,
                     shortQty = shortQty,
+                    baseSentQty = baseSentQty,
+                    baseReceivedQty = baseReceivedQty,
+                    baseShortQty = baseShortQty,
                     unitPrice = unitPrice,
                     sentTotal = sentTotal,
                     receivedTotal = receivedTotal,
@@ -327,22 +583,34 @@ object StockTransferEngine {
             if (qty <= QTY_EPS) {
                 return "Quantity for ${line.productName} must be greater than 0."
             }
-            if (!StockOutAccountingHelper.allowsDecimalQuantity(product.unitType) &&
+            val effectiveUnit = line.unitType.trim().ifBlank { product.unitType.ifBlank { "pcs" } }
+            val multiplier = preserveMultiplier(
+                if (abs(line.unitMultiplier - 1.0) > 1e-4) line.unitMultiplier
+                else resolveUnitMultiplier(product, effectiveUnit)
+            )
+            if (!StockOutAccountingHelper.allowsDecimalQuantity(effectiveUnit) &&
                 abs(qty - qty.toLong()) > 1e-4
             ) {
-                return "Whole numbers only for ${line.productName} (${product.unitType})."
+                return "Whole numbers only for ${line.productName} ($effectiveUnit)."
+            }
+            val baseReq = calculateBaseQty(qty, multiplier)
+            if (!StockOutAccountingHelper.allowsDecimalQuantity(product.unitType) &&
+                abs(baseReq - baseReq.toLong()) > 1e-4
+            ) {
+                return "Whole ${product.unitType} required for ${line.productName}."
             }
             if (line.unitPrice < 0.0) {
                 return "Unit price for ${line.productName} cannot be negative."
             }
-            requestedByProduct[line.productId] = roundQty((requestedByProduct[line.productId] ?: 0.0) + qty)
+            requestedByProduct[line.productId] = roundQty((requestedByProduct[line.productId] ?: 0.0) + baseReq)
         }
         for ((productId, totalReq) in requestedByProduct) {
             val product = productsById[productId] ?: continue
             val available = roundQty(product.currentStock.coerceAtLeast(0.0))
             if (totalReq > available + 1e-4) {
                 val pName = product.nameEn.ifBlank { product.nameBn }.ifBlank { "Product" }
-                return "Insufficient stock for $pName (requested ${StockOutAccountingHelper.formatCleanQty(totalReq)}, available ${StockOutAccountingHelper.formatCleanQty(available)})."
+                val baseLabel = shortBaseUnitLabel(product.unitType)
+                return "Insufficient stock for $pName (requested ${StockOutAccountingHelper.formatCleanQty(totalReq)} $baseLabel, available ${StockOutAccountingHelper.formatCleanQty(available)} $baseLabel)."
             }
         }
         return null
@@ -413,7 +681,8 @@ object StockTransferEngine {
     fun buildReceiveDraftResult(
         transfer: StockTransfer,
         receivedQtyByLineId: Map<String, Double>,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        receivedBaseQtyByLineId: Map<String, Double> = emptyMap()
     ): ReceiveTransferDraftResult {
         val sourceLines = itemsFromJson(transfer.itemsJson)
         if (sourceLines.isEmpty()) {
@@ -433,70 +702,140 @@ object StockTransferEngine {
         var shortSum = 0.0
 
         for (line in sourceLines) {
-            val rawRec = receivedQtyByLineId[line.lineId] ?: line.sentQty
-            val recQty = roundQty(rawRec)
-            if (rawRec < -0.0001) {
-                return ReceiveTransferDraftResult(
-                    finalizedLines = emptyList(),
-                    receivedTotalAmount = 0.0,
-                    shortTotalAmount = 0.0,
-                    shortages = emptyList(),
-                    isValid = false,
-                    errorMessage = "Received quantity for ${line.productName} cannot be negative."
-                )
-            }
-            if (recQty > line.sentQty + 1e-4) {
-                return ReceiveTransferDraftResult(
-                    finalizedLines = emptyList(),
-                    receivedTotalAmount = 0.0,
-                    shortTotalAmount = 0.0,
-                    shortages = emptyList(),
-                    isValid = false,
-                    errorMessage = "Received quantity for ${line.productName} cannot exceed sent quantity (${StockOutAccountingHelper.formatCleanQty(line.sentQty)})."
-                )
-            }
-            if (!StockOutAccountingHelper.allowsDecimalQuantity(line.unitType) &&
-                abs(recQty - recQty.toLong()) > 1e-4
-            ) {
-                return ReceiveTransferDraftResult(
-                    finalizedLines = emptyList(),
-                    receivedTotalAmount = 0.0,
-                    shortTotalAmount = 0.0,
-                    shortages = emptyList(),
-                    isValid = false,
-                    errorMessage = "Whole numbers only for ${line.productName} (${line.unitType})."
-                )
+            val multiplier = line.effectiveUnitMultiplier()
+            val baseUnit = line.effectiveBaseUnitType()
+            val baseSentQty = line.effectiveBaseSentQty()
+            val hasExplicitBase = receivedBaseQtyByLineId.containsKey(line.lineId)
+
+            val clampedUnitRec: Double
+            val unitShortQty: Double
+            val clampedBaseRec: Double
+            val baseShortQty: Double
+            val sentTotal = calculateLineTotal(line.sentQty, line.unitPrice)
+            val recTotal: Double
+
+            if (hasExplicitBase) {
+                val rawBaseRec = receivedBaseQtyByLineId[line.lineId] ?: baseSentQty
+                val recBaseQty = roundQty(rawBaseRec)
+                if (rawBaseRec < -0.0001) {
+                    return ReceiveTransferDraftResult(
+                        finalizedLines = emptyList(),
+                        receivedTotalAmount = 0.0,
+                        shortTotalAmount = 0.0,
+                        shortages = emptyList(),
+                        isValid = false,
+                        errorMessage = "Received quantity for ${line.productName} cannot be negative."
+                    )
+                }
+                if (recBaseQty > baseSentQty + 1e-4) {
+                    return ReceiveTransferDraftResult(
+                        finalizedLines = emptyList(),
+                        receivedTotalAmount = 0.0,
+                        shortTotalAmount = 0.0,
+                        shortages = emptyList(),
+                        isValid = false,
+                        errorMessage = "Received quantity for ${line.productName} cannot exceed sent quantity (${formatLineQtyDisplay(line.sentQty, line)})."
+                    )
+                }
+                if (!StockOutAccountingHelper.allowsDecimalQuantity(baseUnit) &&
+                    abs(recBaseQty - recBaseQty.toLong()) > 1e-4
+                ) {
+                    return ReceiveTransferDraftResult(
+                        finalizedLines = emptyList(),
+                        receivedTotalAmount = 0.0,
+                        shortTotalAmount = 0.0,
+                        shortages = emptyList(),
+                        isValid = false,
+                        errorMessage = "Whole numbers only for ${line.productName} ($baseUnit)."
+                    )
+                }
+
+                clampedBaseRec = min(recBaseQty, baseSentQty)
+                baseShortQty = roundQty((baseSentQty - clampedBaseRec).coerceAtLeast(0.0))
+                clampedUnitRec = if (abs(multiplier - 1.0) <= 1e-4) {
+                    clampedBaseRec
+                } else {
+                    roundQty(clampedBaseRec / multiplier)
+                }
+                unitShortQty = if (abs(multiplier - 1.0) <= 1e-4) {
+                    baseShortQty
+                } else {
+                    roundQty((line.sentQty - clampedUnitRec).coerceAtLeast(0.0))
+                }
+                recTotal = calculateLineTotalFromBaseQty(clampedBaseRec, multiplier, line.unitPrice)
+            } else {
+                val rawRec = receivedQtyByLineId[line.lineId] ?: line.sentQty
+                val recQty = roundQty(rawRec)
+                if (rawRec < -0.0001) {
+                    return ReceiveTransferDraftResult(
+                        finalizedLines = emptyList(),
+                        receivedTotalAmount = 0.0,
+                        shortTotalAmount = 0.0,
+                        shortages = emptyList(),
+                        isValid = false,
+                        errorMessage = "Received quantity for ${line.productName} cannot be negative."
+                    )
+                }
+                if (recQty > line.sentQty + 1e-4) {
+                    return ReceiveTransferDraftResult(
+                        finalizedLines = emptyList(),
+                        receivedTotalAmount = 0.0,
+                        shortTotalAmount = 0.0,
+                        shortages = emptyList(),
+                        isValid = false,
+                        errorMessage = "Received quantity for ${line.productName} cannot exceed sent quantity (${formatLineQtyDisplay(line.sentQty, line)})."
+                    )
+                }
+                if (!StockOutAccountingHelper.allowsDecimalQuantity(line.unitType) &&
+                    abs(recQty - recQty.toLong()) > 1e-4
+                ) {
+                    return ReceiveTransferDraftResult(
+                        finalizedLines = emptyList(),
+                        receivedTotalAmount = 0.0,
+                        shortTotalAmount = 0.0,
+                        shortages = emptyList(),
+                        isValid = false,
+                        errorMessage = "Whole numbers only for ${line.productName} (${line.unitType})."
+                    )
+                }
+
+                clampedUnitRec = min(recQty, line.sentQty)
+                unitShortQty = roundQty((line.sentQty - clampedUnitRec).coerceAtLeast(0.0))
+                clampedBaseRec = calculateBaseQty(clampedUnitRec, multiplier)
+                baseShortQty = roundQty((baseSentQty - clampedBaseRec).coerceAtLeast(0.0))
+                recTotal = calculateLineTotal(clampedUnitRec, line.unitPrice)
             }
 
-            val clampedRec = min(recQty, line.sentQty)
-            val shortQty = roundQty((line.sentQty - clampedRec).coerceAtLeast(0.0))
-            val sentTotal = roundMoney(line.sentQty * line.unitPrice)
-            val recTotal = roundMoney(clampedRec * line.unitPrice)
             val shortTotal = roundMoney((sentTotal - recTotal).coerceAtLeast(0.0))
-
             receivedSum += recTotal
             shortSum += shortTotal
 
             finalized += line.copy(
-                receivedQty = clampedRec,
-                shortQty = shortQty,
+                baseUnitType = baseUnit,
+                unitMultiplier = multiplier,
+                receivedQty = clampedUnitRec,
+                shortQty = unitShortQty,
+                baseSentQty = baseSentQty,
+                baseReceivedQty = clampedBaseRec,
+                baseShortQty = baseShortQty,
                 sentTotal = sentTotal,
                 receivedTotal = recTotal,
                 shortTotal = shortTotal
             )
 
-            if (shortQty > 0.0005) {
+            if (baseShortQty > 0.0005) {
+                val baseUnitPrice = resolveBaseUnitPrice(line.unitPrice, multiplier)
                 shortages += Shop2ShortageItem(
                     id = shortageIdForLine(transfer.id, line.lineId),
                     transferId = transfer.id,
                     transferNumber = transfer.transferNumber,
                     productId = line.productId,
                     productName = line.productName,
-                    unitType = line.unitType,
-                    sentQty = line.sentQty,
-                    receivedQty = clampedRec,
-                    shortQty = shortQty,
-                    unitPrice = line.unitPrice,
+                    unitType = baseUnit,
+                    sentQty = baseSentQty,
+                    receivedQty = clampedBaseRec,
+                    shortQty = baseShortQty,
+                    unitPrice = baseUnitPrice,
                     lossAmount = shortTotal,
                     resolutionStatus = Shop2ShortageResolution.PENDING,
                     resolutionNote = "",
@@ -883,17 +1222,21 @@ object StockTransferEngine {
         sb.appendLine("${if (isBn) "স্ট্যাটাস:" else "Status:"} $statusText")
         sb.appendLine("--------------------------------")
         lines.forEachIndexed { idx, line ->
-            val sentQtyStr = StockOutAccountingHelper.formatCleanQty(line.sentQty)
             val isRec = transfer.status.equals(StockTransferStatus.RECEIVED, ignoreCase = true)
-            if (isRec && line.shortQty > 0.0005) {
-                val recQtyStr = StockOutAccountingHelper.formatCleanQty(line.receivedQty)
-                val shortQtyStr = StockOutAccountingHelper.formatCleanQty(line.shortQty)
+            if (isRec && line.effectiveBaseShortQty() > 0.0005) {
+                val sentStr = formatLineQtyDisplay(line.sentQty, line, useBaseQty = line.effectiveBaseSentQty())
+                val recStr = formatLineQtyDisplay(line.receivedQty, line, useBaseQty = line.effectiveBaseReceivedQty())
+                val shortStr = formatShortQtyLabel(line)
                 sb.appendLine("${idx + 1}. ${line.productName}")
-                sb.appendLine("   Sent $sentQtyStr ${line.unitType} • Rec $recQtyStr ${line.unitType} (Short $shortQtyStr) × ₹${formatRupees(line.unitPrice)} = ₹${formatRupees(line.receivedTotal)}")
+                sb.appendLine("   Sent $sentStr • Rec $recStr ($shortStr) × ₹${formatUnitPrice(line.unitPrice)} = ₹${formatRupees(line.receivedTotal)}")
             } else {
-                val qtyStr = if (isRec) StockOutAccountingHelper.formatCleanQty(line.receivedQty) else sentQtyStr
+                val qtyStr = if (isRec) {
+                    formatLineQtyDisplay(line.receivedQty, line, useBaseQty = line.effectiveBaseReceivedQty())
+                } else {
+                    formatLineQtyDisplay(line.sentQty, line, useBaseQty = line.effectiveBaseSentQty())
+                }
                 val lineTot = if (isRec) line.receivedTotal else line.sentTotal
-                sb.appendLine("${idx + 1}. ${line.productName} — $qtyStr ${line.unitType} × ₹${formatRupees(line.unitPrice)} = ₹${formatRupees(lineTot)}")
+                sb.appendLine("${idx + 1}. ${line.productName} — $qtyStr × ₹${formatUnitPrice(line.unitPrice)} = ₹${formatRupees(lineTot)}")
             }
         }
         sb.appendLine("--------------------------------")

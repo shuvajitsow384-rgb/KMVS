@@ -299,12 +299,60 @@ object VoiceAliasStore {
     fun applyRemoteAliases(context: Context, remote: Map<String, VoiceAliasEntry>) {
         val appContext = context.applicationContext
         init(appContext)
-        val trimmed = remote.values
+        val merged = if (com.example.ui.screens.StorePreferences.isDefaultDbMigrationPending(appContext) || remote.isEmpty()) {
+            // Protect local aliases while (default) DB migration upload is pending or remote is still empty
+            val combined = LinkedHashMap<String, VoiceAliasEntry>(_aliases.value)
+            combined.putAll(remote)
+            combined
+        } else {
+            remote
+        }
+        val trimmed = merged.values
             .sortedByDescending { it.updatedAtMs }
             .take(MAX_LOCAL_ALIASES)
             .associateBy { it.id }
         _aliases.value = trimmed
         writeLocalCache(appContext, trimmed)
+    }
+
+    suspend fun repushAllLocalAliasesToCloud(context: Context): Result<Int> {
+        val appContext = context.applicationContext
+        init(appContext)
+        val localEntries = _aliases.value.values.toList()
+        if (localEntries.isEmpty()) return Result.success(0)
+        val firestore = getAuthenticatedFirestoreOrNull(appContext)
+            ?: return Result.failure(IllegalStateException("Not authenticated for voice alias sync"))
+        return try {
+            var uploaded = 0
+            for (chunk in localEntries.chunked(100)) {
+                val batch = firestore.batch()
+                var chunkOps = 0
+                for (entry in chunk) {
+                    val built = buildCloudPayload(
+                        rawPhrase = entry.displayPhrase.ifBlank { entry.phraseNormalized },
+                        productId = entry.productId,
+                        productName = entry.productName,
+                        useCount = entry.useCount
+                    ) ?: continue
+                    batch.set(
+                        firestore.collection(COLLECTION_VOICE_ALIASES).document(built.first),
+                        built.second,
+                        com.google.firebase.firestore.SetOptions.merge()
+                    )
+                    chunkOps++
+                }
+                if (chunkOps > 0) {
+                    batch.commit().await()
+                    uploaded += chunkOps
+                }
+            }
+            Result.success(uploaded)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "repushAllLocalAliasesToCloud failed: ${e.message}")
+            Result.failure(e)
+        }
     }
 
     fun clearSessionOnSignOut(context: Context) {

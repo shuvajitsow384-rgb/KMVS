@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -64,6 +65,8 @@ import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.adaptiveDialogSurface
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
+import com.example.util.CustomerFormValidator
+import com.example.util.CustomerPhonePhotoStatus
 import java.util.UUID
 
 @Composable
@@ -73,7 +76,9 @@ fun SelectCustomerDialog(
     onSelectCustomer: (Customer) -> Unit,
     onAddNewCustomer: (Customer) -> Unit,
     onDismissRequest: () -> Unit,
-    customerBalances: Map<String, Double>? = null
+    customerBalances: Map<String, Double>? = null,
+    isAdmin: Boolean = true,
+    onAddNewCustomerWithDue: ((customer: Customer, openingDue: Double, openingDueNote: String, proofPhotoUri: String) -> Unit)? = null
 ) {
     val isBn = LanguageManager.isBengali
     var searchQuery by remember { mutableStateOf("") }
@@ -89,13 +94,22 @@ fun SelectCustomerDialog(
 
     if (showAddDialog) {
         AddCustomerModal(
+            isAdmin = isAdmin,
             onDismissRequest = { showAddDialog = false },
             onSaveCustomer = { newCust ->
                 onAddNewCustomer(newCust)
                 onSelectCustomer(newCust)
                 showAddDialog = false
                 onDismissRequest()
-            }
+            },
+            onSaveCustomerWithDue = if (onAddNewCustomerWithDue != null) {
+                { newCust, openingDue, note, proofUri ->
+                    onAddNewCustomerWithDue(newCust, openingDue, note, proofUri)
+                    onSelectCustomer(newCust.copy(balance = openingDue))
+                    showAddDialog = false
+                    onDismissRequest()
+                }
+            } else null
         )
     }
 
@@ -279,13 +293,23 @@ fun SelectCustomerDialog(
 @Composable
 fun AddCustomerModal(
     onDismissRequest: () -> Unit,
-    onSaveCustomer: (Customer) -> Unit
+    onSaveCustomer: (Customer) -> Unit,
+    isAdmin: Boolean = true,
+    onSaveCustomerWithDue: ((customer: Customer, openingDue: Double, openingDueNote: String, proofPhotoUri: String) -> Unit)? = null
 ) {
     val isBn = LanguageManager.isBengali
     var name by remember { mutableStateOf("") }
     var phone by remember { mutableStateOf("") }
+    var photoUri by remember { mutableStateOf("") }
     var previousBalance by remember { mutableStateOf("") }
+    var previousDueNote by remember { mutableStateOf("") }
+    var proofPhotoUri by remember { mutableStateOf("") }
     var creditLimitText by remember { mutableStateOf("") }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    val phonePhotoStatus = CustomerFormValidator.evaluatePhonePhotoStatus(phone, photoUri, isAdmin)
+    val parsedDue = remember(previousBalance) { CustomerFormValidator.parsePreviousDue(previousBalance) }
+    val showDueDetails = (parsedDue ?: 0.0) > 0.005
 
     val creditPresets = listOf(
         "₹1,000" to "1000",
@@ -336,16 +360,63 @@ fun AddCustomerModal(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(12.dp))
+
+                if (errorMessage != null) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("pos_add_customer_error")
+                    ) {
+                        Text(
+                            text = errorMessage ?: "",
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+
+                if (phonePhotoStatus == CustomerPhonePhotoStatus.ADMIN_WARNING_MISSING_BOTH) {
+                    AdminMissingPhonePhotoWarningBanner(
+                        message = if (isBn) {
+                            "সতর্কতা: মোবাইল নম্বর বা ছবি দেওয়া হয়নি। শনাক্তকরণের জন্য ছবি যোগ করা ভালো — তবে আপনি তবুও সেভ করতে পারবেন।"
+                        } else {
+                            "Warning: No mobile number or photo added. Adding a photo is recommended for identification — you can still save as Admin."
+                        }
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+
+                CustomerAvatarPhotoPicker(
+                    photoUri = photoUri,
+                    phonePhotoStatus = phonePhotoStatus,
+                    isBn = isBn,
+                    onPhotoChange = {
+                        photoUri = it
+                        errorMessage = null
+                    },
+                    testTagPrefix = "pos_customer_photo"
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
 
                 // Customer Name
                 OutlinedTextField(
                     value = name,
-                    onValueChange = { name = it },
+                    onValueChange = {
+                        name = it
+                        errorMessage = null
+                    },
                     label = { Text(if (isBn) "গ্রাহকের নাম *" else "Customer Name *") },
                     shape = RoundedCornerShape(12.dp),
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pos_customer_name_input")
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -353,12 +424,26 @@ fun AddCustomerModal(
                 // Mobile Number
                 OutlinedTextField(
                     value = phone,
-                    onValueChange = { phone = it },
+                    onValueChange = {
+                        phone = it
+                        errorMessage = null
+                    },
                     label = { Text(if (isBn) "মোবাইল নম্বর" else "Mobile Number") },
+                    supportingText = {
+                        Text(
+                            if (isAdmin) {
+                                if (isBn) "ঐচ্ছিক — না দিলে সতর্কতা দেখাবে" else "Optional — photo recommended if blank"
+                            } else {
+                                if (isBn) "ছবি যোগ করলে মোবাইল নম্বর ঐচ্ছিক" else "Optional if you add a customer photo"
+                            }
+                        )
+                    },
                     shape = RoundedCornerShape(12.dp),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pos_customer_phone_input")
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
@@ -366,13 +451,49 @@ fun AddCustomerModal(
                 // Previous Balance / Due
                 OutlinedTextField(
                     value = previousBalance,
-                    onValueChange = { previousBalance = it },
+                    onValueChange = {
+                        previousBalance = it
+                        errorMessage = null
+                    },
                     label = { Text(if (isBn) "পূর্বের বাকি / ব্যালেন্স (₹)" else "Previous Balance / Due (₹)") },
+                    placeholder = { Text("0") },
                     shape = RoundedCornerShape(12.dp),
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("pos_customer_previous_due_input")
                 )
+
+                AnimatedVisibility(visible = showDueDetails) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = previousDueNote,
+                            onValueChange = { previousDueNote = it },
+                            label = { Text(if (isBn) "পূর্বের বাকির নোট (ঐচ্ছিক)" else "Previous Due Note (Optional)") },
+                            placeholder = {
+                                Text(if (isBn) "যেমন: পুরোনো খাতার বাকি" else "e.g., Old paper khata balance")
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("pos_customer_previous_due_note_input")
+                        )
+
+                        PreviousDueProofPhotoSection(
+                            proofPhotoUri = proofPhotoUri,
+                            isBn = isBn,
+                            onProofPhotoChange = { proofPhotoUri = it },
+                            testTagPrefix = "pos_previous_due_proof"
+                        )
+                    }
+                }
 
                 Spacer(modifier = Modifier.height(10.dp))
 
@@ -435,27 +556,54 @@ fun AddCustomerModal(
 
                     Button(
                         onClick = {
-                            if (name.isNotBlank()) {
-                                val balanceVal = previousBalance.toDoubleOrNull() ?: 0.0
-                                val limitVal = creditLimitText.toDoubleOrNull() ?: 5000.0
-                                val normalizedPhone = com.example.util.CustomerNotificationService.normalizePhoneNumber(phone) ?: phone.trim()
-                                val newCust = Customer(
-                                    id = UUID.randomUUID().toString(),
-                                    name = name.trim(),
-                                    phone = normalizedPhone,
-                                    balance = balanceVal,
-                                    creditLimit = limitVal
+                            val validation = CustomerFormValidator.validateNewCustomer(
+                                name = name,
+                                phone = phone,
+                                photoUri = photoUri,
+                                previousDueText = previousBalance,
+                                previousDueNote = previousDueNote,
+                                isAdmin = isAdmin,
+                                isBn = isBn
+                            )
+                            if (!validation.isValid) {
+                                errorMessage = validation.errorMessage
+                                return@Button
+                            }
+                            val openingDue = validation.parsedPreviousDue
+                            val limitVal = creditLimitText.toDoubleOrNull() ?: 5000.0
+                            val normalizedPhone = if (phone.isBlank()) {
+                                ""
+                            } else {
+                                com.example.util.CustomerNotificationService.normalizePhoneNumber(phone) ?: phone.trim()
+                            }
+                            val newCust = Customer(
+                                id = UUID.randomUUID().toString(),
+                                name = name.trim(),
+                                phone = normalizedPhone,
+                                balance = if (onSaveCustomerWithDue != null) 0.0 else openingDue,
+                                photoUri = photoUri,
+                                creditLimit = limitVal,
+                                dontSendSms = normalizedPhone.isBlank()
+                            )
+                            if (onSaveCustomerWithDue != null) {
+                                onSaveCustomerWithDue(
+                                    newCust,
+                                    openingDue,
+                                    validation.normalizedDueNote,
+                                    if (openingDue > 0.005) proofPhotoUri else ""
                                 )
+                            } else {
                                 onSaveCustomer(newCust)
                             }
                         },
-                        enabled = name.isNotBlank(),
                         shape = RoundedCornerShape(12.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = appColors.primaryButtonBg,
                             contentColor = Color.White
                         ),
-                        modifier = if (tabletWidth) Modifier.heightIn(min = TABLET_MIN_TOUCH_TARGET) else Modifier
+                        modifier = Modifier
+                            .then(if (tabletWidth) Modifier.heightIn(min = TABLET_MIN_TOUCH_TARGET) else Modifier)
+                            .testTag("pos_save_customer_button")
                     ) {
                         Text(if (isBn) "সংরক্ষণ ও নির্বাচন" else "Save & Select", fontWeight = FontWeight.Bold, fontSize = adaptiveBodySize(14.sp))
                     }

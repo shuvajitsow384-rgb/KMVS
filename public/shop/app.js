@@ -1,8 +1,9 @@
 import {
   collection, doc, query, where
 } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
-import { DATABASE_ID, db, firebaseConfig } from "/shop/firebase-config.js";
+import { DATABASE_ID, db, firebaseConfig, restConfig } from "/shop/firebase-config.js";
 import { initReadCounterDebugFooter, trackedGetDoc, trackedGetDocs } from "/shop/firestore-reads.js";
+import { fetchDocWithRestFallback, fetchVisibleCatalogWithRestFallback } from "/shared/firestore-rest.js";
 import {
   SHOP_STRINGS as STRINGS, computeCartSavings, computeCartSummary, computeLineSubtotal,
   computeOptionDiscount, findMatchingPurchaseOption, formatErrorDetail, formatLooseQtyLabel, fromSmallIntUnits,
@@ -1278,11 +1279,14 @@ function applyStoreProfileData(s) {
 
 async function fetchStoreProfile() {
   try {
-    const snap = await withTimeout(
-      trackedGetDoc(doc(db, "store_settings", "main_store_profile"), "store_settings"),
-      LOAD_TIMEOUT_MS,
-      "Store profile"
-    );
+    const snap = await fetchDocWithRestFallback({
+      sdkFetch: () => trackedGetDoc(doc(db, "store_settings", "main_store_profile"), "store_settings"),
+      restConfig,
+      pathSegments: ["store_settings", "main_store_profile"],
+      label: "Store profile",
+      sdkTimeoutMs: 7000,
+      restTimeoutMs: 9000
+    });
     if (snap.exists()) {
       applyStoreProfileData(snap.data() || {});
       return;
@@ -1302,11 +1306,14 @@ async function reconcileCartFromCatalog() {
   if (missingIds.length > 0) {
     await Promise.all(missingIds.map(async (pid) => {
       try {
-        const snap = await withTimeout(
-          trackedGetDoc(doc(db, "public_catalog", pid), "public_catalog"),
-          LOAD_TIMEOUT_MS,
-          `Product ${pid}`
-        );
+        const snap = await fetchDocWithRestFallback({
+          sdkFetch: () => trackedGetDoc(doc(db, "public_catalog", pid), "public_catalog"),
+          restConfig,
+          pathSegments: ["public_catalog", pid],
+          label: `Product ${pid}`,
+          sdkTimeoutMs: 7000,
+          restTimeoutMs: 9000
+        });
         if (snap.exists()) checkMap.set(pid, normalizeProductDoc(snap));
       } catch {
         const ex = state.cart.find((l) => l.productId === pid);
@@ -1327,11 +1334,13 @@ async function reconcileCartFromCatalog() {
 }
 
 async function fetchFullVisibleCatalogOnce() {
-  const snap = await withTimeout(
-    trackedGetDocs(query(collection(db, "public_catalog"), where("visible", "==", true)), "public_catalog"),
-    LOAD_TIMEOUT_MS,
-    "Catalog query"
-  );
+  const snap = await fetchVisibleCatalogWithRestFallback({
+    sdkFetch: () => trackedGetDocs(query(collection(db, "public_catalog"), where("visible", "==", true)), "public_catalog"),
+    restConfig,
+    label: "Catalog query",
+    sdkTimeoutMs: 8000,
+    restTimeoutMs: 12000
+  });
   const docs = snap.docs || [];
   return sortProductsBySortKey(docs.map(normalizeProductDoc).filter((p) => p.visible === true));
 }

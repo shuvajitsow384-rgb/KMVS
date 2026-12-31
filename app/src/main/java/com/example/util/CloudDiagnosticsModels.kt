@@ -134,24 +134,6 @@ object CloudDiagnosticsEvaluator {
         }
 
         if (!d.isCloudReachable) {
-            val rawLower = rawText.orEmpty().lowercase()
-            val isPermissionError = rawLower.contains("permission_denied") ||
-                rawLower.contains("missing or insufficient permissions") ||
-                rawLower.contains("permission denied")
-            if (isPermissionError && d.appCheckFailed) {
-                return CloudDiagnosticGuidance(
-                    kind = CloudDiagnosticGuidanceKind.CLOUD_UNREACHABLE,
-                    messageEn = "App Check attestation failed on this ${d.buildVariant.ifBlank { "local" }} build (${d.appCheckStatus}). Register the Debug Token shown below in Firebase Console → App Check → Manage debug tokens, or disable App Check enforcement for Cloud Firestore.",
-                    messageBn = "এই ${d.buildVariant.ifBlank { "লোকাল" }} বিল্ডে App Check যাচাই ব্যর্থ হয়েছে (${d.appCheckStatus})। নিচের Debug Token-টি Firebase Console → App Check → Manage debug tokens-এ যোগ করুন অথবা Cloud Firestore-এর App Check enforcement বন্ধ করুন।"
-                )
-            }
-            if (isPermissionError && d.emailVerified == false && !d.signInProvider.equals("google.com", ignoreCase = true)) {
-                return CloudDiagnosticGuidance(
-                    kind = CloudDiagnosticGuidanceKind.CLOUD_UNREACHABLE,
-                    messageEn = "Firebase Auth token reports email_verified = false for ${d.authEmail}. Sign out and sign back in using the Google Sign-In button so Firestore receives a verified Google token.",
-                    messageBn = "${d.authEmail}-এর টোকেনে email_verified = false দেখাচ্ছে। সাইন আউট করে Google Sign-In বাটন দিয়ে আবার লগইন করুন।"
-                )
-            }
             val friendly = FirestoreSyncErrorHelper.classifyMessage(rawText, nowMillis)
             return CloudDiagnosticGuidance(
                 kind = CloudDiagnosticGuidanceKind.CLOUD_UNREACHABLE,

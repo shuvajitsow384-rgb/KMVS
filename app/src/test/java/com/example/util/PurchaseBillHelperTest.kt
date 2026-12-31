@@ -257,4 +257,53 @@ class PurchaseBillHelperTest {
         assertEquals(122.0, draft.billLines[0].newSellingPrice, 0.001)
         assertEquals("100", draft.billLines[0].unitCostInput)
     }
+
+    @Test
+    fun buildEditDraftState_preservesSavedCashPocketAndAddBackFromLedger() {
+        val purchaseId = "bill_cash_1"
+        val purchase = com.example.data.model.Purchase(
+            id = purchaseId,
+            datetime = 1_765_000_000_000L,
+            supplierId = "sup_1",
+            supplierName = "Munna",
+            totalAmount = 1000.0,
+            amountPaid = 800.0,
+            paidVia = "SPLIT (Cash ₹300 + UPI ₹500)",
+            dueAmount = 200.0,
+            paymentMode = "CREDIT",
+            cashPocket = "RESERVE"
+        )
+        val cashRows = listOf(
+            com.example.data.model.CashLedgerEntry(
+                id = "purch_pay_${purchaseId}_reserve",
+                pocket = "RESERVE",
+                direction = "OUT",
+                amount = 300.0,
+                type = "SUPPLIER_PAYMENT",
+                shiftId = "shift_1",
+                sourceRef = purchaseId
+            ),
+            com.example.data.model.CashLedgerEntry(
+                id = "purch_pay_${purchaseId}_bank",
+                pocket = "BANK",
+                direction = "OUT",
+                amount = 500.0,
+                type = "SUPPLIER_PAYMENT",
+                shiftId = "shift_1",
+                sourceRef = purchaseId
+            )
+        )
+        val draft = PurchaseBillHelper.buildEditDraftState(
+            purchase = purchase,
+            items = emptyList(),
+            products = emptyList(),
+            suppliers = listOf(Supplier(id = "sup_1", name = "Munna", balance = 200.0)),
+            cashLedgerEntries = cashRows,
+            activeShiftId = "shift_1"
+        )
+        assertEquals("RESERVE", draft.editingOriginalCashPocket)
+        assertEquals("RESERVE", draft.editingOriginalCashPocketFromLedger)
+        assertEquals(0.0, draft.editingOriginalDrawerAddBack, 0.001)
+        assertEquals(300.0, draft.editingOriginalReserveAddBack, 0.001)
+    }
 }

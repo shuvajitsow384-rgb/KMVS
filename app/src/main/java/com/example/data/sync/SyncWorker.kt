@@ -26,14 +26,14 @@ class SyncWorker(
         return try {
             QuotaCircuitBreaker.init(applicationContext)
             if (QuotaCircuitBreaker.isQuotaPaused(applicationContext)) {
-                Log.i(TAG, "SyncWorker skipped: Firebase Spark daily quota circuit breaker is paused until reset.")
-                return Result.success()
-            }
-            if (QuotaCircuitBreaker.remainingDailyBackgroundWrites(applicationContext) <= 0) {
-                Log.i(TAG, "SyncWorker skipped: daily background write budget already completed for today.")
+                Log.i(TAG, "SyncWorker skipped: Firebase Spark quota circuit breaker is paused until reset.")
                 return Result.success()
             }
             val repository = StoreRepository.getInstance(applicationContext)
+            if (!repository.isAutomaticBackgroundPushAllowed()) {
+                Log.i(TAG, "SyncWorker skipped: manual tablet Start required before migration upload.")
+                return Result.success()
+            }
             if (repository.countPendingLocalChanges() == 0) {
                 Log.i(TAG, "SyncWorker skipped: 0 pending local changes (0 Firestore reads used).")
                 return Result.success()

@@ -18,10 +18,18 @@ object SaleCostCalculator {
         val target = variantBarcode.trim()
         if (target.isEmpty()) return null
         val rec = ProductVariantParser.findMatchingRecord(product, variantBarcode = target) ?: return null
-        if (rec.costPrice > 0.0 && rec.costPrice.isFinite()) {
+        val qty = ProductVariantParser.resolveEffectivePackQty(product, rec)
+        val unscaledCost = VariantPackSizeHelper.isLikelyUnscaledCost(
+            enteredCost = rec.costPrice,
+            enteredSell = rec.unitPrice,
+            basePackQty = qty,
+            baseCostPrice = product.costPrice,
+            baseSellingPrice = product.sellingPrice
+        )
+        if (!unscaledCost && rec.costPrice > 0.0 && rec.costPrice.isFinite()) {
             return rec.costPrice
         }
-        return product.costPrice * rec.effectivePackQty()
+        return if (product.costPrice > 0.0) PosCartLogic.roundClean(product.costPrice * qty, 4) else rec.costPrice
     }
 
     fun resolveUnitCost(

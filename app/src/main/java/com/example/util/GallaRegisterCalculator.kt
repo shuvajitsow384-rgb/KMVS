@@ -17,6 +17,7 @@ import com.example.data.model.ReturnItem
 import com.example.data.model.Sale
 import com.example.data.model.SaleItem
 import com.example.data.model.SaleReturn
+import com.example.data.model.Supplier
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -69,6 +70,54 @@ data class MissingGallaCreditCandidate(
 data class ReconcileGallaCreditChoice(
     val candidate: MissingGallaCreditCandidate,
     val isCashGiven: Boolean = false
+)
+
+enum class OldRefundSource {
+    GALLA_MOVEMENT,
+    SUPPLIER_KHATA
+}
+
+data class OldSupplierRefundCandidate(
+    val id: String,
+    val source: OldRefundSource,
+    val amount: Double,
+    val datetimeMs: Long,
+    val title: String,
+    val note: String,
+    val pocketOrMode: String,
+    val reasonEn: String,
+    val reasonBn: String,
+    val rawId: String = ""
+)
+
+enum class BrokenRefundIssueKind {
+    WRONG_SIGN_OR_TYPE,
+    STALE_SUPPLIER_BALANCE,
+    MISSING_MONEY_LEG
+}
+
+data class BrokenSupplierRefundCandidate(
+    val supplierId: String,
+    val supplierName: String,
+    val refundEntryIds: List<String>,
+    val primaryEntryId: String,
+    val refundAmount: Double,
+    val datetimeMs: Long,
+    val note: String,
+    val currentType: String,
+    val resolvedPocket: String,
+    val currentBalance: Double,
+    val correctedBalance: Double,
+    val issueKinds: Set<BrokenRefundIssueKind>,
+    val needsTypeFix: Boolean,
+    val needsMoneyLegFix: Boolean,
+    val canCreateMoneyLeg: Boolean,
+    val defaultFixMoneyLeg: Boolean
+)
+
+data class SupplierRefundRepairSelection(
+    val candidate: BrokenSupplierRefundCandidate,
+    val applyMoneyLegFix: Boolean
 )
 
 data class GallaDrilldownItem(
@@ -2230,6 +2279,12 @@ object GallaRegisterCalculator {
                 }
                 val isManualCreditEntry = normType == "CREDIT_GIVEN" || normType == "DEBIT"
                 if (!isManualCreditEntry) return@filter false
+                val srcUpper = entry.cashSource.trim().uppercase(Locale.ROOT)
+                if (srcUpper == CustomerCreditCashSource.RESERVE.key ||
+                    srcUpper == CustomerCreditCashSource.NONE.key
+                ) {
+                    return@filter false
+                }
 
                 val alreadyInGalla = movementById.containsKey(entry.id) ||
                     movementByLinkedLedgerId.containsKey(entry.id) ||
@@ -2253,5 +2308,287 @@ object GallaRegisterCalculator {
             }
             .sortedByDescending { it.datetimeMs }
             .toList()
+    }
+
+    /**
+     * Strictly read-only scan for old supplier refund entries that are NOT yet atomically linked:
+     * 1) Active `CashDrawerMovement` rows with `type == "SUPPLIER_REFUND"` missing a linked `LedgerEntry`.
+     * 2) Active supplier `LedgerEntry` rows mentioning "refund" (or typed `SUPPLIER_REFUND`) missing
+     *    a linked `CashLedgerEntry`.
+     * Modifies NOTHING.
+     */
+    fun findOldSupplierRefundCandidates(
+        ledgerEntries: List<LedgerEntry>,
+        movements: List<CashDrawerMovement>,
+        cashLedgerEntries: List<CashLedgerEntry>,
+        suppliers: List<Supplier> = emptyList(),
+        reviewedCandidateIds: Set<String> = emptySet()
+    ): List<OldSupplierRefundCandidate> {
+        val cleanReviewedIds = reviewedCandidateIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        val activeLedgerById = ledgerEntries
+            .filter { !it.isDeleted && it.id.isNotBlank() }
+            .associateBy { it.id }
+        val linkedOldMovementIds = ledgerEntries
+            .asSequence()
+            .filter {
+                !it.isDeleted &&
+                    (it.partyType.equals("SUPPLIER", ignoreCase = true) || it.partyType.isBlank()) &&
+                    it.partyId.isNotBlank() &&
+                    it.referenceId.trim().startsWith("SUP_REF_LINKED_", ignoreCase = true)
+            }
+            .map { it.referenceId.trim().substring(15).trim() } // after "SUP_REF_LINKED_"
+            .filter { it.isNotEmpty() }
+            .toSet()
+        val suppliersById = suppliers.associateBy { it.id }
+        val activeCashSourceRefs = cashLedgerEntries
+            .asSequence()
+            .filter { !it.isDeleted && it.amount > 0.005 && it.sourceRef.isNotBlank() }
+            .map { it.sourceRef.trim() }
+            .toSet()
+        val activeMovementLinkedIds = movements
+            .asSequence()
+            .filter { !it.isDeleted }
+            .flatMap { mv ->
+                sequenceOf(mv.id.trim(), mv.linkedLedgerId.trim(), mv.sourceRef.trim())
+            }
+            .filter { it.isNotBlank() }
+            .toSet()
+
+        val results = mutableListOf<OldSupplierRefundCandidate>()
+
+        // 1) Old unlinked Galla SUPPLIER_REFUND movements
+        for (mv in movements.distinctBy { it.id }) {
+            if (mv.isDeleted || mv.amount <= 0.005) continue
+            if (!mv.type.trim().equals(MOVEMENT_SUPPLIER_REFUND, ignoreCase = true)) continue
+            val candidateId = "mv_${mv.id}"
+            if (candidateId in cleanReviewedIds || mv.id.trim() in cleanReviewedIds) continue
+            val linkedId = mv.linkedLedgerId.trim().ifBlank { mv.id.trim() }
+            val hasLinkedSupplierLedger = activeLedgerById[linkedId]?.let {
+                it.partyType.equals("SUPPLIER", ignoreCase = true) && it.partyId.isNotBlank()
+            } == true || activeLedgerById[mv.id.trim()]?.let {
+                it.partyType.equals("SUPPLIER", ignoreCase = true) && it.partyId.isNotBlank()
+            } == true || mv.id.trim() in linkedOldMovementIds
+            if (hasLinkedSupplierLedger) continue
+
+            val pocket = mv.pocket.trim().uppercase(Locale.ROOT).ifBlank { "DRAWER" }
+            results += OldSupplierRefundCandidate(
+                id = candidateId,
+                source = OldRefundSource.GALLA_MOVEMENT,
+                amount = BillDiscountCalculator.round2(mv.amount),
+                datetimeMs = mv.datetime,
+                title = mv.note.trim().ifBlank { "Supplier Refund (Galla)" },
+                note = mv.note.trim(),
+                pocketOrMode = pocket,
+                reasonEn = "No supplier Khata link",
+                reasonBn = "সাপ্লায়ার খাতায় যুক্ত নেই",
+                rawId = mv.id
+            )
+        }
+
+        // 2) Old supplier Khata entries mentioning "refund" (or SUPPLIER_REFUND) without cash_ledger link
+        for (entry in ledgerEntries.distinctBy { it.id }) {
+            if (entry.isDeleted || entry.amount <= 0.005) continue
+            val isSupplier = entry.partyType.equals("SUPPLIER", ignoreCase = true) || entry.partyType.isBlank()
+            if (!isSupplier) continue
+            val candidateId = "led_${entry.id}"
+            if (candidateId in cleanReviewedIds || entry.id.trim() in cleanReviewedIds) continue
+            val isRefundType = entry.type.trim().equals("SUPPLIER_REFUND", ignoreCase = true)
+            val mentionsRefund = entry.note.contains("refund", ignoreCase = true) ||
+                entry.note.contains("রিফান্ড", ignoreCase = true)
+            if (!isRefundType && !mentionsRefund) continue
+
+            val refTrim = entry.referenceId.trim()
+            val hasCashLedger = entry.id in activeCashSourceRefs ||
+                (refTrim.isNotBlank() && refTrim in activeCashSourceRefs)
+            val hasDrawerMovement = entry.id in activeMovementLinkedIds &&
+                entry.cashSource.equals(CashPocket.DRAWER.key, ignoreCase = true)
+            val linkedMvId = if (refTrim.startsWith("SUP_REF_LINKED_", ignoreCase = true)) {
+                refTrim.substring(15).trim()
+            } else {
+                ""
+            }
+            val isBalanceOnlyLinkedOld = linkedMvId.isNotEmpty() &&
+                (entry.id in activeMovementLinkedIds || linkedMvId in activeMovementLinkedIds)
+            if (hasCashLedger || hasDrawerMovement || isBalanceOnlyLinkedOld) continue
+
+            val supName = entry.partyName.trim().ifBlank {
+                suppliersById[entry.partyId]?.name?.trim().orEmpty()
+            }.ifBlank { "Supplier" }
+            val modeLabel = entry.cashSource.trim().uppercase(Locale.ROOT).ifBlank { "UNKNOWN" }
+            results += OldSupplierRefundCandidate(
+                id = candidateId,
+                source = OldRefundSource.SUPPLIER_KHATA,
+                amount = BillDiscountCalculator.round2(entry.amount),
+                datetimeMs = entry.datetime,
+                title = supName,
+                note = entry.note.trim().ifBlank { entry.type },
+                pocketOrMode = modeLabel,
+                reasonEn = "No money ledger link",
+                reasonBn = "টাকার লেজারে যুক্ত নেই",
+                rawId = entry.id
+            )
+        }
+
+        return results.sortedByDescending { it.datetimeMs }
+    }
+
+    /**
+     * Read-only detector for saved supplier refund records whose Khata entry type, supplier balance,
+     * or money pocket link is inconsistent (for example, saved as PAYMENT_MADE instead of SUPPLIER_REFUND,
+     * or leaving stored supplier balance stale like Advance ₹8230 instead of ₹7990).
+     * Modifies NOTHING.
+     */
+    fun findBrokenSupplierRefundCandidates(
+        suppliers: List<Supplier>,
+        ledgerEntries: List<LedgerEntry>,
+        movements: List<CashDrawerMovement>,
+        cashLedgerEntries: List<CashLedgerEntry>
+    ): List<BrokenSupplierRefundCandidate> {
+        val activeLedger = ledgerEntries.filter { !it.isDeleted && it.id.isNotBlank() }
+        val activeRefundMovementsByLink = HashMap<String, CashDrawerMovement>()
+        for (mv in movements) {
+            if (mv.isDeleted || !mv.type.trim().equals(MOVEMENT_SUPPLIER_REFUND, ignoreCase = true)) continue
+            if (mv.id.isNotBlank()) activeRefundMovementsByLink[mv.id.trim()] = mv
+            if (mv.linkedLedgerId.isNotBlank()) activeRefundMovementsByLink[mv.linkedLedgerId.trim()] = mv
+            if (mv.sourceRef.isNotBlank()) activeRefundMovementsByLink[mv.sourceRef.trim()] = mv
+        }
+        val activeRefundCashBySourceRef = HashMap<String, CashLedgerEntry>()
+        val anyActiveCashBySourceRef = HashMap<String, CashLedgerEntry>()
+        for (cl in cashLedgerEntries) {
+            if (cl.isDeleted || cl.amount <= 0.005 || cl.sourceRef.isBlank()) continue
+            val src = cl.sourceRef.trim()
+            anyActiveCashBySourceRef[src] = cl
+            if (cl.type.trim().equals(MOVEMENT_SUPPLIER_REFUND, ignoreCase = true)) {
+                activeRefundCashBySourceRef[src] = cl
+            }
+        }
+
+        fun normalizePocket(raw: String, noteLower: String): String {
+            val clean = raw.trim().uppercase(Locale.ROOT)
+            if (clean in setOf("DRAWER", "RESERVE", "BANK")) return clean
+            return when {
+                "upi" in noteLower || "bank" in noteLower || "gpay" in noteLower || "phonepe" in noteLower -> "BANK"
+                "reserve" in noteLower || "রিজার্ভ" in noteLower -> "RESERVE"
+                "drawer" in noteLower || "ড্রয়ার" in noteLower || "cash" in noteLower -> "DRAWER"
+                else -> ""
+            }
+        }
+
+        fun isRefundLedgerCandidate(entry: LedgerEntry): Boolean {
+            if (entry.type.trim().equals("SUPPLIER_REFUND", ignoreCase = true)) return true
+            if (entry.referenceId.trim().startsWith("SUP_REF_", ignoreCase = true)) return true
+            if (entry.id in activeRefundMovementsByLink || entry.id in activeRefundCashBySourceRef) return true
+            val upperType = entry.type.trim().uppercase(Locale.ROOT)
+            val isPaymentType = upperType in setOf("PAYMENT_MADE", "PAYMENT", "PURCHASE_EXTRA_PAID")
+            val isNotPurchaseRow = !entry.id.startsWith("purch_") &&
+                (entry.referenceId.isBlank() || entry.referenceId.trim().startsWith("SUP_PAY_", ignoreCase = true))
+            val mentionsRefund = entry.note.contains("refund", ignoreCase = true) ||
+                entry.note.contains("রিফান্ড", ignoreCase = true)
+            return isPaymentType && isNotPurchaseRow && mentionsRefund
+        }
+
+        val results = mutableListOf<BrokenSupplierRefundCandidate>()
+
+        for (supplier in suppliers) {
+            if (supplier.id.isBlank()) continue
+            val matchedEntries = activeLedger.filter {
+                SupplierKhataHelper.matchesSupplierLedgerEntry(supplier, it)
+            }
+            val refundEntries = matchedEntries.filter { isRefundLedgerCandidate(it) }
+            if (refundEntries.isEmpty()) continue
+
+            val typeFixIds = mutableSetOf<String>()
+            val moneyMissingIds = mutableSetOf<String>()
+            var resolvedPocketForPrimary = ""
+            var primaryEntry: LedgerEntry = refundEntries.maxByOrNull { it.datetime } ?: refundEntries.first()
+
+            for (entry in refundEntries) {
+                val isSupRefundType = entry.type.trim().equals("SUPPLIER_REFUND", ignoreCase = true)
+                val needsTypeFix = !isSupRefundType
+
+                val linkedMv = activeRefundMovementsByLink[entry.id]
+                val linkedCl = activeRefundCashBySourceRef[entry.id] ?: anyActiveCashBySourceRef[entry.id]
+                val pocket = normalizePocket(
+                    entry.cashSource.ifBlank { linkedMv?.pocket.orEmpty() }.ifBlank { linkedCl?.pocket.orEmpty() },
+                    entry.note.lowercase(Locale.US)
+                )
+                val isBalanceOnlyLinked = entry.referenceId.trim().startsWith("SUP_REF_LINKED_", ignoreCase = true)
+                val hasMoneyLeg = when {
+                    isBalanceOnlyLinked -> linkedMv != null || linkedCl != null
+                    pocket == "DRAWER" -> linkedMv != null
+                    pocket == "RESERVE" || pocket == "BANK" -> linkedCl != null
+                    else -> linkedMv != null || linkedCl != null
+                }
+                val needsMoneyFix = !isBalanceOnlyLinked && !hasMoneyLeg
+
+                if (needsTypeFix) typeFixIds += entry.id
+                if (needsMoneyFix) moneyMissingIds += entry.id
+                if (entry.id == primaryEntry.id || needsTypeFix) {
+                    if (needsTypeFix) primaryEntry = entry
+                    resolvedPocketForPrimary = pocket
+                }
+            }
+
+            if (resolvedPocketForPrimary.isBlank()) {
+                val linkedMv = activeRefundMovementsByLink[primaryEntry.id]
+                val linkedCl = activeRefundCashBySourceRef[primaryEntry.id] ?: anyActiveCashBySourceRef[primaryEntry.id]
+                resolvedPocketForPrimary = normalizePocket(
+                    primaryEntry.cashSource.ifBlank { linkedMv?.pocket.orEmpty() }.ifBlank { linkedCl?.pocket.orEmpty() },
+                    primaryEntry.note.lowercase(Locale.US)
+                )
+            }
+
+            val simulatedCorrected = matchedEntries.map { entry ->
+                if (entry.id in typeFixIds) entry.copy(type = "SUPPLIER_REFUND") else entry
+            }
+            val currentLiveBalance = com.example.utils.LedgerCalculator.calculateSupplierBalanceForEntries(matchedEntries)
+            val storedBalance = com.example.utils.LedgerCalculator.roundMoney(supplier.balance)
+            val correctedBalance = com.example.utils.LedgerCalculator.calculateSupplierBalanceForEntries(simulatedCorrected)
+
+            val balanceMismatch = abs(currentLiveBalance - correctedBalance) > 0.005 ||
+                abs(storedBalance - correctedBalance) > 0.005
+            val needsTypeFix = typeFixIds.isNotEmpty()
+            val needsMoneyLegFix = moneyMissingIds.isNotEmpty()
+
+            if (!needsTypeFix && !needsMoneyLegFix && !balanceMismatch) continue
+
+            val displayedCurrentBalance = if (abs(currentLiveBalance - correctedBalance) > 0.005) {
+                currentLiveBalance
+            } else {
+                storedBalance
+            }
+            val issues = linkedSetOf<BrokenRefundIssueKind>()
+            if (needsTypeFix) issues += BrokenRefundIssueKind.WRONG_SIGN_OR_TYPE
+            if (balanceMismatch) issues += BrokenRefundIssueKind.STALE_SUPPLIER_BALANCE
+            if (needsMoneyLegFix) issues += BrokenRefundIssueKind.MISSING_MONEY_LEG
+
+            val canCreateMoneyLeg = needsMoneyLegFix && resolvedPocketForPrimary in setOf("DRAWER", "RESERVE", "BANK")
+            val isExplicitSupRef = primaryEntry.referenceId.trim().startsWith("SUP_REF_", ignoreCase = true) &&
+                !primaryEntry.referenceId.trim().startsWith("SUP_REF_LINKED_", ignoreCase = true)
+
+            results += BrokenSupplierRefundCandidate(
+                supplierId = supplier.id,
+                supplierName = supplier.name.trim().ifBlank { primaryEntry.partyName.trim().ifBlank { "Supplier" } },
+                refundEntryIds = refundEntries.map { it.id },
+                primaryEntryId = primaryEntry.id,
+                refundAmount = BillDiscountCalculator.round2(primaryEntry.amount),
+                datetimeMs = primaryEntry.datetime,
+                note = primaryEntry.note.trim().ifBlank { primaryEntry.type },
+                currentType = primaryEntry.type.trim().ifBlank { "PAYMENT_MADE" },
+                resolvedPocket = resolvedPocketForPrimary,
+                currentBalance = displayedCurrentBalance,
+                correctedBalance = correctedBalance,
+                issueKinds = issues,
+                needsTypeFix = needsTypeFix,
+                needsMoneyLegFix = needsMoneyLegFix,
+                canCreateMoneyLeg = canCreateMoneyLeg,
+                defaultFixMoneyLeg = canCreateMoneyLeg && isExplicitSupRef
+            )
+        }
+
+        return results.sortedByDescending { it.datetimeMs }
     }
 }

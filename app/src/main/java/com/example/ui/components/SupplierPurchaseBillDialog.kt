@@ -58,6 +58,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -156,7 +157,63 @@ fun SupplierPurchaseBillDialog(
     var showBarcodeScanner by remember { mutableStateOf(false) }
     var showDiscardConfirmDialog by remember { mutableStateOf(false) }
     var showBillDatePicker by remember { mutableStateOf(false) }
-    var selectedCashSource by remember(stableBillId) { mutableStateOf(SupplierCashSource.DRAWER) }
+    val effectiveDrawerAvailable = drawerAvailable?.let { base ->
+        if (draftState.isEditMode) {
+            PurchaseBillHelper.roundCurrency((base + draftState.editingOriginalDrawerAddBack).coerceAtLeast(0.0))
+        } else base
+    }
+    val effectiveReserveAvailable = reserveAvailable?.let { base ->
+        if (draftState.isEditMode) {
+            PurchaseBillHelper.roundCurrency((base + draftState.editingOriginalReserveAddBack).coerceAtLeast(0.0))
+        } else base
+    }
+    val initialEditCashPayout = remember(
+        draftState.paidVia,
+        draftState.paidNowInput,
+        draftState.splitCashInput
+    ) {
+        val rawPaid = PurchaseBillHelper.parseDecimalOrZero(draftState.paidNowInput)
+        val canonical = SupplierPaymentModeHelper.normalizeCanonicalMode(draftState.paidVia)
+        if (canonical == SupplierPaymentModeHelper.MODE_SPLIT) {
+            SupplierPaymentModeHelper.computeSplitFromCash(rawPaid, draftState.splitCashInput).cashAmount
+        } else {
+            SupplierPaymentModeHelper.extractCashPayout(canonical, rawPaid)
+        }
+    }
+    var hasUserPickedCashSource by remember(stableBillId) { mutableStateOf(false) }
+    var selectedCashSource by remember(stableBillId) {
+        mutableStateOf(
+            if (draftState.isEditMode) {
+                CashPocketEngine.resolveInitialEditCashSource(
+                    savedCashPocket = draftState.editingOriginalCashPocket,
+                    ledgerCashPocket = draftState.editingOriginalCashPocketFromLedger,
+                    cashPayout = initialEditCashPayout,
+                    effectiveDrawerAvailable = effectiveDrawerAvailable,
+                    effectiveReserveAvailable = effectiveReserveAvailable
+                )
+            } else {
+                SupplierCashSource.DRAWER
+            }
+        )
+    }
+    LaunchedEffect(
+        stableBillId,
+        draftState.isEditMode,
+        draftState.editingOriginalCashPocket,
+        draftState.editingOriginalCashPocketFromLedger,
+        effectiveDrawerAvailable,
+        effectiveReserveAvailable
+    ) {
+        if (draftState.isEditMode && !hasUserPickedCashSource) {
+            selectedCashSource = CashPocketEngine.resolveInitialEditCashSource(
+                savedCashPocket = draftState.editingOriginalCashPocket,
+                ledgerCashPocket = draftState.editingOriginalCashPocketFromLedger,
+                cashPayout = initialEditCashPayout,
+                effectiveDrawerAvailable = effectiveDrawerAvailable,
+                effectiveReserveAvailable = effectiveReserveAvailable
+            )
+        }
+    }
     var pendingShortfallSubmit by remember {
         mutableStateOf<Pair<PendingPurchaseBillSubmit, SupplierCashPaymentPlan>?>(null)
     }
@@ -250,9 +307,16 @@ fun SupplierPurchaseBillDialog(
                 onDismiss = { pendingShortfallSubmit = null },
                 onConfirm = { confirmedPlan, includeOwnerAdded ->
                     pendingShortfallSubmit = null
+                    val resolvedPocket = CashPocketEngine.resolvePrimaryCashPocketKey(
+                        paidVia = pending.purchase.paidVia.ifBlank { pending.purchase.paymentMode },
+                        amountPaid = pending.purchase.amountPaid,
+                        plan = confirmedPlan,
+                        selectedSource = selectedCashSource
+                    )
+                    val purchaseWithPocket = pending.purchase.copy(cashPocket = resolvedPocket)
                     if (onSavePurchaseBillWithCashPlan != null) {
                         onSavePurchaseBillWithCashPlan(
-                            pending.purchase,
+                            purchaseWithPocket,
                             pending.items,
                             pending.supplierPaymentAmt,
                             pending.priceUpdates,
@@ -1017,11 +1081,12 @@ fun SupplierPurchaseBillDialog(
                                         enabled = !isSaving,
                                         testTagPrefix = "purchase_bill_pay",
                                         selectedCashSource = selectedCashSource,
-                                        drawerAvailable = drawerAvailable,
-                                        reserveAvailable = reserveAvailable,
-                                        onCashSourceSelected = if (!draftState.isEditMode) {
-                                            { selectedCashSource = it }
-                                        } else null,
+                                        drawerAvailable = effectiveDrawerAvailable,
+                                        reserveAvailable = effectiveReserveAvailable,
+                                        onCashSourceSelected = {
+                                            hasUserPickedCashSource = true
+                                            selectedCashSource = it
+                                        },
                                         onModeSelected = { nextMode ->
                                             onDraftChange { it.copy(paidVia = nextMode) }
                                         },
@@ -1182,25 +1247,41 @@ fun SupplierPurchaseBillDialog(
                                     paidVia = finalPaidVia,
                                     totalPaid = totals.paidNowAmount
                                 )
-                                if (!draftState.isEditMode && cashPayout > 0.005 && drawerAvailable != null && reserveAvailable != null) {
+                                val initialCashPocketKey = CashPocketEngine.resolvePrimaryCashPocketKey(
+                                    paidVia = finalPaidVia,
+                                    amountPaid = totals.paidNowAmount,
+                                    plan = null,
+                                    selectedSource = selectedCashSource
+                                )
+                                val purchaseObjWithPocket = purchaseObj.copy(cashPocket = initialCashPocketKey)
+                                if (cashPayout > 0.005 && effectiveDrawerAvailable != null && effectiveReserveAvailable != null) {
                                     val plan = CashPocketEngine.planSupplierCashPayment(
                                         requestedCash = cashPayout,
-                                        drawerAvailable = drawerAvailable,
-                                        reserveAvailable = reserveAvailable,
+                                        drawerAvailable = effectiveDrawerAvailable,
+                                        reserveAvailable = effectiveReserveAvailable,
                                         preferredSource = selectedCashSource
                                     )
-                                    if (plan.needsReserveConfirm || plan.needsOwnerAddedOption) {
+                                    val needsReserveShortFallback = plan.preferredSource == SupplierCashSource.RESERVE &&
+                                        plan.drawerPart > 0.005
+                                    if (plan.needsReserveConfirm || plan.needsOwnerAddedOption || needsReserveShortFallback) {
                                         pendingShortfallSubmit = PendingPurchaseBillSubmit(
-                                            purchase = purchaseObj,
+                                            purchase = purchaseObjWithPocket,
                                             items = itemsWithPurchaseId,
                                             supplierPaymentAmt = totals.paidNowAmount,
                                             priceUpdates = priceUpdates
                                         ) to plan
                                         return@Button
                                     }
+                                    val plannedPocketKey = CashPocketEngine.resolvePrimaryCashPocketKey(
+                                        paidVia = finalPaidVia,
+                                        amountPaid = totals.paidNowAmount,
+                                        plan = plan,
+                                        selectedSource = selectedCashSource
+                                    )
+                                    val plannedPurchase = purchaseObjWithPocket.copy(cashPocket = plannedPocketKey)
                                     if (onSavePurchaseBillWithCashPlan != null) {
                                         onSavePurchaseBillWithCashPlan(
-                                            purchaseObj,
+                                            plannedPurchase,
                                             itemsWithPurchaseId,
                                             totals.paidNowAmount,
                                             priceUpdates,
@@ -1212,7 +1293,7 @@ fun SupplierPurchaseBillDialog(
                                 }
                                 if (onSavePurchaseBillWithCashPlan != null) {
                                     onSavePurchaseBillWithCashPlan(
-                                        purchaseObj,
+                                        purchaseObjWithPocket,
                                         itemsWithPurchaseId,
                                         totals.paidNowAmount,
                                         priceUpdates,
@@ -1220,7 +1301,7 @@ fun SupplierPurchaseBillDialog(
                                         false
                                     )
                                 } else {
-                                    onSavePurchaseBill(purchaseObj, itemsWithPurchaseId, totals.paidNowAmount, priceUpdates)
+                                    onSavePurchaseBill(purchaseObjWithPocket, itemsWithPurchaseId, totals.paidNowAmount, priceUpdates)
                                 }
                             },
                             enabled = !isSaving,

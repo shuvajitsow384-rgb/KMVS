@@ -51,7 +51,7 @@ class LowStockSummaryWorker(
             // Local Room query only — zero Firestore reads
             val allProducts = AppDatabase.getDatabase(ctx).productDao().getAllProductsSync()
             val lowStockProducts = allProducts
-                .filter { it.currentStock <= it.lowStockThreshold }
+                .filter { com.example.util.LowStockAlertPolicy.isActiveLowStockAlert(it) }
                 .sortedWith(
                     compareBy<com.example.data.model.Product> { if (it.currentStock <= 0.0) 0 else 1 }
                         .thenBy { it.currentStock }

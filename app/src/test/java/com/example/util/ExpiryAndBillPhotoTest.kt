@@ -108,4 +108,80 @@ class ExpiryAndBillPhotoTest {
         )
         assertEquals(listOf("a", "b", "c", "d"), merged)
     }
+
+    @Test
+    fun ledgerEntryProofPhoto_supportsLegacySingleAndMultiPhotoEdits() {
+        val singleLegacy = "data:image/jpeg;base64,openingDueProof=="
+        val openingEntry = com.example.data.model.LedgerEntry(
+            id = "e1",
+            partyType = "CUSTOMER",
+            partyId = "c1",
+            partyName = "Amit",
+            type = "OPENING_BALANCE",
+            amount = 500.0,
+            datetime = 1000L,
+            note = "Opening Due",
+            proofPhotoUri = singleLegacy
+        )
+        assertEquals(listOf(singleLegacy), BillPhotoHelper.decodePhotosFromJson(openingEntry.proofPhotoUri))
+
+        val addedSecond = "data:image/jpeg;base64,secondReceipt=="
+        val updatedPhotos = BillPhotoHelper.mergePhotos(
+            BillPhotoHelper.decodePhotosFromJson(openingEntry.proofPhotoUri),
+            listOf(addedSecond)
+        )
+        val editedEntry = openingEntry.copy(proofPhotoUri = BillPhotoHelper.encodePhotosToJson(updatedPhotos))
+        assertEquals(listOf(singleLegacy, addedSecond), BillPhotoHelper.decodePhotosFromJson(editedEntry.proofPhotoUri))
+
+        val clearedEntry = editedEntry.copy(proofPhotoUri = BillPhotoHelper.encodePhotosToJson(emptyList()))
+        assertEquals("", clearedEntry.proofPhotoUri)
+        assertEquals(emptyList<String>(), BillPhotoHelper.decodePhotosFromJson(clearedEntry.proofPhotoUri))
+    }
+
+    @Test
+    fun documentPhotoScaling_preservesPortraitAndLandscapeAspectRatioWithoutCropping() {
+        // Tall portrait register page (3:4): width 810 x height 1080, never cropped 1:1
+        val (portW, portH) = PhotoCompressor.calculateAspectFitDimensions(
+            srcWidth = 3000,
+            srcHeight = 4000,
+            maxLongestSide = BillPhotoHelper.BILL_PHOTO_MAX_DIMENSION
+        )
+        assertEquals(810, portW)
+        assertEquals(1080, portH)
+        assertEquals(3000.0 / 4000.0, portW.toDouble() / portH.toDouble(), 0.01)
+
+        // Wide landscape receipt (4:3): width 1080 x height 810
+        val (landW, landH) = PhotoCompressor.calculateAspectFitDimensions(
+            srcWidth = 4000,
+            srcHeight = 3000,
+            maxLongestSide = BillPhotoHelper.BILL_PHOTO_MAX_DIMENSION
+        )
+        assertEquals(1080, landW)
+        assertEquals(810, landH)
+        assertEquals(4000.0 / 3000.0, landW.toDouble() / landH.toDouble(), 0.01)
+
+        // Smaller image already under cap is never upscaled or cropped
+        val (smallW, smallH) = PhotoCompressor.calculateAspectFitDimensions(
+            srcWidth = 600,
+            srcHeight = 950,
+            maxLongestSide = BillPhotoHelper.BILL_PHOTO_MAX_DIMENSION
+        )
+        assertEquals(600, smallW)
+        assertEquals(950, smallH)
+    }
+
+    @Test
+    fun fourBalancedFullPagePhotos_fitInsideCloudMultiPhotoSyncBudget() {
+        val sampleMaxPhoto = "data:image/jpeg;base64," + "A".repeat(BillPhotoHelper.MAX_SINGLE_PHOTO_CHARS - 23)
+        val fourPhotosJson = BillPhotoHelper.encodePhotosToJson(
+            listOf(sampleMaxPhoto, sampleMaxPhoto, sampleMaxPhoto, sampleMaxPhoto)
+        )
+        assertTrue(fourPhotosJson.length < TransferBatchPolicy.MAX_MULTI_PHOTO_INLINE_MEDIA_CHARS)
+        val sanitized = TransferBatchPolicy.sanitizeInlineMediaForCloud(
+            raw = fourPhotosJson,
+            maxChars = TransferBatchPolicy.MAX_MULTI_PHOTO_INLINE_MEDIA_CHARS
+        )
+        assertEquals(fourPhotosJson, sanitized)
+        assertEquals(4, BillPhotoHelper.decodePhotosFromJson(sanitized).size)
+    }
 }

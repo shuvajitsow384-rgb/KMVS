@@ -69,7 +69,7 @@ class QuotaSyncAndDiagnosticsTest {
     }
 
     @Test
-    fun recordWrites_accumulatesWithinDayAndResetsOnNewPacificBillingDay() {
+    fun recordWrites_accumulatesUnboundedWithinDayAndResetsOnNewPacificBillingDay() {
         val pacific = TimeZone.getTimeZone("America/Los_Angeles")
         val day1 = Calendar.getInstance(pacific).apply {
             set(2026, Calendar.DECEMBER, 1, 14, 0, 0)
@@ -80,22 +80,27 @@ class QuotaSyncAndDiagnosticsTest {
             set(Calendar.MILLISECOND, 0)
         }.timeInMillis
 
-        var state = QuotaCircuitState()
-        state = QuotaBudgetEngine.recordWrites(state, 1_200, day1)
-        state = QuotaBudgetEngine.recordWrites(state, 800, day1)
-        assertEquals(2_000, state.dailyBackgroundWritesUsed)
-        assertEquals(
-            QuotaBudgetEngine.DEFAULT_DAILY_BACKGROUND_WRITE_BUDGET - 2_000,
-            state.remainingDailyBackgroundWrites
-        )
+        assertEquals(Int.MAX_VALUE, QuotaBudgetEngine.DEFAULT_DAILY_BACKGROUND_WRITE_BUDGET)
 
-        // Day rolls over in America/Los_Angeles -> fresh daily allowance
+        var state = QuotaCircuitState()
+        state = QuotaBudgetEngine.recordWrites(state, 5_500, day1)
+        state = QuotaBudgetEngine.recordWrites(state, 2_500, day1)
+        assertEquals(8_000, state.dailyBackgroundWritesUsed)
+        assertEquals(Int.MAX_VALUE, state.remainingDailyBackgroundWrites)
+        assertFalse(state.isDailyBudgetReached)
+
+        // Day rolls over in America/Los_Angeles -> fresh telemetry counter
         val nextDayState = QuotaBudgetEngine.normalizeForNow(state, day2)
         assertEquals(0, nextDayState.dailyBackgroundWritesUsed)
-        assertEquals(
-            QuotaBudgetEngine.DEFAULT_DAILY_BACKGROUND_WRITE_BUDGET,
-            nextDayState.remainingDailyBackgroundWrites
-        )
+        assertEquals(Int.MAX_VALUE, nextDayState.remainingDailyBackgroundWrites)
+    }
+
+    @Test
+    fun buildScopeKey_separatesDefaultDatabaseFromNamedDatabase() {
+        val defaultScope = QuotaBudgetEngine.buildScopeKey("kmvs-49221", "(default)")
+        val namedScope = QuotaBudgetEngine.buildScopeKey("kmvs-49221", "ai-studio-android-kalimata-37ec5cbc")
+        assertEquals("kmvs-49221|(default)", defaultScope)
+        assertTrue(defaultScope != namedScope)
     }
 
     @Test
@@ -113,7 +118,7 @@ class QuotaSyncAndDiagnosticsTest {
     }
 
     // -------------------------------------------------------------------------
-    // QuotaBudgetEngine: round-robin interleaving & budget-capped chunking
+    // QuotaBudgetEngine: round-robin interleaving & paced batch chunking
     // -------------------------------------------------------------------------
 
     @Test
@@ -143,7 +148,19 @@ class QuotaSyncAndDiagnosticsTest {
     }
 
     @Test
-    fun chunkWithWriteBudget_enforcesOpByteAndDailyBudgetCapsCleanly() {
+    fun chunkWithWriteBudget_usesPacedDefaultsAndHonorsOptionalBoundsCleanly() {
+        val items100 = (1..100).toList()
+        val (pacedChunks, pacedTruncated) = QuotaBudgetEngine.chunkWithWriteBudget(
+            items = items100,
+            opsOf = { 1 },
+            bytesOf = { 2_048 }
+        )
+        assertFalse("Unbounded migration batching should not truncate on client count", pacedTruncated)
+        assertEquals(3, pacedChunks.size)
+        assertEquals(TransferBatchPolicy.PACED_BATCH_MAX_OPS, pacedChunks[0].size)
+        assertEquals(TransferBatchPolicy.PACED_BATCH_MAX_OPS, pacedChunks[1].size)
+        assertEquals(100 - (2 * TransferBatchPolicy.PACED_BATCH_MAX_OPS), pacedChunks[2].size)
+
         val items = (1..500).map { idx -> idx }
         val (chunks, truncated) = QuotaBudgetEngine.chunkWithWriteBudget(
             items = items,
@@ -154,14 +171,14 @@ class QuotaSyncAndDiagnosticsTest {
             maxBytesPerBatch = 350_000
         )
 
-        assertTrue("Expected remaining 365 items to defer to next daily chunk", truncated)
+        assertTrue(truncated)
         assertEquals(3, chunks.size)
         assertEquals(60, chunks[0].size)
         assertEquals(60, chunks[1].size)
         assertEquals(15, chunks[2].size)
         assertEquals(135, chunks.sumOf { it.size })
 
-        // Zero budget returns empty with truncated=true
+        // Zero explicit budget returns empty with truncated=true
         val (emptyChunks, emptyTruncated) = QuotaBudgetEngine.chunkWithWriteBudget(
             items = items,
             remainingWriteBudget = 0
@@ -180,8 +197,8 @@ class QuotaSyncAndDiagnosticsTest {
         // Cloud: 428 products, 0 batches, 0 customers, 0 sales
         // Local: 481 products, 818 batches, 47 customers, 3442 sales
         val diag = CloudServerDiagnostics(
-            projectId = "amar-dukan-test",
-            databaseId = "ai-studio-android-kalimata-37ec5cbc-d58b-47ac-b0be-8abf5ccd71fe",
+            projectId = "kmvs-49221",
+            databaseId = "(default)",
             cloudProducts = 428,
             cloudBatches = 0,
             cloudCustomers = 0,
@@ -198,8 +215,8 @@ class QuotaSyncAndDiagnosticsTest {
         assertTrue(guidance.messageEn.contains("Batches"))
         assertTrue(guidance.messageEn.contains("Customers"))
         assertTrue(guidance.messageEn.contains("POS Bills"))
-        assertTrue(diag.databaseConsoleNote(false).contains("ai-studio-android-kalimata-37ec5cbc-d58b-47ac-b0be-8abf5ccd71fe"))
         assertTrue(diag.databaseConsoleNote(false).contains("(default)"))
+        assertTrue(diag.databaseConsoleNote(false).contains("kmvs-49221"))
     }
 
     @Test

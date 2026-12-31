@@ -1,5 +1,8 @@
 package com.example.util
 
+import com.google.firebase.firestore.FirebaseFirestoreException
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 
@@ -17,13 +20,94 @@ data class FriendlyCloudError(
     fun title(isBn: Boolean): String = if (isBn) titleBn else titleEn
 }
 
+data class RawSyncErrorDetails(
+    val errorCode: String,
+    val fullMessage: String,
+    val collectionName: String,
+    val timestampMs: Long,
+    val operation: String = ""
+) {
+    fun formattedTime(): String =
+        SimpleDateFormat("dd MMM yyyy, hh:mm:ss a", Locale.getDefault()).format(Date(timestampMs))
+
+    fun formatClipboardText(
+        projectId: String = "",
+        databaseId: String = ""
+    ): String = buildString {
+        appendLine("Error Code: ${errorCode.ifBlank { "UNKNOWN" }}")
+        appendLine("Collection: ${collectionName.ifBlank { "unknown" }}")
+        if (operation.isNotBlank()) {
+            appendLine("Operation: $operation")
+        }
+        appendLine("Time: ${formattedTime()}")
+        if (projectId.isNotBlank()) {
+            appendLine("Project: $projectId")
+        }
+        if (databaseId.isNotBlank()) {
+            appendLine("Database: $databaseId")
+        }
+        append("Message: $fullMessage")
+    }
+}
+
 /**
  * Translates raw Firebase/Firestore SDK exceptions (such as the cryptic
  * "Failed to get documents from server. ... Run again without setting source to SERVER...")
- * into clear, actionable guidance while filtering out internal coroutine cancellations
- * and deduplicating repeated wrapped cause messages.
+ * into clear, actionable guidance while filtering out internal coroutine cancellations,
+ * deduplicating repeated wrapped cause messages, and NEVER replacing PERMISSION_DENIED
+ * with a generic account message.
  */
 object FirestoreSyncErrorHelper {
+
+    private val KNOWN_GRPC_CODES = listOf(
+        "PERMISSION_DENIED",
+        "RESOURCE_EXHAUSTED",
+        "FAILED_PRECONDITION",
+        "DEADLINE_EXCEEDED",
+        "INVALID_ARGUMENT",
+        "UNAUTHENTICATED",
+        "ALREADY_EXISTS",
+        "UNAVAILABLE",
+        "NOT_FOUND",
+        "OUT_OF_RANGE",
+        "UNIMPLEMENTED",
+        "DATA_LOSS",
+        "ABORTED",
+        "INTERNAL",
+        "CANCELLED"
+    )
+
+    private val KNOWN_COLLECTION_TOKENS = listOf(
+        "public_catalog",
+        "product_batches",
+        "product_full_images",
+        "stock_out_entries",
+        "ledger_entries",
+        "sale_items",
+        "held_bills",
+        "sales_returns",
+        "payment_claims",
+        "khata_requests",
+        "customer_accounts",
+        "store_settings",
+        "cash_register_closings",
+        "cash_drawer_movements",
+        "cash_ledger",
+        "cash_balances",
+        "reward_coupons",
+        "loyalty_transactions",
+        "stock_transfers",
+        "shop2_payments",
+        "shop2_shortages",
+        "shop2_charges",
+        "products",
+        "customers",
+        "suppliers",
+        "purchases",
+        "expenses",
+        "sales",
+        "orders"
+    )
 
     fun isCancellationError(error: Throwable?): Boolean {
         var cur: Throwable? = error
@@ -52,7 +136,7 @@ object FirestoreSyncErrorHelper {
         val uniqueParts = linkedSetOf<String>()
         var cur: Throwable? = error
         var depth = 0
-        while (cur != null && depth < 5) {
+        while (cur != null && depth < 6) {
             val msg = cur.message?.trim().orEmpty()
             if (msg.isNotEmpty()) {
                 uniqueParts.add(msg)
@@ -61,6 +145,106 @@ object FirestoreSyncErrorHelper {
             depth++
         }
         return uniqueParts.joinToString(" • ")
+    }
+
+    fun extractFirestoreErrorCode(error: Throwable?, fallbackMessage: String = ""): String {
+        var cur: Throwable? = error
+        var depth = 0
+        while (cur != null && depth < 6) {
+            if (cur is FirebaseFirestoreException) {
+                return cur.code.name
+            }
+            cur = cur.cause
+            depth++
+        }
+        val combinedText = buildString {
+            val errSummary = extractUniqueCauseSummary(error)
+            if (errSummary.isNotBlank()) append(errSummary).append(' ')
+            if (fallbackMessage.isNotBlank()) append(fallbackMessage)
+        }
+        val upper = combinedText.uppercase(Locale.US)
+        for (code in KNOWN_GRPC_CODES) {
+            if (upper.contains(code)) return code
+        }
+        val lower = combinedText.lowercase(Locale.US)
+        if (lower.contains("permission denied") || lower.contains("missing or insufficient permissions")) {
+            return "PERMISSION_DENIED"
+        }
+        if (error != null) {
+            return error::class.java.simpleName.ifBlank { "ERROR" }
+        }
+        return "ERROR"
+    }
+
+    fun extractCompleteRawMessage(error: Throwable?, fallbackMessage: String = ""): String {
+        val causeSummary = extractUniqueCauseSummary(error).trim()
+        val fallback = fallbackMessage.trim()
+        return when {
+            causeSummary.isBlank() && fallback.isBlank() -> "Unknown Firestore error"
+            causeSummary.isBlank() -> fallback
+            fallback.isBlank() -> causeSummary
+            causeSummary.contains(fallback) -> causeSummary
+            fallback.contains(causeSummary) -> fallback
+            else -> "$fallback | $causeSummary"
+        }
+    }
+
+    fun inferCollectionName(collectionName: String, message: String): String {
+        val explicit = collectionName.trim()
+        if (explicit.isNotBlank()) return explicit
+        val lower = message.lowercase(Locale.US)
+        val matched = KNOWN_COLLECTION_TOKENS.filter { lower.contains(it) }
+        if (matched.isNotEmpty()) {
+            return matched.distinct().joinToString(", ")
+        }
+        return when {
+            lower.contains("product sync") || lower.contains("low-stock alert") || lower.contains("low stock") -> "products"
+            lower.contains("customer sync") -> "customers"
+            lower.contains("supplier sync") -> "suppliers"
+            lower.contains("purchase sync") -> "purchases"
+            lower.contains("held bills sync") -> "held_bills"
+            lower.contains("sale items sync") -> "sale_items"
+            lower.contains("sales sync") -> "sales"
+            lower.contains("expense sync") -> "expenses"
+            lower.contains("stock-out sync") -> "stock_out_entries"
+            lower.contains("ledger sync") -> "ledger_entries"
+            lower.contains("batches sync") -> "product_batches"
+            lower.contains("payment claims sync") -> "payment_claims"
+            lower.contains("khata requests sync") -> "khata_requests"
+            lower.contains("approved khata accounts sync") -> "customer_accounts"
+            lower.contains("orders sync") -> "orders"
+            lower.contains("galla closing sync") -> "cash_register_closings"
+            lower.contains("drawer movement sync") -> "cash_drawer_movements"
+            lower.contains("cash ledger sync") -> "cash_ledger"
+            lower.contains("cash balances sync") -> "cash_balances"
+            lower.contains("reward coupon sync") -> "reward_coupons"
+            lower.contains("loyalty sync") -> "loyalty_transactions"
+            lower.contains("stock transfers sync") -> "stock_transfers"
+            lower.contains("shop 2 payments sync") -> "shop2_payments"
+            lower.contains("shop 2 shortages sync") -> "shop2_shortages"
+            lower.contains("shop 2 charges sync") -> "shop2_charges"
+            lower.contains("store settings") -> "store_settings"
+            else -> "unknown"
+        }
+    }
+
+    fun buildRawErrorDetails(
+        error: Throwable?,
+        fallbackMessage: String = "",
+        collectionName: String = "",
+        operation: String = "",
+        timestampMs: Long = System.currentTimeMillis()
+    ): RawSyncErrorDetails {
+        val completeMsg = extractCompleteRawMessage(error, fallbackMessage)
+        val code = extractFirestoreErrorCode(error, completeMsg)
+        val resolvedCollection = inferCollectionName(collectionName, completeMsg)
+        return RawSyncErrorDetails(
+            errorCode = code,
+            fullMessage = completeMsg,
+            collectionName = resolvedCollection,
+            timestampMs = timestampMs,
+            operation = operation.trim()
+        )
     }
 
     fun classify(error: Throwable?, nowMillis: Long = System.currentTimeMillis()): FriendlyCloudError {
@@ -138,10 +322,10 @@ object FirestoreSyncErrorHelper {
             )
 
             isPermissionDenied -> FriendlyCloudError(
-                titleEn = "Cloud Permission Denied",
-                titleBn = "ক্লাউড অনুমতি প্রত্যাখ্যান",
-                messageEn = "Your current account does not have permission to modify this Firestore collection. Sign in with the Store Owner Google account or clear only this phone's local cache.",
-                messageBn = "বর্তমান অ্যাকাউন্টের এই ফায়ারস্টোর ডেটা পরিবর্তনের অনুমতি নেই। স্টোর মালিক অ্যাকাউন্টে লগইন করুন অথবা শুধু এই ফোনের লোকাল ডেটা মুছুন।",
+                titleEn = "PERMISSION_DENIED",
+                titleBn = "PERMISSION_DENIED",
+                messageEn = raw.ifBlank { "PERMISSION_DENIED: Missing or insufficient permissions." },
+                messageBn = raw.ifBlank { "PERMISSION_DENIED: Missing or insufficient permissions." },
                 isQuotaOrServerError = false,
                 isOfflineOrUnreachable = false,
                 canOfferLocalWipeFallback = true
@@ -159,3 +343,4 @@ object FirestoreSyncErrorHelper {
         }
     }
 }
+

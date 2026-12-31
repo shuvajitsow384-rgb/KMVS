@@ -118,7 +118,7 @@ fun parseSafePriceInput(input: String, fallback: Double = 0.0): Double {
 }
 
 private fun parseProductBarcodeVariants(product: Product): List<BarcodeVariant> {
-    return com.example.util.ProductVariantParser.parseRawJson(product.barcodeVariantsJson)
+    val parsed = com.example.util.ProductVariantParser.parseRawJson(product.barcodeVariantsJson)
         .map { rec ->
             BarcodeVariant(
                 barcode = rec.barcode,
@@ -132,6 +132,7 @@ private fun parseProductBarcodeVariants(product: Product): List<BarcodeVariant> 
                 isPrimaryBulk = rec.isPrimaryBulk
             )
         }
+    return com.example.util.BarcodeVariantPrintHelper.repairAndDeduplicateVariants(product, parsed)
 }
 
 private fun serializeProductBarcodeVariants(variants: List<BarcodeVariant>): String {
@@ -155,7 +156,7 @@ private fun serializeProductBarcodeVariants(variants: List<BarcodeVariant>): Str
 }
 
 private fun Product.hasBulkPricingConfig(): Boolean =
-    bulkPrice > 0.0 || boxPrice > 0.0
+    com.example.util.BarcodeVariantPrintHelper.hasDistinctBulkConfig(this)
 
 private fun Product.hasSecondaryPackagingConfig(): Boolean =
     secondaryUnitType.isNotBlank() ||
@@ -163,17 +164,13 @@ private fun Product.hasSecondaryPackagingConfig(): Boolean =
         com.example.util.ProductVariantParser.parseSecondaryBarcode(this).isNotBlank()
 
 private fun Product.getEffectiveBulkPriceValue(): Double =
-    if (bulkPrice > 0.0) bulkPrice else boxPrice
+    com.example.util.BarcodeVariantPrintHelper.resolveEffectiveBulkPrice(this)
 
 private fun Product.getEffectiveBulkQuantityValue(): Double =
-    when {
-        bulkQuantity > 0.0 -> bulkQuantity
-        piecesPerBox > 0 -> piecesPerBox.toDouble()
-        else -> 1.0
-    }
+    com.example.util.BarcodeVariantPrintHelper.resolveEffectiveBulkQuantity(this)
 
 private fun Product.getEffectiveBulkUnitValue(): String =
-    bulkUnitType.ifBlank { unitType.ifBlank { "box" } }
+    com.example.util.BarcodeVariantPrintHelper.resolveEffectiveBulkUnit(this)
 
 private fun BarcodeVariant.getDisplayTitle(productName: String): String =
     if (name.isNotBlank()) "$productName (${name})" else productName
@@ -423,11 +420,13 @@ fun PrintLabelDialog(
         onUpdateProduct?.invoke(updated)
     }
 
+    val allExistingProducts = viewModel?.products?.value.orEmpty()
     val initialVariants = remember(product.id, product.barcodeVariantsJson) {
         parseProductBarcodeVariants(product)
     }
 
     var activeVariant by remember(product.id) { mutableStateOf<BarcodeVariant?>(null) }
+    var selectedVariantIndex by remember(product.id) { mutableIntStateOf(-1) }
     var effectiveVariants by remember(product.id, product.barcodeVariantsJson) {
         mutableStateOf(initialVariants)
     }
@@ -436,6 +435,9 @@ fun PrintLabelDialog(
     }
 
     var showInlineAddVariant by remember { mutableStateOf(false) }
+    var editingVariantIndex by remember { mutableStateOf<Int?>(null) }
+    var variantPendingDeleteIndex by remember { mutableStateOf<Int?>(null) }
+    var inlineBarcodeSaveError by remember { mutableStateOf<String?>(null) }
 
     var labelQtyText by remember { mutableStateOf("1") }
     val labelQty = remember(labelQtyText) {
@@ -587,16 +589,18 @@ fun PrintLabelDialog(
     }
 
     // Selection helpers for Variants, Wholesale & Bulk Box
-    val selectVariant: (BarcodeVariant?) -> Unit = { variant ->
+    val selectVariant: (BarcodeVariant?, Int) -> Unit = { variant, index ->
+        inlineBarcodeSaveError = null
         activeVariant = variant
+        selectedVariantIndex = if (variant != null) index else -1
         if (variant != null) {
             activeBarcodeStr = variant.barcode
             editableItemName = variant.getDisplayTitle(productName)
-            editableQuantity = variant.getShortLabel()
+            editableQuantity = com.example.util.BarcodeVariantPrintHelper.formatStickerQuantity(variant, product.unitType)
             editablePriceText = formatCleanNumberString(variant.unitPrice)
             val effMrp = variant.getEffectiveMrp(initialEffectiveMrp)
             editableMrpText = formatCleanNumberString(effMrp)
-            editableTag = "VARIANT"
+            editableTag = com.example.util.BarcodeVariantPrintHelper.resolveStickerTag(variant, product)
         } else {
             activeBarcodeStr = barcodeStr
             editableItemName = productName
@@ -608,7 +612,9 @@ fun PrintLabelDialog(
     }
 
     val selectWholesale: () -> Unit = {
+        inlineBarcodeSaveError = null
         activeVariant = null
+        selectedVariantIndex = -1
         activeBarcodeStr = barcodeStr
         editableItemName = productName
         editableQuantity = effectiveInitialQty
@@ -619,123 +625,101 @@ fun PrintLabelDialog(
     }
 
     val selectBulkBox: () -> Unit = {
-        val bulkQty = product.getEffectiveBulkQuantityValue()
-        val bulkUnit = product.getEffectiveBulkUnitValue()
-        val bulkP = product.getEffectiveBulkPriceValue()
-        val formattedQty = "${if (bulkQty % 1.0 == 0.0) bulkQty.toInt() else bulkQty} $bulkUnit"
-
-        val matchingBoxVariant = effectiveVariants.find { v ->
-            !v.tierType.equals(com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY, ignoreCase = true) && (
-                v.name.contains("box", ignoreCase = true) ||
-                    v.name.contains("বক্স", ignoreCase = true) ||
-                    v.name.contains("bulk", ignoreCase = true) ||
-                    v.name.contains("বাল্ক", ignoreCase = true) ||
-                    v.name.equals(formattedQty, ignoreCase = true)
-                )
-        }
-
-        if (matchingBoxVariant != null) {
-            activeVariant = matchingBoxVariant
-            activeBarcodeStr = matchingBoxVariant.barcode
-            editableItemName = matchingBoxVariant.getDisplayTitle(productName)
-            editableQuantity = matchingBoxVariant.getShortLabel()
-            editablePriceText = formatCleanNumberString(matchingBoxVariant.unitPrice)
-            editableMrpText = formatCleanNumberString(matchingBoxVariant.getEffectiveMrp(matchingBoxVariant.unitPrice))
-            editableTag = "BULK BOX"
-        } else {
-            var boxBarcode = LabelPrinter.generateValidEan13Barcode("890")
-            while (boxBarcode == barcodeStr) {
-                boxBarcode = LabelPrinter.generateValidEan13Barcode("890")
-            }
-            activeBarcodeStr = boxBarcode
-            editableItemName = "${productName.take(18)} (Box)"
-            editableQuantity = formattedQty
-            editablePriceText = formatCleanNumberString(bulkP)
-            editableMrpText = editablePriceText
-            editableTag = "BULK BOX"
-
-            val newBoxVariant = BarcodeVariant(
-                barcode = boxBarcode,
-                name = "Box ($formattedQty)",
-                unitPrice = bulkP,
-                costPrice = product.costPrice * bulkQty,
-                mrp = bulkP
-            )
-            val nextList = effectiveVariants + newBoxVariant
+        inlineBarcodeSaveError = null
+        val (nextList, targetBoxVar) = com.example.util.BarcodeVariantPrintHelper.selectOrCreateBoxBulkVariant(
+            product = product,
+            currentVariants = effectiveVariants,
+            existingProducts = allExistingProducts
+        )
+        if (nextList != effectiveVariants) {
             effectiveVariants = nextList
-            activeVariant = newBoxVariant
             persistVariantsToInventory(nextList)
         }
+        val boxIdx = nextList.indexOf(targetBoxVar).let { idx ->
+            if (idx >= 0) idx else nextList.indexOfFirst { it.barcode == targetBoxVar.barcode && com.example.util.BarcodeVariantPrintHelper.isBulkTier(it) }
+        }
+        activeVariant = targetBoxVar
+        selectedVariantIndex = boxIdx
+        activeBarcodeStr = targetBoxVar.barcode
+        editableItemName = "${productName.take(18)} (Box)"
+        editableQuantity = com.example.util.BarcodeVariantPrintHelper.formatStickerQuantity(targetBoxVar, product.unitType)
+        editablePriceText = formatCleanNumberString(targetBoxVar.unitPrice)
+        editableMrpText = formatCleanNumberString(targetBoxVar.getEffectiveMrp(targetBoxVar.unitPrice))
+        editableTag = "BULK BOX"
     }
 
     val selectSecondaryPack: () -> Unit = {
+        inlineBarcodeSaveError = null
         val secUnit = product.secondaryUnitType.trim().ifBlank { "packet" }
-        val baseUnit = product.unitType.trim().ifBlank { "piece" }
         val existingSecVar = effectiveVariants.find { v ->
-            v.tierType.equals(com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY, ignoreCase = true)
+            com.example.util.BarcodeVariantPrintHelper.isSecondaryTier(v)
         }
         val secRatio = if (product.secondaryUnitRatio > 0.0) {
             product.secondaryUnitRatio
         } else {
             existingSecVar?.packQty?.takeIf { it > 0.0 } ?: 1.0
         }
-        val formattedRatio = if (secRatio % 1.0 == 0.0) secRatio.toLong().toString() else secRatio.toString()
-        val formattedQty = "$formattedRatio $baseUnit"
         val resolvedPackPrice = com.example.util.ProductVariantParser.resolveSecondaryPackPrice(
             product = product,
             fallbackRecordPrice = existingSecVar?.unitPrice ?: 0.0,
             ratioOverride = secRatio
         )
-        val resolvedCost = if (product.costPrice > 0.0) product.costPrice * secRatio else (existingSecVar?.costPrice ?: 0.0)
+        val resolvedCost = if (product.costPrice > 0.0) {
+            com.example.util.PosCartLogic.roundClean(product.costPrice * secRatio, 4)
+        } else {
+            existingSecVar?.costPrice ?: 0.0
+        }
         val resolvedMrp = when {
             existingSecVar != null && existingSecVar.mrp > 0.0 -> existingSecVar.mrp
-            product.mrp > 0.0 -> product.mrp * secRatio
+            product.mrp > 0.0 -> com.example.util.PosCartLogic.roundClean(product.mrp * secRatio, 2)
             else -> resolvedPackPrice
         }
 
-        val targetVar = if (existingSecVar != null && existingSecVar.barcode.isNotBlank()) {
-            existingSecVar.copy(
-                name = secUnit,
-                unitLabel = secUnit,
-                unitPrice = resolvedPackPrice,
-                costPrice = resolvedCost,
-                mrp = resolvedMrp,
-                packQty = secRatio,
-                tierType = com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY
+        val secBarcode = existingSecVar?.barcode?.trim()?.takeIf { it.isNotBlank() }
+            ?: com.example.util.BarcodeVariantPrintHelper.generateDistinctBarcode(
+                product = product,
+                currentVariants = effectiveVariants,
+                existingProducts = allExistingProducts
             )
-        } else {
-            val excluded = (effectiveVariants.map { it.barcode } + barcodeStr).toSet()
-            val secBarcode = com.example.util.ProductFormValidator.generateUniqueBarcode(
-                existingProducts = viewModel?.products?.value.orEmpty(),
-                extraExcluded = excluded
-            )
-            val created = BarcodeVariant(
-                barcode = secBarcode,
-                name = secUnit,
-                unitPrice = resolvedPackPrice,
-                costPrice = resolvedCost,
-                mrp = resolvedMrp,
-                packQty = secRatio,
-                unitLabel = secUnit,
-                tierType = com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY,
-                isPrimaryBulk = false
-            )
-            val withoutOldSec = effectiveVariants.filterNot {
-                it.tierType.equals(com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY, ignoreCase = true)
-            }
-            val nextList = withoutOldSec + created
-            effectiveVariants = nextList
-            persistVariantsToInventory(nextList)
-            created
-        }
 
-        activeVariant = targetVar
-        activeBarcodeStr = targetVar.barcode
+        val targetVar = BarcodeVariant(
+            barcode = secBarcode,
+            name = secUnit,
+            unitPrice = resolvedPackPrice,
+            costPrice = resolvedCost,
+            mrp = resolvedMrp,
+            packQty = secRatio,
+            unitLabel = secUnit,
+            tierType = com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY,
+            isPrimaryBulk = false
+        )
+        val withoutOldSec = effectiveVariants.filterNot {
+            com.example.util.BarcodeVariantPrintHelper.isSecondaryTier(it)
+        }
+        val baseListWithSec = withoutOldSec + targetVar
+        // Auto-create & sync linked Box/Bulk variant when tapping a packet barcode variant
+        val (syncedList, _) = com.example.util.BarcodeVariantPrintHelper.ensureLinkedBoxBulkForPacket(
+            product = product,
+            currentVariants = baseListWithSec,
+            packetVariant = targetVar,
+            existingProducts = allExistingProducts
+        )
+        if (syncedList != effectiveVariants) {
+            effectiveVariants = syncedList
+            persistVariantsToInventory(syncedList)
+        }
+        val secIdx = syncedList.indexOfFirst {
+            com.example.util.BarcodeVariantPrintHelper.isSecondaryTier(it)
+        }
+        val persistedSec = if (secIdx >= 0) syncedList[secIdx] else targetVar
+        activeVariant = persistedSec
+        selectedVariantIndex = secIdx
+        activeBarcodeStr = persistedSec.barcode
         editableItemName = "${productName.take(18)} ($secUnit)"
-        editableQuantity = formattedQty
-        editablePriceText = formatCleanNumberString(targetVar.unitPrice)
-        editableMrpText = formatCleanNumberString(targetVar.getEffectiveMrp(targetVar.unitPrice))
-        editableTag = secUnit.uppercase(Locale.US)
+        editableQuantity = com.example.util.BarcodeVariantPrintHelper.formatStickerQuantity(persistedSec, product.unitType)
+        editablePriceText = formatCleanNumberString(persistedSec.unitPrice)
+        editableMrpText = formatCleanNumberString(persistedSec.getEffectiveMrp(persistedSec.unitPrice))
+        editableTag = com.example.util.BarcodeVariantPrintHelper.resolveStickerTag(persistedSec, product)
     }
 
     val currentPrice = remember(editablePriceText) {
@@ -875,9 +859,15 @@ fun PrintLabelDialog(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         // 0. Pack Size & Bulk Price Variant Selector Card
+                        val showBoxBulkChip = com.example.util.BarcodeVariantPrintHelper.shouldShowBoxBulkChip(
+                            product = product,
+                            variants = effectiveVariants
+                        )
+                        val showSecondaryChip = product.hasSecondaryPackagingConfig()
                         val hasPackOptions = effectiveVariants.isNotEmpty() ||
                             product.wholesalePrice > 0 ||
-                            product.hasBulkPricingConfig()
+                            showBoxBulkChip ||
+                            showSecondaryChip
 
                         if (hasPackOptions) {
                             Column(
@@ -924,7 +914,10 @@ fun PrintLabelDialog(
                                     }
 
                                     Surface(
-                                        onClick = { showInlineAddVariant = true },
+                                        onClick = {
+                                            editingVariantIndex = null
+                                            showInlineAddVariant = true
+                                        },
                                         color = MaterialTheme.colorScheme.primary,
                                         shape = RoundedCornerShape(6.dp),
                                         modifier = Modifier
@@ -939,11 +932,11 @@ fun PrintLabelDialog(
                                                 imageVector = Icons.Default.Add,
                                                 contentDescription = null,
                                                 tint = MaterialTheme.colorScheme.onPrimary,
-                                                modifier = Modifier.size(12.dp)
+                                                modifier = Modifier.size(13.dp)
                                             )
                                             Spacer(modifier = Modifier.width(3.dp))
                                             Text(
-                                                text = if (isBn) "+ যোগ করুন" else "+ Add",
+                                                text = if (isBn) "যোগ করুন" else "Add",
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 color = MaterialTheme.colorScheme.onPrimary,
@@ -968,7 +961,7 @@ fun PrintLabelDialog(
                                         label = if (isBn) "খুচরা (Retail)" else "Standard Retail",
                                         icon = Icons.Default.Sell,
                                         isTablet = tabletWidth,
-                                        onClick = { selectVariant(null) }
+                                        onClick = { selectVariant(null, -1) }
                                     )
 
                                     if (product.wholesalePrice > 0) {
@@ -987,30 +980,38 @@ fun PrintLabelDialog(
                                         )
                                     }
 
-                                    if (product.hasBulkPricingConfig()) {
+                                    if (showBoxBulkChip) {
+                                        val primaryBulkRec = effectiveVariants.firstOrNull { v ->
+                                            com.example.util.BarcodeVariantPrintHelper.isBulkTier(v) && v.isPrimaryBulk
+                                        } ?: effectiveVariants.firstOrNull { v ->
+                                            com.example.util.BarcodeVariantPrintHelper.isBulkTier(v)
+                                        }
+                                        val boxChipPrice = primaryBulkRec?.unitPrice?.takeIf { it > 0.0 }
+                                            ?: product.getEffectiveBulkPriceValue()
                                         val isBoxSelected =
-                                            activeVariant == null && editableTag == "BULK BOX"
+                                            (activeVariant != null && com.example.util.BarcodeVariantPrintHelper.isBulkTier(activeVariant!!) &&
+                                                (activeVariant!!.isPrimaryBulk || editableTag == "BULK BOX")) ||
+                                                (activeVariant == null && editableTag == "BULK BOX")
                                         DialogPillSegmentButton(
                                             selected = isBoxSelected,
                                             label = if (isBn) {
-                                                "বক্স/বাল্ক (₹${"%.0f".format(product.getEffectiveBulkPriceValue())})"
+                                                "বক্স/বাল্ক (₹${"%.0f".format(boxChipPrice)})"
                                             } else {
-                                                "Box/Bulk (₹${"%.0f".format(product.getEffectiveBulkPriceValue())})"
+                                                "Box/Bulk (₹${"%.0f".format(boxChipPrice)})"
                                             },
                                             icon = Icons.Default.Inventory2,
                                             isTablet = tabletWidth,
-                                            onClick = selectBulkBox
+                                            onClick = selectBulkBox,
+                                            modifier = Modifier.testTag("print_label_box_bulk_chip")
                                         )
                                     }
 
-                                    if (product.hasSecondaryPackagingConfig()) {
-                                        val isSecSelected = activeVariant?.tierType?.equals(
-                                            com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY,
-                                            ignoreCase = true
-                                        ) == true
+                                    if (showSecondaryChip) {
+                                        val isSecSelected = activeVariant != null &&
+                                            com.example.util.BarcodeVariantPrintHelper.isSecondaryTier(activeVariant!!)
                                         val secUnitLabel = product.secondaryUnitType.trim().ifBlank { "Pack" }
                                         val secRecord = effectiveVariants.find {
-                                            it.tierType.equals(com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY, ignoreCase = true)
+                                            com.example.util.BarcodeVariantPrintHelper.isSecondaryTier(it)
                                         }
                                         val secPrice = com.example.util.ProductVariantParser.resolveSecondaryPackPrice(
                                             product = product,
@@ -1032,28 +1033,60 @@ fun PrintLabelDialog(
                                         )
                                     }
 
-                                    effectiveVariants
-                                        .filterNot {
-                                            it.tierType.equals(com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY, ignoreCase = true)
-                                        }
-                                        .forEach { v ->
-                                            val isVarSelected = activeVariant?.barcode == v.barcode &&
-                                                activeVariant?.name == v.name
+                                    effectiveVariants.forEachIndexed { idx, v ->
+                                        val hideInCustomStrip = com.example.util.BarcodeVariantPrintHelper.isDedicatedChipVariant(
+                                            variant = v,
+                                            hasBoxChip = showBoxBulkChip,
+                                            hasSecondaryChip = showSecondaryChip
+                                        )
+                                        if (!hideInCustomStrip) {
+                                            val isVarSelected = activeVariant != null && selectedVariantIndex == idx
                                             DialogPillSegmentButton(
                                                 selected = isVarSelected,
                                                 label = "${v.getShortLabel()} (₹${"%.0f".format(v.unitPrice)})",
                                                 icon = Icons.Default.QrCode,
                                                 isTablet = tabletWidth,
-                                                onClick = { selectVariant(v) }
+                                                onClick = {
+                                                    selectVariant(v, idx)
+                                                    if (com.example.util.BarcodeVariantPrintHelper.isPacketLikeVariant(v)) {
+                                                        val (syncedList, _) = com.example.util.BarcodeVariantPrintHelper.ensureLinkedBoxBulkForPacket(
+                                                            product = product,
+                                                            currentVariants = effectiveVariants,
+                                                            packetVariant = v,
+                                                            existingProducts = allExistingProducts
+                                                        )
+                                                        if (syncedList != effectiveVariants) {
+                                                            effectiveVariants = syncedList
+                                                            persistVariantsToInventory(syncedList)
+                                                            val nextIdx = syncedList.indexOfFirst {
+                                                                it.barcode == v.barcode && it.name == v.name
+                                                            }.takeIf { it >= 0 } ?: idx
+                                                            selectedVariantIndex = nextIdx
+                                                            activeVariant = syncedList.getOrNull(nextIdx) ?: v
+                                                        }
+                                                    }
+                                                }
                                             )
                                         }
+                                    }
                                 }
 
-                                if (activeVariant != null) {
-                                    val isSecondaryActive = activeVariant?.tierType?.equals(
-                                        com.example.util.ProductVariantParser.TIER_TYPE_SECONDARY,
-                                        ignoreCase = true
-                                    ) == true
+                                val currentActive = activeVariant
+                                if (currentActive != null) {
+                                    val isSecondaryActive = com.example.util.BarcodeVariantPrintHelper.isSecondaryTier(currentActive)
+                                    val isBulkActive = com.example.util.BarcodeVariantPrintHelper.isBulkTier(currentActive)
+                                    val resolvedActiveIdx = if (selectedVariantIndex in effectiveVariants.indices) {
+                                        selectedVariantIndex
+                                    } else {
+                                        effectiveVariants.indexOfFirst {
+                                            it.barcode == currentActive.barcode &&
+                                                it.tierType.equals(currentActive.tierType, ignoreCase = true)
+                                        }
+                                    }
+                                    val qtyDisplayStr = com.example.util.BarcodeVariantPrintHelper.formatStickerQuantity(
+                                        variant = currentActive,
+                                        baseUnit = product.unitType
+                                    )
                                     Surface(
                                         color = MaterialTheme.colorScheme.surface,
                                         shape = RoundedCornerShape(6.dp),
@@ -1064,38 +1097,89 @@ fun PrintLabelDialog(
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
                                             horizontalArrangement = Arrangement.SpaceBetween,
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Text(
-                                                text = when {
-                                                    isSecondaryActive -> if (isBn) "প্যাক বারকোড: $activeBarcodeStr" else "Pack Barcode: $activeBarcodeStr"
-                                                    isBn -> "ভ্যারিয়েন্ট বারকোড: $activeBarcodeStr"
-                                                    else -> "Variant Barcode: $activeBarcodeStr"
-                                                },
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontSize = 10.5.sp,
-                                                color = MaterialTheme.colorScheme.primary,
-                                                fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier.weight(1f),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Text(
-                                                text = if (isBn) "মূল্য: ₹$editablePriceText" else "Price: ₹$editablePriceText",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontSize = 10.5.sp,
-                                                color = MaterialTheme.colorScheme.primary,
-                                                fontWeight = FontWeight.Bold
-                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = when {
+                                                        isSecondaryActive -> if (isBn) "প্যাক বারকোড: $activeBarcodeStr" else "Pack Barcode: $activeBarcodeStr"
+                                                        isBulkActive -> if (isBn) "বক্স বারকোড: $activeBarcodeStr" else "Box Barcode: $activeBarcodeStr"
+                                                        isBn -> "ভ্যারিয়েন্ট বারকোড: $activeBarcodeStr"
+                                                        else -> "Variant Barcode: $activeBarcodeStr"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontSize = 10.5.sp,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = if (isBn) {
+                                                        "পরিমাণ: $qtyDisplayStr • মূল্য: ₹$editablePriceText"
+                                                    } else {
+                                                        "Qty: $qtyDisplayStr • Price: ₹$editablePriceText"
+                                                    },
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontSize = 10.5.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                            ) {
+                                                if (resolvedActiveIdx >= 0) {
+                                                    IconButton(
+                                                        onClick = {
+                                                            editingVariantIndex = resolvedActiveIdx
+                                                            showInlineAddVariant = true
+                                                        },
+                                                        modifier = Modifier
+                                                            .minimumInteractiveComponentSize()
+                                                            .testTag("edit_active_variant_button")
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Edit,
+                                                            contentDescription = if (isBn) "ভ্যারিয়েন্ট সম্পাদনা" else "Edit variant",
+                                                            tint = MaterialTheme.colorScheme.primary,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    }
+                                                    IconButton(
+                                                        onClick = {
+                                                            variantPendingDeleteIndex = resolvedActiveIdx
+                                                        },
+                                                        modifier = Modifier
+                                                            .minimumInteractiveComponentSize()
+                                                            .testTag("delete_active_variant_button")
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Delete,
+                                                            contentDescription = if (isBn) "ভ্যারিয়েন্ট মুছুন" else "Delete variant",
+                                                            tint = MaterialTheme.colorScheme.error,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                         } else {
                             Surface(
-                                onClick = { showInlineAddVariant = true },
+                                onClick = {
+                                    editingVariantIndex = null
+                                    showInlineAddVariant = true
+                                },
                                 color = MaterialTheme.colorScheme.primary.copy(alpha = 0.06f),
                                 shape = RoundedCornerShape(8.dp),
                                 border = BorderStroke(
@@ -1813,16 +1897,7 @@ fun PrintLabelDialog(
                                 value = activeBarcodeStr,
                                 onValueChange = { newVal ->
                                     activeBarcodeStr = newVal.filter { it.isLetterOrDigit() || it == '-' || it == '_' }
-                                    val curVar = activeVariant
-                                    if (curVar != null) {
-                                        val updated = curVar.copy(barcode = activeBarcodeStr)
-                                        val nextList = effectiveVariants.map {
-                                            if (it.barcode == curVar.barcode && it.name == curVar.name) updated else it
-                                        }
-                                        effectiveVariants = nextList
-                                        activeVariant = updated
-                                        persistVariantsToInventory(nextList)
-                                    }
+                                    inlineBarcodeSaveError = null
                                 },
                                 label = {
                                     Text(
@@ -1850,7 +1925,10 @@ fun PrintLabelDialog(
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         if (activeBarcodeStr.isNotBlank()) {
                                             IconButton(
-                                                onClick = { activeBarcodeStr = "" },
+                                                onClick = {
+                                                    activeBarcodeStr = ""
+                                                    inlineBarcodeSaveError = null
+                                                },
                                                 modifier = Modifier.size(if (tabletWidth) 40.dp else 28.dp)
                                             ) {
                                                 Icon(
@@ -1863,36 +1941,57 @@ fun PrintLabelDialog(
                                         }
                                         IconButton(
                                             onClick = {
-                                                var newGen = LabelPrinter.generateValidEan13Barcode("890")
-                                                if (editableTag == "BULK BOX" || activeVariant != null) {
-                                                    while (newGen == barcodeStr) {
-                                                        newGen = LabelPrinter.generateValidEan13Barcode("890")
-                                                    }
-                                                }
-                                                activeBarcodeStr = newGen
+                                                inlineBarcodeSaveError = null
                                                 val curVar = activeVariant
                                                 if (curVar != null) {
+                                                    val idx = if (selectedVariantIndex in effectiveVariants.indices) {
+                                                        selectedVariantIndex
+                                                    } else {
+                                                        effectiveVariants.indexOfFirst {
+                                                            it.barcode == curVar.barcode && it.name == curVar.name
+                                                        }
+                                                    }
+                                                    val newGen = com.example.util.BarcodeVariantPrintHelper.generateDistinctBarcode(
+                                                        product = product,
+                                                        currentVariants = effectiveVariants,
+                                                        existingProducts = allExistingProducts
+                                                    )
+                                                    activeBarcodeStr = newGen
                                                     val updated = curVar.copy(barcode = newGen)
-                                                    val nextList = effectiveVariants.map {
-                                                        if (it.barcode == curVar.barcode && it.name == curVar.name) updated else it
+                                                    val nextList = if (idx in effectiveVariants.indices) {
+                                                        effectiveVariants.toMutableList().apply { this[idx] = updated }
+                                                    } else {
+                                                        effectiveVariants + updated
                                                     }
                                                     effectiveVariants = nextList
                                                     activeVariant = updated
+                                                    selectedVariantIndex = nextList.indexOf(updated)
                                                     persistVariantsToInventory(nextList)
                                                 } else if (editableTag == "BULK BOX") {
-                                                    val bulkQty = product.getEffectiveBulkQuantityValue()
-                                                    val bulkUnit = product.getEffectiveBulkUnitValue()
-                                                    val newBoxVariant = BarcodeVariant(
-                                                        barcode = newGen,
-                                                        name = "Box (${if (bulkQty % 1.0 == 0.0) bulkQty.toInt() else bulkQty} $bulkUnit)",
-                                                        unitPrice = currentPrice,
-                                                        costPrice = product.costPrice * bulkQty,
-                                                        mrp = currentMrp
+                                                    val (nextList, newBox) = com.example.util.BarcodeVariantPrintHelper.selectOrCreateBoxBulkVariant(
+                                                        product = product,
+                                                        currentVariants = effectiveVariants,
+                                                        existingProducts = allExistingProducts,
+                                                        barcodeGenerator = {
+                                                            com.example.util.BarcodeVariantPrintHelper.generateDistinctBarcode(
+                                                                product = product,
+                                                                currentVariants = effectiveVariants,
+                                                                existingProducts = allExistingProducts
+                                                            )
+                                                        }
                                                     )
-                                                    val nextList = effectiveVariants + newBoxVariant
+                                                    activeBarcodeStr = newBox.barcode
                                                     effectiveVariants = nextList
-                                                    activeVariant = newBoxVariant
+                                                    activeVariant = newBox
+                                                    selectedVariantIndex = nextList.indexOf(newBox)
                                                     persistVariantsToInventory(nextList)
+                                                } else {
+                                                    val newGen = com.example.util.BarcodeVariantPrintHelper.generateDistinctBarcode(
+                                                        product = product,
+                                                        currentVariants = effectiveVariants,
+                                                        existingProducts = allExistingProducts
+                                                    )
+                                                    activeBarcodeStr = newGen
                                                 }
                                             },
                                             modifier = Modifier
@@ -1908,11 +2007,93 @@ fun PrintLabelDialog(
                                         }
                                     }
                                 },
+                                isError = inlineBarcodeSaveError != null,
                                 singleLine = true,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .testTag("barcode_value_input")
                             )
+
+                            val curActiveVarForBarcode = activeVariant
+                            if (curActiveVarForBarcode != null && activeBarcodeStr.trim() != curActiveVarForBarcode.barcode.trim()) {
+                                val resolvedIdx = if (selectedVariantIndex in effectiveVariants.indices) {
+                                    selectedVariantIndex
+                                } else {
+                                    effectiveVariants.indexOfFirst {
+                                        it.barcode == curActiveVarForBarcode.barcode &&
+                                            it.tierType.equals(curActiveVarForBarcode.tierType, ignoreCase = true)
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = inlineBarcodeSaveError ?: if (isBn) {
+                                            "নতুন বারকোড সেভ করতে 'Save Barcode' চাপুন"
+                                        } else {
+                                            "Tap 'Save Barcode' to apply change"
+                                        },
+                                        fontSize = 11.sp,
+                                        color = if (inlineBarcodeSaveError != null) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(end = 8.dp)
+                                    )
+                                    Button(
+                                        onClick = {
+                                            val cleanInput = activeBarcodeStr.trim()
+                                            val conflict = com.example.util.BarcodeVariantPrintHelper.findBarcodeConflict(
+                                                candidateBarcode = cleanInput,
+                                                product = product,
+                                                currentVariants = effectiveVariants,
+                                                existingProducts = allExistingProducts,
+                                                excludeVariantIndex = resolvedIdx,
+                                                isBn = isBn
+                                            )
+                                            if (conflict != null) {
+                                                inlineBarcodeSaveError = conflict
+                                                return@Button
+                                            }
+                                            inlineBarcodeSaveError = null
+                                            val updated = curActiveVarForBarcode.copy(barcode = cleanInput)
+                                            val nextList = if (resolvedIdx in effectiveVariants.indices) {
+                                                effectiveVariants.toMutableList().apply { this[resolvedIdx] = updated }
+                                            } else {
+                                                effectiveVariants + updated
+                                            }
+                                            effectiveVariants = nextList
+                                            activeVariant = updated
+                                            selectedVariantIndex = nextList.indexOf(updated)
+                                            persistVariantsToInventory(nextList)
+                                            Toast.makeText(
+                                                context,
+                                                if (isBn) "বারকোড সংরক্ষিত হয়েছে" else "Variant barcode saved",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        },
+                                        shape = RoundedCornerShape(6.dp),
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                        modifier = Modifier
+                                            .then(if (tabletWidth) Modifier.heightIn(min = TABLET_MIN_TOUCH_TARGET) else Modifier)
+                                            .testTag("save_variant_barcode_button")
+                                    ) {
+                                        Text(
+                                            text = if (isBn) "Save Barcode" else "Save Barcode",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            } else if (inlineBarcodeSaveError != null) {
+                                Text(
+                                    text = inlineBarcodeSaveError.orEmpty(),
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.error,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
 
                             if (isConflictWithSinglePiece) {
                                 Surface(
@@ -1958,33 +2139,42 @@ fun PrintLabelDialog(
 
                                         Button(
                                             onClick = {
-                                                var freshBarcode = LabelPrinter.generateValidEan13Barcode("890")
-                                                while (freshBarcode == barcodeStr) {
-                                                    freshBarcode = LabelPrinter.generateValidEan13Barcode("890")
-                                                }
+                                                inlineBarcodeSaveError = null
+                                                val freshBarcode = com.example.util.BarcodeVariantPrintHelper.generateDistinctBarcode(
+                                                    product = product,
+                                                    currentVariants = effectiveVariants,
+                                                    existingProducts = allExistingProducts
+                                                )
                                                 activeBarcodeStr = freshBarcode
                                                 val curVar = activeVariant
                                                 if (curVar != null) {
+                                                    val idx = if (selectedVariantIndex in effectiveVariants.indices) {
+                                                        selectedVariantIndex
+                                                    } else {
+                                                        effectiveVariants.indexOfFirst {
+                                                            it.barcode == curVar.barcode && it.name == curVar.name
+                                                        }
+                                                    }
                                                     val updated = curVar.copy(barcode = freshBarcode)
-                                                    val nextList = effectiveVariants.map {
-                                                        if (it.barcode == curVar.barcode && it.name == curVar.name) updated else it
+                                                    val nextList = if (idx in effectiveVariants.indices) {
+                                                        effectiveVariants.toMutableList().apply { this[idx] = updated }
+                                                    } else {
+                                                        effectiveVariants + updated
                                                     }
                                                     effectiveVariants = nextList
                                                     activeVariant = updated
+                                                    selectedVariantIndex = nextList.indexOf(updated)
                                                     persistVariantsToInventory(nextList)
                                                 } else if (editableTag == "BULK BOX") {
-                                                    val bulkQty = product.getEffectiveBulkQuantityValue()
-                                                    val bulkUnit = product.getEffectiveBulkUnitValue()
-                                                    val newBoxVariant = BarcodeVariant(
-                                                        barcode = freshBarcode,
-                                                        name = "Box (${if (bulkQty % 1.0 == 0.0) bulkQty.toInt() else bulkQty} $bulkUnit)",
-                                                        unitPrice = currentPrice,
-                                                        costPrice = product.costPrice * bulkQty,
-                                                        mrp = currentMrp
+                                                    val (nextList, newBox) = com.example.util.BarcodeVariantPrintHelper.selectOrCreateBoxBulkVariant(
+                                                        product = product,
+                                                        currentVariants = effectiveVariants,
+                                                        existingProducts = allExistingProducts,
+                                                        barcodeGenerator = { freshBarcode }
                                                     )
-                                                    val nextList = effectiveVariants + newBoxVariant
                                                     effectiveVariants = nextList
-                                                    activeVariant = newBoxVariant
+                                                    activeVariant = newBox
+                                                    selectedVariantIndex = nextList.indexOf(newBox)
                                                     persistVariantsToInventory(nextList)
                                                 }
                                             },
@@ -2924,8 +3114,11 @@ fun PrintLabelDialog(
                                 )
                             }
 
-                            // Dedicated Batch Print All Variants Section (when 2+ variants exist)
-                            if (effectiveVariants.size >= 2) {
+                            // Dedicated Batch Print All Variants Section (when 2+ unique variants exist)
+                            val printableVariants = remember(effectiveVariants) {
+                                com.example.util.BarcodeVariantPrintHelper.collectPrintableVariants(effectiveVariants)
+                            }
+                            if (printableVariants.size >= 2) {
                                 Surface(
                                     color = MaterialTheme.colorScheme.primary.copy(alpha = 0.08f),
                                     shape = RoundedCornerShape(8.dp),
@@ -2941,9 +3134,9 @@ fun PrintLabelDialog(
                                     ) {
                                         Text(
                                             text = if (isBn) {
-                                                "⚡ সব বাল্ক ভ্যারিয়েন্ট একসাথে প্রিন্ট করুন (${effectiveVariants.size}টি ভ্যারিয়েন্ট):"
+                                                "⚡ সব বাল্ক ভ্যারিয়েন্ট একসাথে প্রিন্ট করুন (${printableVariants.size}টি ভ্যারিয়েন্ট):"
                                             } else {
-                                                "⚡ Bulk Print All Variants (${effectiveVariants.size} variants):"
+                                                "⚡ Bulk Print All Variants (${printableVariants.size} variants):"
                                             },
                                             fontSize = 11.5.sp,
                                             fontWeight = FontWeight.Bold,
@@ -2960,16 +3153,18 @@ fun PrintLabelDialog(
                                                     coroutineScope.launch {
                                                         isBatchPrintingAll = true
                                                         var failedErr: String? = null
-                                                        for ((idx, v) in effectiveVariants.withIndex()) {
+                                                        for ((idx, v) in printableVariants.withIndex()) {
                                                             statusMsg = if (isBn) {
-                                                                "ভ্যারিয়েন্ট প্রিন্ট হচ্ছে ${idx + 1}/${effectiveVariants.size}: ${v.getShortLabel()}..."
+                                                                "ভ্যারিয়েন্ট প্রিন্ট হচ্ছে ${idx + 1}/${printableVariants.size}: ${v.getShortLabel()}..."
                                                             } else {
-                                                                "Printing variant ${idx + 1}/${effectiveVariants.size}: ${v.getShortLabel()}..."
+                                                                "Printing variant ${idx + 1}/${printableVariants.size}: ${v.getShortLabel()}..."
                                                             }
                                                             val vMrp = v.getEffectiveMrp(v.unitPrice)
                                                             val vDiscPct = if (vMrp > v.unitPrice && vMrp > 0.0 && v.unitPrice > 0.0) {
                                                                 (((vMrp - v.unitPrice) / vMrp) * 100.0).roundToInt().coerceIn(1, 99)
                                                             } else null
+                                                            val vQtyLabel = com.example.util.BarcodeVariantPrintHelper.formatStickerQuantity(v, product.unitType)
+                                                            val vTag = com.example.util.BarcodeVariantPrintHelper.resolveStickerTag(v, product)
                                                             val res = LabelPrinter.printBarcodeLabels(
                                                                 context = context,
                                                                 deviceAddress = addr,
@@ -2984,8 +3179,8 @@ fun PrintLabelDialog(
                                                                 gapMm = selectedSize.gapMm,
                                                                 invertOrientation = invertOrientation,
                                                                 density = selectedDensity,
-                                                                quantityOrUnit = v.getShortLabel(),
-                                                                subtitleOrTag = "VARIANT",
+                                                                quantityOrUnit = vQtyLabel,
+                                                                subtitleOrTag = vTag,
                                                                 discountPercentage = vDiscPct,
                                                                 storeName = editableStoreName,
                                                                 expiryDate = editableExpiryDate.trim().ifBlank { null },
@@ -3001,9 +3196,9 @@ fun PrintLabelDialog(
                                                         isBatchPrintingAll = false
                                                         if (failedErr == null) {
                                                             val okMsg = if (isBn) {
-                                                                "সব ${effectiveVariants.size}টি ভ্যারিয়েন্ট প্রিন্ট সম্পন্ন!"
+                                                                "সব ${printableVariants.size}টি ভ্যারিয়েন্ট প্রিন্ট সম্পন্ন!"
                                                             } else {
-                                                                "Printed all ${effectiveVariants.size} variants (${labelQty}x each)!"
+                                                                "Printed all ${printableVariants.size} variants (${labelQty}x each)!"
                                                             }
                                                             statusMsg = okMsg
                                                             Toast.makeText(context, okMsg, Toast.LENGTH_SHORT).show()
@@ -3047,18 +3242,22 @@ fun PrintLabelDialog(
 
                                             OutlinedButton(
                                                 onClick = {
-                                                    val pdfItems = effectiveVariants.map { v ->
+                                                    val pdfItems = printableVariants.map { v ->
+                                                        val vMrp = v.getEffectiveMrp(v.unitPrice)
+                                                        val vDiscPct = if (vMrp > v.unitPrice && vMrp > 0.0 && v.unitPrice > 0.0) {
+                                                            (((vMrp - v.unitPrice) / vMrp) * 100.0).roundToInt().coerceIn(1, 99)
+                                                        } else null
                                                         PdfStickerItem(
                                                             storeName = editableStoreName,
                                                             productName = v.getDisplayTitle(productName),
                                                             barcodeStr = v.barcode,
                                                             price = v.unitPrice,
-                                                            mrp = v.getEffectiveMrp(v.unitPrice),
+                                                            mrp = vMrp,
                                                             widthMm = selectedSize.widthMm,
                                                             heightMm = selectedSize.heightMm,
-                                                            quantityOrUnit = v.getShortLabel(),
-                                                            subtitleOrTag = "VARIANT",
-                                                            discountPercentage = null,
+                                                            quantityOrUnit = com.example.util.BarcodeVariantPrintHelper.formatStickerQuantity(v, product.unitType),
+                                                            subtitleOrTag = com.example.util.BarcodeVariantPrintHelper.resolveStickerTag(v, product),
+                                                            discountPercentage = vDiscPct,
                                                             expiryDate = editableExpiryDate.trim().ifBlank { null },
                                                             copies = labelQty
                                                         )
@@ -3138,23 +3337,130 @@ fun PrintLabelDialog(
         }
     }
 
-    // Inline Dialog for Quick Adding Bulk Pack Barcode Variant
+    // Inline Dialog for Adding or Editing Bulk Pack Barcode Variant
     if (showInlineAddVariant) {
-        var newVarBarcode by remember { mutableStateOf(LabelPrinter.generateValidEan13Barcode()) }
-        var newVarUnit by remember {
+        val editingIdx = editingVariantIndex?.takeIf { it in effectiveVariants.indices }
+        val editingTarget = editingIdx?.let { effectiveVariants[it] }
+        val baseUnit = product.unitType.trim().ifBlank { "piece" }
+
+        var newVarBarcode by remember(editingIdx, editingTarget?.barcode) {
             mutableStateOf(
-                product.secondaryUnitType.ifBlank { product.unitType.ifBlank { "piece" } }
+                editingTarget?.barcode?.takeIf { it.isNotBlank() }
+                    ?: com.example.util.BarcodeVariantPrintHelper.generateDistinctBarcode(
+                        product = product,
+                        currentVariants = effectiveVariants,
+                        existingProducts = allExistingProducts
+                    )
             )
         }
-        var newVarQty by remember { mutableStateOf("") }
-        var newVarPrice by remember { mutableStateOf("") }
-        var newVarLabel by remember { mutableStateOf("") }
+        var newVarUnit by remember(editingIdx, editingTarget?.unitLabel) {
+            mutableStateOf(
+                editingTarget?.unitLabel?.takeIf { it.isNotBlank() }
+                    ?: product.secondaryUnitType.ifBlank { baseUnit }
+            )
+        }
+        val initialBaseQty = editingTarget?.packQty?.takeIf { it > 0.0 }
+            ?: if (newVarUnit.equals(product.secondaryUnitType.trim(), ignoreCase = true) && product.secondaryUnitRatio > 0.0) {
+                product.secondaryUnitRatio
+            } else {
+                1.0
+            }
+        val initialDisplayQty = if (editingTarget != null) {
+            val converted = com.example.util.VariantPackSizeHelper.basePackQtyToDisplayQty(
+                basePackQty = initialBaseQty,
+                inputUnit = newVarUnit,
+                baseUnit = baseUnit
+            )
+            if (com.example.util.VariantPackSizeHelper.isSubUnitConverted(newVarUnit, baseUnit)) {
+                converted
+            } else if (!newVarUnit.equals(baseUnit, ignoreCase = true) &&
+                com.example.util.BarcodeVariantPrintHelper.computeBasePackQty(1.0, newVarUnit, product) > 1.0 + 1e-4
+            ) {
+                val factor = com.example.util.BarcodeVariantPrintHelper.computeBasePackQty(1.0, newVarUnit, product)
+                com.example.util.PosCartLogic.roundClean(initialBaseQty / factor, 4)
+            } else {
+                initialBaseQty
+            }
+        } else {
+            null
+        }
+        var newVarQty by remember(editingIdx) {
+            mutableStateOf(
+                if (initialDisplayQty != null && initialDisplayQty > 0.0) {
+                    com.example.util.ProductFormValidator.formatCleanNumber(initialDisplayQty)
+                } else {
+                    ""
+                }
+            )
+        }
+        var newVarBaseQty by remember(editingIdx) {
+            mutableStateOf(
+                if (editingTarget != null && editingTarget.packQty > 0.0) {
+                    com.example.util.ProductFormValidator.formatCleanNumber(editingTarget.packQty)
+                } else {
+                    ""
+                }
+            )
+        }
+        var isBaseQtyManualOverride by remember(editingIdx) { mutableStateOf(false) }
+        var newVarPrice by remember(editingIdx, editingTarget?.unitPrice) {
+            mutableStateOf(
+                editingTarget?.unitPrice?.takeIf { it > 0.0 }?.let { formatCleanNumberString(it) }.orEmpty()
+            )
+        }
+        var newVarMrp by remember(editingIdx, editingTarget?.mrp) {
+            mutableStateOf(
+                editingTarget?.mrp?.takeIf { it > 0.0 }?.let { formatCleanNumberString(it) }.orEmpty()
+            )
+        }
+        var newVarLabel by remember(editingIdx, editingTarget?.name) {
+            mutableStateOf(editingTarget?.name.orEmpty())
+        }
+        var autoLinkBoxBulk by remember(editingIdx, newVarUnit) {
+            mutableStateOf(
+                editingTarget == null ||
+                    com.example.util.BarcodeVariantPrintHelper.isSecondaryTier(editingTarget) ||
+                    com.example.util.BarcodeVariantPrintHelper.isPacketLikeVariant(
+                        editingTarget.copy(unitLabel = newVarUnit, name = newVarLabel)
+                    )
+            )
+        }
         var newVarError by remember { mutableStateOf<String?>(null) }
 
         val commonUnits = listOf("gram", "kg", "ml", "litre", "piece", "packet", "box", "dozen", "strip", "bottle")
+        val syncBaseQtyFromInputs: (String, String) -> Unit = { qtyStr, unitStr ->
+            if (!isBaseQtyManualOverride) {
+                val parsedDisp = qtyStr.trim().toDoubleOrNull()
+                if (parsedDisp != null && parsedDisp > 0.0) {
+                    val computedBase = com.example.util.BarcodeVariantPrintHelper.computeBasePackQty(
+                        displayQty = parsedDisp,
+                        inputUnit = unitStr,
+                        product = product
+                    )
+                    newVarBaseQty = com.example.util.ProductFormValidator.formatCleanNumber(computedBase)
+                } else {
+                    newVarBaseQty = ""
+                }
+            }
+        }
+        val showPacketAutoLinkToggle = editingTarget == null || (
+            !com.example.util.BarcodeVariantPrintHelper.isBulkTier(editingTarget) &&
+                com.example.util.BarcodeVariantPrintHelper.isPacketLikeVariant(
+                    BarcodeVariant(
+                        barcode = newVarBarcode,
+                        name = newVarLabel,
+                        unitPrice = 0.0,
+                        unitLabel = newVarUnit,
+                        tierType = editingTarget.tierType
+                    )
+                )
+            )
 
         Dialog(
-            onDismissRequest = { showInlineAddVariant = false },
+            onDismissRequest = {
+                showInlineAddVariant = false
+                editingVariantIndex = null
+            },
             properties = DialogProperties(usePlatformDefaultWidth = false)
         ) {
             AdaptiveDialogContainer {
@@ -3174,7 +3480,11 @@ fun PrintLabelDialog(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = if (isBn) "বাল্ক ভ্যারিয়েন্ট বারকোড যোগ করুন" else "Add Bulk Pack Variant Barcode",
+                            text = if (editingTarget != null) {
+                                if (isBn) "ভ্যারিয়েন্ট বারকোড সম্পাদনা" else "Edit Pack Variant Barcode"
+                            } else {
+                                if (isBn) "বাল্ক ভ্যারিয়েন্ট বারকোড যোগ করুন" else "Add Bulk Pack Variant Barcode"
+                            },
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = MaterialTheme.colorScheme.onSurface
@@ -3183,15 +3493,15 @@ fun PrintLabelDialog(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 420.dp)
+                                .heightIn(max = 460.dp)
                                 .verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Text(
                                 text = if (isBn) {
-                                    "যেমন ৫০০ গ্রাম প্যাকেট = ₹৪০, ১ কেজি = ₹৭৫, ১২টির বক্স = ₹৪৫০।"
+                                    "যেমন ৫০০ গ্রাম প্যাকেট = ₹৪০ (০.৫ কেজি), ১ প্যাকেট = ৮ পিস।"
                                 } else {
-                                    "E.g. 500g pouch = ₹40, 1 Kg pack = ₹75, Box of 12 = ₹450."
+                                    "E.g. 500g pouch = ₹40 (deducts 0.5 kg), 1 packet = ₹38 (deducts 8 piece)."
                                 },
                                 fontSize = adaptiveBodySize(11.5.sp),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -3199,10 +3509,22 @@ fun PrintLabelDialog(
 
                             OutlinedTextField(
                                 value = newVarBarcode,
-                                onValueChange = { newVarBarcode = it; newVarError = null },
+                                onValueChange = {
+                                    newVarBarcode = it.filter { c -> c.isLetterOrDigit() || c == '-' || c == '_' }
+                                    newVarError = null
+                                },
                                 label = { Text("Variant Barcode *") },
                                 trailingIcon = {
-                                    IconButton(onClick = { newVarBarcode = LabelPrinter.generateValidEan13Barcode() }) {
+                                    IconButton(
+                                        onClick = {
+                                            newVarBarcode = com.example.util.BarcodeVariantPrintHelper.generateDistinctBarcode(
+                                                product = product,
+                                                currentVariants = effectiveVariants,
+                                                existingProducts = allExistingProducts
+                                            )
+                                            newVarError = null
+                                        }
+                                    ) {
                                         Icon(
                                             imageVector = Icons.Default.AutoAwesome,
                                             contentDescription = "Auto-generate",
@@ -3220,8 +3542,12 @@ fun PrintLabelDialog(
                             ) {
                                 OutlinedTextField(
                                     value = newVarQty,
-                                    onValueChange = { newVarQty = it; newVarError = null },
-                                    label = { Text("Quantity *") },
+                                    onValueChange = {
+                                        newVarQty = it
+                                        newVarError = null
+                                        syncBaseQtyFromInputs(it, newVarUnit)
+                                    },
+                                    label = { Text("Pack Size Qty *") },
                                     placeholder = { Text("e.g. 500 or 1") },
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     singleLine = true,
@@ -3232,7 +3558,7 @@ fun PrintLabelDialog(
                                     value = newVarPrice,
                                     onValueChange = { newVarPrice = it; newVarError = null },
                                     label = { Text("Selling Price (₹) *") },
-                                    placeholder = { Text("e.g. 45") },
+                                    placeholder = { Text("e.g. 38") },
                                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
                                     singleLine = true,
                                     modifier = Modifier.weight(1f)
@@ -3249,20 +3575,100 @@ fun PrintLabelDialog(
                                     val isSel = newVarUnit.equals(u, ignoreCase = true)
                                     FilterChip(
                                         selected = isSel,
-                                        onClick = { newVarUnit = u },
+                                        onClick = {
+                                            newVarUnit = u
+                                            syncBaseQtyFromInputs(newVarQty, u)
+                                            if (editingTarget == null &&
+                                                com.example.util.BarcodeVariantPrintHelper.isPacketLikeVariant(
+                                                    BarcodeVariant(barcode = "", name = "", unitPrice = 0.0, unitLabel = u)
+                                                )
+                                            ) {
+                                                autoLinkBoxBulk = true
+                                            }
+                                        },
                                         label = { Text(translateUnitLabel(u, isBn)) }
                                     )
                                 }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = newVarBaseQty,
+                                    onValueChange = {
+                                        newVarBaseQty = it
+                                        isBaseQtyManualOverride = true
+                                        newVarError = null
+                                    },
+                                    label = {
+                                        Text(
+                                            if (isBn) "স্টক কমবে ($baseUnit) *" else "Stock Deduct ($baseUnit) *"
+                                        )
+                                    },
+                                    placeholder = { Text("e.g. 8 or 0.5") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+
+                                OutlinedTextField(
+                                    value = newVarMrp,
+                                    onValueChange = { newVarMrp = it; newVarError = null },
+                                    label = { Text("MRP (₹)") },
+                                    placeholder = { Text("Optional") },
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                    singleLine = true,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            val previewBaseDeduct = newVarBaseQty.trim().toDoubleOrNull()
+                            if (previewBaseDeduct != null && previewBaseDeduct > 0.0) {
+                                Text(
+                                    text = com.example.util.ProductVariantParser.formatStockMultiplierLabel(
+                                        packQty = previewBaseDeduct,
+                                        baseUnit = baseUnit,
+                                        isBn = isBn
+                                    ),
+                                    fontSize = 11.sp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
 
                             OutlinedTextField(
                                 value = newVarLabel,
                                 onValueChange = { newVarLabel = it },
                                 label = { Text("Display Label (Optional)") },
-                                placeholder = { Text("e.g. 500g Pouch, Family Pack") },
+                                placeholder = { Text("e.g. 500g Pouch, Cake Packet") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth()
                             )
+
+                            if (showPacketAutoLinkToggle) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable { autoLinkBoxBulk = !autoLinkBoxBulk }
+                                ) {
+                                    Checkbox(
+                                        checked = autoLinkBoxBulk,
+                                        onCheckedChange = { autoLinkBoxBulk = it }
+                                    )
+                                    Text(
+                                        text = if (isBn) {
+                                            "প্যাকেটের সাথে বক্স/বাল্ক ভ্যারিয়েন্ট অটো তৈরি ও সিঙ্ক করুন"
+                                        } else {
+                                            "Auto-create / sync Box & Bulk variant for this packet"
+                                        },
+                                        fontSize = 11.5.sp,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
 
                             if (newVarError != null) {
                                 Text(
@@ -3279,7 +3685,10 @@ fun PrintLabelDialog(
                             horizontalArrangement = Arrangement.End
                         ) {
                             TextButton(
-                                onClick = { showInlineAddVariant = false },
+                                onClick = {
+                                    showInlineAddVariant = false
+                                    editingVariantIndex = null
+                                },
                                 modifier = if (tabletWidth) Modifier.heightIn(min = TABLET_MIN_TOUCH_TARGET) else Modifier
                             ) {
                                 Text(if (isBn) "বাতিল" else "Cancel")
@@ -3288,35 +3697,78 @@ fun PrintLabelDialog(
                             Button(
                                 onClick = {
                                     val cleanCode = newVarBarcode.trim()
-                                    if (cleanCode.isBlank()) {
-                                        newVarError = "Barcode is required"
+                                    val conflict = com.example.util.BarcodeVariantPrintHelper.findBarcodeConflict(
+                                        candidateBarcode = cleanCode,
+                                        product = product,
+                                        currentVariants = effectiveVariants,
+                                        existingProducts = allExistingProducts,
+                                        excludeVariantIndex = editingIdx ?: -1,
+                                        isBn = isBn
+                                    )
+                                    if (conflict != null) {
+                                        newVarError = conflict
                                         return@Button
                                     }
-                                    val q = newVarQty.toDoubleOrNull()
-                                    if (q == null || q <= 0.0) {
-                                        newVarError = "Enter valid quantity > 0"
+                                    val displayQ = newVarQty.trim().toDoubleOrNull()
+                                    val baseQ = newVarBaseQty.trim().toDoubleOrNull()
+                                        ?: displayQ?.let {
+                                            com.example.util.BarcodeVariantPrintHelper.computeBasePackQty(
+                                                displayQty = it,
+                                                inputUnit = newVarUnit,
+                                                product = product
+                                            )
+                                        }
+                                    if (displayQ == null || displayQ <= 0.0 || baseQ == null || baseQ <= 0.0) {
+                                        newVarError = if (isBn) "সঠিক পরিমাণ (> 0) দিন" else "Enter valid quantity > 0"
                                         return@Button
                                     }
-                                    val p = newVarPrice.toDoubleOrNull()
+                                    val p = newVarPrice.trim().toDoubleOrNull()
                                     if (p == null || p < 0.0) {
-                                        newVarError = "Enter valid price >= 0"
+                                        newVarError = if (isBn) "সঠিক বিক্রয়মূল্য (>= 0) দিন" else "Enter valid price >= 0"
                                         return@Button
                                     }
-                                    val unitClean = newVarUnit.trim().ifBlank { "piece" }
-                                    val qtyDisplay = if (q % 1.0 == 0.0) q.toInt().toString() else q.toString()
+                                    val parsedMrp = newVarMrp.trim().toDoubleOrNull()?.takeIf { it > 0.0 } ?: p
+                                    val unitClean = newVarUnit.trim().ifBlank { baseUnit }
+                                    val qtyDisplay = com.example.util.ProductFormValidator.formatCleanNumber(displayQ)
                                     val computedName = newVarLabel.trim().ifBlank { "$qtyDisplay $unitClean" }
-                                    val newVar = BarcodeVariant(
+                                    val scaledCost = if (product.costPrice > 0.0) {
+                                        com.example.util.PosCartLogic.roundClean(product.costPrice * baseQ, 4)
+                                    } else {
+                                        editingTarget?.costPrice ?: 0.0
+                                    }
+                                    val savedVar = BarcodeVariant(
                                         barcode = cleanCode,
                                         name = computedName,
                                         unitPrice = p,
-                                        costPrice = product.costPrice,
-                                        mrp = p
+                                        costPrice = scaledCost,
+                                        mrp = parsedMrp,
+                                        packQty = baseQ,
+                                        unitLabel = unitClean,
+                                        tierType = editingTarget?.tierType ?: com.example.util.ProductVariantParser.TIER_TYPE_VARIANT,
+                                        isPrimaryBulk = editingTarget?.isPrimaryBulk ?: false
                                     )
-                                    val nextList = effectiveVariants + newVar
+                                    var nextList = if (editingIdx != null && editingIdx in effectiveVariants.indices) {
+                                        effectiveVariants.toMutableList().apply { this[editingIdx] = savedVar }
+                                    } else {
+                                        effectiveVariants + savedVar
+                                    }
+                                    if (autoLinkBoxBulk && com.example.util.BarcodeVariantPrintHelper.isPacketLikeVariant(savedVar)) {
+                                        nextList = com.example.util.BarcodeVariantPrintHelper.ensureLinkedBoxBulkForPacket(
+                                            product = product,
+                                            currentVariants = nextList,
+                                            packetVariant = savedVar,
+                                            existingProducts = allExistingProducts
+                                        ).first
+                                    }
                                     effectiveVariants = nextList
                                     persistVariantsToInventory(nextList)
-                                    selectVariant(newVar)
+                                    val finalIdx = nextList.indexOfFirst {
+                                        it.barcode.equals(savedVar.barcode, ignoreCase = true) &&
+                                            it.tierType.equals(savedVar.tierType, ignoreCase = true)
+                                    }.takeIf { it >= 0 } ?: nextList.indexOf(savedVar)
+                                    selectVariant(nextList.getOrNull(finalIdx) ?: savedVar, finalIdx)
                                     showInlineAddVariant = false
+                                    editingVariantIndex = null
                                 },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = MaterialTheme.colorScheme.primary,
@@ -3331,6 +3783,48 @@ fun PrintLabelDialog(
                 }
             }
         }
+    }
+
+    val deleteIdx = variantPendingDeleteIndex?.takeIf { it in effectiveVariants.indices }
+    if (deleteIdx != null) {
+        val targetToDelete = effectiveVariants[deleteIdx]
+        AlertDialog(
+            onDismissRequest = { variantPendingDeleteIndex = null },
+            title = {
+                Text(if (isBn) "ভ্যারিয়েন্ট মুছবেন?" else "Delete Barcode Variant?")
+            },
+            text = {
+                Text(
+                    if (isBn) {
+                        "'${targetToDelete.getShortLabel()}' (${targetToDelete.barcode}) ভ্যারিয়েন্টটি মুছে ফেলা হবে।"
+                    } else {
+                        "Remove '${targetToDelete.getShortLabel()}' (${targetToDelete.barcode}) from this product's barcode variants?"
+                    }
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val nextList = effectiveVariants.toMutableList().apply { removeAt(deleteIdx) }
+                        effectiveVariants = nextList
+                        persistVariantsToInventory(nextList)
+                        selectVariant(null, -1)
+                        variantPendingDeleteIndex = null
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text(if (isBn) "মুছুন" else "Delete")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { variantPendingDeleteIndex = null }) {
+                    Text(if (isBn) "বাতিল" else "Cancel")
+                }
+            }
+        )
     }
 }
 

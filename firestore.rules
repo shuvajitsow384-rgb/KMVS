@@ -69,10 +69,10 @@ service cloud.firestore {
           );
       }
       allow get: if true;
-      allow list, create, update, delete: if (request.method in ['list', 'create', 'update'] && request.auth != null && request.auth.uid == customerId &&
-          (request.method == 'list' || (request.resource.data is map && request.resource.data.size() <= 40))) ||
+      allow list: if isStaff();
+      allow create, update, delete: if (request.auth != null && request.auth.uid == customerId) ||
         (isStaff() && (
-          request.method in ['list', 'delete'] ||
+          request.method == 'delete' ||
           (request.resource.data is map && request.resource.data.size() <= 40 &&
             (!('balance' in request.resource.data) || request.resource.data.balance == null || request.resource.data.balance is number) &&
             (!('loyaltyPoints' in request.resource.data) || request.resource.data.loyaltyPoints == null || request.resource.data.loyaltyPoints is number) &&
@@ -352,7 +352,8 @@ service cloud.firestore {
         (col in ['customer_accounts', 'khata_requests'] && request.auth != null && request.auth.uid == docId);
       allow list: if col == 'public_catalog';
       allow create, update: if (
-        (request.method == 'create' && col == 'order_refs' && request.auth != null && request.resource.data is map && request.resource.data.size() <= 80) ||
+        (request.method == 'create' && col == 'order_refs' && request.auth != null &&
+          request.resource.data is map && request.resource.data.size() <= 25) ||
         (col == 'customer_accounts' && request.auth != null && request.auth.uid == docId && (
           (request.method == 'create' && request.resource.data is map && request.resource.data.size() <= 12 &&
             request.resource.data.keys().hasOnly(['name', 'phone', 'address', 'email', 'updatedAt', 'createdAt'])) ||
@@ -459,7 +460,11 @@ service cloud.firestore {
               (!('isReversed' in request.resource.data) || request.resource.data.isReversed is bool) &&
               (!('isDeleted' in request.resource.data) || request.resource.data.isDeleted is bool) &&
               (!('updatedAt' in request.resource.data) || request.resource.data.updatedAt is number || request.resource.data.updatedAt is timestamp)) ||
-            !(col in ['product_full_images', 'public_catalog', 'products', 'ledger_entries', 'held_bills', 'sales', 'cash_register_closings', 'cash_drawer_movements', 'reward_coupons', 'loyalty_transactions', 'stock_transfers', 'shop2_payments', 'shop2_shortages', 'shop2_charges'])
+            !(col in [
+              'product_full_images', 'public_catalog', 'products', 'ledger_entries', 'held_bills', 'sales',
+              'cash_register_closings', 'cash_drawer_movements', 'reward_coupons', 'loyalty_transactions',
+              'stock_transfers', 'shop2_payments', 'shop2_shortages', 'shop2_charges'
+            ])
           ))
         ))
       );

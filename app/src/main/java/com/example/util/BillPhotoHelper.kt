@@ -13,11 +13,15 @@ import java.io.File
 object BillPhotoHelper {
 
     const val MAX_BILL_PHOTOS = 4
-    const val BILL_PHOTO_MAX_DIMENSION = 960
-    const val BILL_PHOTO_QUALITY = 70
-    private const val FALLBACK_MAX_DIMENSION = 720
-    private const val FALLBACK_QUALITY = 56
-    private const val MAX_SINGLE_PHOTO_CHARS = 210_000
+    const val BILL_PHOTO_MAX_DIMENSION = 1080
+    const val BILL_PHOTO_QUALITY = 76
+    val BILL_PHOTO_QUALITY_STEPS = intArrayOf(76, 68, 60, 52)
+    const val BILL_PHOTO_MAX_BYTES = 115 * 1024
+    const val FALLBACK_MAX_DIMENSION = 800
+    const val FALLBACK_QUALITY = 64
+    private val FALLBACK_QUALITY_STEPS = intArrayOf(64, 56, 48)
+    const val FALLBACK_MAX_BYTES = 85 * 1024
+    const val MAX_SINGLE_PHOTO_CHARS = 160_000
 
     /**
      * Serializes a list of non-blank photo strings (Base64 data URIs or remote URLs)
@@ -134,15 +138,19 @@ object BillPhotoHelper {
     }
 
     /**
-     * Compresses an invoice image URI to a crisp Base64 JPEG data URL suitable for up to 4 photos
-     * per Firestore Purchase document. Falls back to tighter compression if the first pass is large.
+     * Compresses an invoice, Khata page, or expense receipt URI into an uncropped, aspect-ratio-preserving
+     * Base64 JPEG data URL suitable for up to 4 photos per document. Falls back to tighter compression if large.
      */
     fun compressBillPhotoUri(context: Context, uri: Uri): String? {
         val primary = PhotoCompressor.compressUriToBase64(
             context = context,
             uri = uri,
             maxDimension = BILL_PHOTO_MAX_DIMENSION,
-            quality = BILL_PHOTO_QUALITY
+            quality = BILL_PHOTO_QUALITY,
+            maxChars = MAX_SINGLE_PHOTO_CHARS,
+            preserveAspectRatio = true,
+            maxBytes = BILL_PHOTO_MAX_BYTES,
+            qualityStepsOverride = BILL_PHOTO_QUALITY_STEPS
         ) ?: return null
 
         if (primary.length <= MAX_SINGLE_PHOTO_CHARS) {
@@ -152,7 +160,11 @@ object BillPhotoHelper {
             context = context,
             uri = uri,
             maxDimension = FALLBACK_MAX_DIMENSION,
-            quality = FALLBACK_QUALITY
+            quality = FALLBACK_QUALITY,
+            maxChars = MAX_SINGLE_PHOTO_CHARS,
+            preserveAspectRatio = true,
+            maxBytes = FALLBACK_MAX_BYTES,
+            qualityStepsOverride = FALLBACK_QUALITY_STEPS
         ) ?: primary
     }
 

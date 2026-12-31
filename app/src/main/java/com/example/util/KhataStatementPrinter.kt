@@ -55,7 +55,8 @@ data class KhataStatementRow(
     val isIncrease: Boolean,
     val amount: Double,
     val balanceBefore: Double?,
-    val balanceAfter: Double?
+    val balanceAfter: Double?,
+    val isSupplierRefund: Boolean = false
 )
 
 data class KhataStatementDocument(
@@ -76,7 +77,8 @@ data class KhataStatementDocument(
     val totalPaidAmount: Double,
     val openingBalance: Double?,
     val closingBalance: Double,
-    val rows: List<KhataStatementRow>
+    val rows: List<KhataStatementRow>,
+    val totalRefundsAmount: Double = 0.0
 )
 
 /**
@@ -180,6 +182,8 @@ object KhataStatementPrinter {
                     if (isBengali) "বাকি যোগ" else "Credit Added"
             }
             KhataStatementPartyType.SUPPLIER -> when {
+                rawType == "SUPPLIER_REFUND" ->
+                    if (isBengali) "সাপ্লায়ার থেকে রিফান্ড" else "Refund from Supplier"
                 rawType == "ADJUSTMENT" || noteLower.contains("adjustment") ->
                     if (isBengali) "সমন্বয়" else "Adjustment"
                 rawType in setOf("PURCHASE_CREDIT", "CREDIT_TAKEN", "PURCHASE_DUE", "PURCHASE", "BILL") ->
@@ -217,15 +221,20 @@ object KhataStatementPrinter {
 
         var addedTotal = LedgerCalculator.toMoneyBigDecimal(0.0)
         var paidTotal = LedgerCalculator.toMoneyBigDecimal(0.0)
+        var refundsTotal = LedgerCalculator.toMoneyBigDecimal(0.0)
 
         val rows = chronological.map { entry ->
+            val isSupRefund = partyType == KhataStatementPartyType.SUPPLIER &&
+                entry.type.trim().equals("SUPPLIER_REFUND", ignoreCase = true)
             val delta = when (partyType) {
                 KhataStatementPartyType.CUSTOMER -> LedgerCalculator.customerEntryDelta(entry)
                 KhataStatementPartyType.SUPPLIER -> LedgerCalculator.supplierEntryDelta(entry)
             }
             val isIncrease = delta > 0.0
             val absAmount = LedgerCalculator.roundMoney(abs(delta).takeIf { it > 0.0 } ?: abs(entry.amount))
-            if (delta > 0.0) {
+            if (isSupRefund) {
+                refundsTotal = refundsTotal.add(LedgerCalculator.toMoneyBigDecimal(absAmount))
+            } else if (delta > 0.0) {
                 addedTotal = addedTotal.add(LedgerCalculator.toMoneyBigDecimal(delta))
             } else if (delta < 0.0) {
                 paidTotal = paidTotal.add(LedgerCalculator.toMoneyBigDecimal(-delta))
@@ -242,7 +251,8 @@ object KhataStatementPrinter {
                 isIncrease = isIncrease,
                 amount = absAmount,
                 balanceBefore = snap?.balanceBefore,
-                balanceAfter = snap?.balanceAfter
+                balanceAfter = snap?.balanceAfter,
+                isSupplierRefund = isSupRefund
             )
         }
 
@@ -271,7 +281,8 @@ object KhataStatementPrinter {
             totalPaidAmount = LedgerCalculator.roundMoney(paidTotal.toDouble()),
             openingBalance = openingBalance,
             closingBalance = normalizedLiveBalance,
-            rows = rows
+            rows = rows,
+            totalRefundsAmount = LedgerCalculator.roundMoney(refundsTotal.toDouble())
         )
     }
 
@@ -309,7 +320,8 @@ object KhataStatementPrinter {
             return listOf(emptyList())
         }
 
-        val firstPageStartY = 276f
+        val hasRefundStrip = doc.partyType == KhataStatementPartyType.SUPPLIER && doc.totalRefundsAmount > 0.005
+        val firstPageStartY = if (hasRefundStrip) 298f else 276f
         val continuationStartY = 104f
         val maxContentY = A4_HEIGHT - FOOTER_RESERVE
 
@@ -456,7 +468,12 @@ object KhataStatementPrinter {
                     paint.textSize = 9.0f
                     paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
                     val amountStr = "₹${LedgerCalculator.formatMoney(prepared.row.amount)}"
-                    if (prepared.row.isIncrease) {
+                    if (prepared.row.isSupplierRefund) {
+                        paint.color = Color.parseColor("#0369A1")
+                        canvas.drawText("+$amountStr", colAddedRight, rowTop + 14f, paint)
+                        paint.color = Color.parseColor("#CBD5E1")
+                        canvas.drawText("—", colPaidRight, rowTop + 14f, paint)
+                    } else if (prepared.row.isIncrease) {
                         paint.color = Color.parseColor("#B91C1C")
                         canvas.drawText(amountStr, colAddedRight, rowTop + 14f, paint)
                         paint.color = Color.parseColor("#CBD5E1")
@@ -710,7 +727,25 @@ object KhataStatementPrinter {
             strokePaint = strokePaint
         )
 
-        return y + cardH + 14f
+        var nextY = y + cardH + 14f
+        if (doc.partyType == KhataStatementPartyType.SUPPLIER && doc.totalRefundsAmount > 0.005) {
+            val stripH = 22f
+            val stripTop = y + cardH + 6f
+            fillPaint.color = Color.parseColor("#F0F9FF")
+            canvas.drawRoundRect(RectF(PAGE_MARGIN, stripTop, A4_WIDTH - PAGE_MARGIN, stripTop + stripH), 5f, 5f, fillPaint)
+            strokePaint.color = Color.parseColor("#BAE6FD")
+            canvas.drawRoundRect(RectF(PAGE_MARGIN, stripTop, A4_WIDTH - PAGE_MARGIN, stripTop + stripH), 5f, 5f, strokePaint)
+            paint.textAlign = Paint.Align.LEFT
+            paint.color = Color.parseColor("#0369A1")
+            paint.textSize = 9.0f
+            paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            val refundLbl = if (isBn) "সাপ্লায়ার থেকে মোট রিফান্ড" else "Total Refunds from Supplier"
+            canvas.drawText(refundLbl, PAGE_MARGIN + 10f, stripTop + 14.5f, paint)
+            paint.textAlign = Paint.Align.RIGHT
+            canvas.drawText("₹${LedgerCalculator.formatMoney(doc.totalRefundsAmount)}", A4_WIDTH - PAGE_MARGIN - 10f, stripTop + 14.5f, paint)
+            nextY = stripTop + stripH + 8f
+        }
+        return nextY
     }
 
     private fun drawPdfSummaryCard(
@@ -1088,6 +1123,10 @@ object KhataStatementPrinter {
             }
             drawLeftRight(addedLbl, "₹${LedgerCalculator.formatMoney(doc.totalAddedAmount)}", bodyPaint, rightBoldPaint, 4f)
             drawLeftRight(paidLbl, "₹${LedgerCalculator.formatMoney(doc.totalPaidAmount)}", bodyPaint, rightBoldPaint, 4f)
+            if (doc.partyType == KhataStatementPartyType.SUPPLIER && doc.totalRefundsAmount > 0.005) {
+                val refundSummaryLbl = if (isBn) "সাপ্লায়ার রিফান্ড" else "Refund from Supplier"
+                drawLeftRight(refundSummaryLbl, "₹${LedgerCalculator.formatMoney(doc.totalRefundsAmount)}", bodyPaint, rightBoldPaint, 4f)
+            }
             drawDivider(thick = true)
 
             // 5. Transactions

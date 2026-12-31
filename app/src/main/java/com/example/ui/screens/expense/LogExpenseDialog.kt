@@ -3,6 +3,7 @@ package com.example.ui.screens.expense
 import android.Manifest
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,6 +39,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -51,6 +53,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,6 +71,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import com.example.data.model.Expense
+import com.example.ui.components.BillPhotoViewerDialog
 import com.example.ui.components.SafeBase64OrAsyncImage
 import com.example.ui.screens.ExpenseCategory
 import com.example.ui.theme.AdaptiveDialogContainer
@@ -76,8 +80,12 @@ import com.example.ui.theme.TABLET_MIN_TOUCH_TARGET
 import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
+import com.example.util.BillPhotoHelper
 import com.example.util.ExpenseDateUtils
-import com.example.util.PhotoCompressor
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -138,25 +146,72 @@ fun LogExpenseDialog(
             ?: SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date())
     }
 
-    // Photo launchers (PickVisualMedia zero-permission + Runtime CAMERA permission)
-    val galleryLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            PhotoCompressor.compressUriToBase64(context, uri)?.let { compressed ->
+    val scope = rememberCoroutineScope()
+    var isProcessingPhoto by remember { mutableStateOf(false) }
+    var pendingCameraFile by remember { mutableStateOf<File?>(null) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    var showDraftPhotoViewer by remember { mutableStateOf(false) }
+
+    fun processSelectedUri(uri: Uri?, cleanupFile: File? = null) {
+        if (uri == null) {
+            cleanupFile?.delete()
+            return
+        }
+        scope.launch {
+            isProcessingPhoto = true
+            cameraPermissionError = null
+            val compressed = withContext(Dispatchers.IO) {
+                BillPhotoHelper.compressBillPhotoUri(context, uri)
+            }
+            cleanupFile?.delete()
+            isProcessingPhoto = false
+            if (compressed != null) {
                 billPhotoUri = compressed
-                cameraPermissionError = null
+            } else {
+                Toast.makeText(
+                    context,
+                    if (isBn) "রসিদের ছবি প্রসেস করা যায়নি" else "Could not process receipt photo",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         }
     }
 
-    val cameraLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicturePreview()
-    ) { bitmap ->
-        if (bitmap != null) {
-            PhotoCompressor.compressBitmapToBase64(bitmap)?.let { compressed ->
-                billPhotoUri = compressed
-                cameraPermissionError = null
+    // Photo launchers (PickVisualMedia zero-permission + Full-res TakePicture + Runtime CAMERA permission)
+    val galleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? ->
+        processSelectedUri(uri)
+    }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        val file = pendingCameraFile
+        val uri = pendingCameraUri
+        pendingCameraFile = null
+        pendingCameraUri = null
+        if (success && uri != null) {
+            processSelectedUri(uri, cleanupFile = file)
+        } else {
+            file?.delete()
+        }
+    }
+
+    fun startCameraCapture() {
+        try {
+            val (file, uri) = BillPhotoHelper.createTempBillPhotoTarget(context)
+            pendingCameraFile = file
+            pendingCameraUri = uri
+            takePictureLauncher.launch(uri)
+        } catch (e: Exception) {
+            pendingCameraFile?.delete()
+            pendingCameraFile = null
+            pendingCameraUri = null
+            cameraPermissionError = if (isBn) {
+                "ক্যামেরা চালু করা যায়নি: ${e.message ?: "ত্রুটি"}"
+            } else {
+                "Unable to open camera: ${e.message ?: "device error"}"
             }
         }
     }
@@ -166,7 +221,7 @@ fun LogExpenseDialog(
     ) { granted ->
         if (granted) {
             cameraPermissionError = null
-            cameraLauncher.launch(null)
+            startCameraCapture()
         } else {
             cameraPermissionError = if (isBn) {
                 "ক্যামেরা অনুমতি প্রয়োজন অথবা গ্যালারি ব্যবহার করুন।"
@@ -183,7 +238,7 @@ fun LogExpenseDialog(
         ) == PackageManager.PERMISSION_GRANTED
         if (hasPerm) {
             cameraPermissionError = null
-            cameraLauncher.launch(null)
+            startCameraCapture()
         } else {
             cameraPermLauncher.launch(Manifest.permission.CAMERA)
         }
@@ -459,6 +514,23 @@ fun LogExpenseDialog(
                         )
                     }
 
+                    if (isProcessingPhoto) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp
+                            )
+                            Text(
+                                text = if (isBn) "রসিদের ছবি প্রস্তুত হচ্ছে..." else "Preparing full-page receipt photo...",
+                                fontSize = 11.5.sp,
+                                color = appColors.textSecondary
+                            )
+                        }
+                    }
+
                     if (billPhotoUri.isNotBlank()) {
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
@@ -474,6 +546,11 @@ fun LogExpenseDialog(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .minimumInteractiveComponentSize()
+                                        .clickable { showDraftPhotoViewer = true }
+                                        .testTag("expense_draft_photo_preview"),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
@@ -484,7 +561,7 @@ fun LogExpenseDialog(
                                             .clip(RoundedCornerShape(8.dp))
                                     )
                                     Text(
-                                        text = if (isBn) "বিলের ছবি যুক্ত হয়েছে" else "Bill photo attached",
+                                        text = if (isBn) "বিলের ছবি যুক্ত হয়েছে • দেখতে ট্যাপ করুন" else "Bill photo attached • tap to view",
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Medium,
                                         color = appColors.navyPrimary
@@ -609,6 +686,20 @@ fun LogExpenseDialog(
         }
         }
     }
+
+    if (showDraftPhotoViewer && billPhotoUri.isNotBlank()) {
+        BillPhotoViewerDialog(
+            photos = listOf(billPhotoUri),
+            initialIndex = 0,
+            isBn = isBn,
+            titlePrefix = if (isBn) "রসিদের ছবি" else "Receipt Photo",
+            onDismiss = { showDraftPhotoViewer = false },
+            onDeletePhoto = {
+                billPhotoUri = ""
+                showDraftPhotoViewer = false
+            }
+        )
+    }
 }
 
 @Composable
@@ -632,67 +723,23 @@ fun ReceiptPhotoViewerDialog(
     isBn: Boolean,
     onDismiss: () -> Unit
 ) {
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        val tabletWidth = isTabletWidth()
-        AdaptiveDialogContainer {
-            val viewerColors = MaterialTheme.appColors
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth(0.92f)
-                    .widthIn(max = if (tabletWidth) TABLET_DIALOG_MAX_WIDTH else 520.dp),
-                shape = RoundedCornerShape(20.dp),
-                color = viewerColors.cardSurface
-            ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = if (isBn) "বিল / রসিদের ছবি" else "Receipt / Bill Photo",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.Bold
-                    )
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier.minimumInteractiveComponentSize()
-                    ) {
-                        Icon(Icons.Default.Close, contentDescription = "Close")
-                    }
-                }
-                Spacer(modifier = Modifier.height(8.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 220.dp, max = 440.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(viewerColors.elevatedSurface),
-                    contentAlignment = Alignment.Center
-                ) {
-                    SafeBase64OrAsyncImage(
-                        imageData = expense.billPhotoUri,
-                        contentDescription = "Receipt Photo",
-                        contentScale = ContentScale.Fit,
-                        maxDimensionPx = 900,
-                        preferRgb565 = false,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-                if (expense.note.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Text(
-                        text = "${expense.note} • ₹${ExpenseDateUtils.formatMoney(expense.amount)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontSize = adaptiveBodySize(12.sp),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-        }
+    val photos = remember(expense.billPhotoUri) {
+        BillPhotoHelper.decodePhotosFromJson(expense.billPhotoUri)
     }
+    if (photos.isEmpty()) return
+
+    val subtitle = if (expense.note.isNotBlank()) {
+        "${expense.note} • ₹${ExpenseDateUtils.formatMoney(expense.amount)}"
+    } else {
+        "₹${ExpenseDateUtils.formatMoney(expense.amount)}"
+    }
+
+    BillPhotoViewerDialog(
+        photos = photos,
+        initialIndex = 0,
+        isBn = isBn,
+        onDismiss = onDismiss,
+        titlePrefix = if (isBn) "রসিদের ছবি" else "Receipt Photo",
+        subtitleText = subtitle
+    )
 }

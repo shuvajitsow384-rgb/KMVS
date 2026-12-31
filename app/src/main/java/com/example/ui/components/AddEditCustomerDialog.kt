@@ -1,5 +1,6 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -8,7 +9,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
@@ -25,6 +25,8 @@ import androidx.compose.ui.unit.sp
 import com.example.data.model.Customer
 import com.example.ui.i18n.AppLanguage
 import com.example.ui.i18n.LanguageState
+import com.example.util.CustomerFormValidator
+import com.example.util.CustomerPhonePhotoStatus
 import com.example.util.KhataUtils
 import java.util.UUID
 
@@ -34,7 +36,9 @@ fun AddEditCustomerDialog(
     customer: Customer? = null,
     onDismiss: () -> Unit,
     onSave: (Customer) -> Unit,
-    onDelete: ((String) -> Unit)? = null
+    onDelete: ((String) -> Unit)? = null,
+    isAdmin: Boolean = true,
+    onSaveNewWithDue: ((customer: Customer, openingDue: Double, openingDueNote: String, proofPhotoUri: String) -> Unit)? = null
 ) {
     val isBn = LanguageState.currentLanguage == AppLanguage.BN
 
@@ -61,18 +65,20 @@ fun AddEditCustomerDialog(
     }
 
     var photoUri by remember { mutableStateOf(customer?.photoUri ?: "") }
-    val context = androidx.compose.ui.platform.LocalContext.current
+    var previousDueText by remember { mutableStateOf("") }
+    var previousDueNote by remember { mutableStateOf("") }
+    var proofPhotoUri by remember { mutableStateOf("") }
 
-    val photoPickerLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
-        contract = androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia()
-    ) { uri: android.net.Uri? ->
-        if (uri != null) {
-            val base64 = com.example.util.PhotoCompressor.compressUriToBase64(context, uri)
-            if (base64 != null) {
-                photoUri = base64
-            }
-        }
+    val isNewCustomer = customer == null
+    val phonePhotoStatus = if (isNewCustomer) {
+        CustomerFormValidator.evaluatePhonePhotoStatus(phone, photoUri, isAdmin)
+    } else {
+        CustomerPhonePhotoStatus.OK
     }
+    val parsedDue = remember(previousDueText) {
+        CustomerFormValidator.parsePreviousDue(previousDueText)
+    }
+    val showDueDetails = isNewCustomer && (parsedDue ?: 0.0) > 0.005
 
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
@@ -140,68 +146,27 @@ fun AddEditCustomerDialog(
                     }
                 }
 
-                // Customer Photo Picker
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(72.dp)
-                            .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.surfaceVariant)
-                            .clickable {
-                                photoPickerLauncher.launch(
-                                    androidx.activity.result.PickVisualMediaRequest(
-                                        androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia.ImageOnly
-                                    )
-                                )
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        if (photoUri.isNotBlank()) {
-                            SafeBase64OrAsyncImage(
-                                imageData = photoUri,
-                                contentDescription = "Customer Photo",
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
-                                maxDimensionPx = 256,
-                                preferRgb565 = true,
-                                fallbackContent = {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Icon(
-                                            Icons.Default.CameraAlt,
-                                            contentDescription = "Add Photo",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(24.dp)
-                                        )
-                                        Text(
-                                            text = if (isBn) "ছবি" else "Photo",
-                                            fontSize = 10.sp,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                }
-                            )
+                if (isNewCustomer && phonePhotoStatus == CustomerPhonePhotoStatus.ADMIN_WARNING_MISSING_BOTH) {
+                    AdminMissingPhonePhotoWarningBanner(
+                        message = if (isBn) {
+                            "সতর্কতা: মোবাইল নম্বর বা ছবি দেওয়া হয়নি। শনাক্তকরণের জন্য ছবি যোগ করা ভালো — তবে আপনি তবুও সেভ করতে পারবেন।"
                         } else {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Icon(
-                                    Icons.Default.CameraAlt,
-                                    contentDescription = "Add Photo",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(24.dp)
-                                )
-                                Text(
-                                    text = if (isBn) "ছবি" else "Photo",
-                                    fontSize = 10.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
+                            "Warning: No mobile number or photo added. Adding a photo is recommended for identification — you can still save as Admin."
                         }
-                    }
+                    )
                 }
+
+                // Customer Photo Picker (Camera + Gallery)
+                CustomerAvatarPhotoPicker(
+                    photoUri = photoUri,
+                    phonePhotoStatus = phonePhotoStatus,
+                    isBn = isBn,
+                    onPhotoChange = {
+                        photoUri = it
+                        errorMessage = null
+                    },
+                    testTagPrefix = "khata_customer_photo"
+                )
 
                 // Name field
                 OutlinedTextField(
@@ -218,20 +183,39 @@ fun AddEditCustomerDialog(
                         .testTag("customer_name_input")
                 )
 
-                // Phone field
+                // Phone field (optional in Add Customer mode)
                 OutlinedTextField(
                     value = phone,
                     onValueChange = {
                         phone = it
                         errorMessage = null
                     },
-                    label = { Text(if (isBn) "মোবাইল নম্বর *" else "Mobile Number *") },
+                    label = {
+                        Text(
+                            if (isNewCustomer) {
+                                if (isBn) "মোবাইল নম্বর" else "Mobile Number"
+                            } else {
+                                if (isBn) "মোবাইল নম্বর *" else "Mobile Number *"
+                            }
+                        )
+                    },
                     leadingIcon = { Icon(Icons.Default.Phone, contentDescription = null) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                     singleLine = true,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("customer_phone_input")
+                        .testTag("customer_phone_input"),
+                    supportingText = if (isNewCustomer) {
+                        {
+                            Text(
+                                if (isAdmin) {
+                                    if (isBn) "ঐচ্ছিক — না দিলে সতর্কতা দেখাবে" else "Optional — photo recommended if blank"
+                                } else {
+                                    if (isBn) "ছবি যোগ করলে মোবাইল নম্বর ঐচ্ছিক" else "Optional if you add a customer photo"
+                                }
+                            )
+                        }
+                    } else null
                 )
 
                 // Credit Limit
@@ -249,6 +233,61 @@ fun AddEditCustomerDialog(
                         Text(if (isBn) "ডিফল্ট সীমা ₹৫,০০০" else "Default credit limit ₹5,000")
                     }
                 )
+
+                // Previous Due (New Customer mode only)
+                if (isNewCustomer) {
+                    OutlinedTextField(
+                        value = previousDueText,
+                        onValueChange = {
+                            previousDueText = it
+                            errorMessage = null
+                        },
+                        label = { Text(if (isBn) "পূর্বের বাকি (₹) — ঐচ্ছিক" else "Previous Due (₹) — Optional") },
+                        placeholder = { Text("0") },
+                        leadingIcon = { Icon(Icons.Default.History, contentDescription = null) },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("customer_previous_due_input"),
+                        supportingText = {
+                            Text(
+                                if (isBn) {
+                                    "পুরোনো খাতার বাকি থাকলে লিখুন"
+                                } else {
+                                    "Enter any existing balance owed before adding to app"
+                                }
+                            )
+                        }
+                    )
+
+                    AnimatedVisibility(visible = showDueDetails) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = previousDueNote,
+                                onValueChange = { previousDueNote = it },
+                                label = { Text(if (isBn) "পূর্বের বাকির নোট (ঐচ্ছিক)" else "Previous Due Note (Optional)") },
+                                placeholder = {
+                                    Text(if (isBn) "যেমন: পুরোনো খাতার বাকি" else "e.g., Old paper khata balance")
+                                },
+                                singleLine = true,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("customer_previous_due_note_input")
+                            )
+
+                            PreviousDueProofPhotoSection(
+                                proofPhotoUri = proofPhotoUri,
+                                isBn = isBn,
+                                onProofPhotoChange = { proofPhotoUri = it },
+                                testTagPrefix = "khata_previous_due_proof"
+                            )
+                        }
+                    }
+                }
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
 
@@ -387,11 +426,9 @@ fun AddEditCustomerDialog(
                             )
                             IconButton(
                                 onClick = { shareToken = KhataUtils.generateShareToken() },
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .testTag("regenerate_customer_token_button")
+                                modifier = Modifier.testTag("regenerate_customer_token_button")
                             ) {
-                                Icon(Icons.Default.Refresh, contentDescription = "Regenerate Token", modifier = Modifier.size(16.dp))
+                                Icon(Icons.Default.Refresh, contentDescription = "Regenerate Token", modifier = Modifier.size(18.dp))
                             }
                         }
                         Spacer(modifier = Modifier.height(4.dp))
@@ -422,36 +459,83 @@ fun AddEditCustomerDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    if (name.isBlank()) {
-                        errorMessage = if (isBn) "গ্রাহকের নাম আবশ্যক" else "Customer name is required"
-                        return@Button
-                    }
-                    if (phone.isBlank()) {
-                        errorMessage = if (isBn) "মোবাইল নম্বর আবশ্যক" else "Phone number is required"
-                        return@Button
-                    }
-
                     val limit = creditLimitText.toDoubleOrNull() ?: 5000.0
                     val rate = customRateText.toDoubleOrNull() ?: 0.0
                     val grace = customGraceText.toIntOrNull() ?: 0
 
-                    val normalizedPhone = com.example.util.CustomerNotificationService.normalizePhoneNumber(phone) ?: phone.trim()
-                    val newCustomer = Customer(
-                        id = customer?.id ?: UUID.randomUUID().toString(),
-                        name = name.trim(),
-                        phone = normalizedPhone,
-                        balance = customer?.balance ?: 0.0,
-                        photoUri = photoUri,
-                        creditLimit = limit,
-                        shareToken = shareToken,
-                        interestExempt = interestExempt,
-                        customInterestRate = rate,
-                        customGracePeriodDays = grace,
-                        dontSendSms = dontSendSms,
-                        needsSync = true
-                    )
-                    onSave(newCustomer)
-                    onDismiss()
+                    if (isNewCustomer) {
+                        val validation = CustomerFormValidator.validateNewCustomer(
+                            name = name,
+                            phone = phone,
+                            photoUri = photoUri,
+                            previousDueText = previousDueText,
+                            previousDueNote = previousDueNote,
+                            isAdmin = isAdmin,
+                            isBn = isBn
+                        )
+                        if (!validation.isValid) {
+                            errorMessage = validation.errorMessage
+                            return@Button
+                        }
+                        val normalizedPhone = if (phone.isBlank()) {
+                            ""
+                        } else {
+                            com.example.util.CustomerNotificationService.normalizePhoneNumber(phone) ?: phone.trim()
+                        }
+                        val effectiveDontSendSms = if (normalizedPhone.isBlank()) true else dontSendSms
+                        val openingDue = validation.parsedPreviousDue
+                        val newCustomer = Customer(
+                            id = UUID.randomUUID().toString(),
+                            name = name.trim(),
+                            phone = normalizedPhone,
+                            balance = 0.0,
+                            photoUri = photoUri,
+                            creditLimit = limit,
+                            shareToken = shareToken,
+                            interestExempt = interestExempt,
+                            customInterestRate = rate,
+                            customGracePeriodDays = grace,
+                            dontSendSms = effectiveDontSendSms,
+                            needsSync = true
+                        )
+                        if (onSaveNewWithDue != null) {
+                            onSaveNewWithDue(
+                                newCustomer,
+                                openingDue,
+                                validation.normalizedDueNote,
+                                if (openingDue > 0.005) proofPhotoUri else ""
+                            )
+                        } else {
+                            onSave(newCustomer.copy(balance = openingDue))
+                        }
+                        onDismiss()
+                    } else {
+                        if (name.isBlank()) {
+                            errorMessage = if (isBn) "গ্রাহকের নাম আবশ্যক" else "Customer name is required"
+                            return@Button
+                        }
+                        if (phone.isBlank()) {
+                            errorMessage = if (isBn) "মোবাইল নম্বর আবশ্যক" else "Phone number is required"
+                            return@Button
+                        }
+                        val normalizedPhone = com.example.util.CustomerNotificationService.normalizePhoneNumber(phone) ?: phone.trim()
+                        val updatedCustomer = Customer(
+                            id = customer!!.id,
+                            name = name.trim(),
+                            phone = normalizedPhone,
+                            balance = customer.balance,
+                            photoUri = photoUri,
+                            creditLimit = limit,
+                            shareToken = shareToken,
+                            interestExempt = interestExempt,
+                            customInterestRate = rate,
+                            customGracePeriodDays = grace,
+                            dontSendSms = dontSendSms,
+                            needsSync = true
+                        )
+                        onSave(updatedCustomer)
+                        onDismiss()
+                    }
                 },
                 modifier = Modifier.testTag("save_customer_button")
             ) {

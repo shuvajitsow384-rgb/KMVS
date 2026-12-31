@@ -427,4 +427,132 @@ class ProductRecoveryAndPhotoTest {
 
         ProductFullImageStore.removeLocalCacheOnly(context, "prod_dual_test_1")
     }
+
+    @Test
+    fun `inspectCandidates separates zero-stock batch mismatches and safe metadata fix preserves zero stock`() {
+        val soldOutWithLeftoverBatch = Product(
+            id = "p_soldout_stale",
+            nameEn = "Bisk Farm Gold",
+            costPrice = 18.0,
+            sellingPrice = 22.0,
+            currentStock = 0.0
+        )
+        val missingCostWithZeroStockAndBatch = Product(
+            id = "p_both",
+            nameEn = "Marie Biscuit",
+            costPrice = 0.0,
+            sellingPrice = 30.0,
+            currentStock = 0.0
+        )
+        val batches = listOf(
+            ProductBatch(id = "b_stale_1", productId = "p_soldout_stale", quantity = 10.0, costPrice = 18.0, sellingPrice = 22.0),
+            ProductBatch(id = "b_stale_2", productId = "p_both", quantity = 5.0, costPrice = 24.0, sellingPrice = 30.0)
+        )
+
+        val inspection = ProductRecoveryEngine.inspectCandidates(
+            products = listOf(soldOutWithLeftoverBatch, missingCostWithZeroStockAndBatch),
+            batches = batches
+        )
+        assertEquals(2, inspection.activeCount)
+        assertEquals(2, inspection.stockMismatchCount)
+        assertEquals(1, inspection.safeFixableCount)
+
+        val staleOnly = inspection.activeCandidates.first { it.productId == "p_soldout_stale" }
+        assertTrue(staleOnly.hasZeroStockWithBatch)
+        assertTrue(staleOnly.hasOnlyStockMismatch)
+        assertEquals(10.0, staleOnly.activeBatchTotalQty, 0.001)
+        // safeFixProduct must NOT restore batch stock onto a sold-out product
+        assertEquals(0.0, staleOnly.safeFixProduct.currentStock, 0.001)
+        // proposedProduct holds batch stock if user explicitly chooses Restore Stock
+        assertEquals(10.0, staleOnly.proposedProduct.currentStock, 0.001)
+
+        // Safe bulk repair leaves sold-out item at 0 stock while recovering cost on p_both
+        val safeReport = ProductRecoveryEngine.reconcileProducts(
+            products = listOf(soldOutWithLeftoverBatch, missingCostWithZeroStockAndBatch),
+            batches = batches,
+            purchaseItems = emptyList(),
+            saleItems = emptyList(),
+            markNeedsSync = false,
+            includeStockFromBatches = false
+        )
+        assertEquals(1, safeReport.repairedProductsCount)
+        assertEquals(0, safeReport.stockRecovered)
+        assertEquals(1, safeReport.costsRecovered)
+        val repairedBoth = safeReport.repairedProducts.single()
+        assertEquals("p_both", repairedBoth.id)
+        assertEquals(24.0, repairedBoth.costPrice, 0.01)
+        assertEquals(0.0, repairedBoth.currentStock, 0.001)
+    }
+
+    @Test
+    fun `dismissed candidates hide from active count until issue signature changes and persist in StorePreferences`() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        com.example.ui.screens.StorePreferences.clearDismissedProductRecoveries(context)
+
+        val soldOutProduct = Product(
+            id = "p_dim_1",
+            nameEn = "Coke 250ml",
+            costPrice = 16.0,
+            sellingPrice = 20.0,
+            currentStock = 0.0
+        )
+        val batches = listOf(
+            ProductBatch(id = "b_dim_1", productId = "p_dim_1", quantity = 4.0)
+        )
+
+        val initial = ProductRecoveryEngine.inspectCandidates(listOf(soldOutProduct), batches)
+        assertEquals(1, initial.activeCount)
+        assertEquals(0, initial.dismissedCount)
+        val cand = initial.activeCandidates.single()
+
+        // Persist dismissal
+        val savedMap = com.example.ui.screens.StorePreferences.dismissProductRecovery(
+            context,
+            cand.productId,
+            cand.issueSignature
+        )
+        assertEquals(cand.issueSignature, savedMap[cand.productId])
+
+        val afterDismiss = ProductRecoveryEngine.inspectCandidates(
+            products = listOf(soldOutProduct),
+            batches = batches,
+            dismissedSignatures = com.example.ui.screens.StorePreferences.getDismissedProductRecoveryMap(context)
+        )
+        assertEquals(0, afterDismiss.activeCount)
+        assertEquals(1, afterDismiss.dismissedCount)
+        assertEquals(0, ProductRecoveryEngine.previewRecoverableCount(
+            products = listOf(soldOutProduct),
+            batches = batches,
+            dismissedSignatures = savedMap
+        ))
+
+        // If a brand-new issue appears (e.g. cost wiped to 0.0), signature changes and surfaces again
+        val changedProduct = soldOutProduct.copy(costPrice = 0.0)
+        val resurfaced = ProductRecoveryEngine.inspectCandidates(
+            products = listOf(changedProduct),
+            batches = batches,
+            dismissedSignatures = savedMap
+        )
+        assertEquals(1, resurfaced.activeCount)
+
+        // Undismiss restores back cleanly
+        val afterUndismiss = com.example.ui.screens.StorePreferences.undismissProductRecovery(context, cand.productId)
+        assertTrue(afterUndismiss.isEmpty())
+        com.example.ui.screens.StorePreferences.clearDismissedProductRecoveries(context)
+    }
+
+    @Test
+    fun `negligible floating point dust in batch quantity does not re-trigger endless recovery`() {
+        val prod = Product(
+            id = "p_dust",
+            nameEn = "Sugar Loose",
+            costPrice = 40.0,
+            sellingPrice = 46.0,
+            currentStock = 0.0
+        )
+        val dustBatches = listOf(
+            ProductBatch(id = "b_dust_1", productId = "p_dust", quantity = 0.0001)
+        )
+        assertEquals(0, ProductRecoveryEngine.previewRecoverableCount(listOf(prod), dustBatches))
+    }
 }

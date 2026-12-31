@@ -123,7 +123,8 @@ object GeminiKeyCloudSyncManager {
         snapshot: RemoteGeminiKeySnapshot,
         currentState: GeminiKeyState,
         isAdminOrOwner: Boolean,
-        alreadyAutoMigratedKey: String? = null
+        alreadyAutoMigratedKey: String? = null,
+        allowAutoMigrateFromCloudSynced: Boolean = false
     ): RemoteSnapshotAction {
         val remoteKey = AiServiceConfig.validateUserApiKeyForCloudSync(snapshot.apiKey)
         if (snapshot.exists && remoteKey != null) {
@@ -144,13 +145,20 @@ object GeminiKeyCloudSyncManager {
 
         // Server definitively reports no cloud document exists yet.
         val localValidKey = AiServiceConfig.validateUserApiKeyForCloudSync(currentState.activeKey)
+        val canMigrateCurrentSource = currentState.source == GeminiKeySource.LOCAL_ONLY ||
+            (allowAutoMigrateFromCloudSynced && currentState.source == GeminiKeySource.CLOUD_SYNCED)
         if (
             isAdminOrOwner &&
-            currentState.source == GeminiKeySource.LOCAL_ONLY &&
+            canMigrateCurrentSource &&
             localValidKey != null &&
             alreadyAutoMigratedKey != localValidKey
         ) {
             return RemoteSnapshotAction.AutoMigrateLocalKey(localValidKey)
+        }
+
+        if (allowAutoMigrateFromCloudSynced && currentState.hasActiveKey) {
+            // Preserve local key during pending (default) DB migration on non-admin devices until an owner uploads
+            return RemoteSnapshotAction.NoOp
         }
 
         if (currentState.source == GeminiKeySource.CLOUD_SYNCED || (!isAdminOrOwner && currentState.hasActiveKey)) {
@@ -246,7 +254,10 @@ object GeminiKeyCloudSyncManager {
             snapshot = snapshot,
             currentState = AiServiceConfig.keyState.value,
             isAdminOrOwner = isAdminOrOwner,
-            alreadyAutoMigratedKey = lastAutoMigratedKey
+            alreadyAutoMigratedKey = lastAutoMigratedKey,
+            allowAutoMigrateFromCloudSynced = com.example.ui.screens.StorePreferences.isDefaultDbMigrationPending(appContext) &&
+                com.example.ui.screens.StorePreferences.isDefaultDbMigrationUserStarted(appContext) &&
+                com.example.util.DeviceRoleHelper.isTabletDevice(appContext)
         )
 
         when (action) {

@@ -75,7 +75,11 @@ data class SupplierPurchaseBillDraftState(
     val pendingNewProductDraft: Product? = null,
     val isEditMode: Boolean = false,
     val editingOriginalSupplierId: String? = null,
-    val editingOriginalBillNetDue: Double = 0.0
+    val editingOriginalBillNetDue: Double = 0.0,
+    val editingOriginalCashPocket: String = "",
+    val editingOriginalCashPocketFromLedger: String = "",
+    val editingOriginalDrawerAddBack: Double = 0.0,
+    val editingOriginalReserveAddBack: Double = 0.0
 ) {
     fun hasUnsavedChanges(): Boolean {
         if (isEditMode) return false
@@ -438,7 +442,10 @@ object PurchaseBillHelper {
         items: List<PurchaseItem>,
         products: List<Product>,
         suppliers: List<com.example.data.model.Supplier>,
-        batches: List<com.example.data.model.ProductBatch> = emptyList()
+        batches: List<com.example.data.model.ProductBatch> = emptyList(),
+        cashLedgerEntries: List<com.example.data.model.CashLedgerEntry> = emptyList(),
+        activeShiftId: String = "",
+        isLegacyBillInCurrentShift: Boolean = true
     ): SupplierPurchaseBillDraftState {
         val productsById = products.associateBy { it.id }
         val batchesById = batches.associateBy { it.id }
@@ -476,6 +483,12 @@ object PurchaseBillHelper {
         val splitCashInput = splitParsed?.let { SupplierPaymentModeHelper.formatCompactRupees(it.first) }.orEmpty()
 
         val billNetDueImpact = roundCurrency(purchase.totalAmount - purchase.amountPaid)
+        val editCashContext = CashPocketEngine.resolvePurchaseEditCashContext(
+            purchase = purchase,
+            cashLedgerEntries = cashLedgerEntries,
+            activeShiftId = activeShiftId,
+            isLegacyBillInCurrentShift = isLegacyBillInCurrentShift
+        )
 
         return SupplierPurchaseBillDraftState(
             isActive = true,
@@ -498,7 +511,11 @@ object PurchaseBillHelper {
             billDateMillis = purchase.datetime.takeIf { it > 0L } ?: System.currentTimeMillis(),
             isEditMode = true,
             editingOriginalSupplierId = matchedSupplier?.id ?: purchase.supplierId.takeIf { it.isNotBlank() },
-            editingOriginalBillNetDue = billNetDueImpact
+            editingOriginalBillNetDue = billNetDueImpact,
+            editingOriginalCashPocket = purchase.cashPocket,
+            editingOriginalCashPocketFromLedger = editCashContext.ledgerPocket?.key.orEmpty(),
+            editingOriginalDrawerAddBack = editCashContext.drawerAddBack,
+            editingOriginalReserveAddBack = editCashContext.reserveAddBack
         )
     }
 }

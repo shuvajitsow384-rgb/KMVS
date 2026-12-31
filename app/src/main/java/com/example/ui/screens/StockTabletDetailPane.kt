@@ -230,7 +230,8 @@ private fun ProductDetailBody(
     onDelete: () -> Unit,
     onManageVariants: (() -> Unit)? = null
 ) {
-    val isLowStock = product.currentStock <= product.lowStockThreshold
+    val isLowStock = com.example.util.LowStockAlertPolicy.isActiveLowStockAlert(product)
+    val isDismissedLowStock = com.example.util.LowStockAlertPolicy.isDismissedLowStockAlert(product)
     val productMargin = com.example.util.ProductMarginCalculator.calculateProductMargin(product)
     val profitAmount = productMargin?.profitPerBaseUnit ?: 0.0
     val marginPercent = productMargin?.marginPercent
@@ -347,10 +348,30 @@ private fun ProductDetailBody(
         }
 
         // Stock status banner
+        val stockCardBg = when {
+            isLowStock -> appColors.lightRedTint
+            isDismissedLowStock -> appColors.elevatedSurface
+            else -> appColors.lightGreenTint
+        }
+        val stockCardBorder = when {
+            isLowStock -> appColors.dangerAccent.copy(alpha = 0.5f)
+            isDismissedLowStock -> appColors.cardBorder
+            else -> appColors.successGreen.copy(alpha = 0.45f)
+        }
+        val stockTint = when {
+            isLowStock -> appColors.dangerAccent
+            isDismissedLowStock -> appColors.textSecondary
+            else -> appColors.successGreen
+        }
+        val stockStatusIcon = when {
+            isLowStock -> Icons.Default.Warning
+            isDismissedLowStock -> Icons.Default.Inventory2
+            else -> Icons.Default.CheckCircle
+        }
         Surface(
             shape = RoundedCornerShape(12.dp),
-            color = if (isLowStock) appColors.lightRedTint else appColors.lightGreenTint,
-            border = BorderStroke(1.dp, if (isLowStock) appColors.dangerAccent.copy(alpha = 0.5f) else appColors.successGreen.copy(alpha = 0.45f)),
+            color = stockCardBg,
+            border = BorderStroke(1.dp, stockCardBorder),
             modifier = Modifier.fillMaxWidth()
         ) {
             Row(
@@ -360,9 +381,9 @@ private fun ProductDetailBody(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                     Icon(
-                        imageVector = if (isLowStock) Icons.Default.Warning else Icons.Default.CheckCircle,
+                        imageVector = stockStatusIcon,
                         contentDescription = null,
-                        tint = if (isLowStock) appColors.dangerAccent else appColors.successGreen,
+                        tint = stockTint,
                         modifier = Modifier.size(20.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
@@ -376,7 +397,7 @@ private fun ProductDetailBody(
                         text = "Stock: $stockStr ${product.unitType}$secondaryText",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (isLowStock) appColors.dangerAccent else appColors.successGreen
+                        color = stockTint
                     )
                 }
 

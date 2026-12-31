@@ -8,6 +8,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -15,11 +16,14 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,6 +34,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.LocalShipping
 import androidx.compose.material.icons.filled.Payments
+import androidx.compose.material.icons.filled.Print
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
@@ -44,12 +49,15 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,6 +66,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -67,14 +76,19 @@ import com.example.data.model.Shop2Payment
 import com.example.data.model.Shop2ShortageItem
 import com.example.data.model.StockTransfer
 import com.example.data.store.StoreInfoManager
+import com.example.ui.components.Shop2ThermalPrintDialog
 import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
 import com.example.ui.viewmodel.StoreViewModel
+import com.example.util.ReceiptStoreProfile
 import com.example.util.Shop2AccountSummary
 import com.example.util.Shop2ChargeKind
 import com.example.util.Shop2DateFilter
+import com.example.util.Shop2HistoryEntry
+import com.example.util.Shop2PrintRequest
 import com.example.util.Shop2ShortageResolution
+import com.example.util.Shop2ThermalPrinter
 import com.example.util.StockTransferEngine
 import com.example.util.StockTransferStatus
 import java.text.SimpleDateFormat
@@ -82,16 +96,205 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.abs
 
-@Composable
-fun Shop2TransferHubDialog(
-    viewModel: StoreViewModel,
-    isBn: Boolean,
-    onDismissRequest: () -> Unit
+@Stable
+class Shop2TransferHubState(
+    internal val context: Context,
+    val shop2Name: String,
+    val shop2Phone: String,
+    val storeName: String,
+    val summary: Shop2AccountSummary,
+    val transfers: List<StockTransfer>,
+    val payments: List<Shop2Payment>,
+    val shortages: List<Shop2ShortageItem>,
+    val charges: List<Shop2Charge>,
+    val products: List<com.example.data.model.Product>,
+    val drawerAvailable: Double,
+    val bankAvailable: Double,
+    val reserveAvailable: Double,
+    val receiptStoreProfile: ReceiptStoreProfile,
+    val isBusy: Boolean,
+    val fullHistoryTimeline: List<Shop2HistoryEntry>,
+    val filteredHistory: List<Shop2HistoryEntry>,
+    val filteredTransfers: List<StockTransfer>,
+    val filteredMoneyRows: List<Shop2MoneyRow>,
+    val filteredShortages: List<Shop2ShortageItem>,
+    val selectedTransfer: StockTransfer?,
+    activeTab: Int,
+    onActiveTabChange: (Int) -> Unit,
+    transferStatusFilter: String,
+    onTransferStatusFilterChange: (String) -> Unit,
+    searchQuery: String,
+    onSearchQueryChange: (String) -> Unit,
+    dateFilter: Shop2DateFilter,
+    onDateFilterChange: (Shop2DateFilter) -> Unit,
+    customStartMs: Long?,
+    onCustomStartMsChange: (Long?) -> Unit,
+    customEndMs: Long?,
+    onCustomEndMsChange: (Long?) -> Unit,
+    selectedTransferId: String?,
+    onSelectedTransferIdChange: (String?) -> Unit,
+    showNewTransferDialog: Boolean,
+    onShowNewTransferDialogChange: (Boolean) -> Unit,
+    showPaymentDialog: Boolean,
+    onShowPaymentDialogChange: (Boolean) -> Unit,
+    showChargeDialog: Boolean,
+    onShowChargeDialogChange: (Boolean) -> Unit,
+    showEditProfileDialog: Boolean,
+    onShowEditProfileDialogChange: (Boolean) -> Unit,
+    showCustomDateDialog: Boolean,
+    onShowCustomDateDialogChange: (Boolean) -> Unit,
+    transferToReceive: StockTransfer?,
+    onTransferToReceiveChange: (StockTransfer?) -> Unit,
+    transferToCancel: StockTransfer?,
+    onTransferToCancelChange: (StockTransfer?) -> Unit,
+    paymentToReverse: Shop2Payment?,
+    onPaymentToReverseChange: (Shop2Payment?) -> Unit,
+    chargeToReverse: Shop2Charge?,
+    onChargeToReverseChange: (Shop2Charge?) -> Unit,
+    shortageToResolve: Shop2ShortageItem?,
+    onShortageToResolveChange: (Shop2ShortageItem?) -> Unit,
+    activePrintRequest: Shop2PrintRequest?,
+    onActivePrintRequestChange: (Shop2PrintRequest?) -> Unit
 ) {
-    val context = LocalContext.current
-    val appColors = MaterialTheme.appColors
-    val isTablet = isTabletWidth()
+    var activeTab by mutableIntStateOf(activeTab)
+        internal set
+    var transferStatusFilter by mutableStateOf(transferStatusFilter)
+        internal set
+    var searchQuery by mutableStateOf(searchQuery)
+        internal set
+    var dateFilter by mutableStateOf(dateFilter)
+        internal set
+    var customStartMs by mutableStateOf(customStartMs)
+        internal set
+    var customEndMs by mutableStateOf(customEndMs)
+        internal set
+    var selectedTransferId by mutableStateOf(selectedTransferId)
+        internal set
 
+    private val updateActiveTab = onActiveTabChange
+    private val updateTransferStatusFilter = onTransferStatusFilterChange
+    private val updateSearchQuery = onSearchQueryChange
+    private val updateDateFilter = onDateFilterChange
+    private val updateCustomStartMs = onCustomStartMsChange
+    private val updateCustomEndMs = onCustomEndMsChange
+    private val updateSelectedTransferId = onSelectedTransferIdChange
+    private val updateShowNewTransferDialog = onShowNewTransferDialogChange
+    private val updateShowPaymentDialog = onShowPaymentDialogChange
+    private val updateShowChargeDialog = onShowChargeDialogChange
+    private val updateShowEditProfileDialog = onShowEditProfileDialogChange
+    private val updateShowCustomDateDialog = onShowCustomDateDialogChange
+    private val updateTransferToReceive = onTransferToReceiveChange
+    private val updateTransferToCancel = onTransferToCancelChange
+    private val updatePaymentToReverse = onPaymentToReverseChange
+    private val updateChargeToReverse = onChargeToReverseChange
+    private val updateShortageToResolve = onShortageToResolveChange
+    private val updateActivePrintRequest = onActivePrintRequestChange
+
+    internal val modalNewTransferOpen = showNewTransferDialog
+    internal val modalPaymentOpen = showPaymentDialog
+    internal val modalChargeOpen = showChargeDialog
+    internal val modalEditProfileOpen = showEditProfileDialog
+    internal val modalCustomDateOpen = showCustomDateDialog
+    internal val modalTransferToReceive = transferToReceive
+    internal val modalTransferToCancel = transferToCancel
+    internal val modalPaymentToReverse = paymentToReverse
+    internal val modalChargeToReverse = chargeToReverse
+    internal val modalShortageToResolve = shortageToResolve
+    internal val modalPrintRequest = activePrintRequest
+
+    fun selectTab(tab: Int) = updateActiveTab(tab)
+    fun selectTransferStatusFilter(filter: String) = updateTransferStatusFilter(filter)
+    fun setSearch(query: String) = updateSearchQuery(query)
+    fun selectDateFilter(filter: Shop2DateFilter) {
+        if (filter == Shop2DateFilter.CUSTOM) {
+            updateShowCustomDateDialog(true)
+        } else {
+            updateDateFilter(filter)
+        }
+    }
+    fun applyCustomDateRange(low: Long?, high: Long?) {
+        updateCustomStartMs(low)
+        updateCustomEndMs(high)
+        updateDateFilter(Shop2DateFilter.CUSTOM)
+        updateShowCustomDateDialog(false)
+    }
+    fun dismissCustomDateDialog() = updateShowCustomDateDialog(false)
+
+    fun selectTransfer(transfer: StockTransfer) = updateSelectedTransferId(transfer.id)
+    fun selectTransferById(id: String?) = updateSelectedTransferId(id)
+
+    fun openNewTransfer() = updateShowNewTransferDialog(true)
+    fun closeNewTransfer() = updateShowNewTransferDialog(false)
+    fun openPayment() = updateShowPaymentDialog(true)
+    fun closePayment() = updateShowPaymentDialog(false)
+    fun openCharge() = updateShowChargeDialog(true)
+    fun closeCharge() = updateShowChargeDialog(false)
+    fun openEditProfile() = updateShowEditProfileDialog(true)
+    fun closeEditProfile() = updateShowEditProfileDialog(false)
+
+    fun openReceiveTransfer(transfer: StockTransfer) = updateTransferToReceive(transfer)
+    fun closeReceiveTransfer() = updateTransferToReceive(null)
+    fun openCancelTransfer(transfer: StockTransfer) = updateTransferToCancel(transfer)
+    fun closeCancelTransfer() = updateTransferToCancel(null)
+    fun openReversePayment(payment: Shop2Payment) = updatePaymentToReverse(payment)
+    fun closeReversePayment() = updatePaymentToReverse(null)
+    fun openReverseCharge(charge: Shop2Charge) = updateChargeToReverse(charge)
+    fun closeReverseCharge() = updateChargeToReverse(null)
+    fun openResolveShortage(shortage: Shop2ShortageItem) = updateShortageToResolve(shortage)
+    fun closeResolveShortage() = updateShortageToResolve(null)
+
+    fun openPrintStatement(isBn: Boolean) {
+        val periodLabel = Shop2ThermalPrinter.dateFilterDisplayLabel(
+            filter = dateFilter,
+            customStartMs = customStartMs,
+            customEndMs = customEndMs,
+            isBn = isBn
+        )
+        updateActivePrintRequest(
+            Shop2PrintRequest.AccountStatement(
+                periodLabel = periodLabel,
+                searchQuery = searchQuery,
+                filteredEntries = filteredHistory
+            )
+        )
+    }
+    fun printTransferSlip(transfer: StockTransfer) = updateActivePrintRequest(Shop2PrintRequest.TransferSlip(transfer))
+    fun printPaymentReceipt(payment: Shop2Payment) = updateActivePrintRequest(Shop2PrintRequest.PaymentReceipt(payment))
+    fun printChargeVoucher(charge: Shop2Charge) = updateActivePrintRequest(Shop2PrintRequest.ChargeVoucher(charge))
+    fun dismissPrintRequest() = updateActivePrintRequest(null)
+
+    fun shareTransferSlip(transfer: StockTransfer, isBn: Boolean) {
+        val slip = StockTransferEngine.formatSingleTransferSlip(
+            storeName = storeName,
+            shop2Name = shop2Name,
+            transfer = transfer,
+            accountSummary = summary,
+            isBn = isBn
+        )
+        shareShop2WhatsAppText(context = context, text = slip, shop2Phone = shop2Phone)
+    }
+
+    fun shareWhatsAppStatement(isBn: Boolean) {
+        val text = StockTransferEngine.formatWhatsAppStatement(
+            storeName = storeName,
+            summary = summary,
+            transfers = transfers,
+            payments = payments,
+            shortages = shortages,
+            isBn = isBn,
+            charges = charges,
+            shop2Name = shop2Name
+        )
+        shareShop2WhatsAppText(context = context, text = text, shop2Phone = shop2Phone)
+    }
+}
+
+@Composable
+fun rememberShop2TransferHubState(
+    viewModel: StoreViewModel,
+    isBn: Boolean
+): Shop2TransferHubState {
+    val context = LocalContext.current
     val transfers by viewModel.stockTransfers.collectAsState()
     val payments by viewModel.shop2Payments.collectAsState()
     val shortages by viewModel.shop2Shortages.collectAsState()
@@ -110,6 +313,7 @@ fun Shop2TransferHubDialog(
 
     val shop2Name = storeInfo.shop2Name.trim().ifBlank { if (isBn) "দোকান ২" else "Shop 2" }
     val shop2Phone = storeInfo.shop2Phone.trim()
+    val storeName = storeInfo.storeName.ifBlank { "Main Shop" }
     val drawerAvailable = remember(
         cashLedgerEntries,
         cashRegisterClosings,
@@ -123,13 +327,13 @@ fun Shop2TransferHubDialog(
     val bankAvailable = cashBalances?.bankBalance ?: 0.0
     val reserveAvailable = cashBalances?.reserveBalance ?: 0.0
 
-    var activeTab by remember { mutableIntStateOf(0) } // 0=All History, 1=Transfers, 2=Pay & Cash, 3=Short/Dmg
-    var transferStatusFilter by remember { mutableStateOf("ALL") }
-    var searchQuery by remember { mutableStateOf("") }
-    var dateFilter by remember { mutableStateOf(Shop2DateFilter.ALL) }
-    var customStartMs by remember { mutableStateOf<Long?>(null) }
-    var customEndMs by remember { mutableStateOf<Long?>(null) }
-    var selectedTransferId by remember { mutableStateOf<String?>(null) }
+    var activeTab by rememberSaveable { mutableIntStateOf(0) }
+    var transferStatusFilter by rememberSaveable { mutableStateOf("ALL") }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var dateFilter by rememberSaveable { mutableStateOf(Shop2DateFilter.ALL) }
+    var customStartMs by rememberSaveable { mutableStateOf<Long?>(null) }
+    var customEndMs by rememberSaveable { mutableStateOf<Long?>(null) }
+    var selectedTransferId by rememberSaveable { mutableStateOf<String?>(null) }
 
     var showNewTransferDialog by remember { mutableStateOf(false) }
     var showPaymentDialog by remember { mutableStateOf(false) }
@@ -141,6 +345,17 @@ fun Shop2TransferHubDialog(
     var paymentToReverse by remember { mutableStateOf<Shop2Payment?>(null) }
     var chargeToReverse by remember { mutableStateOf<Shop2Charge?>(null) }
     var shortageToResolve by remember { mutableStateOf<Shop2ShortageItem?>(null) }
+    var activePrintRequest by remember { mutableStateOf<Shop2PrintRequest?>(null) }
+
+    val receiptStoreProfile = remember(storeInfo) {
+        ReceiptStoreProfile(
+            storeName = storeInfo.storeName,
+            storeNameBn = storeInfo.storeNameBn,
+            address = storeInfo.address,
+            phone = storeInfo.phone,
+            upiVpa = storeInfo.upiVpa
+        )
+    }
 
     val fullHistoryTimeline = remember(transfers, payments, shortages, charges, shop2Name, isBn) {
         StockTransferEngine.buildShop2HistoryTimeline(
@@ -252,30 +467,149 @@ fun Shop2TransferHubDialog(
         transfers.firstOrNull { it.id == selectedTransferId } ?: filteredTransfers.firstOrNull()
     }
 
-    val shareTransferSlip: (StockTransfer) -> Unit = { tr ->
-        val slip = StockTransferEngine.formatSingleTransferSlip(
-            storeName = storeInfo.storeName.ifBlank { "Main Shop" },
-            shop2Name = shop2Name,
-            transfer = tr,
-            accountSummary = summary,
-            isBn = isBn
-        )
-        shareShop2WhatsAppText(context = context, text = slip, shop2Phone = shop2Phone)
-    }
+    return Shop2TransferHubState(
+        context = context,
+        shop2Name = shop2Name,
+        shop2Phone = shop2Phone,
+        storeName = storeName,
+        summary = summary,
+        transfers = transfers,
+        payments = payments,
+        shortages = shortages,
+        charges = charges,
+        products = products,
+        drawerAvailable = drawerAvailable,
+        bankAvailable = bankAvailable,
+        reserveAvailable = reserveAvailable,
+        receiptStoreProfile = receiptStoreProfile,
+        isBusy = isBusy,
+        fullHistoryTimeline = fullHistoryTimeline,
+        filteredHistory = filteredHistory,
+        filteredTransfers = filteredTransfers,
+        filteredMoneyRows = filteredMoneyRows,
+        filteredShortages = filteredShortages,
+        selectedTransfer = selectedTransfer,
+        activeTab = activeTab,
+        onActiveTabChange = { activeTab = it },
+        transferStatusFilter = transferStatusFilter,
+        onTransferStatusFilterChange = { transferStatusFilter = it },
+        searchQuery = searchQuery,
+        onSearchQueryChange = { searchQuery = it },
+        dateFilter = dateFilter,
+        onDateFilterChange = { dateFilter = it },
+        customStartMs = customStartMs,
+        onCustomStartMsChange = { customStartMs = it },
+        customEndMs = customEndMs,
+        onCustomEndMsChange = { customEndMs = it },
+        selectedTransferId = selectedTransferId,
+        onSelectedTransferIdChange = { selectedTransferId = it },
+        showNewTransferDialog = showNewTransferDialog,
+        onShowNewTransferDialogChange = { showNewTransferDialog = it },
+        showPaymentDialog = showPaymentDialog,
+        onShowPaymentDialogChange = { showPaymentDialog = it },
+        showChargeDialog = showChargeDialog,
+        onShowChargeDialogChange = { showChargeDialog = it },
+        showEditProfileDialog = showEditProfileDialog,
+        onShowEditProfileDialogChange = { showEditProfileDialog = it },
+        showCustomDateDialog = showCustomDateDialog,
+        onShowCustomDateDialogChange = { showCustomDateDialog = it },
+        transferToReceive = transferToReceive,
+        onTransferToReceiveChange = { transferToReceive = it },
+        transferToCancel = transferToCancel,
+        onTransferToCancelChange = { transferToCancel = it },
+        paymentToReverse = paymentToReverse,
+        onPaymentToReverseChange = { paymentToReverse = it },
+        chargeToReverse = chargeToReverse,
+        onChargeToReverseChange = { chargeToReverse = it },
+        shortageToResolve = shortageToResolve,
+        onShortageToResolveChange = { shortageToResolve = it },
+        activePrintRequest = activePrintRequest,
+        onActivePrintRequestChange = { activePrintRequest = it }
+    )
+}
 
-    if (showNewTransferDialog) {
+@Composable
+fun Shop2TransferHubDialog(
+    viewModel: StoreViewModel,
+    isBn: Boolean,
+    onDismissRequest: () -> Unit
+) {
+    val state = rememberShop2TransferHubState(viewModel = viewModel, isBn = isBn)
+    val isTablet = isTabletWidth()
+    val appColors = MaterialTheme.appColors
+    val dateFmt = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.US) }
+
+    Shop2TransferHubDialogs(state = state, viewModel = viewModel, isBn = isBn)
+
+    Dialog(
+        onDismissRequest = { if (!state.isBusy) onDismissRequest() },
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.5f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Surface(
+                modifier = if (isTablet) {
+                    Modifier
+                        .fillMaxWidth(0.95f)
+                        .widthIn(max = 1080.dp)
+                        .fillMaxHeight(0.92f)
+                } else {
+                    Modifier.fillMaxSize()
+                },
+                shape = if (isTablet) RoundedCornerShape(18.dp) else RoundedCornerShape(0.dp),
+                color = appColors.background
+            ) {
+                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                    val availableHeight = maxHeight
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(bottom = 16.dp)
+                    ) {
+                        shop2TransferSectionItems(
+                            state = state,
+                            isBn = isBn,
+                            isTablet = isTablet,
+                            availableHeight = availableHeight,
+                            dateFmt = dateFmt,
+                            embeddedMode = false,
+                            onDismissRequest = onDismissRequest
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun Shop2TransferHubDialogs(
+    state: Shop2TransferHubState,
+    viewModel: StoreViewModel,
+    isBn: Boolean
+) {
+    val context = state.context
+    val shop2Name = state.shop2Name
+    val shop2Phone = state.shop2Phone
+    val isBusy = state.isBusy
+
+    if (state.modalNewTransferOpen) {
         NewStockTransferDialog(
-            products = products,
+            products = state.products,
             shop2Name = shop2Name,
             isBusy = isBusy,
             isBn = isBn,
-            onDismiss = { showNewTransferDialog = false },
+            onDismiss = { state.closeNewTransfer() },
             onSendTransfer = { transferId, lines, note ->
                 viewModel.sendStockTransfer(transferId, lines, note) { res ->
                     if (res.isSuccess) {
                         val created = res.getOrNull()
-                        if (created != null) selectedTransferId = created.id
-                        showNewTransferDialog = false
+                        if (created != null) state.selectTransferById(created.id)
+                        state.closeNewTransfer()
                         Toast.makeText(
                             context,
                             if (isBn) "$shop2Name-এ স্টক পাঠানো হয়েছে" else "Stock sent to $shop2Name",
@@ -293,23 +627,24 @@ fun Shop2TransferHubDialog(
         )
     }
 
-    transferToReceive?.let { target ->
+    state.modalTransferToReceive?.let { target ->
         ReceiveStockTransferDialog(
             transfer = target,
-            accountSummary = summary,
+            accountSummary = state.summary,
             isBusy = isBusy,
             isBn = isBn,
-            onDismiss = { transferToReceive = null },
-            onConfirmReceive = { qtyMap, payOpt, partAmt, note ->
+            onDismiss = { state.closeReceiveTransfer() },
+            onConfirmReceive = { qtyMap, baseQtyMap, payOpt, partAmt, note ->
                 viewModel.receiveStockTransfer(
                     transferId = target.id,
                     receivedQtyByLineId = qtyMap,
+                    receivedBaseQtyByLineId = baseQtyMap,
                     paymentOption = payOpt,
                     partPayAmount = partAmt,
                     note = note
                 ) { res ->
                     if (res.isSuccess) {
-                        transferToReceive = null
+                        state.closeReceiveTransfer()
                         Toast.makeText(
                             context,
                             if (isBn) "ট্রান্সফার গ্রহণ ও হিসাব আপডেট হয়েছে" else "Transfer marked Received",
@@ -327,17 +662,17 @@ fun Shop2TransferHubDialog(
         )
     }
 
-    if (showPaymentDialog) {
+    if (state.modalPaymentOpen) {
         RecordShop2PaymentDialog(
-            accountSummary = summary,
+            accountSummary = state.summary,
             shop2Name = shop2Name,
             isBusy = isBusy,
             isBn = isBn,
-            onDismiss = { showPaymentDialog = false },
+            onDismiss = { state.closePayment() },
             onSavePayment = { paymentId, amount, mode, note ->
                 viewModel.recordShop2Payment(paymentId, amount, mode, note) { res ->
                     if (res.isSuccess) {
-                        showPaymentDialog = false
+                        state.closePayment()
                         Toast.makeText(
                             context,
                             if (isBn) "পেমেন্ট রেকর্ড হয়েছে" else "$shop2Name payment saved",
@@ -355,19 +690,19 @@ fun Shop2TransferHubDialog(
         )
     }
 
-    if (showChargeDialog) {
+    if (state.modalChargeOpen) {
         RecordShop2ChargeDialog(
             shop2Name = shop2Name,
-            drawerAvailable = drawerAvailable,
-            bankAvailable = bankAvailable,
-            reserveAvailable = reserveAvailable,
+            drawerAvailable = state.drawerAvailable,
+            bankAvailable = state.bankAvailable,
+            reserveAvailable = state.reserveAvailable,
             isBusy = isBusy,
             isBn = isBn,
-            onDismiss = { showChargeDialog = false },
+            onDismiss = { state.closeCharge() },
             onSaveOpeningDue = { chargeId, amount, datetimeMs, note ->
                 viewModel.recordShop2OpeningDue(chargeId, amount, datetimeMs, note) { res ->
                     if (res.isSuccess) {
-                        showChargeDialog = false
+                        state.closeCharge()
                         Toast.makeText(
                             context,
                             if (isBn) "আগের বকেয়া সেভ হয়েছে" else "Opening Due saved",
@@ -385,7 +720,7 @@ fun Shop2TransferHubDialog(
             onSaveCashGiven = { chargeId, amount, sourcePocket, note ->
                 viewModel.recordShop2CashGiven(chargeId, amount, sourcePocket, shop2Name, note) { res ->
                     if (res.isSuccess) {
-                        showChargeDialog = false
+                        state.closeCharge()
                         Toast.makeText(
                             context,
                             if (isBn) "$shop2Name-কে টাকা দেওয়া সেভ হয়েছে" else "Money given to $shop2Name saved",
@@ -403,17 +738,17 @@ fun Shop2TransferHubDialog(
         )
     }
 
-    if (showEditProfileDialog) {
+    if (state.modalEditProfileOpen) {
         EditShop2ProfileDialog(
-            initialName = storeInfo.shop2Name,
-            initialPhone = storeInfo.shop2Phone,
+            initialName = shop2Name,
+            initialPhone = shop2Phone,
             isBusy = isBusy,
             isBn = isBn,
-            onDismiss = { showEditProfileDialog = false },
+            onDismiss = { state.closeEditProfile() },
             onSave = { newName, newPhone ->
                 viewModel.updateShop2Profile(newName, newPhone) { res ->
                     if (res.isSuccess) {
-                        showEditProfileDialog = false
+                        state.closeEditProfile()
                         Toast.makeText(
                             context,
                             if (isBn) "দোকানের তথ্য আপডেট হয়েছে" else "Shop 2 details saved",
@@ -431,31 +766,26 @@ fun Shop2TransferHubDialog(
         )
     }
 
-    if (showCustomDateDialog) {
+    if (state.modalCustomDateOpen) {
         Shop2CustomDateRangeDialog(
-            initialStartMs = customStartMs,
-            initialEndMs = customEndMs,
+            initialStartMs = state.customStartMs,
+            initialEndMs = state.customEndMs,
             isBn = isBn,
-            onDismiss = { showCustomDateDialog = false },
-            onApply = { low, high ->
-                customStartMs = low
-                customEndMs = high
-                dateFilter = Shop2DateFilter.CUSTOM
-                showCustomDateDialog = false
-            }
+            onDismiss = { state.dismissCustomDateDialog() },
+            onApply = { low, high -> state.applyCustomDateRange(low, high) }
         )
     }
 
-    transferToCancel?.let { target ->
+    state.modalTransferToCancel?.let { target ->
         CancelStockTransferConfirmDialog(
             transfer = target,
             isBusy = isBusy,
             isBn = isBn,
-            onDismiss = { transferToCancel = null },
+            onDismiss = { state.closeCancelTransfer() },
             onConfirmCancel = { reason ->
                 viewModel.cancelStockTransfer(target.id, reason) { res ->
                     if (res.isSuccess) {
-                        transferToCancel = null
+                        state.closeCancelTransfer()
                         Toast.makeText(
                             context,
                             if (isBn) "ট্রান্সফার বাতিল ও স্টক ফেরত হয়েছে" else "Transfer cancelled & stock returned",
@@ -473,17 +803,17 @@ fun Shop2TransferHubDialog(
         )
     }
 
-    paymentToReverse?.let { target ->
+    state.modalPaymentToReverse?.let { target ->
         ReverseShop2PaymentConfirmDialog(
             payment = target,
             shop2Name = shop2Name,
             isBusy = isBusy,
             isBn = isBn,
-            onDismiss = { paymentToReverse = null },
+            onDismiss = { state.closeReversePayment() },
             onConfirmReverse = { reason ->
                 viewModel.reverseShop2Payment(target.id, reason) { res ->
                     if (res.isSuccess) {
-                        paymentToReverse = null
+                        state.closeReversePayment()
                         Toast.makeText(
                             context,
                             if (isBn) "পেমেন্ট রিভার্স করা হয়েছে" else "Payment reversed",
@@ -501,17 +831,17 @@ fun Shop2TransferHubDialog(
         )
     }
 
-    chargeToReverse?.let { target ->
+    state.modalChargeToReverse?.let { target ->
         ReverseShop2ChargeConfirmDialog(
             charge = target,
             shop2Name = shop2Name,
             isBusy = isBusy,
             isBn = isBn,
-            onDismiss = { chargeToReverse = null },
+            onDismiss = { state.closeReverseCharge() },
             onConfirmReverse = { reason ->
                 viewModel.reverseShop2Charge(target.id, reason) { res ->
                     if (res.isSuccess) {
-                        chargeToReverse = null
+                        state.closeReverseCharge()
                         Toast.makeText(
                             context,
                             if (isBn) "এন্ট্রি রিভার্স হয়েছে" else "Entry reversed & balance updated",
@@ -529,16 +859,16 @@ fun Shop2TransferHubDialog(
         )
     }
 
-    shortageToResolve?.let { target ->
+    state.modalShortageToResolve?.let { target ->
         ResolveShop2ShortageDialog(
             shortage = target,
             isBusy = isBusy,
             isBn = isBn,
-            onDismiss = { shortageToResolve = null },
+            onDismiss = { state.closeResolveShortage() },
             onResolve = { writeOff, note ->
                 viewModel.resolveShop2Shortage(target.id, writeOff, note) { res ->
                     if (res.isSuccess) {
-                        shortageToResolve = null
+                        state.closeResolveShortage()
                         Toast.makeText(
                             context,
                             if (writeOff) {
@@ -560,257 +890,287 @@ fun Shop2TransferHubDialog(
         )
     }
 
-    Dialog(
-        onDismissRequest = { if (!isBusy) onDismissRequest() },
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Box(
+    state.modalPrintRequest?.let { printReq ->
+        Shop2ThermalPrintDialog(
+            request = printReq,
+            summary = state.summary,
+            shop2Name = shop2Name,
+            shop2Phone = shop2Phone,
+            storeProfile = state.receiptStoreProfile,
+            initialIsBn = isBn,
+            onDismissRequest = { state.dismissPrintRequest() }
+        )
+    }
+}
+
+fun LazyListScope.shop2TransferSectionItems(
+    state: Shop2TransferHubState,
+    isBn: Boolean,
+    isTablet: Boolean,
+    availableHeight: Dp,
+    dateFmt: SimpleDateFormat,
+    embeddedMode: Boolean = false,
+    onDismissRequest: (() -> Unit)? = null
+) {
+    val edgePadding = if (embeddedMode) 14.dp else 0.dp
+
+    item(key = "shop2_header") {
+        val appColors = MaterialTheme.appColors
+        Surface(
+            color = appColors.cardSurface,
+            shape = if (embeddedMode) RoundedCornerShape(14.dp) else RoundedCornerShape(0.dp),
+            border = if (embeddedMode) BorderStroke(1.dp, appColors.cardBorder) else null,
             modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.5f)),
-            contentAlignment = Alignment.Center
+                .fillMaxWidth()
+                .padding(horizontal = edgePadding)
         ) {
-            Surface(
-                modifier = if (isTablet) {
-                    Modifier
-                        .fillMaxWidth(0.95f)
-                        .widthIn(max = 1080.dp)
-                        .fillMaxHeight(0.92f)
-                } else {
-                    Modifier.fillMaxSize()
-                },
-                shape = if (isTablet) RoundedCornerShape(18.dp) else RoundedCornerShape(0.dp),
-                color = appColors.background
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    // Header with Editable Shop 2 Profile button
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(appColors.cardSurface)
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = appColors.bottomBarSelectedPill,
+                        modifier = Modifier.size(38.dp)
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                            Surface(
-                                shape = RoundedCornerShape(10.dp),
-                                color = appColors.bottomBarSelectedPill,
-                                modifier = Modifier.size(38.dp)
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Icon(
-                                        Icons.Default.LocalShipping,
-                                        contentDescription = shop2Name,
-                                        tint = appColors.navyPrimary
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.width(10.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (isBn) "$shop2Name ট্রান্সফার ও হিসাব" else "Stock Transfer — $shop2Name",
-                                    fontSize = 17.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = appColors.navyPrimary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                val phoneBadge = shop2Phone.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
-                                Text(
-                                    text = if (isBn) "সেলস বা কাস্টমার খাতা থেকে আলাদা$phoneBadge" else "Separate from Sales, Profit & Khata$phoneBadge",
-                                    fontSize = 11.sp,
-                                    color = appColors.textSecondary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            IconButton(
-                                onClick = { showEditProfileDialog = true },
-                                enabled = !isBusy,
-                                modifier = Modifier.testTag("shop2_edit_profile_button")
-                            ) {
-                                Icon(Icons.Default.Edit, contentDescription = "Edit Shop 2 Name & Phone", tint = appColors.navyPrimary)
-                            }
-                            IconButton(
-                                onClick = { if (!isBusy) onDismissRequest() },
-                                enabled = !isBusy,
-                                modifier = Modifier.testTag("shop2_hub_close_button")
-                            ) {
-                                Icon(Icons.Default.Close, contentDescription = "Close", tint = appColors.textPrimary)
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(color = appColors.cardBorder)
-
-                    // Account Summary & Clean 2x2 / 4-across Action Banner
-                    Shop2SummaryHeaderCard(
-                        summary = summary,
-                        shop2Name = shop2Name,
-                        isBn = isBn,
-                        isTablet = isTablet,
-                        onNewTransfer = { showNewTransferDialog = true },
-                        onRecordPayment = { showPaymentDialog = true },
-                        onRecordCharge = { showChargeDialog = true },
-                        onShareWhatsApp = {
-                            val storeName = storeInfo.storeName.ifBlank { "Main Shop" }
-                            val text = StockTransferEngine.formatWhatsAppStatement(
-                                storeName = storeName,
-                                summary = summary,
-                                transfers = transfers,
-                                payments = payments,
-                                shortages = shortages,
-                                isBn = isBn,
-                                charges = charges,
-                                shop2Name = shop2Name
-                            )
-                            shareShop2WhatsAppText(context = context, text = text, shop2Phone = shop2Phone)
-                        }
-                    )
-
-                    HorizontalDivider(color = appColors.cardBorder)
-
-                    // Shared Search & Date Filters
-                    Shop2SearchAndDateBar(
-                        searchQuery = searchQuery,
-                        onSearchChange = { searchQuery = it },
-                        dateFilter = dateFilter,
-                        customStartMs = customStartMs,
-                        customEndMs = customEndMs,
-                        isBn = isBn,
-                        onSelectDateFilter = { chosen ->
-                            if (chosen == Shop2DateFilter.CUSTOM) {
-                                showCustomDateDialog = true
-                            } else {
-                                dateFilter = chosen
-                            }
-                        }
-                    )
-
-                    // Sub-Tabs (4 Tabs)
-                    val activePayCashCount = payments.count { !it.isDeleted && !it.isReversed } +
-                        charges.count { !it.isDeleted && !it.isReversed }
-                    val tabs = listOf(
-                        Triple(0, if (isBn) "সব হিসাব (${fullHistoryTimeline.size})" else "All History (${fullHistoryTimeline.size})", "shop2_tab_all_history"),
-                        Triple(1, if (isBn) "ট্রান্সফার (${transfers.count { !it.isDeleted }})" else "Transfers (${transfers.count { !it.isDeleted }})", "shop2_tab_transfers"),
-                        Triple(2, if (isBn) "পেমেন্ট ও নগদ ($activePayCashCount)" else "Pay & Cash ($activePayCashCount)", "shop2_tab_payments_cash"),
-                        Triple(3, if (isBn) "ঘাটতি (${summary.pendingShortagesCount})" else "Short/Dmg (${summary.pendingShortagesCount})", "shop2_tab_shortages")
-                    )
-                    LazyRow(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(appColors.cardSurface)
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        items(tabs, key = { it.first }) { (idx, label, tag) ->
-                            FilterChip(
-                                selected = activeTab == idx,
-                                onClick = { activeTab = idx },
-                                label = {
-                                    Text(
-                                        text = label,
-                                        fontSize = adaptiveBodySize(12.sp, 13.sp),
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1
-                                    )
-                                },
-                                colors = FilterChipDefaults.filterChipColors(
-                                    selectedContainerColor = appColors.primaryButtonBg,
-                                    selectedLabelColor = Color.White
-                                ),
-                                modifier = Modifier
-                                    .heightIn(min = 48.dp)
-                                    .testTag(tag)
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                Icons.Default.LocalShipping,
+                                contentDescription = state.shop2Name,
+                                tint = appColors.navyPrimary
                             )
                         }
                     }
-
-                    HorizontalDivider(color = appColors.cardBorder)
-
-                    if (isTablet) {
-                        Row(
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isBn) "${state.shop2Name} ট্রান্সফার ও হিসাব" else "Stock Transfer — ${state.shop2Name}",
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = appColors.navyPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val phoneBadge = state.shop2Phone.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
+                        Text(
+                            text = if (isBn) "সেলস বা কাস্টমার খাতা থেকে আলাদা$phoneBadge" else "Separate from Sales, Profit & Khata$phoneBadge",
+                            fontSize = 11.sp,
+                            color = appColors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = { state.openPrintStatement(isBn) },
+                        enabled = !state.isBusy,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("shop2_print_statement_button")
+                    ) {
+                        Icon(
+                            Icons.Default.Print,
+                            contentDescription = if (isBn) "থার্মাল স্টেটমেন্ট প্রিন্ট" else "Print Statement on Thermal Printer",
+                            tint = appColors.navyPrimary
+                        )
+                    }
+                    IconButton(
+                        onClick = { state.openEditProfile() },
+                        enabled = !state.isBusy,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("shop2_edit_profile_button")
+                    ) {
+                        Icon(Icons.Default.Edit, contentDescription = "Edit Shop 2 Name & Phone", tint = appColors.navyPrimary)
+                    }
+                    if (!embeddedMode && onDismissRequest != null) {
+                        IconButton(
+                            onClick = { if (!state.isBusy) onDismissRequest() },
+                            enabled = !state.isBusy,
                             modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .padding(14.dp),
-                            horizontalArrangement = Arrangement.spacedBy(14.dp)
+                                .minimumInteractiveComponentSize()
+                                .testTag("shop2_hub_close_button")
                         ) {
-                            Box(modifier = Modifier.weight(0.58f).fillMaxHeight()) {
-                                Shop2ListPaneContent(
-                                    activeTab = activeTab,
-                                    transferStatusFilter = transferStatusFilter,
-                                    onFilterChange = { transferStatusFilter = it },
-                                    historyEntries = filteredHistory,
-                                    filteredTransfers = filteredTransfers,
-                                    moneyRows = filteredMoneyRows,
-                                    shortages = filteredShortages,
-                                    selectedTransferId = selectedTransfer?.id,
-                                    shop2Name = shop2Name,
-                                    isBusy = isBusy,
-                                    isBn = isBn,
-                                    onSelectTransfer = { selectedTransferId = it.id },
-                                    onReceiveTransfer = { transferToReceive = it },
-                                    onCancelTransfer = { transferToCancel = it },
-                                    onShareTransferSlip = shareTransferSlip,
-                                    onReversePayment = { paymentToReverse = it },
-                                    onReverseCharge = { chargeToReverse = it },
-                                    onResolveShortage = { shortageToResolve = it }
-                                )
-                            }
-                            Surface(
-                                modifier = Modifier.weight(0.42f).fillMaxHeight(),
-                                shape = RoundedCornerShape(14.dp),
-                                color = appColors.cardSurface,
-                                border = BorderStroke(1.dp, appColors.cardBorder)
-                            ) {
-                                Shop2TabletInspectorPane(
-                                    selectedTransfer = selectedTransfer,
-                                    summary = summary,
-                                    shop2Name = shop2Name,
-                                    isBusy = isBusy,
-                                    isBn = isBn,
-                                    onReceiveTransfer = { transferToReceive = it },
-                                    onCancelTransfer = { transferToCancel = it },
-                                    onShareTransferSlip = shareTransferSlip
-                                )
-                            }
-                        }
-                    } else {
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp)
-                        ) {
-                            Shop2ListPaneContent(
-                                activeTab = activeTab,
-                                transferStatusFilter = transferStatusFilter,
-                                onFilterChange = { transferStatusFilter = it },
-                                historyEntries = filteredHistory,
-                                filteredTransfers = filteredTransfers,
-                                moneyRows = filteredMoneyRows,
-                                shortages = filteredShortages,
-                                selectedTransferId = selectedTransferId,
-                                shop2Name = shop2Name,
-                                isBusy = isBusy,
-                                isBn = isBn,
-                                onSelectTransfer = { selectedTransferId = it.id },
-                                onReceiveTransfer = { transferToReceive = it },
-                                onCancelTransfer = { transferToCancel = it },
-                                onShareTransferSlip = shareTransferSlip,
-                                onReversePayment = { paymentToReverse = it },
-                                onReverseCharge = { chargeToReverse = it },
-                                onResolveShortage = { shortageToResolve = it }
-                            )
+                            Icon(Icons.Default.Close, contentDescription = "Close", tint = appColors.textPrimary)
                         }
                     }
                 }
             }
         }
+    }
+
+    item(key = "shop2_summary") {
+        val appColors = MaterialTheme.appColors
+        Surface(
+            color = appColors.cardSurface,
+            shape = if (embeddedMode) RoundedCornerShape(14.dp) else RoundedCornerShape(0.dp),
+            border = if (embeddedMode) BorderStroke(1.dp, appColors.cardBorder) else null,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = edgePadding)
+        ) {
+            Shop2SummaryHeaderCard(
+                summary = state.summary,
+                shop2Name = state.shop2Name,
+                isBn = isBn,
+                isTablet = isTablet,
+                onNewTransfer = { state.openNewTransfer() },
+                onRecordPayment = { state.openPayment() },
+                onRecordCharge = { state.openCharge() },
+                onShareWhatsApp = { state.shareWhatsAppStatement(isBn) }
+            )
+        }
+    }
+
+    item(key = "shop2_search_date") {
+        val appColors = MaterialTheme.appColors
+        Surface(
+            color = appColors.cardSurface,
+            shape = if (embeddedMode) RoundedCornerShape(14.dp) else RoundedCornerShape(0.dp),
+            border = if (embeddedMode) BorderStroke(1.dp, appColors.cardBorder) else null,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = edgePadding)
+        ) {
+            Shop2SearchAndDateBar(
+                searchQuery = state.searchQuery,
+                onSearchChange = { state.setSearch(it) },
+                dateFilter = state.dateFilter,
+                customStartMs = state.customStartMs,
+                customEndMs = state.customEndMs,
+                isBn = isBn,
+                onSelectDateFilter = { state.selectDateFilter(it) }
+            )
+        }
+    }
+
+    item(key = "shop2_sub_tabs") {
+        val appColors = MaterialTheme.appColors
+        val activePayCashCount = state.payments.count { !it.isDeleted && !it.isReversed } +
+            state.charges.count { !it.isDeleted && !it.isReversed }
+        val tabs = listOf(
+            Triple(0, if (isBn) "সব হিসাব (${state.fullHistoryTimeline.size})" else "All History (${state.fullHistoryTimeline.size})", "shop2_tab_all_history"),
+            Triple(1, if (isBn) "ট্রান্সফার (${state.transfers.count { !it.isDeleted }})" else "Transfers (${state.transfers.count { !it.isDeleted }})", "shop2_tab_transfers"),
+            Triple(2, if (isBn) "পেমেন্ট ও নগদ ($activePayCashCount)" else "Pay & Cash ($activePayCashCount)", "shop2_tab_payments_cash"),
+            Triple(3, if (isBn) "ঘাটতি (${state.summary.pendingShortagesCount})" else "Short/Dmg (${state.summary.pendingShortagesCount})", "shop2_tab_shortages")
+        )
+        LazyRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = if (embeddedMode) 14.dp else 12.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(tabs, key = { it.first }) { (idx, label, tag) ->
+                FilterChip(
+                    selected = state.activeTab == idx,
+                    onClick = { state.selectTab(idx) },
+                    label = {
+                        Text(
+                            text = label,
+                            fontSize = adaptiveBodySize(12.sp, 13.sp),
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = appColors.primaryButtonBg,
+                        selectedLabelColor = Color.White
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag(tag)
+                )
+            }
+        }
+    }
+
+    if (isTablet) {
+        item(key = "shop2_tablet_split_pane") {
+            val appColors = MaterialTheme.appColors
+            val paneHeight = (availableHeight - 32.dp).coerceAtLeast(480.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(paneHeight)
+                    .padding(horizontal = 14.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Box(modifier = Modifier.weight(0.58f).fillMaxHeight()) {
+                    Shop2ListPaneContent(
+                        activeTab = state.activeTab,
+                        transferStatusFilter = state.transferStatusFilter,
+                        onFilterChange = { state.selectTransferStatusFilter(it) },
+                        historyEntries = state.filteredHistory,
+                        filteredTransfers = state.filteredTransfers,
+                        moneyRows = state.filteredMoneyRows,
+                        shortages = state.filteredShortages,
+                        selectedTransferId = state.selectedTransfer?.id,
+                        shop2Name = state.shop2Name,
+                        isBusy = state.isBusy,
+                        isBn = isBn,
+                        onSelectTransfer = { state.selectTransfer(it) },
+                        onReceiveTransfer = { state.openReceiveTransfer(it) },
+                        onCancelTransfer = { state.openCancelTransfer(it) },
+                        onShareTransferSlip = { state.shareTransferSlip(it, isBn) },
+                        onPrintTransferSlip = { state.printTransferSlip(it) },
+                        onPrintPaymentReceipt = { state.printPaymentReceipt(it) },
+                        onPrintChargeVoucher = { state.printChargeVoucher(it) },
+                        onReversePayment = { state.openReversePayment(it) },
+                        onReverseCharge = { state.openReverseCharge(it) },
+                        onResolveShortage = { state.openResolveShortage(it) }
+                    )
+                }
+                Surface(
+                    modifier = Modifier.weight(0.42f).fillMaxHeight(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = appColors.cardSurface,
+                    border = BorderStroke(1.dp, appColors.cardBorder)
+                ) {
+                    Shop2TabletInspectorPane(
+                        selectedTransfer = state.selectedTransfer,
+                        summary = state.summary,
+                        shop2Name = state.shop2Name,
+                        isBusy = state.isBusy,
+                        isBn = isBn,
+                        onReceiveTransfer = { state.openReceiveTransfer(it) },
+                        onCancelTransfer = { state.openCancelTransfer(it) },
+                        onShareTransferSlip = { state.shareTransferSlip(it, isBn) },
+                        onPrintTransferSlip = { state.printTransferSlip(it) }
+                    )
+                }
+            }
+        }
+    } else {
+        shop2ListPaneItems(
+            activeTab = state.activeTab,
+            transferStatusFilter = state.transferStatusFilter,
+            onFilterChange = { state.selectTransferStatusFilter(it) },
+            historyEntries = state.filteredHistory,
+            filteredTransfers = state.filteredTransfers,
+            moneyRows = state.filteredMoneyRows,
+            shortages = state.filteredShortages,
+            selectedTransferId = state.selectedTransferId,
+            shop2Name = state.shop2Name,
+            dateFmt = dateFmt,
+            isBusy = state.isBusy,
+            isBn = isBn,
+            horizontalItemPadding = if (embeddedMode) 14.dp else 12.dp,
+            onSelectTransfer = { state.selectTransfer(it) },
+            onReceiveTransfer = { state.openReceiveTransfer(it) },
+            onCancelTransfer = { state.openCancelTransfer(it) },
+            onShareTransferSlip = { state.shareTransferSlip(it, isBn) },
+            onPrintTransferSlip = { state.printTransferSlip(it) },
+            onPrintPaymentReceipt = { state.printPaymentReceipt(it) },
+            onPrintChargeVoucher = { state.printChargeVoucher(it) },
+            onReversePayment = { state.openReversePayment(it) },
+            onReverseCharge = { state.openReverseCharge(it) },
+            onResolveShortage = { state.openResolveShortage(it) }
+        )
     }
 }
 

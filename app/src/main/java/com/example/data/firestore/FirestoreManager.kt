@@ -77,6 +77,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
@@ -118,10 +119,25 @@ data class PurchasesStreamSnapshot(
     val embeddedItems: List<PurchaseItem>
 )
 
+data class IncrementalPurchasesBatch(
+    val activePurchases: List<Purchase>,
+    val embeddedItems: List<PurchaseItem>,
+    val maxUpdatedAtMs: Long = 0L,
+    val observedUpdatedAtMs: List<Long> = emptyList()
+)
+
+data class IncrementalSaleReturnsBatch(
+    val activeReturns: List<SaleReturn>,
+    val embeddedItems: List<ReturnItem>,
+    val maxUpdatedAtMs: Long = 0L,
+    val observedUpdatedAtMs: List<Long> = emptyList()
+)
+
 data class IncrementalDocBatch<T>(
     val active: List<T>,
     val deletedIds: Set<String> = emptySet(),
-    val maxUpdatedAtMs: Long = 0L
+    val maxUpdatedAtMs: Long = 0L,
+    val observedUpdatedAtMs: List<Long> = emptyList()
 )
 
 data class IncrementalSalesBatch(
@@ -129,7 +145,16 @@ data class IncrementalSalesBatch(
     val embeddedItems: List<SaleItem>,
     val removedSaleIds: Set<String> = emptySet(),
     val softDeletedSaleIds: Set<String> = emptySet(),
-    val maxUpdatedAtMs: Long = 0L
+    val maxUpdatedAtMs: Long = 0L,
+    val observedUpdatedAtMs: List<Long> = emptyList()
+)
+
+data class PaginatedSalesPullResult(
+    val sales: List<Sale>,
+    val items: List<SaleItem>,
+    val observedUpdatedAtMs: List<Long> = emptyList(),
+    val isComplete: Boolean = true,
+    val pagesFetched: Int = 0
 )
 
 data class StoreSettingsProfile(
@@ -152,7 +177,12 @@ data class StoreSettingsProfile(
     val freeDeliveryAbovePaise: Long? = null,
     val shop2Name: String = "",
     val shop2Phone: String = "",
-    val hasShop2Metadata: Boolean = false
+    val hasShop2Metadata: Boolean = false,
+    val reviewedOldSupplierRefundIds: Set<String> = emptySet(),
+    val hasReviewedOldSupplierRefundsMetadata: Boolean = false,
+    val defaultDbMigrationCompleted: Boolean = false,
+    val defaultDbMigrationCompletedAtMs: Long = 0L,
+    val isEmptyRemoteSnapshot: Boolean = false
 )
 
 data class WipeCloudDataResult(
@@ -184,14 +214,21 @@ data class PendingSyncPayload(
     val stockTransfers: List<StockTransfer> = emptyList(),
     val shop2Payments: List<Shop2Payment> = emptyList(),
     val shop2Shortages: List<Shop2ShortageItem> = emptyList(),
-    val shop2Charges: List<Shop2Charge> = emptyList()
+    val shop2Charges: List<Shop2Charge> = emptyList(),
+    val employees: List<Employee> = emptyList(),
+    val employeeAttendances: List<EmployeeAttendance> = emptyList(),
+    val employeeSalaryDues: List<EmployeeSalaryDue> = emptyList(),
+    val employeeSalaryPayments: List<EmployeeSalaryPayment> = emptyList(),
+    val employeeAdvances: List<EmployeeAdvance> = emptyList()
 ) {
     val totalPendingEntities: Int
         get() = products.size + batches.size + customers.size + salesWithItems.size +
             heldBillsWithItems.size + expenses.size + ledgerEntries.size + stockOuts.size +
             suppliers.size + purchasesWithItems.size + returnsWithItems.size +
             cashClosings.size + cashMovements.size + cashLedgers.size + rewardCoupons.size + loyaltyTransactions.size +
-            stockTransfers.size + shop2Payments.size + shop2Shortages.size + shop2Charges.size
+            stockTransfers.size + shop2Payments.size + shop2Shortages.size + shop2Charges.size +
+            employees.size + employeeAttendances.size + employeeSalaryDues.size +
+            employeeSalaryPayments.size + employeeAdvances.size
 }
 
 data class CommittedPendingBatch(
@@ -216,6 +253,11 @@ data class CommittedPendingBatch(
     val shop2PaymentIds: Set<String> = emptySet(),
     val shop2ShortageIds: Set<String> = emptySet(),
     val shop2ChargeIds: Set<String> = emptySet(),
+    val employeeIds: Set<String> = emptySet(),
+    val employeeAttendanceIds: Set<String> = emptySet(),
+    val employeeSalaryDueIds: Set<String> = emptySet(),
+    val employeeSalaryPaymentIds: Set<String> = emptySet(),
+    val employeeAdvanceIds: Set<String> = emptySet(),
     val writeOpsCount: Int = 0,
     val committedCashBalances: CashBalancesEntity? = null
 )
@@ -229,6 +271,30 @@ data class PendingBatchSyncResult(
     val failed: Boolean = false,
     val errorMessage: String? = null
 )
+
+data class DefaultDbPreflightResult(
+    val passed: Boolean,
+    val isBillingRequired: Boolean,
+    val databaseId: String,
+    val errorCode: String = "",
+    val rawMessage: String = "",
+    val testedAtMs: Long = System.currentTimeMillis()
+) {
+    companion object {
+        fun isBillingErrorMessage(code: String?, message: String?): Boolean {
+            val combined = "${code.orEmpty()} ${message.orEmpty()}".lowercase(Locale.US)
+            if (combined.isBlank()) return false
+            return combined.contains("billing") ||
+                combined.contains("upgrade to blaze") ||
+                combined.contains("blaze plan") ||
+                combined.contains("cloud billing") ||
+                combined.contains("payment method") ||
+                combined.contains("project is not linked to a billing") ||
+                combined.contains("requires a paid") ||
+                combined.contains("delinquent")
+        }
+    }
+}
 
 sealed interface HeldBillClaimResult {
     data class Claimed(val sale: Sale, val items: List<SaleItem>) : HeldBillClaimResult
@@ -436,8 +502,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    val friendly = com.example.util.FirestoreSyncErrorHelper.classify(error)
-                    DataSyncManager.recordError("Product sync: ${friendly.messageEn}", error.stackTraceToString(), error)
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Products snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "products",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
 
@@ -459,18 +530,75 @@ class FirestoreManager private constructor(private val appContext: Context) {
         awaitClose { registration.remove() }
     }
 
+    private fun recordProductServerClockFromDocs(docs: List<DocumentSnapshot>, isFromCache: Boolean) {
+        if (isFromCache || docs.isEmpty()) return
+        val localNow = System.currentTimeMillis()
+        var latestServerTimeMs = 0L
+        for (doc in docs) {
+            val serverTs = runCatching { doc.getTimestamp("serverUpdatedAt")?.toDate()?.time }.getOrNull()
+                ?: continue
+            if (serverTs > latestServerTimeMs) {
+                latestServerTimeMs = serverTs
+            }
+        }
+        if (latestServerTimeMs >= com.example.data.sync.CloudClockSyncHelper.MIN_VALID_EPOCH_MS) {
+            com.example.data.sync.CloudClockSyncHelper.recordServerTimeObservation(
+                serverTimeMs = latestServerTimeMs,
+                localObservedAtMs = localNow
+            )
+        }
+    }
+
+    /**
+     * Ensures [CloudClockSyncHelper] has at least one server timestamp observation this session.
+     * Uses `config/sync_clock_probe` only when uncalibrated (or when [forceProbe] is true).
+     */
+    suspend fun ensureServerClockCalibrated(forceProbe: Boolean = false): Long {
+        if (!forceProbe && com.example.data.sync.CloudClockSyncHelper.hasServerCalibration()) {
+            return com.example.data.sync.CloudClockSyncHelper.calibratedServerNowMs()
+        }
+        val firestore = db ?: return com.example.data.sync.CloudClockSyncHelper.calibratedServerNowMs()
+        runCatching {
+            withTimeout(6_000L) {
+                ensureNetworkEnabled()
+                val probeRef = firestore.collection("config").document("sync_clock_probe")
+                probeRef.set(
+                    mapOf("serverAt" to FieldValue.serverTimestamp()),
+                    SetOptions.merge()
+                ).await()
+                val beforeReadMs = System.currentTimeMillis()
+                val snap = probeRef.getDocumentTracked(appContext, "config/sync_clock_probe", Source.SERVER)
+                val afterReadMs = System.currentTimeMillis()
+                val serverAtMs = snap.getTimestamp("serverAt")?.toDate()?.time
+                if (serverAtMs != null) {
+                    val midpointLocalMs = (beforeReadMs + afterReadMs) / 2L
+                    com.example.data.sync.CloudClockSyncHelper.recordServerTimeObservation(
+                        serverTimeMs = serverAtMs,
+                        localObservedAtMs = midpointLocalMs
+                    )
+                }
+            }
+        }
+        return com.example.data.sync.CloudClockSyncHelper.calibratedServerNowMs()
+    }
+
     suspend fun fetchProductsInitialSeed(): Result<IncrementalDocBatch<Product>> {
         val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
         return try {
             ensureNetworkEnabled()
             val snap = firestore.collection("products")
                 .getQueryTracked(appContext, "products", Source.SERVER)
+            recordProductServerClockFromDocs(snap.documents, isFromCache = false)
             val active = mutableListOf<Product>()
             val deletedIds = linkedSetOf<String>()
+            val observedUpdatedAtMs = ArrayList<Long>(snap.documents.size)
             var maxUpdatedAtMs = 0L
             for (doc in snap.documents) {
                 val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
-                if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                if (updatedAt > 0L) {
+                    observedUpdatedAtMs.add(updatedAt)
+                    if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                }
                 val prod = docToProduct(doc) ?: continue
                 if (prod.isDeleted) {
                     deletedIds.add(prod.id)
@@ -478,7 +606,14 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     active.add(prod)
                 }
             }
-            Result.success(IncrementalDocBatch(active = active, deletedIds = deletedIds, maxUpdatedAtMs = maxUpdatedAtMs))
+            Result.success(
+                IncrementalDocBatch(
+                    active = active,
+                    deletedIds = deletedIds,
+                    maxUpdatedAtMs = maxUpdatedAtMs,
+                    observedUpdatedAtMs = observedUpdatedAtMs
+                )
+            )
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
@@ -513,19 +648,30 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    val friendly = com.example.util.FirestoreSyncErrorHelper.classify(error)
-                    DataSyncManager.recordError("Product sync: ${friendly.messageEn}", error.stackTraceToString(), error)
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Products incremental snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "products",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
 
                 if (snapshot != null) {
                     hasServerSnapshot = recordStreamSnapshot("products", snapshot, hasServerSnapshot)
+                    val fromCache = snapshot.metadata.isFromCache
+                    recordProductServerClockFromDocs(snapshot.documents, isFromCache = fromCache)
                     val active = mutableListOf<Product>()
                     val deletedIds = linkedSetOf<String>()
+                    val observedUpdatedAtMs = ArrayList<Long>(snapshot.documents.size)
                     var maxUpdatedAtMs = 0L
                     for (doc in snapshot.documents) {
                         val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
-                        if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                        if (updatedAt > 0L) {
+                            observedUpdatedAtMs.add(updatedAt)
+                            if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                        }
                         val prod = docToProduct(doc) ?: continue
                         if (prod.isDeleted) {
                             deletedIds.add(prod.id)
@@ -533,18 +679,18 @@ class FirestoreManager private constructor(private val appContext: Context) {
                             active.add(prod)
                         }
                     }
-                    val fromCache = snapshot.metadata.isFromCache
                     trySend(
                         RemoteSnapshot(
                             IncrementalDocBatch(
                                 active = active,
                                 deletedIds = deletedIds,
-                                maxUpdatedAtMs = maxUpdatedAtMs
+                                maxUpdatedAtMs = maxUpdatedAtMs,
+                                observedUpdatedAtMs = observedUpdatedAtMs
                             ),
                             fromCache
                         )
                     )
-                    if (!fromCache) {
+                    if (!fromCache && !com.example.ui.screens.StorePreferences.isDefaultDbMigrationPending(appContext)) {
                         DataSyncManager.recordSuccess("Synced ${active.size} updated products from Firestore")
                     }
                 }
@@ -573,8 +719,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    val friendly = com.example.util.FirestoreSyncErrorHelper.classify(error)
-                    DataSyncManager.recordError("Customer sync: ${friendly.messageEn}", error.stackTraceToString(), error)
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Customers snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "customers",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
 
@@ -601,9 +752,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             val active = mutableListOf<Customer>()
             val deletedIds = linkedSetOf<String>()
             var maxUpdatedAtMs = 0L
+            val observedUpdatedAtMs = mutableListOf<Long>()
             for (doc in snap.documents) {
                 val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
-                if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                if (updatedAt > 0L) {
+                    observedUpdatedAtMs.add(updatedAt)
+                    if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                }
                 val cust = docToCustomer(doc) ?: continue
                 if (cust.isDeleted) {
                     deletedIds.add(cust.id)
@@ -611,7 +766,14 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     active.add(cust)
                 }
             }
-            Result.success(IncrementalDocBatch(active = active, deletedIds = deletedIds, maxUpdatedAtMs = maxUpdatedAtMs))
+            Result.success(
+                IncrementalDocBatch(
+                    active = active,
+                    deletedIds = deletedIds,
+                    maxUpdatedAtMs = maxUpdatedAtMs,
+                    observedUpdatedAtMs = observedUpdatedAtMs
+                )
+            )
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
@@ -645,8 +807,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    val friendly = com.example.util.FirestoreSyncErrorHelper.classify(error)
-                    DataSyncManager.recordError("Customer sync: ${friendly.messageEn}", error.stackTraceToString(), error)
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Customers incremental snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "customers",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
 
@@ -655,9 +822,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     val active = mutableListOf<Customer>()
                     val deletedIds = linkedSetOf<String>()
                     var maxUpdatedAtMs = 0L
+                    val observedUpdatedAtMs = mutableListOf<Long>()
                     for (doc in snapshot.documents) {
                         val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
-                        if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                        if (updatedAt > 0L) {
+                            observedUpdatedAtMs.add(updatedAt)
+                            if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                        }
                         val cust = docToCustomer(doc) ?: continue
                         if (cust.isDeleted) {
                             deletedIds.add(cust.id)
@@ -671,12 +842,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                             IncrementalDocBatch(
                                 active = active,
                                 deletedIds = deletedIds,
-                                maxUpdatedAtMs = maxUpdatedAtMs
+                                maxUpdatedAtMs = maxUpdatedAtMs,
+                                observedUpdatedAtMs = observedUpdatedAtMs
                             ),
                             fromCache
                         )
                     )
-                    if (!fromCache) {
+                    if (!fromCache && !com.example.ui.screens.StorePreferences.isDefaultDbMigrationPending(appContext)) {
                         DataSyncManager.recordSuccess("Synced ${active.size} updated customers from Firestore")
                     }
                 }
@@ -699,7 +871,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Supplier sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Suppliers snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "suppliers",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -707,6 +885,65 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     trySend(
                         RemoteSnapshot(
                             snapshot.documents.mapNotNull { docToSupplier(it) },
+                            snapshot.metadata.isFromCache
+                        )
+                    )
+                }
+            }
+        awaitClose { registration.remove() }
+    }
+
+    suspend fun fetchSuppliersInitialSeed(): Result<IncrementalDocBatch<Supplier>> =
+        fetchCollectionDeltaBatch(
+            collectionName = "suppliers",
+            afterUpdatedAtMs = null,
+            mapper = ::docToSupplier
+        )
+
+    fun streamSuppliersIncremental(
+        afterUpdatedAtMs: Long,
+        restartReason: ListenerRestartReason = ListenerRestartReason.APP_START
+    ): Flow<RemoteSnapshot<IncrementalDocBatch<Supplier>>> = callbackFlow {
+        val firestore = db ?: run { close(); return@callbackFlow }
+        var hasServerSnapshot = false
+        FirestoreReadTelemetry.recordListenerRestart(appContext, "suppliers", restartReason)
+        val registration = firestore.collection("suppliers")
+            .whereGreaterThan("updatedAt", afterUpdatedAtMs)
+            .addSnapshotListener(snapshotExecutor, MetadataChanges.EXCLUDE) { snapshot, error ->
+                if (error != null) {
+                    if (handleListenerError("Suppliers", error)) {
+                        close()
+                        return@addSnapshotListener
+                    }
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Suppliers incremental snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "suppliers",
+                        operation = "snapshot_listener"
+                    )
+                    return@addSnapshotListener
+                }
+                if (snapshot != null) {
+                    hasServerSnapshot = recordStreamSnapshot("suppliers", snapshot, hasServerSnapshot)
+                    val active = mutableListOf<Supplier>()
+                    val observedUpdatedAtMs = ArrayList<Long>(snapshot.documents.size)
+                    var maxUpdatedAtMs = 0L
+                    for (doc in snapshot.documents) {
+                        val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
+                        if (updatedAt > 0L) {
+                            observedUpdatedAtMs.add(updatedAt)
+                            if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                        }
+                        docToSupplier(doc)?.let { active.add(it) }
+                    }
+                    trySend(
+                        RemoteSnapshot(
+                            IncrementalDocBatch(
+                                active = active,
+                                maxUpdatedAtMs = maxUpdatedAtMs,
+                                observedUpdatedAtMs = observedUpdatedAtMs
+                            ),
                             snapshot.metadata.isFromCache
                         )
                     )
@@ -746,7 +983,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Purchase sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Purchases snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "purchases",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -791,7 +1034,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Sales sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Sales snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "sales",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -843,9 +1092,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             val embeddedItems = mutableListOf<SaleItem>()
             val softDeletedSaleIds = linkedSetOf<String>()
             var maxUpdatedAtMs = 0L
+            val observedUpdatedAtMs = mutableListOf<Long>()
             for (doc in snap.documents) {
                 val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
-                if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                if (updatedAt > 0L) {
+                    observedUpdatedAtMs.add(updatedAt)
+                    if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                }
                 docToSale(doc)?.let { sale ->
                     if (sale.isDeleted) {
                         softDeletedSaleIds.add(sale.id)
@@ -874,7 +1127,8 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     embeddedItems = allItems,
                     removedSaleIds = emptySet(),
                     softDeletedSaleIds = softDeletedSaleIds,
-                    maxUpdatedAtMs = maxUpdatedAtMs
+                    maxUpdatedAtMs = maxUpdatedAtMs,
+                    observedUpdatedAtMs = observedUpdatedAtMs
                 )
             )
         } catch (e: Exception) {
@@ -904,7 +1158,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Sales sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Sales incremental snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "sales",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -920,9 +1180,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     val embeddedItems = mutableListOf<SaleItem>()
                     val softDeletedSaleIds = linkedSetOf<String>()
                     var maxUpdatedAtMs = 0L
+                    val observedUpdatedAtMs = mutableListOf<Long>()
                     for (doc in snapshot.documents) {
                         val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
-                        if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                        if (updatedAt > 0L) {
+                            observedUpdatedAtMs.add(updatedAt)
+                            if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                        }
                         docToSale(doc)?.let { sale ->
                             if (sale.isDeleted) {
                                 softDeletedSaleIds.add(sale.id)
@@ -939,7 +1203,8 @@ class FirestoreManager private constructor(private val appContext: Context) {
                                 embeddedItems = embeddedItems,
                                 removedSaleIds = removedSaleIds,
                                 softDeletedSaleIds = softDeletedSaleIds,
-                                maxUpdatedAtMs = maxUpdatedAtMs
+                                maxUpdatedAtMs = maxUpdatedAtMs,
+                                observedUpdatedAtMs = observedUpdatedAtMs
                             ),
                             snapshot.metadata.isFromCache
                         )
@@ -963,7 +1228,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Held bills sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Held bills snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "held_bills",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -989,7 +1260,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
         val registration = firestore.collection("sales")
             .addSnapshotListener(snapshotExecutor, MetadataChanges.EXCLUDE) { snapshot, error ->
                 if (error != null) {
-                    DataSyncManager.recordError("Sales sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Sales snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "sales",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -1010,7 +1287,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
         val registration = firestore.collection("sale_items")
             .addSnapshotListener(snapshotExecutor, MetadataChanges.EXCLUDE) { snapshot, error ->
                 if (error != null) {
-                    DataSyncManager.recordError("Sale items sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Sale items snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "sale_items",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -1040,7 +1323,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Expense sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Expenses snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "expenses",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -1073,7 +1362,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Stock-out sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Stock-out snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "stock_out_entries",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -1106,7 +1401,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Ledger sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Ledger entries snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "ledger_entries",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -1131,9 +1432,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             val active = mutableListOf<LedgerEntry>()
             val deletedIds = linkedSetOf<String>()
             var maxUpdatedAtMs = 0L
+            val observedUpdatedAtMs = mutableListOf<Long>()
             for (doc in snap.documents) {
                 val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
-                if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                if (updatedAt > 0L) {
+                    observedUpdatedAtMs.add(updatedAt)
+                    if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                }
                 val entry = docToLedgerEntry(doc) ?: continue
                 if (entry.isDeleted) {
                     deletedIds.add(entry.id)
@@ -1141,7 +1446,14 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     active.add(entry)
                 }
             }
-            Result.success(IncrementalDocBatch(active = active, deletedIds = deletedIds, maxUpdatedAtMs = maxUpdatedAtMs))
+            Result.success(
+                IncrementalDocBatch(
+                    active = active,
+                    deletedIds = deletedIds,
+                    maxUpdatedAtMs = maxUpdatedAtMs,
+                    observedUpdatedAtMs = observedUpdatedAtMs
+                )
+            )
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
@@ -1169,7 +1481,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Ledger sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Ledger entries incremental snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "ledger_entries",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -1177,9 +1495,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     val active = mutableListOf<LedgerEntry>()
                     val deletedIds = linkedSetOf<String>()
                     var maxUpdatedAtMs = 0L
+                    val observedUpdatedAtMs = mutableListOf<Long>()
                     for (doc in snapshot.documents) {
                         val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
-                        if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                        if (updatedAt > 0L) {
+                            observedUpdatedAtMs.add(updatedAt)
+                            if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                        }
                         val entry = docToLedgerEntry(doc) ?: continue
                         if (entry.isDeleted) {
                             deletedIds.add(entry.id)
@@ -1192,7 +1514,8 @@ class FirestoreManager private constructor(private val appContext: Context) {
                             IncrementalDocBatch(
                                 active = active,
                                 deletedIds = deletedIds,
-                                maxUpdatedAtMs = maxUpdatedAtMs
+                                maxUpdatedAtMs = maxUpdatedAtMs,
+                                observedUpdatedAtMs = observedUpdatedAtMs
                             ),
                             snapshot.metadata.isFromCache
                         )
@@ -1216,7 +1539,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Batches sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Batches snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "product_batches",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -1224,6 +1553,65 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     trySend(
                         RemoteSnapshot(
                             snapshot.documents.mapNotNull { docToBatch(it) },
+                            snapshot.metadata.isFromCache
+                        )
+                    )
+                }
+            }
+        awaitClose { registration.remove() }
+    }
+
+    suspend fun fetchBatchesInitialSeed(): Result<IncrementalDocBatch<ProductBatch>> =
+        fetchCollectionDeltaBatch(
+            collectionName = "product_batches",
+            afterUpdatedAtMs = null,
+            mapper = ::docToBatch
+        )
+
+    fun streamBatchesIncremental(
+        afterUpdatedAtMs: Long,
+        restartReason: ListenerRestartReason = ListenerRestartReason.APP_START
+    ): Flow<RemoteSnapshot<IncrementalDocBatch<ProductBatch>>> = callbackFlow {
+        val firestore = db ?: run { close(); return@callbackFlow }
+        var hasServerSnapshot = false
+        FirestoreReadTelemetry.recordListenerRestart(appContext, "product_batches", restartReason)
+        val registration = firestore.collection("product_batches")
+            .whereGreaterThan("updatedAt", afterUpdatedAtMs)
+            .addSnapshotListener(snapshotExecutor, MetadataChanges.EXCLUDE) { snapshot, error ->
+                if (error != null) {
+                    if (handleListenerError("Batches", error)) {
+                        close()
+                        return@addSnapshotListener
+                    }
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Batches incremental snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "product_batches",
+                        operation = "snapshot_listener"
+                    )
+                    return@addSnapshotListener
+                }
+                if (snapshot != null) {
+                    hasServerSnapshot = recordStreamSnapshot("product_batches", snapshot, hasServerSnapshot)
+                    val active = mutableListOf<ProductBatch>()
+                    val observedUpdatedAtMs = ArrayList<Long>(snapshot.documents.size)
+                    var maxUpdatedAtMs = 0L
+                    for (doc in snapshot.documents) {
+                        val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
+                        if (updatedAt > 0L) {
+                            observedUpdatedAtMs.add(updatedAt)
+                            if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                        }
+                        docToBatch(doc)?.let { active.add(it) }
+                    }
+                    trySend(
+                        RemoteSnapshot(
+                            IncrementalDocBatch(
+                                active = active,
+                                maxUpdatedAtMs = maxUpdatedAtMs,
+                                observedUpdatedAtMs = observedUpdatedAtMs
+                            ),
                             snapshot.metadata.isFromCache
                         )
                     )
@@ -1246,7 +1634,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Payment claims sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Payment claims snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "payment_claims",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -1277,7 +1671,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Khata requests sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Khata requests snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "khata_requests",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -1306,7 +1706,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Approved Khata accounts sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Customer accounts snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "customer_accounts",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -1620,7 +2026,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Orders sync error: ${error.message}", error.stackTraceToString())
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Orders snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "orders",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -2265,6 +2677,90 @@ class FirestoreManager private constructor(private val appContext: Context) {
         }
     }
 
+    /**
+     * Sparsely patches ONLY `lowStockDismissed`, calibrated `updatedAt`, and `serverUpdatedAt`
+     * on existing cloud `products` documents so dismissing/restoring alerts on one device never
+     * overwrites newer stock quantities, prices, or photos from another device.
+     *
+     * Returns any product IDs missing in Firestore (`NOT_FOUND`) so the caller can upload full
+     * product documents strictly for those missing IDs.
+     */
+    suspend fun patchProductsLowStockDismissed(
+        updates: List<Pair<String, Boolean>>
+    ): Result<Set<String>> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized or user not signed in"))
+        val valid = updates
+            .map { (id, dismissed) -> id.trim() to dismissed }
+            .filter { (id, _) -> id.isNotEmpty() }
+            .distinctBy { it.first }
+        if (valid.isEmpty()) return Result.success(emptySet())
+
+        return try {
+            ensureNetworkEnabled()
+            val productsCol = firestore.collection("products")
+            val missingIds = linkedSetOf<String>()
+            for (chunk in valid.chunked(TransferBatchPolicy.TRANSFER_MAX_BATCH_OPS)) {
+                val writeUpdatedAtMs = com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs()
+                val batch = firestore.batch()
+                for ((productId, dismissed) in chunk) {
+                    batch.update(
+                        productsCol.document(productId),
+                        mapOf(
+                            "lowStockDismissed" to dismissed,
+                            "updatedAt" to writeUpdatedAtMs,
+                            "serverUpdatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+                try {
+                    withTimeout(TransferBatchPolicy.BATCH_COMMIT_TIMEOUT_MS) {
+                        batch.commit().await()
+                    }
+                } catch (e: FirebaseFirestoreException) {
+                    if (e.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                        for ((productId, dismissed) in chunk) {
+                            val singleUpdatedAtMs = com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs()
+                            try {
+                                withTimeout(TransferBatchPolicy.BATCH_COMMIT_TIMEOUT_MS) {
+                                    productsCol.document(productId).update(
+                                        mapOf(
+                                            "lowStockDismissed" to dismissed,
+                                            "updatedAt" to singleUpdatedAtMs,
+                                            "serverUpdatedAt" to FieldValue.serverTimestamp()
+                                        )
+                                    ).await()
+                                }
+                            } catch (singleErr: FirebaseFirestoreException) {
+                                if (singleErr.code == FirebaseFirestoreException.Code.NOT_FOUND) {
+                                    missingIds.add(productId)
+                                } else {
+                                    throw singleErr
+                                }
+                            }
+                        }
+                    } else {
+                        throw e
+                    }
+                }
+            }
+            Result.success(missingIds)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
+                QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
+            }
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Low-stock alert sync failed",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "products",
+                operation = "low_stock_alert_update"
+            )
+            val rawOrFriendly = com.example.util.FirestoreSyncErrorHelper.classify(e)
+            Result.failure(IllegalStateException(rawOrFriendly.messageEn, e))
+        }
+    }
+
     // Delete Product + its public_catalog mirror + its product_full_images doc in the same Firestore WriteBatch
     suspend fun deleteProduct(id: String): Result<Unit> {
         val firestore = db ?: return Result.failure(Exception("Firestore not initialized or user not signed in"))
@@ -2272,7 +2768,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
             return Result.failure(IllegalArgumentException("Product ID is blank"))
         }
         return try {
-            val now = System.currentTimeMillis()
+            val now = com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs()
             val batch = firestore.batch()
             batch.set(
                 firestore.collection("products").document(id),
@@ -2280,7 +2776,8 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     "id" to id,
                     "isDeleted" to true,
                     "deletedAt" to now,
-                    "updatedAt" to now
+                    "updatedAt" to now,
+                    "serverUpdatedAt" to FieldValue.serverTimestamp()
                 ),
                 SetOptions.merge()
             )
@@ -3518,7 +4015,10 @@ class FirestoreManager private constructor(private val appContext: Context) {
         return try {
             val batchOps = mutableListOf<com.google.firebase.firestore.WriteBatch.() -> Unit>()
 
-            val safePhotos = TransferBatchPolicy.sanitizeInlineMediaForCloud(purchase.billPhotosJson)
+            val safePhotos = TransferBatchPolicy.sanitizeInlineMediaForCloud(
+                raw = purchase.billPhotosJson,
+                maxChars = TransferBatchPolicy.MAX_MULTI_PHOTO_INLINE_MEDIA_CHARS
+            )
             val safePurchase = if (safePhotos == purchase.billPhotosJson) purchase else purchase.copy(billPhotosJson = safePhotos)
             val purchaseMap = purchaseToMap(safePurchase, items)
             batchOps.add {
@@ -3946,7 +4446,10 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 SetOptions.merge()
             )
             if (linkedPurchase != null && linkedPurchase.id.isNotBlank()) {
-                val safePhotos = TransferBatchPolicy.sanitizeInlineMediaForCloud(linkedPurchase.billPhotosJson)
+                val safePhotos = TransferBatchPolicy.sanitizeInlineMediaForCloud(
+                    raw = linkedPurchase.billPhotosJson,
+                    maxChars = TransferBatchPolicy.MAX_MULTI_PHOTO_INLINE_MEDIA_CHARS
+                )
                 val safePurchase = if (safePhotos == linkedPurchase.billPhotosJson) {
                     linkedPurchase
                 } else {
@@ -4193,7 +4696,8 @@ class FirestoreManager private constructor(private val appContext: Context) {
         homeDeliveryEnabled: Boolean,
         deliveryChargeEnabled: Boolean? = null,
         deliveryChargePaise: Long? = null,
-        freeDeliveryAbovePaise: Long? = null
+        freeDeliveryAbovePaise: Long? = null,
+        storeNameBn: String? = null
     ): Result<Unit> {
         val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
         return try {
@@ -4209,6 +4713,9 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 "homeDeliveryEnabled" to homeDeliveryEnabled,
                 "updatedAt" to System.currentTimeMillis()
             )
+            if (!storeNameBn.isNullOrBlank()) {
+                map["storeNameBn"] = storeNameBn.trim()
+            }
             if (deliveryChargeEnabled != null) {
                 map["deliveryChargeEnabled"] = deliveryChargeEnabled
             }
@@ -4252,6 +4759,45 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 .set(map, SetOptions.merge())
                 .await()
             Result.success(Unit)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Publishes a single merge flag to `store_settings/main_store_profile` once the store tablet
+     * finishes migrating local data to `(default)` so phones unlock live balance/new-sale sync
+     * while keeping `PhoneOldRecordGuard` active for old pre-migration IDs.
+     */
+    suspend fun pushDefaultDbMigrationCompleted(
+        completedAtMs: Long = System.currentTimeMillis()
+    ): Result<Unit> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
+        return try {
+            val map = mapOf(
+                "defaultDbMigrationCompleted" to true,
+                "defaultDbMigrationCompletedAtMs" to completedAtMs,
+                "updatedAt" to System.currentTimeMillis()
+            )
+            firestore.collection("store_settings")
+                .document("main_store_profile")
+                .set(map, SetOptions.merge())
+                .await()
+            Result.success(Unit)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchDefaultDbMigrationCompletedFlag(): Result<Boolean> {
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
+        return try {
+            val snap = firestore.collection("store_settings")
+                .document("main_store_profile")
+                .getDocumentTracked(appContext, "store_settings/main_store_profile", Source.SERVER)
+            Result.success(snap.getBoolean("defaultDbMigrationCompleted") == true)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Result.failure(e)
@@ -4361,6 +4907,40 @@ class FirestoreManager private constructor(private val appContext: Context) {
     }
 
     /**
+     * Atomically appends reviewed old supplier refund candidate IDs to
+     * `store_settings/main_store_profile` using `FieldValue.arrayUnion` so all devices hide
+     * the warning without changing any supplier balance, Galla, Money Overview, or ledger entry.
+     */
+    suspend fun pushReviewedOldSupplierRefundIds(
+        idsToAdd: Set<String>,
+        timeoutMs: Long = TransferBatchPolicy.BATCH_COMMIT_TIMEOUT_MS
+    ): Result<Unit> {
+        val cleanIds = idsToAdd.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanIds.isEmpty()) return Result.success(Unit)
+        val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
+        return try {
+            val map = mapOf(
+                "reviewedOldSupplierRefundIds" to FieldValue.arrayUnion(*cleanIds.toTypedArray()),
+                "updatedAt" to System.currentTimeMillis()
+            )
+            withTimeout(timeoutMs) {
+                firestore.collection("store_settings")
+                    .document("main_store_profile")
+                    .set(map, SetOptions.merge())
+                    .await()
+            }
+            Result.success(Unit)
+        } catch (e: TimeoutCancellationException) {
+            val msg = "Reviewed old refunds sync timed out after ${timeoutMs / 1000}s"
+            Log.w(TAG, msg, e)
+            Result.failure(e)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            Result.failure(e)
+        }
+    }
+
+    /**
      * Streams the saved store profile (storeName, address, phone, upiVpa) from Firestore.
      * `upiVpa` is read STRICTLY ONLY from `store_settings/main_store_profile` (never from legacy docs)
      * and validated via [com.example.util.UpiQrUrlBuilder.isValidUpiVpa].
@@ -4382,7 +4962,15 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     Log.w(TAG, "Store settings snapshot listener error: ${error.message}")
                     if (handleListenerError("StoreSettings", error)) {
                         close()
+                        return@addSnapshotListener
                     }
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Store settings snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "store_settings",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -4390,7 +4978,12 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 }
                 val docs = snapshot?.documents.orEmpty()
                 if (docs.isEmpty()) {
-                    trySend(StoreSettingsProfile())
+                    trySend(
+                        StoreSettingsProfile(
+                            isFromCache = snapshot?.metadata?.isFromCache ?: true,
+                            isEmptyRemoteSnapshot = true
+                        )
+                    )
                     return@addSnapshotListener
                 }
 
@@ -4485,6 +5078,17 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     mainProfileDoc?.contains("shop2Phone") == true
                 val parsedShop2Name = mainProfileDoc?.getString("shop2Name")?.trim().orEmpty()
                 val parsedShop2Phone = mainProfileDoc?.getString("shop2Phone")?.trim().orEmpty()
+                val hasReviewedOldRefundsMetadata =
+                    mainProfileDoc?.contains("reviewedOldSupplierRefundIds") == true
+                val parsedReviewedOldRefundIds =
+                    (mainProfileDoc?.get("reviewedOldSupplierRefundIds") as? List<*>)
+                        ?.mapNotNull { it?.toString()?.trim()?.takeIf { s -> s.isNotEmpty() } }
+                        ?.toSet()
+                        .orEmpty()
+                val parsedDefaultDbMigrationCompleted =
+                    mainProfileDoc?.getBoolean("defaultDbMigrationCompleted") == true
+                val parsedDefaultDbMigrationCompletedAtMs =
+                    (mainProfileDoc?.get("defaultDbMigrationCompletedAtMs") as? Number)?.toLong() ?: 0L
 
                 val profile = StoreSettingsProfile(
                     storeName = firstNonBlank(listOf("storeName", "store_name", "shopName", "shop_name", "name")),
@@ -4506,7 +5110,11 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     freeDeliveryAbovePaise = parsedFreeDeliveryAbovePaise,
                     shop2Name = parsedShop2Name,
                     shop2Phone = parsedShop2Phone,
-                    hasShop2Metadata = hasShop2Metadata
+                    hasShop2Metadata = hasShop2Metadata,
+                    reviewedOldSupplierRefundIds = parsedReviewedOldRefundIds,
+                    hasReviewedOldSupplierRefundsMetadata = hasReviewedOldRefundsMetadata,
+                    defaultDbMigrationCompleted = parsedDefaultDbMigrationCompleted,
+                    defaultDbMigrationCompletedAtMs = parsedDefaultDbMigrationCompletedAtMs
                 )
                 trySend(profile)
             }
@@ -4747,15 +5355,16 @@ class FirestoreManager private constructor(private val appContext: Context) {
         return try {
             ensureNetworkEnabled()
             val snap = firestore.collection("products").getQueryTracked(appContext, "products", Source.SERVER)
+            recordProductServerClockFromDocs(snap.documents, isFromCache = false)
             Result.success(snap.documents.mapNotNull { docToProduct(it)?.takeIf { prod -> !prod.isDeleted } })
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
                 QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
             }
-            val friendly = com.example.util.FirestoreSyncErrorHelper.classify(e)
-            Log.w(TAG, "fetchProductsFromServer failed: ${e.message}")
-            Result.failure(IllegalStateException(friendly.messageEn, e))
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "fetchProductsFromServer failed: $rawMsg")
+            Result.failure(IllegalStateException("[products] $rawMsg", e))
         }
     }
 
@@ -4769,9 +5378,9 @@ class FirestoreManager private constructor(private val appContext: Context) {
             if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
                 QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
             }
-            val friendly = com.example.util.FirestoreSyncErrorHelper.classify(e)
-            Log.w(TAG, "fetchBatchesFromServer failed: ${e.message}")
-            Result.failure(IllegalStateException(friendly.messageEn, e))
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "fetchBatchesFromServer failed: $rawMsg")
+            Result.failure(IllegalStateException("[product_batches] $rawMsg", e))
         }
     }
 
@@ -4785,9 +5394,9 @@ class FirestoreManager private constructor(private val appContext: Context) {
             if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
                 QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
             }
-            val friendly = com.example.util.FirestoreSyncErrorHelper.classify(e)
-            Log.w(TAG, "fetchCustomersFromServer failed: ${e.message}")
-            Result.failure(IllegalStateException(friendly.messageEn, e))
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "fetchCustomersFromServer failed: $rawMsg")
+            Result.failure(IllegalStateException("[customers] $rawMsg", e))
         }
     }
 
@@ -4801,9 +5410,9 @@ class FirestoreManager private constructor(private val appContext: Context) {
             if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
                 QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
             }
-            val friendly = com.example.util.FirestoreSyncErrorHelper.classify(e)
-            Log.w(TAG, "fetchSuppliersFromServer failed: ${e.message}")
-            Result.failure(IllegalStateException(friendly.messageEn, e))
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "fetchSuppliersFromServer failed: $rawMsg")
+            Result.failure(IllegalStateException("[suppliers] $rawMsg", e))
         }
     }
 
@@ -4817,9 +5426,9 @@ class FirestoreManager private constructor(private val appContext: Context) {
             if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
                 QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
             }
-            val friendly = com.example.util.FirestoreSyncErrorHelper.classify(e)
-            Log.w(TAG, "fetchExpensesFromServer failed: ${e.message}")
-            Result.failure(IllegalStateException(friendly.messageEn, e))
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "fetchExpensesFromServer failed: $rawMsg")
+            Result.failure(IllegalStateException("[expenses] $rawMsg", e))
         }
     }
 
@@ -4869,9 +5478,258 @@ class FirestoreManager private constructor(private val appContext: Context) {
             if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
                 QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
             }
-            val friendly = com.example.util.FirestoreSyncErrorHelper.classify(e)
-            Log.w(TAG, "fetchSalesWithItemsFromServer failed: ${e.message}")
-            Result.failure(IllegalStateException(friendly.messageEn, e))
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "fetchSalesWithItemsFromServer failed: $rawMsg")
+            Result.failure(IllegalStateException("[sales] $rawMsg", e))
+        }
+    }
+
+    /**
+     * Cursor-paginated full pull of `sales` (with embedded items + chunked legacy `sale_items`
+     * lookup only when missing) so "Pull from Cloud" retrieves every bill rather than capping at 200.
+     */
+    suspend fun fetchAllSalesWithItemsFromServer(
+        sinceMillis: Long? = null,
+        pageSize: Int = 300,
+        maxPages: Int = 25
+    ): Result<PaginatedSalesPullResult> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
+        return try {
+            val allSales = mutableListOf<Sale>()
+            val embeddedItems = mutableListOf<SaleItem>()
+            val observedUpdatedAtMs = mutableListOf<Long>()
+            val seenSaleIds = HashSet<String>()
+            var lastDoc: DocumentSnapshot? = null
+            var pagesFetched = 0
+            var reachedEnd = false
+
+            while (pagesFetched < maxPages) {
+                if (QuotaCircuitBreaker.isQuotaPaused(appContext)) break
+                val base = firestore.collection("sales")
+                var query: Query = if (sinceMillis != null) {
+                    base.whereGreaterThanOrEqualTo("datetime", sinceMillis)
+                        .orderBy("datetime", Query.Direction.DESCENDING)
+                } else {
+                    base.orderBy("datetime", Query.Direction.DESCENDING)
+                }
+                if (lastDoc != null) {
+                    query = query.startAfter(lastDoc)
+                }
+                val snap = query
+                    .limit(pageSize.toLong())
+                    .getQueryTracked(appContext, "sales", Source.SERVER)
+                pagesFetched++
+                val docs = snap.documents
+                if (docs.isEmpty()) {
+                    reachedEnd = true
+                    break
+                }
+                for (doc in docs) {
+                    val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
+                    if (updatedAt > 0L) observedUpdatedAtMs.add(updatedAt)
+                    docToSale(doc)?.let { sale ->
+                        if (seenSaleIds.add(sale.id)) {
+                            allSales.add(sale)
+                            if (!sale.isDeleted) {
+                                embeddedItems.addAll(extractEmbeddedSaleItems(doc, sale.id))
+                            }
+                        }
+                    }
+                }
+                lastDoc = docs.last()
+                if (docs.size < pageSize) {
+                    reachedEnd = true
+                    break
+                }
+                // Gentle inter-page pause on Spark to avoid burst throttling
+                delay(40L)
+            }
+
+            val saleIdsWithEmbedded = embeddedItems.map { it.saleId }.toSet()
+            val missingSaleIds = allSales
+                .filter { !it.isDeleted }
+                .map { it.id }
+                .filter { it !in saleIdsWithEmbedded }
+            val allItems = if (missingSaleIds.isNotEmpty() && !QuotaCircuitBreaker.isQuotaPaused(appContext)) {
+                val extraItems = fetchSaleItemsForSaleIds(missingSaleIds).getOrDefault(emptyList())
+                val existingIds = embeddedItems.map { it.id }.toMutableSet()
+                val combined = embeddedItems.toMutableList()
+                for (item in extraItems) {
+                    if (existingIds.add(item.id)) combined.add(item)
+                }
+                combined
+            } else {
+                embeddedItems
+            }
+
+            Result.success(
+                PaginatedSalesPullResult(
+                    sales = allSales,
+                    items = allItems,
+                    observedUpdatedAtMs = observedUpdatedAtMs,
+                    isComplete = reachedEnd,
+                    pagesFetched = pagesFetched
+                )
+            )
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
+                QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
+            }
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "fetchAllSalesWithItemsFromServer failed: $rawMsg")
+            Result.failure(IllegalStateException("[sales] $rawMsg", e))
+        }
+    }
+
+    /**
+     * Read-only paginated scan of `(default)` `sales` document IDs and `datetime` timestamps
+     * (separating active vs `isDeleted == true` bills) so companion phones can compare local
+     * completed bills against the cloud accurately without altering any local or cloud data.
+     */
+    suspend fun fetchSaleIdsAndTimestampsFromServer(
+        sinceMillis: Long? = null,
+        pageSize: Int = 300,
+        maxPages: Int = 25
+    ): Result<Pair<Map<String, Long>, Set<String>>> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
+        return try {
+            ensureNetworkEnabled()
+            val activeMap = LinkedHashMap<String, Long>()
+            val deletedIds = LinkedHashSet<String>()
+            var lastDoc: DocumentSnapshot? = null
+            var pagesFetched = 0
+
+            while (pagesFetched < maxPages) {
+                if (QuotaCircuitBreaker.isQuotaPaused(appContext)) break
+                val base = firestore.collection("sales")
+                var query: Query = if (sinceMillis != null) {
+                    base.whereGreaterThanOrEqualTo("datetime", sinceMillis)
+                        .orderBy("datetime", Query.Direction.DESCENDING)
+                } else {
+                    base.orderBy("datetime", Query.Direction.DESCENDING)
+                }
+                if (lastDoc != null) {
+                    query = query.startAfter(lastDoc)
+                }
+                val snap = fetchQueryPageWithTransientRetry(
+                    collectionLabel = "sales",
+                    query = query.limit(pageSize.toLong())
+                )
+                pagesFetched++
+                val docs = snap.documents
+                if (docs.isEmpty()) break
+                for (doc in docs) {
+                    val isDel = doc.getBoolean("isDeleted") == true
+                    if (isDel) {
+                        deletedIds.add(doc.id)
+                    } else {
+                        val dt = (doc.get("datetime") as? Number)?.toLong() ?: 0L
+                        activeMap[doc.id] = dt
+                    }
+                }
+                lastDoc = docs.last()
+                if (docs.size < pageSize) break
+                delay(40L)
+            }
+            Result.success(activeMap to deletedIds)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
+                QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
+            }
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "fetchSaleIdsAndTimestampsFromServer failed: $rawMsg")
+            Result.failure(IllegalStateException("[sales] $rawMsg", e))
+        }
+    }
+
+    private suspend fun fetchQueryPageWithTransientRetry(
+        collectionLabel: String,
+        query: Query
+    ): com.google.firebase.firestore.QuerySnapshot {
+        return try {
+            query.getQueryTracked(appContext, collectionLabel, Source.SERVER)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (!isTransientServerFetchError(e)) throw e
+            Log.w(TAG, "Transient [$collectionLabel] page fetch error; retrying once after backoff: ${e.message}")
+            ensureNetworkEnabled()
+            delay(450L)
+            query.getQueryTracked(appContext, collectionLabel, Source.SERVER)
+        }
+    }
+
+    private fun isTransientServerFetchError(e: Exception): Boolean {
+        if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) return false
+        val code = (e as? com.google.firebase.firestore.FirebaseFirestoreException)?.code
+        if (code == com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED ||
+            code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAUTHENTICATED ||
+            code == com.google.firebase.firestore.FirebaseFirestoreException.Code.FAILED_PRECONDITION ||
+            code == com.google.firebase.firestore.FirebaseFirestoreException.Code.INVALID_ARGUMENT
+        ) {
+            return false
+        }
+        if (code == com.google.firebase.firestore.FirebaseFirestoreException.Code.UNAVAILABLE ||
+            code == com.google.firebase.firestore.FirebaseFirestoreException.Code.DEADLINE_EXCEEDED
+        ) {
+            return true
+        }
+        val msg = (e.message ?: "").lowercase()
+        return msg.contains("failed to get documents from server") ||
+            msg.contains("offline") ||
+            msg.contains("unavailable") ||
+            msg.contains("deadline") ||
+            msg.contains("timed out")
+    }
+
+    /**
+     * Uploads a single verified-missing completed sale (with embedded line items and any
+     * absent linked ledger / cash-ledger rows) without touching stock or cash totals.
+     * Returns `true` if uploaded, or `false` if the bill already existed or was soft-deleted on server.
+     */
+    suspend fun pushVerifiedMissingSaleBundle(
+        sale: Sale,
+        items: List<SaleItem>,
+        ledgerEntries: List<LedgerEntry> = emptyList(),
+        cashLedgerEntries: List<CashLedgerEntry> = emptyList()
+    ): Result<Boolean> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
+        return try {
+            ensureNetworkEnabled()
+            val saleRef = firestore.collection("sales").document(sale.id)
+            val existingSale = saleRef.getDocumentTracked(appContext, "sales/${sale.id}", Source.SERVER)
+            if (existingSale.exists()) {
+                return Result.success(false)
+            }
+
+            val batch = firestore.batch()
+            batch.set(saleRef, saleToMap(sale, items), SetOptions.merge())
+
+            for (entry in ledgerEntries) {
+                val ref = firestore.collection("ledger_entries").document(entry.id)
+                val existing = ref.getDocumentTracked(appContext, "ledger_entries/${entry.id}", Source.SERVER)
+                if (!existing.exists()) {
+                    batch.set(ref, ledgerEntryToMap(entry), SetOptions.merge())
+                }
+            }
+            for (cashEntry in cashLedgerEntries) {
+                val ref = firestore.collection("cash_ledger").document(cashEntry.id)
+                val existing = ref.getDocumentTracked(appContext, "cash_ledger/${cashEntry.id}", Source.SERVER)
+                if (!existing.exists()) {
+                    batch.set(ref, cashLedgerEntryToMap(cashEntry), SetOptions.merge())
+                }
+            }
+
+            batch.commit().await()
+            Result.success(true)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
+                QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
+            }
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Result.failure(IllegalStateException("[sales/${sale.id}] $rawMsg", e))
         }
     }
 
@@ -4892,9 +5750,9 @@ class FirestoreManager private constructor(private val appContext: Context) {
             if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
                 QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
             }
-            val friendly = com.example.util.FirestoreSyncErrorHelper.classify(e)
-            Log.w(TAG, "fetchHeldBillsWithItemsFromServer failed: ${e.message}")
-            Result.failure(IllegalStateException(friendly.messageEn, e))
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "fetchHeldBillsWithItemsFromServer failed: $rawMsg")
+            Result.failure(IllegalStateException("[held_bills] $rawMsg", e))
         }
     }
 
@@ -4941,9 +5799,96 @@ class FirestoreManager private constructor(private val appContext: Context) {
             if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
                 QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
             }
-            val friendly = com.example.util.FirestoreSyncErrorHelper.classify(e)
-            Log.w(TAG, "fetchSaleReturnsWithItemsFromServer failed: ${e.message}")
-            Result.failure(IllegalStateException(friendly.messageEn, e))
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "fetchSaleReturnsWithItemsFromServer failed: $rawMsg")
+            Result.failure(IllegalStateException("[sales_returns] $rawMsg", e))
+        }
+    }
+
+    data class LedgerPullResult(
+        val active: List<LedgerEntry> = emptyList(),
+        val deletedIds: Set<String> = emptySet(),
+        val observedUpdatedAtMs: List<Long> = emptyList(),
+        val isComplete: Boolean = true
+    )
+
+    /**
+     * Paginated full server pull of `ledger_entries`, returning both active rows and
+     * soft-deleted tombstones so Supplier live balances (To Pay) and Failed SMS counts
+     * reconcile accurately across phone and tablet.
+     */
+    suspend fun fetchAllLedgerEntriesWithDeletionsFromServer(
+        sinceMillis: Long? = null,
+        pageSize: Int = 300,
+        maxPages: Int = 50
+    ): Result<LedgerPullResult> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
+        return try {
+            ensureNetworkEnabled()
+            val activeList = ArrayList<LedgerEntry>()
+            val deletedIds = LinkedHashSet<String>()
+            val observedUpdatedAtMs = ArrayList<Long>()
+            var lastDoc: DocumentSnapshot? = null
+            var pagesFetched = 0
+            var reachedEnd = false
+
+            while (pagesFetched < maxPages) {
+                if (QuotaCircuitBreaker.isQuotaPaused(appContext)) break
+                val base = firestore.collection("ledger_entries")
+                var query: Query = if (sinceMillis != null) {
+                    base.whereGreaterThanOrEqualTo("datetime", sinceMillis)
+                        .orderBy("datetime", Query.Direction.DESCENDING)
+                } else {
+                    base.orderBy("datetime", Query.Direction.DESCENDING)
+                }
+                if (lastDoc != null) {
+                    query = query.startAfter(lastDoc)
+                }
+                val snap = fetchQueryPageWithTransientRetry(
+                    collectionLabel = "ledger_entries",
+                    query = query.limit(pageSize.toLong())
+                )
+                pagesFetched++
+                val docs = snap.documents
+                if (docs.isEmpty()) {
+                    reachedEnd = true
+                    break
+                }
+                for (doc in docs) {
+                    val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
+                    if (updatedAt > 0L) {
+                        observedUpdatedAtMs.add(updatedAt)
+                    }
+                    val entry = docToLedgerEntry(doc) ?: continue
+                    if (entry.isDeleted) {
+                        deletedIds.add(entry.id)
+                    } else {
+                        activeList.add(entry)
+                    }
+                }
+                lastDoc = docs.last()
+                if (docs.size < pageSize) {
+                    reachedEnd = true
+                    break
+                }
+                delay(40L)
+            }
+            Result.success(
+                LedgerPullResult(
+                    active = activeList,
+                    deletedIds = deletedIds,
+                    observedUpdatedAtMs = observedUpdatedAtMs,
+                    isComplete = reachedEnd
+                )
+            )
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
+                QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
+            }
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "fetchAllLedgerEntriesWithDeletionsFromServer failed: $rawMsg")
+            Result.failure(IllegalStateException("[ledger_entries] $rawMsg", e))
         }
     }
 
@@ -4951,27 +5896,111 @@ class FirestoreManager private constructor(private val appContext: Context) {
         sinceMillis: Long? = null,
         maxDocs: Int = 300
     ): Result<List<LedgerEntry>> {
+        val pageSize = maxDocs.coerceIn(50, 500)
+        return fetchAllLedgerEntriesWithDeletionsFromServer(
+            sinceMillis = sinceMillis,
+            pageSize = pageSize,
+            maxPages = 50
+        ).map { it.active }
+    }
+
+    /**
+     * Checks exact existence of a list of specific `ledger_entries` document IDs on the server
+     * (low Spark read cost: 1 read per pending phone entry instead of scanning the collection).
+     */
+    suspend fun checkLedgerEntryIdsOnServer(
+        entryIds: Collection<String>
+    ): Result<Pair<Set<String>, Set<String>>> {
         val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
         return try {
-            val base = firestore.collection("ledger_entries")
-            val query = if (sinceMillis != null) {
-                base.whereGreaterThanOrEqualTo("datetime", sinceMillis)
-                    .orderBy("datetime", Query.Direction.DESCENDING)
-                    .limit(maxDocs.toLong())
-            } else {
-                base.orderBy("datetime", Query.Direction.DESCENDING)
-                    .limit(maxDocs.toLong())
+            ensureNetworkEnabled()
+            val activeIds = LinkedHashSet<String>()
+            val deletedIds = LinkedHashSet<String>()
+            for (rawId in entryIds) {
+                if (QuotaCircuitBreaker.isQuotaPaused(appContext)) break
+                val id = rawId.trim()
+                if (id.isEmpty()) continue
+                val snap = firestore.collection("ledger_entries")
+                    .document(id)
+                    .getDocumentTracked(appContext, "ledger_entries/$id", Source.SERVER)
+                if (snap.exists()) {
+                    if (snap.getBoolean("isDeleted") == true) {
+                        deletedIds.add(id)
+                    } else {
+                        activeIds.add(id)
+                    }
+                }
             }
-            val snap = query.getQueryTracked(appContext, "ledger_entries", Source.SERVER)
-            Result.success(snap.documents.mapNotNull { docToLedgerEntry(it)?.takeIf { entry -> !entry.isDeleted } })
+            Result.success(activeIds to deletedIds)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
                 QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
             }
-            val friendly = com.example.util.FirestoreSyncErrorHelper.classify(e)
-            Log.w(TAG, "fetchLedgerEntriesFromServer failed: ${e.message}")
-            Result.failure(IllegalStateException(friendly.messageEn, e))
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "checkLedgerEntryIdsOnServer failed: $rawMsg")
+            Result.failure(IllegalStateException("[ledger_entries] $rawMsg", e))
+        }
+    }
+
+    /**
+     * Uploads a single verified-missing phone-entered customer or supplier ledger entry together
+     * with its recalculated parent party balance. Checks exact doc ID on server first so it
+     * can never duplicate an existing entry or resurrect a soft-deleted entry.
+     */
+    suspend fun pushVerifiedKhataLedgerBundle(
+        entry: LedgerEntry,
+        updatedCustomer: Customer? = null,
+        updatedSupplier: Supplier? = null,
+        mirrorDetails: com.example.util.KhataMirrorDetails? = null
+    ): Result<Boolean> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
+        return try {
+            ensureNetworkEnabled()
+            val ledgerRef = firestore.collection("ledger_entries").document(entry.id)
+            val existing = ledgerRef.getDocumentTracked(appContext, "ledger_entries/${entry.id}", Source.SERVER)
+            if (existing.exists()) {
+                return Result.success(false)
+            }
+            val batch = firestore.batch()
+            batch.set(ledgerRef, ledgerEntryToMap(entry), SetOptions.merge())
+            if (updatedCustomer != null) {
+                batch.set(
+                    firestore.collection("customers").document(updatedCustomer.id),
+                    customerToMap(updatedCustomer),
+                    SetOptions.merge()
+                )
+                appendPrivateKhataSummaryToBatch(firestore, batch, updatedCustomer)
+                if (com.example.util.KhataLinkHelper.isCustomerLedgerEntry(entry)) {
+                    val publicMap = buildPublicLedgerEntryMap(entry, mirrorDetails)
+                    batch.set(
+                        firestore.collection("customers")
+                            .document(entry.partyId)
+                            .collection("public_ledger")
+                            .document(entry.id),
+                        publicMap,
+                        SetOptions.merge()
+                    )
+                    appendPrivateKhataEntryToBatch(firestore, batch, entry, mirrorDetails)
+                }
+            }
+            if (updatedSupplier != null) {
+                batch.set(
+                    firestore.collection("suppliers").document(updatedSupplier.id),
+                    supplierToMap(updatedSupplier),
+                    SetOptions.merge()
+                )
+            }
+            batch.commit().await()
+            Result.success(true)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
+                QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
+            }
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "pushVerifiedKhataLedgerBundle(${entry.id}) failed: $rawMsg")
+            Result.failure(IllegalStateException("[ledger_entries] $rawMsg", e))
         }
     }
 
@@ -4997,9 +6026,9 @@ class FirestoreManager private constructor(private val appContext: Context) {
             if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
                 QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
             }
-            val friendly = com.example.util.FirestoreSyncErrorHelper.classify(e)
-            Log.w(TAG, "fetchStockOutsFromServer failed: ${e.message}")
-            Result.failure(IllegalStateException(friendly.messageEn, e))
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "fetchStockOutsFromServer failed: $rawMsg")
+            Result.failure(IllegalStateException("[stock_out_entries] $rawMsg", e))
         }
     }
 
@@ -5018,9 +6047,9 @@ class FirestoreManager private constructor(private val appContext: Context) {
             Result.success(epoch)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            Log.w(TAG, "fetchRemoteDataWipeEpochFromServer failed: ${e.message}")
-            val friendly = com.example.util.FirestoreSyncErrorHelper.classify(e)
-            Result.failure(IllegalStateException(friendly.messageEn, e))
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "fetchRemoteDataWipeEpochFromServer failed: $rawMsg")
+            Result.failure(IllegalStateException("[store_settings] $rawMsg", e))
         }
     }
 
@@ -5077,7 +6106,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             )
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            DataSyncManager.recordError("Backfill failed: ${e.message}", e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Backfill failed",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "customers/public_ledger",
+                operation = "backfill"
+            )
             Result.failure(e)
         }
     }
@@ -5133,7 +6168,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             Result.success(ops.size)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            DataSyncManager.recordError("Khata item backfill failed: ${e.message}", e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Khata item backfill failed",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "customers/public_ledger, khata_accounts",
+                operation = "backfill"
+            )
             Result.failure(e)
         }
     }
@@ -5291,7 +6332,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             )
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            DataSyncManager.recordError("Publish online catalog failed: ${e.message}", e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Publish online catalog failed",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "public_catalog",
+                operation = "publish"
+            )
             Result.failure(e)
         }
     }
@@ -5334,7 +6381,8 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     productsCol.document(visibleProduct.id),
                     mapOf(
                         "isOnlineVisible" to true,
-                        "updatedAt" to System.currentTimeMillis()
+                        "updatedAt" to com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs(),
+                        "serverUpdatedAt" to FieldValue.serverTimestamp()
                     ),
                     SetOptions.merge()
                 )
@@ -5350,7 +6398,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             Result.success(validProducts.size)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            DataSyncManager.recordError("Enable online visibility failed: ${e.message}", e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Enable online visibility failed",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "products, public_catalog",
+                operation = "publish"
+            )
             Result.failure(e)
         }
     }
@@ -5699,9 +6753,11 @@ class FirestoreManager private constructor(private val appContext: Context) {
         "bulkUnitType" to product.bulkUnitType,
         "bulkQuantity" to product.bulkQuantity,
         "bulkPrice" to product.bulkPrice,
+        "lowStockDismissed" to product.lowStockDismissed,
         "isDeleted" to product.isDeleted,
         "deletedAt" to product.deletedAt,
-        "updatedAt" to System.currentTimeMillis()
+        "updatedAt" to com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs(),
+        "serverUpdatedAt" to FieldValue.serverTimestamp()
     )
 
     private fun customerToMap(customer: Customer): Map<String, Any?> = mapOf(
@@ -5842,7 +6898,8 @@ class FirestoreManager private constructor(private val appContext: Context) {
             "type" to saleReturn.type,
             "note" to saleReturn.note,
             "staffId" to saleReturn.staffId,
-            "staffName" to saleReturn.staffName
+            "staffName" to saleReturn.staffName,
+            "updatedAt" to com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs()
         )
         if (items.isNotEmpty()) {
             base["items"] = items.map { returnItemToMap(it, saleReturn.id) }
@@ -5878,7 +6935,8 @@ class FirestoreManager private constructor(private val appContext: Context) {
         "quantity" to expense.quantity,
         "unitType" to expense.unitType,
         "stockOutNotes" to expense.stockOutNotes,
-        "paymentMode" to expense.paymentMode.ifBlank { "CASH" }
+        "paymentMode" to expense.paymentMode.ifBlank { "CASH" },
+        "updatedAt" to com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs()
     )
 
     private fun stockOutToMap(entry: StockOutEntry): Map<String, Any?> = mapOf(
@@ -5898,7 +6956,8 @@ class FirestoreManager private constructor(private val appContext: Context) {
         "costPrice" to entry.costPrice,
         "costValue" to entry.costValue,
         "countAsExpense" to entry.countAsExpense,
-        "linkedExpenseId" to entry.linkedExpenseId
+        "linkedExpenseId" to entry.linkedExpenseId,
+        "updatedAt" to com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs()
     )
 
     private fun ledgerEntryToMap(entry: LedgerEntry): Map<String, Any?> = mapOf(
@@ -5914,7 +6973,9 @@ class FirestoreManager private constructor(private val appContext: Context) {
         "dueDate" to entry.dueDate,
         "isDeleted" to entry.isDeleted,
         "deletedAt" to entry.deletedAt,
-        "updatedAt" to System.currentTimeMillis()
+        "cashSource" to entry.cashSource,
+        "proofPhotoUri" to entry.proofPhotoUri,
+        "updatedAt" to com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs()
     )
 
     private fun docToBatch(doc: DocumentSnapshot): ProductBatch? {
@@ -5942,7 +7003,8 @@ class FirestoreManager private constructor(private val appContext: Context) {
         "costPrice" to batch.costPrice,
         "sellingPrice" to batch.sellingPrice,
         "quantity" to batch.quantity,
-        "mfgDate" to batch.mfgDate
+        "mfgDate" to batch.mfgDate,
+        "updatedAt" to com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs()
     )
 
     private fun docToPaymentClaim(doc: DocumentSnapshot): PaymentClaim? {
@@ -6056,7 +7118,8 @@ class FirestoreManager private constructor(private val appContext: Context) {
         "address" to supplier.address,
         "gstin" to supplier.gstin,
         "notes" to supplier.notes,
-        "photoUri" to supplier.photoUri
+        "photoUri" to supplier.photoUri,
+        "updatedAt" to com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs()
     )
 
     private fun purchaseToMap(
@@ -6263,6 +7326,94 @@ class FirestoreManager private constructor(private val appContext: Context) {
 
     // ==================== Staff, Attendance & Payroll Cloud Sync ====================
 
+    private fun docToEmployee(doc: DocumentSnapshot): Employee? {
+        val data = doc.data ?: return null
+        return Employee(
+            id = doc.id,
+            name = data["name"]?.toString() ?: "",
+            email = data["email"]?.toString() ?: "",
+            phone = data["phone"]?.toString() ?: "",
+            pin = data["pin"]?.toString() ?: "",
+            role = data["role"]?.toString()?.ifBlank { "EMPLOYEE" } ?: "EMPLOYEE",
+            designation = data["designation"]?.toString() ?: "",
+            salaryType = data["salaryType"]?.toString()?.ifBlank { "MONTHLY" } ?: "MONTHLY",
+            baseSalary = (data["baseSalary"] as? Number)?.toDouble() ?: 0.0,
+            joiningDate = data["joiningDate"]?.toString() ?: "",
+            address = data["address"]?.toString() ?: "",
+            emergencyContact = data["emergencyContact"]?.toString() ?: "",
+            notes = data["notes"]?.toString() ?: "",
+            canMakeSales = data["canMakeSales"] as? Boolean ?: true,
+            canViewCostPrice = data["canViewCostPrice"] as? Boolean ?: false,
+            canManageInventory = data["canManageInventory"] as? Boolean ?: false,
+            canViewKhata = data["canViewKhata"] as? Boolean ?: false,
+            canManageExpenses = data["canManageExpenses"] as? Boolean ?: false,
+            canViewReports = data["canViewReports"] as? Boolean ?: false,
+            canAccessSettings = data["canAccessSettings"] as? Boolean ?: false,
+            canGiveDiscount = data["canGiveDiscount"] as? Boolean ?: false,
+            canDeleteSales = data["canDeleteSales"] as? Boolean ?: false,
+            isActive = data["isActive"] as? Boolean ?: true,
+            createdAt = extractTimestampMillis(data["createdAt"]) ?: System.currentTimeMillis(),
+            needsSync = false
+        )
+    }
+
+    private fun docToAttendance(doc: DocumentSnapshot): EmployeeAttendance? {
+        val data = doc.data ?: return null
+        return EmployeeAttendance(
+            id = doc.id,
+            employeeId = data["employeeId"]?.toString() ?: "",
+            employeeName = data["employeeName"]?.toString() ?: "",
+            date = data["date"]?.toString() ?: "",
+            status = data["status"]?.toString() ?: "Present",
+            checkInTime = data["checkInTime"]?.toString() ?: "",
+            checkOutTime = data["checkOutTime"]?.toString() ?: "",
+            note = data["note"]?.toString() ?: "",
+            needsSync = false
+        )
+    }
+
+    private fun docToSalaryDue(doc: DocumentSnapshot): EmployeeSalaryDue? {
+        val data = doc.data ?: return null
+        return EmployeeSalaryDue(
+            id = doc.id,
+            employeeId = data["employeeId"]?.toString() ?: "",
+            employeeName = data["employeeName"]?.toString() ?: "",
+            monthYear = data["monthYear"]?.toString() ?: "",
+            amount = (data["amount"] as? Number)?.toDouble() ?: 0.0,
+            calculatedDate = extractTimestampMillis(data["calculatedDate"]) ?: System.currentTimeMillis(),
+            status = data["status"]?.toString() ?: "PENDING",
+            needsSync = false
+        )
+    }
+
+    private fun docToSalaryPayment(doc: DocumentSnapshot): EmployeeSalaryPayment? {
+        val data = doc.data ?: return null
+        return EmployeeSalaryPayment(
+            id = doc.id,
+            employeeId = data["employeeId"]?.toString() ?: "",
+            employeeName = data["employeeName"]?.toString() ?: "",
+            amount = (data["amount"] as? Number)?.toDouble() ?: 0.0,
+            paymentDate = extractTimestampMillis(data["paymentDate"]) ?: System.currentTimeMillis(),
+            paymentMode = data["paymentMode"]?.toString() ?: "CASH",
+            note = data["note"]?.toString() ?: "",
+            needsSync = false
+        )
+    }
+
+    private fun docToEmployeeAdvance(doc: DocumentSnapshot): EmployeeAdvance? {
+        val data = doc.data ?: return null
+        return EmployeeAdvance(
+            id = doc.id,
+            employeeId = data["employeeId"]?.toString() ?: "",
+            employeeName = data["employeeName"]?.toString() ?: "",
+            amount = (data["amount"] as? Number)?.toDouble() ?: 0.0,
+            date = extractTimestampMillis(data["date"]) ?: System.currentTimeMillis(),
+            note = data["note"]?.toString() ?: "",
+            status = data["status"]?.toString() ?: "PENDING",
+            needsSync = false
+        )
+    }
+
     fun streamEmployees(
         restartReason: ListenerRestartReason = ListenerRestartReason.APP_START
     ): Flow<List<Employee>> = callbackFlow {
@@ -6278,37 +7429,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 }
                 if (snapshot != null) {
                     hasServerSnapshot = recordStreamSnapshot("employees", snapshot, hasServerSnapshot)
-                    val list = snapshot.documents.mapNotNull { doc ->
-                        val data = doc.data ?: return@mapNotNull null
-                        Employee(
-                            id = doc.id,
-                            name = data["name"]?.toString() ?: "",
-                            email = data["email"]?.toString() ?: "",
-                            phone = data["phone"]?.toString() ?: "",
-                            pin = data["pin"]?.toString() ?: "",
-                            role = data["role"]?.toString()?.ifBlank { "EMPLOYEE" } ?: "EMPLOYEE",
-                            designation = data["designation"]?.toString() ?: "",
-                            salaryType = data["salaryType"]?.toString()?.ifBlank { "MONTHLY" } ?: "MONTHLY",
-                            baseSalary = (data["baseSalary"] as? Number)?.toDouble() ?: 0.0,
-                            joiningDate = data["joiningDate"]?.toString() ?: "",
-                            address = data["address"]?.toString() ?: "",
-                            emergencyContact = data["emergencyContact"]?.toString() ?: "",
-                            notes = data["notes"]?.toString() ?: "",
-                            canMakeSales = data["canMakeSales"] as? Boolean ?: true,
-                            canViewCostPrice = data["canViewCostPrice"] as? Boolean ?: false,
-                            canManageInventory = data["canManageInventory"] as? Boolean ?: false,
-                            canViewKhata = data["canViewKhata"] as? Boolean ?: false,
-                            canManageExpenses = data["canManageExpenses"] as? Boolean ?: false,
-                            canViewReports = data["canViewReports"] as? Boolean ?: false,
-                            canAccessSettings = data["canAccessSettings"] as? Boolean ?: false,
-                            canGiveDiscount = data["canGiveDiscount"] as? Boolean ?: false,
-                            canDeleteSales = data["canDeleteSales"] as? Boolean ?: false,
-                            isActive = data["isActive"] as? Boolean ?: true,
-                            createdAt = extractTimestampMillis(data["createdAt"]) ?: System.currentTimeMillis(),
-                            needsSync = false
-                        )
-                    }
-                    trySend(list)
+                    trySend(snapshot.documents.mapNotNull { docToEmployee(it) })
                 }
             }
         awaitClose { registration.remove() }
@@ -6341,7 +7462,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 "canDeleteSales" to employee.canDeleteSales,
                 "isActive" to employee.isActive,
                 "createdAt" to employee.createdAt,
-                "updatedAt" to System.currentTimeMillis()
+                "updatedAt" to com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs()
             )
             firestore.collection("employees").document(employee.id).set(payload, SetOptions.merge()).await()
             Result.success(Unit)
@@ -6377,21 +7498,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 }
                 if (snapshot != null) {
                     hasServerSnapshot = recordStreamSnapshot("employee_attendance", snapshot, hasServerSnapshot)
-                    val list = snapshot.documents.mapNotNull { doc ->
-                        val data = doc.data ?: return@mapNotNull null
-                        EmployeeAttendance(
-                            id = doc.id,
-                            employeeId = data["employeeId"]?.toString() ?: "",
-                            employeeName = data["employeeName"]?.toString() ?: "",
-                            date = data["date"]?.toString() ?: "",
-                            status = data["status"]?.toString() ?: "Present",
-                            checkInTime = data["checkInTime"]?.toString() ?: "",
-                            checkOutTime = data["checkOutTime"]?.toString() ?: "",
-                            note = data["note"]?.toString() ?: "",
-                            needsSync = false
-                        )
-                    }
-                    trySend(list)
+                    trySend(snapshot.documents.mapNotNull { docToAttendance(it) })
                 }
             }
         awaitClose { registration.remove() }
@@ -6408,7 +7515,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 "checkInTime" to entry.checkInTime,
                 "checkOutTime" to entry.checkOutTime,
                 "note" to entry.note,
-                "updatedAt" to System.currentTimeMillis()
+                "updatedAt" to com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs()
             )
             firestore.collection("employee_attendance").document(entry.id).set(payload, SetOptions.merge()).await()
             Result.success(Unit)
@@ -6433,20 +7540,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 }
                 if (snapshot != null) {
                     hasServerSnapshot = recordStreamSnapshot("employee_salary_dues", snapshot, hasServerSnapshot)
-                    val list = snapshot.documents.mapNotNull { doc ->
-                        val data = doc.data ?: return@mapNotNull null
-                        EmployeeSalaryDue(
-                            id = doc.id,
-                            employeeId = data["employeeId"]?.toString() ?: "",
-                            employeeName = data["employeeName"]?.toString() ?: "",
-                            monthYear = data["monthYear"]?.toString() ?: "",
-                            amount = (data["amount"] as? Number)?.toDouble() ?: 0.0,
-                            calculatedDate = extractTimestampMillis(data["calculatedDate"]) ?: System.currentTimeMillis(),
-                            status = data["status"]?.toString() ?: "PENDING",
-                            needsSync = false
-                        )
-                    }
-                    trySend(list)
+                    trySend(snapshot.documents.mapNotNull { docToSalaryDue(it) })
                 }
             }
         awaitClose { registration.remove() }
@@ -6462,7 +7556,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 "amount" to due.amount,
                 "calculatedDate" to due.calculatedDate,
                 "status" to due.status,
-                "updatedAt" to System.currentTimeMillis()
+                "updatedAt" to com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs()
             )
             firestore.collection("employee_salary_dues").document(due.id).set(payload, SetOptions.merge()).await()
             Result.success(Unit)
@@ -6487,20 +7581,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 }
                 if (snapshot != null) {
                     hasServerSnapshot = recordStreamSnapshot("employee_salary_payments", snapshot, hasServerSnapshot)
-                    val list = snapshot.documents.mapNotNull { doc ->
-                        val data = doc.data ?: return@mapNotNull null
-                        EmployeeSalaryPayment(
-                            id = doc.id,
-                            employeeId = data["employeeId"]?.toString() ?: "",
-                            employeeName = data["employeeName"]?.toString() ?: "",
-                            amount = (data["amount"] as? Number)?.toDouble() ?: 0.0,
-                            paymentDate = extractTimestampMillis(data["paymentDate"]) ?: System.currentTimeMillis(),
-                            paymentMode = data["paymentMode"]?.toString() ?: "CASH",
-                            note = data["note"]?.toString() ?: "",
-                            needsSync = false
-                        )
-                    }
-                    trySend(list)
+                    trySend(snapshot.documents.mapNotNull { docToSalaryPayment(it) })
                 }
             }
         awaitClose { registration.remove() }
@@ -6516,7 +7597,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 "paymentDate" to payment.paymentDate,
                 "paymentMode" to payment.paymentMode,
                 "note" to payment.note,
-                "updatedAt" to System.currentTimeMillis()
+                "updatedAt" to com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs()
             )
             firestore.collection("employee_salary_payments").document(payment.id).set(payload, SetOptions.merge()).await()
             Result.success(Unit)
@@ -6541,20 +7622,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 }
                 if (snapshot != null) {
                     hasServerSnapshot = recordStreamSnapshot("employee_advances", snapshot, hasServerSnapshot)
-                    val list = snapshot.documents.mapNotNull { doc ->
-                        val data = doc.data ?: return@mapNotNull null
-                        EmployeeAdvance(
-                            id = doc.id,
-                            employeeId = data["employeeId"]?.toString() ?: "",
-                            employeeName = data["employeeName"]?.toString() ?: "",
-                            amount = (data["amount"] as? Number)?.toDouble() ?: 0.0,
-                            date = extractTimestampMillis(data["date"]) ?: System.currentTimeMillis(),
-                            note = data["note"]?.toString() ?: "",
-                            status = data["status"]?.toString() ?: "PENDING",
-                            needsSync = false
-                        )
-                    }
-                    trySend(list)
+                    trySend(snapshot.documents.mapNotNull { docToEmployeeAdvance(it) })
                 }
             }
         awaitClose { registration.remove() }
@@ -6570,12 +7638,225 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 "date" to advance.date,
                 "note" to advance.note,
                 "status" to advance.status,
-                "updatedAt" to System.currentTimeMillis()
+                "updatedAt" to com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs()
             )
             firestore.collection("employee_advances").document(advance.id).set(payload, SetOptions.merge()).await()
             Result.success(Unit)
         } catch (e: Exception) {
             Log.w(TAG, "pushEmployeeAdvance failed: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    // ==================== One-Shot Timestamp-Delta Sync Helpers ====================
+
+    private suspend fun <T> fetchCollectionDeltaBatch(
+        collectionName: String,
+        afterUpdatedAtMs: Long?,
+        mapper: (DocumentSnapshot) -> T?,
+        isSoftDeleted: (T) -> Boolean = { false },
+        idOf: (T) -> String = { "" }
+    ): Result<IncrementalDocBatch<T>> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
+        return try {
+            ensureNetworkEnabled()
+            val base = firestore.collection(collectionName)
+            val query = if (afterUpdatedAtMs != null) {
+                base.whereGreaterThan("updatedAt", afterUpdatedAtMs)
+            } else {
+                base
+            }
+            val snap = query.getQueryTracked(appContext, collectionName, Source.SERVER)
+            val active = mutableListOf<T>()
+            val deletedIds = linkedSetOf<String>()
+            val observedUpdatedAtMs = ArrayList<Long>(snap.documents.size)
+            var maxUpdatedAtMs = 0L
+            for (doc in snap.documents) {
+                val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
+                if (updatedAt > 0L) {
+                    observedUpdatedAtMs.add(updatedAt)
+                    if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                }
+                val row = mapper(doc) ?: continue
+                if (isSoftDeleted(row)) {
+                    val cleanId = idOf(row).ifBlank { doc.id }
+                    if (cleanId.isNotBlank()) deletedIds.add(cleanId)
+                } else {
+                    active.add(row)
+                }
+            }
+            Result.success(
+                IncrementalDocBatch(
+                    active = active,
+                    deletedIds = deletedIds,
+                    maxUpdatedAtMs = maxUpdatedAtMs,
+                    observedUpdatedAtMs = observedUpdatedAtMs
+                )
+            )
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
+                QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
+            }
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchExpensesDelta(afterUpdatedAtMs: Long?): Result<IncrementalDocBatch<Expense>> =
+        fetchCollectionDeltaBatch("expenses", afterUpdatedAtMs, ::docToExpense)
+
+    suspend fun fetchStockOutsDelta(afterUpdatedAtMs: Long?): Result<IncrementalDocBatch<StockOutEntry>> =
+        fetchCollectionDeltaBatch("stock_out_entries", afterUpdatedAtMs, ::docToStockOut)
+
+    suspend fun fetchEmployeesDelta(afterUpdatedAtMs: Long?): Result<IncrementalDocBatch<Employee>> =
+        fetchCollectionDeltaBatch("employees", afterUpdatedAtMs, ::docToEmployee)
+
+    suspend fun fetchAttendanceDelta(afterUpdatedAtMs: Long?): Result<IncrementalDocBatch<EmployeeAttendance>> =
+        fetchCollectionDeltaBatch("employee_attendance", afterUpdatedAtMs, ::docToAttendance)
+
+    suspend fun fetchSalaryDuesDelta(afterUpdatedAtMs: Long?): Result<IncrementalDocBatch<EmployeeSalaryDue>> =
+        fetchCollectionDeltaBatch("employee_salary_dues", afterUpdatedAtMs, ::docToSalaryDue)
+
+    suspend fun fetchSalaryPaymentsDelta(afterUpdatedAtMs: Long?): Result<IncrementalDocBatch<EmployeeSalaryPayment>> =
+        fetchCollectionDeltaBatch("employee_salary_payments", afterUpdatedAtMs, ::docToSalaryPayment)
+
+    suspend fun fetchEmployeeAdvancesDelta(afterUpdatedAtMs: Long?): Result<IncrementalDocBatch<EmployeeAdvance>> =
+        fetchCollectionDeltaBatch("employee_advances", afterUpdatedAtMs, ::docToEmployeeAdvance)
+
+    suspend fun fetchRewardCouponsDelta(afterUpdatedAtMs: Long?): Result<IncrementalDocBatch<RewardCoupon>> =
+        fetchCollectionDeltaBatch(
+            collectionName = "reward_coupons",
+            afterUpdatedAtMs = afterUpdatedAtMs,
+            mapper = FirestoreDocMappers::docToRewardCoupon,
+            isSoftDeleted = { it.isDeleted },
+            idOf = { it.id }
+        )
+
+    suspend fun fetchLoyaltyTransactionsDelta(afterUpdatedAtMs: Long?): Result<IncrementalDocBatch<LoyaltyTransaction>> =
+        fetchCollectionDeltaBatch(
+            collectionName = "loyalty_transactions",
+            afterUpdatedAtMs = afterUpdatedAtMs,
+            mapper = FirestoreDocMappers::docToLoyaltyTransaction,
+            isSoftDeleted = { it.isDeleted },
+            idOf = { it.id }
+        )
+
+    suspend fun fetchStockTransfersDelta(afterUpdatedAtMs: Long?): Result<IncrementalDocBatch<StockTransfer>> =
+        fetchCollectionDeltaBatch(
+            collectionName = "stock_transfers",
+            afterUpdatedAtMs = afterUpdatedAtMs,
+            mapper = FirestoreDocMappers::docToStockTransfer,
+            isSoftDeleted = { it.isDeleted },
+            idOf = { it.id }
+        )
+
+    suspend fun fetchShop2PaymentsDelta(afterUpdatedAtMs: Long?): Result<IncrementalDocBatch<Shop2Payment>> =
+        fetchCollectionDeltaBatch(
+            collectionName = "shop2_payments",
+            afterUpdatedAtMs = afterUpdatedAtMs,
+            mapper = FirestoreDocMappers::docToShop2Payment,
+            isSoftDeleted = { it.isDeleted },
+            idOf = { it.id }
+        )
+
+    suspend fun fetchShop2ShortagesDelta(afterUpdatedAtMs: Long?): Result<IncrementalDocBatch<Shop2ShortageItem>> =
+        fetchCollectionDeltaBatch(
+            collectionName = "shop2_shortages",
+            afterUpdatedAtMs = afterUpdatedAtMs,
+            mapper = FirestoreDocMappers::docToShop2ShortageItem,
+            isSoftDeleted = { it.isDeleted },
+            idOf = { it.id }
+        )
+
+    suspend fun fetchShop2ChargesDelta(afterUpdatedAtMs: Long?): Result<IncrementalDocBatch<Shop2Charge>> =
+        fetchCollectionDeltaBatch(
+            collectionName = "shop2_charges",
+            afterUpdatedAtMs = afterUpdatedAtMs,
+            mapper = FirestoreDocMappers::docToShop2Charge,
+            isSoftDeleted = { it.isDeleted },
+            idOf = { it.id }
+        )
+
+    suspend fun fetchPurchasesWithItemsDelta(afterUpdatedAtMs: Long?): Result<IncrementalPurchasesBatch> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
+        return try {
+            ensureNetworkEnabled()
+            val base = firestore.collection("purchases")
+            val query = if (afterUpdatedAtMs != null) {
+                base.whereGreaterThan("updatedAt", afterUpdatedAtMs)
+            } else {
+                base
+            }
+            val snap = query.getQueryTracked(appContext, "purchases", Source.SERVER)
+            val purchasesList = mutableListOf<Purchase>()
+            val embeddedItems = mutableListOf<PurchaseItem>()
+            val observedUpdatedAtMs = ArrayList<Long>(snap.documents.size)
+            var maxUpdatedAtMs = 0L
+            for (doc in snap.documents) {
+                val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
+                if (updatedAt > 0L) {
+                    observedUpdatedAtMs.add(updatedAt)
+                    if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                }
+                val purchase = docToPurchase(doc) ?: continue
+                purchasesList.add(purchase)
+                embeddedItems.addAll(FirestoreDocMappers.extractEmbeddedPurchaseItems(doc, purchase.id))
+            }
+            Result.success(
+                IncrementalPurchasesBatch(
+                    activePurchases = purchasesList,
+                    embeddedItems = embeddedItems,
+                    maxUpdatedAtMs = maxUpdatedAtMs,
+                    observedUpdatedAtMs = observedUpdatedAtMs
+                )
+            )
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
+                QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
+            }
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchSaleReturnsWithItemsDelta(afterUpdatedAtMs: Long?): Result<IncrementalSaleReturnsBatch> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
+        return try {
+            ensureNetworkEnabled()
+            val base = firestore.collection("sales_returns")
+            val query = if (afterUpdatedAtMs != null) {
+                base.whereGreaterThan("updatedAt", afterUpdatedAtMs)
+            } else {
+                base
+            }
+            val snap = query.getQueryTracked(appContext, "sales_returns", Source.SERVER)
+            val returnsList = mutableListOf<SaleReturn>()
+            val embeddedItems = mutableListOf<ReturnItem>()
+            val observedUpdatedAtMs = ArrayList<Long>(snap.documents.size)
+            var maxUpdatedAtMs = 0L
+            for (doc in snap.documents) {
+                val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
+                if (updatedAt > 0L) {
+                    observedUpdatedAtMs.add(updatedAt)
+                    if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                }
+                val ret = docToSaleReturn(doc) ?: continue
+                returnsList.add(ret)
+                embeddedItems.addAll(extractEmbeddedReturnItems(doc, ret.id))
+            }
+            Result.success(
+                IncrementalSaleReturnsBatch(
+                    activeReturns = returnsList,
+                    embeddedItems = embeddedItems,
+                    maxUpdatedAtMs = maxUpdatedAtMs,
+                    observedUpdatedAtMs = observedUpdatedAtMs
+                )
+            )
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
+                QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
+            }
             Result.failure(e)
         }
     }
@@ -6856,7 +8137,10 @@ class FirestoreManager private constructor(private val appContext: Context) {
         val purchaseItemsByPurchaseId = plan.purchaseItemsToUpsert.groupBy { it.purchaseId }
         for (p in plan.purchasesToUpsert) {
             if (p.id.isNotBlank()) {
-                val safePhotos = TransferBatchPolicy.sanitizeInlineMediaForCloud(p.billPhotosJson)
+                val safePhotos = TransferBatchPolicy.sanitizeInlineMediaForCloud(
+                    raw = p.billPhotosJson,
+                    maxChars = TransferBatchPolicy.MAX_MULTI_PHOTO_INLINE_MEDIA_CHARS
+                )
                 val safePurchase = if (safePhotos == p.billPhotosJson) p else p.copy(billPhotosJson = safePhotos)
                 val embedded = purchaseItemsByPurchaseId[p.id].orEmpty()
                 recordOps.add(
@@ -7275,7 +8559,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
      */
     suspend fun pushPendingRecordsInMixedBatches(
         payload: PendingSyncPayload,
-        maxWritesBudget: Int,
+        maxWritesBudget: Int = Int.MAX_VALUE,
         perBatchTimeoutMs: Long = TransferBatchPolicy.BATCH_COMMIT_TIMEOUT_MS,
         onBatchCommitted: suspend (CommittedPendingBatch) -> Unit
     ): PendingBatchSyncResult {
@@ -7299,13 +8583,6 @@ class FirestoreManager private constructor(private val appContext: Context) {
             return PendingBatchSyncResult()
         }
 
-        if (maxWritesBudget <= 0) {
-            return PendingBatchSyncResult(
-                remainingEntitiesEstimate = payload.totalPendingEntities,
-                budgetReached = true
-            )
-        }
-
         data class RawOp(
             val ref: DocumentReference,
             val data: Map<String, Any?>,
@@ -7324,7 +8601,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
 
         val buckets = mutableListOf<List<AtomicUnit>>()
 
-        val now = System.currentTimeMillis()
+        val now = com.example.data.sync.CloudClockSyncHelper.nextWriteTimestampMs()
 
         // 1. Products (+ optional public_catalog mirror kept atomic with product)
         if (payload.products.isNotEmpty()) {
@@ -7343,7 +8620,8 @@ class FirestoreManager private constructor(private val appContext: Context) {
                                     "id" to product.id,
                                     "isDeleted" to true,
                                     "deletedAt" to deletedAtMs,
-                                    "updatedAt" to now
+                                    "updatedAt" to now,
+                                    "serverUpdatedAt" to FieldValue.serverTimestamp()
                                 ),
                                 merge = true
                             )
@@ -7552,7 +8830,10 @@ class FirestoreManager private constructor(private val appContext: Context) {
         if (payload.purchasesWithItems.isNotEmpty()) {
             val list = payload.purchasesWithItems.mapNotNull { (purch, items) ->
                 if (purch.id.isBlank()) return@mapNotNull null
-                val safePhotos = TransferBatchPolicy.sanitizeInlineMediaForCloud(purch.billPhotosJson)
+                val safePhotos = TransferBatchPolicy.sanitizeInlineMediaForCloud(
+                    raw = purch.billPhotosJson,
+                    maxChars = TransferBatchPolicy.MAX_MULTI_PHOTO_INLINE_MEDIA_CHARS
+                )
                 val safePurch = if (safePhotos == purch.billPhotosJson) purch else purch.copy(billPhotosJson = safePhotos)
                 val ops = mutableListOf(
                     RawOp(firestore.collection("purchases").document(safePurch.id), purchaseToMap(safePurch, items))
@@ -7920,6 +9201,139 @@ class FirestoreManager private constructor(private val appContext: Context) {
             if (list.isNotEmpty()) buckets.add(list)
         }
 
+        // 20. Employees
+        if (payload.employees.isNotEmpty()) {
+            val list = payload.employees.mapNotNull { emp ->
+                if (emp.id.isBlank()) return@mapNotNull null
+                val data = mapOf(
+                    "name" to emp.name,
+                    "email" to emp.email,
+                    "phone" to emp.phone,
+                    "pin" to emp.pin,
+                    "role" to emp.role,
+                    "designation" to emp.designation,
+                    "salaryType" to emp.salaryType,
+                    "baseSalary" to emp.baseSalary,
+                    "joiningDate" to emp.joiningDate,
+                    "address" to emp.address,
+                    "emergencyContact" to emp.emergencyContact,
+                    "notes" to emp.notes,
+                    "canMakeSales" to emp.canMakeSales,
+                    "canViewCostPrice" to emp.canViewCostPrice,
+                    "canManageInventory" to emp.canManageInventory,
+                    "canViewKhata" to emp.canViewKhata,
+                    "canManageExpenses" to emp.canManageExpenses,
+                    "canViewReports" to emp.canViewReports,
+                    "canAccessSettings" to emp.canAccessSettings,
+                    "canGiveDiscount" to emp.canGiveDiscount,
+                    "canDeleteSales" to emp.canDeleteSales,
+                    "isActive" to emp.isActive,
+                    "createdAt" to emp.createdAt,
+                    "updatedAt" to now
+                )
+                AtomicUnit(
+                    kind = "employee",
+                    id = emp.id,
+                    ops = listOf(RawOp(firestore.collection("employees").document(emp.id), data, merge = true)),
+                    approxBytes = TransferBatchPolicy.BASE_DOC_OVERHEAD_BYTES
+                )
+            }
+            if (list.isNotEmpty()) buckets.add(list)
+        }
+
+        // 21. Employee Attendance
+        if (payload.employeeAttendances.isNotEmpty()) {
+            val list = payload.employeeAttendances.mapNotNull { att ->
+                if (att.id.isBlank()) return@mapNotNull null
+                val data = mapOf(
+                    "employeeId" to att.employeeId,
+                    "employeeName" to att.employeeName,
+                    "date" to att.date,
+                    "status" to att.status,
+                    "checkInTime" to att.checkInTime,
+                    "checkOutTime" to att.checkOutTime,
+                    "note" to att.note,
+                    "updatedAt" to now
+                )
+                AtomicUnit(
+                    kind = "employee_attendance",
+                    id = att.id,
+                    ops = listOf(RawOp(firestore.collection("employee_attendance").document(att.id), data, merge = true)),
+                    approxBytes = TransferBatchPolicy.BASE_DOC_OVERHEAD_BYTES
+                )
+            }
+            if (list.isNotEmpty()) buckets.add(list)
+        }
+
+        // 22. Employee Salary Dues
+        if (payload.employeeSalaryDues.isNotEmpty()) {
+            val list = payload.employeeSalaryDues.mapNotNull { due ->
+                if (due.id.isBlank()) return@mapNotNull null
+                val data = mapOf(
+                    "employeeId" to due.employeeId,
+                    "employeeName" to due.employeeName,
+                    "monthYear" to due.monthYear,
+                    "amount" to due.amount,
+                    "calculatedDate" to due.calculatedDate,
+                    "status" to due.status,
+                    "updatedAt" to now
+                )
+                AtomicUnit(
+                    kind = "employee_salary_due",
+                    id = due.id,
+                    ops = listOf(RawOp(firestore.collection("employee_salary_dues").document(due.id), data, merge = true)),
+                    approxBytes = TransferBatchPolicy.BASE_DOC_OVERHEAD_BYTES
+                )
+            }
+            if (list.isNotEmpty()) buckets.add(list)
+        }
+
+        // 23. Employee Salary Payments
+        if (payload.employeeSalaryPayments.isNotEmpty()) {
+            val list = payload.employeeSalaryPayments.mapNotNull { pay ->
+                if (pay.id.isBlank()) return@mapNotNull null
+                val data = mapOf(
+                    "employeeId" to pay.employeeId,
+                    "employeeName" to pay.employeeName,
+                    "amount" to pay.amount,
+                    "paymentDate" to pay.paymentDate,
+                    "paymentMode" to pay.paymentMode,
+                    "note" to pay.note,
+                    "updatedAt" to now
+                )
+                AtomicUnit(
+                    kind = "employee_salary_payment",
+                    id = pay.id,
+                    ops = listOf(RawOp(firestore.collection("employee_salary_payments").document(pay.id), data, merge = true)),
+                    approxBytes = TransferBatchPolicy.BASE_DOC_OVERHEAD_BYTES
+                )
+            }
+            if (list.isNotEmpty()) buckets.add(list)
+        }
+
+        // 24. Employee Advances
+        if (payload.employeeAdvances.isNotEmpty()) {
+            val list = payload.employeeAdvances.mapNotNull { adv ->
+                if (adv.id.isBlank()) return@mapNotNull null
+                val data = mapOf(
+                    "employeeId" to adv.employeeId,
+                    "employeeName" to adv.employeeName,
+                    "amount" to adv.amount,
+                    "date" to adv.date,
+                    "note" to adv.note,
+                    "status" to adv.status,
+                    "updatedAt" to now
+                )
+                AtomicUnit(
+                    kind = "employee_advance",
+                    id = adv.id,
+                    ops = listOf(RawOp(firestore.collection("employee_advances").document(adv.id), data, merge = true)),
+                    approxBytes = TransferBatchPolicy.BASE_DOC_OVERHEAD_BYTES
+                )
+            }
+            if (list.isNotEmpty()) buckets.add(list)
+        }
+
         // Cash ledger entries are NOT included in mixed WriteBatch; they sync via idempotent
         // Firestore transactions below so offline retries never double-increment cash_balances/main.
         val dedupedCashLedgers = payload.cashLedgers
@@ -7933,23 +9347,26 @@ class FirestoreManager private constructor(private val appContext: Context) {
             slicePerBucket = QuotaBudgetEngine.DEFAULT_INTERLEAVE_SLICE
         )
         val totalEntities = interleaved.size + dedupedCashLedgers.size
-        val (chunks, truncatedByBudget) = QuotaBudgetEngine.chunkWithWriteBudget(
+        val (chunks, _) = QuotaBudgetEngine.chunkWithWriteBudget(
             items = interleaved,
-            remainingWriteBudget = maxWritesBudget,
+            remainingWriteBudget = Int.MAX_VALUE,
             opsOf = { it.ops.size },
-            bytesOf = { it.approxBytes }
+            bytesOf = { it.approxBytes },
+            maxOpsPerBatch = TransferBatchPolicy.PACED_BATCH_MAX_OPS,
+            maxBytesPerBatch = TransferBatchPolicy.PACED_BATCH_MAX_BYTES
         )
 
         var committedWrites = 0
         var committedEntities = 0
-        var cashBudgetExhausted = false
+        var lastAttemptedCollections = ""
 
         try {
             ensureNetworkEnabled()
 
             // First sync pending cash_ledger items idempotently via Firestore runTransaction
             if (dedupedCashLedgers.isNotEmpty()) {
-                for (cashChunk in dedupedCashLedgers.chunked(40)) {
+                val cashChunks = dedupedCashLedgers.chunked(TransferBatchPolicy.PACED_BATCH_MAX_OPS)
+                for ((cashIdx, cashChunk) in cashChunks.withIndex()) {
                     if (QuotaCircuitBreaker.isQuotaPaused(appContext)) {
                         return PendingBatchSyncResult(
                             committedWrites = committedWrites,
@@ -7960,36 +9377,30 @@ class FirestoreManager private constructor(private val appContext: Context) {
                             errorMessage = QuotaCircuitBreaker.currentState(appContext).lastQuotaError
                         )
                     }
-                    val remainingBudget = (maxWritesBudget - committedWrites).coerceAtLeast(0)
-                    if (remainingBudget <= 0) {
-                        cashBudgetExhausted = true
-                        break
-                    }
-                    val affordableChunk = cashChunk.take(remainingBudget.coerceAtLeast(1))
+                    lastAttemptedCollections = "cash_ledger, cash_balances"
                     val txBalances = withTimeout(perBatchTimeoutMs) {
                         commitCashLedgerAndBalanceBatch(
-                            entries = affordableChunk,
+                            entries = cashChunk,
                             updatedByName = ""
                         ).getOrThrow()
                     }
-                    val opsUsed = affordableChunk.size + 1
+                    val opsUsed = cashChunk.size + 1
                     committedWrites += opsUsed
-                    committedEntities += affordableChunk.size
+                    committedEntities += cashChunk.size
                     onBatchCommitted(
                         CommittedPendingBatch(
-                            cashLedgerIds = affordableChunk.map { it.id }.toSet(),
+                            cashLedgerIds = cashChunk.map { it.id }.toSet(),
                             writeOpsCount = opsUsed,
                             committedCashBalances = txBalances
                         )
                     )
-                    if (affordableChunk.size < cashChunk.size) {
-                        cashBudgetExhausted = true
-                        break
+                    if (cashIdx < cashChunks.lastIndex || chunks.isNotEmpty()) {
+                        delay(TransferBatchPolicy.PACED_BATCH_PAUSE_MS)
                     }
                 }
             }
 
-            for (chunk in chunks) {
+            for ((chunkIdx, chunk) in chunks.withIndex()) {
                 if (QuotaCircuitBreaker.isQuotaPaused(appContext)) {
                     return PendingBatchSyncResult(
                         committedWrites = committedWrites,
@@ -8013,6 +9424,12 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         batchOps++
                     }
                 }
+
+                lastAttemptedCollections = chunk
+                    .flatMap { it.ops }
+                    .map { it.ref.parent.id }
+                    .distinct()
+                    .joinToString(", ")
 
                 withTimeout(perBatchTimeoutMs) {
                     batch.commit().await()
@@ -8043,23 +9460,38 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     shop2PaymentIds = chunk.filter { it.kind == "shop2_payment" }.map { it.id }.toSet(),
                     shop2ShortageIds = chunk.filter { it.kind == "shop2_shortage" }.map { it.id }.toSet(),
                     shop2ChargeIds = chunk.filter { it.kind == "shop2_charge" }.map { it.id }.toSet(),
+                    employeeIds = chunk.filter { it.kind == "employee" }.map { it.id }.toSet(),
+                    employeeAttendanceIds = chunk.filter { it.kind == "employee_attendance" }.map { it.id }.toSet(),
+                    employeeSalaryDueIds = chunk.filter { it.kind == "employee_salary_due" }.map { it.id }.toSet(),
+                    employeeSalaryPaymentIds = chunk.filter { it.kind == "employee_salary_payment" }.map { it.id }.toSet(),
+                    employeeAdvanceIds = chunk.filter { it.kind == "employee_advance" }.map { it.id }.toSet(),
                     writeOpsCount = batchOps
                 )
                 onBatchCommitted(committed)
+
+                if (chunkIdx < chunks.lastIndex) {
+                    delay(TransferBatchPolicy.PACED_BATCH_PAUSE_MS)
+                }
             }
 
             return PendingBatchSyncResult(
                 committedWrites = committedWrites,
                 committedEntities = committedEntities,
                 remainingEntitiesEstimate = (totalEntities - committedEntities).coerceAtLeast(0),
-                budgetReached = truncatedByBudget || cashBudgetExhausted,
+                budgetReached = false,
                 quotaExceeded = false,
                 failed = false
             )
         } catch (e: TimeoutCancellationException) {
             val msg = "Sync batch timed out after ${perBatchTimeoutMs / 1000}s ($committedEntities/$totalEntities uploaded). Remaining records stay safely queued."
             Log.w(TAG, msg, e)
-            DataSyncManager.recordError(msg, e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = msg,
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = lastAttemptedCollections,
+                operation = "batch_commit"
+            )
             return PendingBatchSyncResult(
                 committedWrites = committedWrites,
                 committedEntities = committedEntities,
@@ -8074,16 +9506,33 @@ class FirestoreManager private constructor(private val appContext: Context) {
             if (isHardQuota) {
                 QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
             }
-            val friendly = com.example.util.FirestoreSyncErrorHelper.classify(e)
-            Log.w(TAG, "pushPendingRecordsInMixedBatches stopped (quota=$isHardQuota): ${e.message}")
-            DataSyncManager.recordError(friendly.messageEn, e.stackTraceToString(), e)
+            val rawSummary = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            val errCode = (e as? FirebaseFirestoreException)?.code?.name.orEmpty()
+            val isBillingErr = DefaultDbPreflightResult.isBillingErrorMessage(errCode, rawSummary)
+            if (isBillingErr) {
+                com.example.ui.screens.StorePreferences.setDefaultDbPreflightOutcome(
+                    context = appContext,
+                    tested = true,
+                    passed = false,
+                    billingBlocked = true,
+                    message = "STOPPED — Billing Required ($errCode): $rawSummary"
+                )
+            }
+            Log.w(TAG, "pushPendingRecordsInMixedBatches stopped (quota=$isHardQuota, billing=$isBillingErr, collections=$lastAttemptedCollections): $rawSummary")
+            DataSyncManager.recordError(
+                errorMsg = rawSummary,
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = lastAttemptedCollections,
+                operation = "batch_commit"
+            )
             return PendingBatchSyncResult(
                 committedWrites = committedWrites,
                 committedEntities = committedEntities,
                 remainingEntitiesEstimate = (totalEntities - committedEntities).coerceAtLeast(0),
                 quotaExceeded = isHardQuota,
                 failed = true,
-                errorMessage = friendly.messageEn
+                errorMessage = rawSummary
             )
         }
     }
@@ -8680,13 +10129,24 @@ class FirestoreManager private constructor(private val appContext: Context) {
             val active = mutableListOf<CashRegisterClosing>()
             val deletedIds = linkedSetOf<String>()
             var maxUpdatedAtMs = 0L
+            val observedUpdatedAtMs = mutableListOf<Long>()
             for (doc in snap.documents) {
                 val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
-                if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                if (updatedAt > 0L) {
+                    observedUpdatedAtMs.add(updatedAt)
+                    if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                }
                 val row = FirestoreDocMappers.docToCashRegisterClosing(doc) ?: continue
                 if (row.isDeleted) deletedIds.add(row.id) else active.add(row)
             }
-            Result.success(IncrementalDocBatch(active = active, deletedIds = deletedIds, maxUpdatedAtMs = maxUpdatedAtMs))
+            Result.success(
+                IncrementalDocBatch(
+                    active = active,
+                    deletedIds = deletedIds,
+                    maxUpdatedAtMs = maxUpdatedAtMs,
+                    observedUpdatedAtMs = observedUpdatedAtMs
+                )
+            )
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
@@ -8711,7 +10171,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Galla closing sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Cash register closings snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "cash_register_closings",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -8719,15 +10185,19 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     val active = mutableListOf<CashRegisterClosing>()
                     val deletedIds = linkedSetOf<String>()
                     var maxUpdatedAtMs = 0L
+                    val observedUpdatedAtMs = mutableListOf<Long>()
                     for (doc in snapshot.documents) {
                         val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
-                        if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                        if (updatedAt > 0L) {
+                            observedUpdatedAtMs.add(updatedAt)
+                            if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                        }
                         val row = FirestoreDocMappers.docToCashRegisterClosing(doc) ?: continue
                         if (row.isDeleted) deletedIds.add(row.id) else active.add(row)
                     }
                     trySend(
                         RemoteSnapshot(
-                            IncrementalDocBatch(active, deletedIds, maxUpdatedAtMs),
+                            IncrementalDocBatch(active, deletedIds, maxUpdatedAtMs, observedUpdatedAtMs),
                             snapshot.metadata.isFromCache
                         )
                     )
@@ -8745,13 +10215,24 @@ class FirestoreManager private constructor(private val appContext: Context) {
             val active = mutableListOf<CashDrawerMovement>()
             val deletedIds = linkedSetOf<String>()
             var maxUpdatedAtMs = 0L
+            val observedUpdatedAtMs = mutableListOf<Long>()
             for (doc in snap.documents) {
                 val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
-                if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                if (updatedAt > 0L) {
+                    observedUpdatedAtMs.add(updatedAt)
+                    if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                }
                 val row = FirestoreDocMappers.docToCashDrawerMovement(doc) ?: continue
                 if (row.isDeleted) deletedIds.add(row.id) else active.add(row)
             }
-            Result.success(IncrementalDocBatch(active = active, deletedIds = deletedIds, maxUpdatedAtMs = maxUpdatedAtMs))
+            Result.success(
+                IncrementalDocBatch(
+                    active = active,
+                    deletedIds = deletedIds,
+                    maxUpdatedAtMs = maxUpdatedAtMs,
+                    observedUpdatedAtMs = observedUpdatedAtMs
+                )
+            )
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
@@ -8776,7 +10257,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Drawer movement sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Cash drawer movements snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "cash_drawer_movements",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -8784,15 +10271,19 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     val active = mutableListOf<CashDrawerMovement>()
                     val deletedIds = linkedSetOf<String>()
                     var maxUpdatedAtMs = 0L
+                    val observedUpdatedAtMs = mutableListOf<Long>()
                     for (doc in snapshot.documents) {
                         val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
-                        if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                        if (updatedAt > 0L) {
+                            observedUpdatedAtMs.add(updatedAt)
+                            if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                        }
                         val row = FirestoreDocMappers.docToCashDrawerMovement(doc) ?: continue
                         if (row.isDeleted) deletedIds.add(row.id) else active.add(row)
                     }
                     trySend(
                         RemoteSnapshot(
-                            IncrementalDocBatch(active, deletedIds, maxUpdatedAtMs),
+                            IncrementalDocBatch(active, deletedIds, maxUpdatedAtMs, observedUpdatedAtMs),
                             snapshot.metadata.isFromCache
                         )
                     )
@@ -8841,7 +10332,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Reward coupon sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Reward coupons snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "reward_coupons",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -8906,7 +10403,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Loyalty sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Loyalty transactions snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "loyalty_transactions",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -8975,7 +10478,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Cash ledger sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Cash ledger snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "cash_ledger",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -9001,7 +10510,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Cash balances sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Cash balances snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "cash_balances",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -9142,7 +10657,68 @@ class FirestoreManager private constructor(private val appContext: Context) {
             Result.success(latestBalances)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            DataSyncManager.recordError("Cash transaction error: ${e.message}", e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Cash transaction error",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "cash_ledger, cash_balances",
+                operation = "transaction"
+            )
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * After all `cash_ledger` entries finish uploading to an empty `(default)` database,
+     * ensures `cash_balances/main` preserves local opening flags and any historical pre-ledger
+     * balance offset without double-counting already replayed ledger entries.
+     */
+    suspend fun reconcileCashBalancesForMigration(
+        localBalances: CashBalancesEntity
+    ): Result<CashBalancesEntity> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
+        return try {
+            ensureNetworkEnabled()
+            val reconciled = firestore.runTransaction { tx ->
+                val ref = firestore.collection("cash_balances").document("main")
+                val snap = tx.getDocumentTracked(appContext, ref, "cash_balances/main")
+                val remote = if (snap.exists()) FirestoreDocMappers.docToCashBalances(snap) else null
+                val targetReserve = com.example.util.BillDiscountCalculator.round2(localBalances.reserveBalance)
+                val targetBank = com.example.util.BillDiscountCalculator.round2(localBalances.bankBalance)
+                val targetResOpen = localBalances.reserveOpeningSet || (remote?.reserveOpeningSet == true)
+                val targetBankOpen = localBalances.bankOpeningSet || (remote?.bankOpeningSet == true)
+                val nowMs = System.currentTimeMillis()
+                val needsWrite = remote == null ||
+                    kotlin.math.abs(remote.reserveBalance - targetReserve) > 0.009 ||
+                    kotlin.math.abs(remote.bankBalance - targetBank) > 0.009 ||
+                    remote.reserveOpeningSet != targetResOpen ||
+                    remote.bankOpeningSet != targetBankOpen
+                if (needsWrite) {
+                    val map = linkedMapOf<String, Any>(
+                        "id" to "main",
+                        "reserveBalance" to targetReserve,
+                        "bankBalance" to targetBank,
+                        "reserveOpeningSet" to targetResOpen,
+                        "bankOpeningSet" to targetBankOpen,
+                        "updatedAt" to maxOf(nowMs, localBalances.updatedAt)
+                    )
+                    if (localBalances.updatedByName.isNotBlank()) {
+                        map["updatedByName"] = localBalances.updatedByName.take(200)
+                    }
+                    tx.set(ref, map, SetOptions.merge())
+                }
+                localBalances.copy(
+                    id = "main",
+                    reserveBalance = targetReserve,
+                    bankBalance = targetBank,
+                    reserveOpeningSet = targetResOpen,
+                    bankOpeningSet = targetBankOpen,
+                    needsSync = false
+                )
+            }.await()
+            Result.success(reconciled)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
             Result.failure(e)
         }
     }
@@ -9195,7 +10771,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             Result.success(Unit)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            DataSyncManager.recordError("Supplier payment batch error: ${e.message}", e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Supplier payment batch error",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "ledger_entries, suppliers, cash_ledger, cash_balances",
+                operation = "transaction"
+            )
             Result.failure(e)
         }
     }
@@ -9217,7 +10799,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
     suspend fun commitManualCustomerCreditFromGallaAtomically(
         targetCustomer: Customer,
         ledgerEntry: LedgerEntry,
-        movement: CashDrawerMovement,
+        movement: CashDrawerMovement?,
         mirrorDetails: com.example.util.KhataMirrorDetails? = null,
         cashLedgerEntries: List<CashLedgerEntry> = emptyList(),
         updatedByName: String = "",
@@ -9239,7 +10821,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
 
             val ledgerMap = ledgerEntryToMap(ledgerEntry)
             val publicMap = buildPublicLedgerEntryMap(ledgerEntry, mirrorDetails)
-            val movementMap = cashDrawerMovementToMap(movement)
+            val movementMap = movement?.takeIf { !it.isDeleted }?.let { cashDrawerMovementToMap(it) }
 
             val commitResult = firestore.runTransaction { tx ->
                 // STEP 1: All Firestore reads BEFORE any writes
@@ -9255,8 +10837,12 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 val ledgerSnap = tx.getDocumentTracked(appContext, ledgerRef, "ledger_entries/${ledgerEntry.id}")
                 val existingLedger = if (ledgerSnap.exists()) FirestoreDocMappers.docToLedgerEntry(ledgerSnap) else null
 
-                val mvRef = firestore.collection("cash_drawer_movements").document(movement.id)
-                tx.getDocumentTracked(appContext, mvRef, "cash_drawer_movements/${movement.id}")
+                val mvRef = movement?.takeIf { it.id.isNotBlank() }?.let {
+                    firestore.collection("cash_drawer_movements").document(it.id)
+                }
+                if (mvRef != null && movement != null) {
+                    tx.getDocumentTracked(appContext, mvRef, "cash_drawer_movements/${movement.id}")
+                }
 
                 var existingOldLedger: LedgerEntry? = null
                 var serverOldCust: Customer? = null
@@ -9327,7 +10913,23 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         )
                     }
                 }
-                tx.set(mvRef, movementMap, SetOptions.merge())
+                if (mvRef != null && movement != null) {
+                    if (movement.isDeleted) {
+                        val nowMs = System.currentTimeMillis()
+                        tx.set(
+                            mvRef,
+                            mapOf(
+                                "id" to movement.id,
+                                "isDeleted" to true,
+                                "deletedAt" to (movement.deletedAt.takeIf { it > 0L } ?: nowMs),
+                                "updatedAt" to nowMs
+                            ),
+                            SetOptions.merge()
+                        )
+                    } else if (movementMap != null) {
+                        tx.set(mvRef, movementMap, SetOptions.merge())
+                    }
+                }
 
                 if (prevLedgerForOldCust != null) {
                     val nowMs = System.currentTimeMillis()
@@ -9395,7 +10997,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             Result.success(commitResult)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            DataSyncManager.recordError("Atomic Galla customer credit error: ${e.message}", e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Atomic Galla customer credit error",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "customers, ledger_entries, cash_drawer_movements, cash_ledger",
+                operation = "transaction"
+            )
             Result.failure(e)
         }
     }
@@ -9405,7 +11013,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
      * ledger entry, customer due balance reversal, and any cash ledger reversals in ONE transaction.
      */
     suspend fun deleteManualCreditFromGallaAtomically(
-        movement: CashDrawerMovement,
+        movement: CashDrawerMovement?,
         ledgerEntry: LedgerEntry?,
         cashLedgerReversals: List<CashLedgerEntry>,
         updatedByName: String
@@ -9417,8 +11025,12 @@ class FirestoreManager private constructor(private val appContext: Context) {
             val linkedUids = if (custId.isNotBlank()) getLinkedUidsForCustomer(custId) else emptySet()
 
             val result = firestore.runTransaction { tx ->
-                val mvRef = firestore.collection("cash_drawer_movements").document(movement.id)
-                tx.getDocumentTracked(appContext, mvRef, "cash_drawer_movements/${movement.id}")
+                val mvRef = movement?.takeIf { it.id.isNotBlank() }?.let {
+                    firestore.collection("cash_drawer_movements").document(it.id)
+                }
+                if (mvRef != null && movement != null) {
+                    tx.getDocumentTracked(appContext, mvRef, "cash_drawer_movements/${movement.id}")
+                }
 
                 var existingLedger: LedgerEntry? = null
                 var serverCust: Customer? = null
@@ -9437,16 +11049,18 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 } else null
 
                 val nowMs = System.currentTimeMillis()
-                tx.set(
-                    mvRef,
-                    mapOf(
-                        "id" to movement.id,
-                        "isDeleted" to true,
-                        "deletedAt" to (movement.deletedAt.takeIf { it > 0L } ?: nowMs),
-                        "updatedAt" to nowMs
-                    ),
-                    SetOptions.merge()
-                )
+                if (mvRef != null && movement != null) {
+                    tx.set(
+                        mvRef,
+                        mapOf(
+                            "id" to movement.id,
+                            "isDeleted" to true,
+                            "deletedAt" to (movement.deletedAt.takeIf { it > 0L } ?: nowMs),
+                            "updatedAt" to nowMs
+                        ),
+                        SetOptions.merge()
+                    )
+                }
 
                 var nextBalance = serverCust?.balance ?: 0.0
                 if (ledgerEntry != null && ledgerEntry.id.isNotBlank()) {
@@ -9515,7 +11129,447 @@ class FirestoreManager private constructor(private val appContext: Context) {
             Result.success(result)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            DataSyncManager.recordError("Atomic delete Galla credit error: ${e.message}", e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Atomic delete Galla credit error",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "cash_drawer_movements, ledger_entries, customers, cash_ledger",
+                operation = "transaction"
+            )
+            Result.failure(e)
+        }
+    }
+
+    data class SupplierRefundCommitResult(
+        val supplierBalance: Double,
+        val cashBalances: CashBalancesEntity?,
+        val oldSupplierBalance: Double? = null
+    )
+
+    /**
+     * Single atomic Firestore transaction for Supplier Refund create/edit:
+     * Updates `suppliers/{targetSupplier.id}` (and `suppliers/{oldSupplierId}` if reassigned),
+     * `ledger_entries/{ledgerEntry.id}`, optional `cash_drawer_movements/{movement.id}`
+     * (active for DRAWER, soft-deleted when switching to RESERVE/BANK), and
+     * `cash_ledger` + `cash_balances/main` idempotently.
+     */
+    suspend fun commitSupplierRefundAtomically(
+        targetSupplier: Supplier,
+        ledgerEntry: LedgerEntry,
+        movement: CashDrawerMovement?,
+        cashLedgerEntries: List<CashLedgerEntry>,
+        updatedByName: String,
+        oldSupplierId: String = ""
+    ): Result<SupplierRefundCommitResult> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore not initialized"))
+        return try {
+            ensureNetworkEnabled()
+            val cleanOldSupplierId = oldSupplierId.trim()
+            val ledgerMap = ledgerEntryToMap(ledgerEntry)
+            val movementMap = movement?.takeIf { !it.isDeleted }?.let { cashDrawerMovementToMap(it) }
+
+            val result = firestore.runTransaction { tx ->
+                // STEP 1: All reads before any writes
+                val supRef = firestore.collection("suppliers").document(targetSupplier.id)
+                val supSnap = tx.getDocumentTracked(appContext, supRef, "suppliers/${targetSupplier.id}")
+                val serverSup = if (supSnap.exists()) {
+                    FirestoreDocMappers.docToSupplier(supSnap) ?: targetSupplier
+                } else {
+                    targetSupplier
+                }
+
+                val ledgerRef = firestore.collection("ledger_entries").document(ledgerEntry.id)
+                val ledgerSnap = tx.getDocumentTracked(appContext, ledgerRef, "ledger_entries/${ledgerEntry.id}")
+                val existingLedger = if (ledgerSnap.exists()) FirestoreDocMappers.docToLedgerEntry(ledgerSnap) else null
+
+                val mvRef = movement?.takeIf { it.id.isNotBlank() }?.let {
+                    firestore.collection("cash_drawer_movements").document(it.id)
+                }
+                if (mvRef != null && movement != null) {
+                    tx.getDocumentTracked(appContext, mvRef, "cash_drawer_movements/${movement.id}")
+                }
+
+                val resolvedOldSupId = cleanOldSupplierId.ifBlank {
+                    existingLedger?.takeIf {
+                        !it.isDeleted && it.partyId.isNotBlank() && it.partyId != targetSupplier.id
+                    }?.partyId.orEmpty()
+                }
+                var serverOldSup: Supplier? = null
+                if (resolvedOldSupId.isNotBlank() && resolvedOldSupId != targetSupplier.id) {
+                    val oldSupRef = firestore.collection("suppliers").document(resolvedOldSupId)
+                    val oldSupSnap = tx.getDocumentTracked(appContext, oldSupRef, "suppliers/$resolvedOldSupId")
+                    serverOldSup = if (oldSupSnap.exists()) FirestoreDocMappers.docToSupplier(oldSupSnap) else null
+                }
+
+                val cashState = if (cashLedgerEntries.isNotEmpty()) {
+                    readCashLedgerTxState(firestore, tx, cashLedgerEntries)
+                } else null
+
+                // STEP 2: Compute idempotent supplier balance deltas
+                val newDelta = com.example.utils.LedgerCalculator.supplierEntryDelta(ledgerEntry)
+                val targetDelta = if (
+                    existingLedger != null &&
+                    !existingLedger.isDeleted &&
+                    existingLedger.partyId == targetSupplier.id
+                ) {
+                    val oldDelta = com.example.utils.LedgerCalculator.supplierEntryDelta(existingLedger)
+                    newDelta - oldDelta
+                } else {
+                    newDelta
+                }
+                val newTargetBal = com.example.utils.LedgerCalculator.roundMoney(serverSup.balance + targetDelta)
+                val updatedTargetSup = serverSup.copy(balance = newTargetBal, needsSync = false)
+
+                var updatedOldSup: Supplier? = null
+                if (
+                    serverOldSup != null &&
+                    existingLedger != null &&
+                    !existingLedger.isDeleted &&
+                    existingLedger.partyId == serverOldSup.id
+                ) {
+                    val oldDelta = com.example.utils.LedgerCalculator.supplierEntryDelta(existingLedger)
+                    val nextOldBal = com.example.utils.LedgerCalculator.roundMoney(serverOldSup.balance - oldDelta)
+                    updatedOldSup = serverOldSup.copy(balance = nextOldBal, needsSync = false)
+                }
+
+                // STEP 3: Writes
+                tx.set(supRef, supplierToMap(updatedTargetSup), SetOptions.merge())
+                if (updatedOldSup != null) {
+                    tx.set(
+                        firestore.collection("suppliers").document(updatedOldSup.id),
+                        supplierToMap(updatedOldSup),
+                        SetOptions.merge()
+                    )
+                }
+                tx.set(ledgerRef, ledgerMap, SetOptions.merge())
+
+                if (mvRef != null && movement != null) {
+                    if (movement.isDeleted) {
+                        val nowMs = System.currentTimeMillis()
+                        tx.set(
+                            mvRef,
+                            mapOf(
+                                "id" to movement.id,
+                                "isDeleted" to true,
+                                "deletedAt" to (movement.deletedAt.takeIf { it > 0L } ?: nowMs),
+                                "updatedAt" to nowMs
+                            ),
+                            SetOptions.merge()
+                        )
+                    } else if (movementMap != null) {
+                        tx.set(mvRef, movementMap, SetOptions.merge())
+                    }
+                }
+
+                val committedCashBalances = if (cashState != null && cashLedgerEntries.isNotEmpty()) {
+                    writeCashLedgerTxState(
+                        firestore = firestore,
+                        tx = tx,
+                        prepared = cashState,
+                        incomingEntries = cashLedgerEntries,
+                        updatedByName = updatedByName
+                    )
+                } else null
+
+                SupplierRefundCommitResult(
+                    supplierBalance = updatedTargetSup.balance,
+                    cashBalances = committedCashBalances,
+                    oldSupplierBalance = updatedOldSup?.balance
+                )
+            }.await()
+
+            Result.success(result)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Atomic supplier refund error",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "suppliers, ledger_entries, cash_drawer_movements, cash_ledger, cash_balances",
+                operation = "transaction"
+            )
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Atomically deletes a Supplier Refund together with supplier balance reversal,
+     * soft-deleting `ledger_entries/{id}`, optional `cash_drawer_movements/{id}`, and
+     * reversing `cash_ledger` + `cash_balances/main` in ONE Firestore transaction.
+     */
+    suspend fun deleteSupplierRefundAtomically(
+        refundId: String,
+        ledgerEntry: LedgerEntry?,
+        movement: CashDrawerMovement?,
+        cashLedgerReversals: List<CashLedgerEntry>,
+        updatedByName: String
+    ): Result<SupplierRefundCommitResult> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore not initialized"))
+        return try {
+            ensureNetworkEnabled()
+            val cleanId = refundId.trim()
+            val resolvedSupId = ledgerEntry?.partyId?.trim().orEmpty()
+
+            val result = firestore.runTransaction { tx ->
+                val ledgerRef = firestore.collection("ledger_entries").document(cleanId)
+                val ledgerSnap = tx.getDocumentTracked(appContext, ledgerRef, "ledger_entries/$cleanId")
+                val existingLedger = if (ledgerSnap.exists()) FirestoreDocMappers.docToLedgerEntry(ledgerSnap) else null
+
+                val supId = resolvedSupId.ifBlank { existingLedger?.partyId?.trim().orEmpty() }
+                var serverSup: Supplier? = null
+                if (supId.isNotBlank()) {
+                    val supRef = firestore.collection("suppliers").document(supId)
+                    val supSnap = tx.getDocumentTracked(appContext, supRef, "suppliers/$supId")
+                    serverSup = if (supSnap.exists()) FirestoreDocMappers.docToSupplier(supSnap) else null
+                }
+
+                val mvId = movement?.id?.trim().orEmpty().ifBlank { cleanId }
+                val mvRef = firestore.collection("cash_drawer_movements").document(mvId)
+                val mvSnap = tx.getDocumentTracked(appContext, mvRef, "cash_drawer_movements/$mvId")
+
+                val cashState = if (cashLedgerReversals.isNotEmpty()) {
+                    readCashLedgerTxState(firestore, tx, cashLedgerReversals)
+                } else null
+
+                val nowMs = System.currentTimeMillis()
+                tx.set(
+                    ledgerRef,
+                    mapOf(
+                        "id" to cleanId,
+                        "isDeleted" to true,
+                        "deletedAt" to nowMs,
+                        "updatedAt" to nowMs
+                    ),
+                    SetOptions.merge()
+                )
+
+                if (mvSnap.exists() || movement != null) {
+                    tx.set(
+                        mvRef,
+                        mapOf(
+                            "id" to mvId,
+                            "isDeleted" to true,
+                            "deletedAt" to nowMs,
+                            "updatedAt" to nowMs
+                        ),
+                        SetOptions.merge()
+                    )
+                }
+
+                var nextSupBal = serverSup?.balance ?: 0.0
+                if (serverSup != null && existingLedger != null && !existingLedger.isDeleted) {
+                    val oldDelta = com.example.utils.LedgerCalculator.supplierEntryDelta(existingLedger)
+                    nextSupBal = com.example.utils.LedgerCalculator.roundMoney(serverSup.balance - oldDelta)
+                    val updatedSup = serverSup.copy(balance = nextSupBal, needsSync = false)
+                    tx.set(
+                        firestore.collection("suppliers").document(updatedSup.id),
+                        supplierToMap(updatedSup),
+                        SetOptions.merge()
+                    )
+                }
+
+                val committedCashBalances = if (cashState != null && cashLedgerReversals.isNotEmpty()) {
+                    writeCashLedgerTxState(
+                        firestore = firestore,
+                        tx = tx,
+                        prepared = cashState,
+                        incomingEntries = cashLedgerReversals,
+                        updatedByName = updatedByName
+                    )
+                } else null
+
+                SupplierRefundCommitResult(
+                    supplierBalance = nextSupBal,
+                    cashBalances = committedCashBalances
+                )
+            }.await()
+
+            Result.success(result)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Atomic delete supplier refund error",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "ledger_entries, cash_drawer_movements, suppliers, cash_ledger, cash_balances",
+                operation = "transaction"
+            )
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Links an existing old `CashDrawerMovement` (type `SUPPLIER_REFUND`) to a Supplier by creating
+     * the linked `SUPPLIER_REFUND` ledger entry and updating ONLY that supplier's balance.
+     * Deliberately touches ZERO `cash_ledger` or `cash_balances/main` documents so money balances never change.
+     */
+    suspend fun linkOldGallaRefundToSupplierAtomically(
+        targetSupplier: Supplier,
+        movement: CashDrawerMovement,
+        ledgerEntry: LedgerEntry
+    ): Result<Double> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore not initialized"))
+        return try {
+            ensureNetworkEnabled()
+            val ledgerMap = ledgerEntryToMap(ledgerEntry)
+            val mvMap = cashDrawerMovementToMap(movement)
+
+            val newBalance = firestore.runTransaction { tx ->
+                val supRef = firestore.collection("suppliers").document(targetSupplier.id)
+                val supSnap = tx.getDocumentTracked(appContext, supRef, "suppliers/${targetSupplier.id}")
+                val serverSup = if (supSnap.exists()) {
+                    FirestoreDocMappers.docToSupplier(supSnap) ?: targetSupplier
+                } else {
+                    targetSupplier
+                }
+
+                val ledgerRef = firestore.collection("ledger_entries").document(ledgerEntry.id)
+                val ledgerSnap = tx.getDocumentTracked(appContext, ledgerRef, "ledger_entries/${ledgerEntry.id}")
+                val existingLedger = if (ledgerSnap.exists()) FirestoreDocMappers.docToLedgerEntry(ledgerSnap) else null
+
+                val mvRef = firestore.collection("cash_drawer_movements").document(movement.id)
+                tx.getDocumentTracked(appContext, mvRef, "cash_drawer_movements/${movement.id}")
+
+                val newDelta = com.example.utils.LedgerCalculator.supplierEntryDelta(ledgerEntry)
+                val targetDelta = if (
+                    existingLedger != null &&
+                    !existingLedger.isDeleted &&
+                    existingLedger.partyId == targetSupplier.id
+                ) {
+                    newDelta - com.example.utils.LedgerCalculator.supplierEntryDelta(existingLedger)
+                } else {
+                    newDelta
+                }
+                val updatedBal = com.example.utils.LedgerCalculator.roundMoney(serverSup.balance + targetDelta)
+                val updatedSup = serverSup.copy(balance = updatedBal, needsSync = false)
+
+                tx.set(supRef, supplierToMap(updatedSup), SetOptions.merge())
+                tx.set(ledgerRef, ledgerMap, SetOptions.merge())
+                tx.set(mvRef, mvMap, SetOptions.merge())
+                updatedBal
+            }.await()
+
+            Result.success(newBalance)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Atomic link old Galla refund error",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "suppliers, ledger_entries, cash_drawer_movements",
+                operation = "transaction"
+            )
+            Result.failure(e)
+        }
+    }
+
+    data class SupplierRefundRepairCommitResult(
+        val updatedSupplierBalances: Map<String, Double>,
+        val cashBalances: CashBalancesEntity?
+    )
+
+    /**
+     * Atomically applies user-confirmed repairs to saved supplier refunds (fixing ledger entry type/cashSource,
+     * recalculating affected supplier balances, and optionally creating missing Drawer movements or Reserve/Bank
+     * `cash_ledger` legs) in ONE Firestore transaction.
+     */
+    suspend fun applySupplierRefundRepairsAtomically(
+        targetBalancesBySupplierId: Map<String, Double>,
+        fallbackSuppliersById: Map<String, Supplier>,
+        ledgerEntriesToUpdate: List<LedgerEntry>,
+        movementsToUpsert: List<CashDrawerMovement>,
+        cashLedgerEntriesToWrite: List<CashLedgerEntry>,
+        updatedByName: String
+    ): Result<SupplierRefundRepairCommitResult> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore not initialized"))
+        return try {
+            ensureNetworkEnabled()
+            val supplierIds = targetBalancesBySupplierId.keys.filter { it.isNotBlank() }.distinct()
+            val ledgerMaps = ledgerEntriesToUpdate.associate { it.id to ledgerEntryToMap(it) }
+            val mvMaps = movementsToUpsert.associate { it.id to cashDrawerMovementToMap(it) }
+
+            val result = firestore.runTransaction { tx ->
+                // STEP 1: All reads before any writes
+                val serverSuppliers = linkedMapOf<String, Supplier>()
+                for (supId in supplierIds) {
+                    val supRef = firestore.collection("suppliers").document(supId)
+                    val supSnap = tx.getDocumentTracked(appContext, supRef, "suppliers/$supId")
+                    val base = if (supSnap.exists()) {
+                        FirestoreDocMappers.docToSupplier(supSnap)
+                    } else null
+                    val resolved = base ?: fallbackSuppliersById[supId]
+                    if (resolved != null) {
+                        serverSuppliers[supId] = resolved
+                    }
+                }
+                for (entry in ledgerEntriesToUpdate) {
+                    val ledRef = firestore.collection("ledger_entries").document(entry.id)
+                    tx.getDocumentTracked(appContext, ledRef, "ledger_entries/${entry.id}")
+                }
+                for (mv in movementsToUpsert) {
+                    val mvRef = firestore.collection("cash_drawer_movements").document(mv.id)
+                    tx.getDocumentTracked(appContext, mvRef, "cash_drawer_movements/${mv.id}")
+                }
+                val cashState = if (cashLedgerEntriesToWrite.isNotEmpty()) {
+                    readCashLedgerTxState(firestore, tx, cashLedgerEntriesToWrite)
+                } else null
+
+                // STEP 2 & 3: Writes
+                val nextBalances = linkedMapOf<String, Double>()
+                for ((supId, serverSup) in serverSuppliers) {
+                    val targetBal = com.example.utils.LedgerCalculator.roundMoney(
+                        targetBalancesBySupplierId[supId] ?: serverSup.balance
+                    )
+                    nextBalances[supId] = targetBal
+                    val updatedSup = serverSup.copy(balance = targetBal, needsSync = false)
+                    tx.set(
+                        firestore.collection("suppliers").document(supId),
+                        supplierToMap(updatedSup),
+                        SetOptions.merge()
+                    )
+                }
+                for (entry in ledgerEntriesToUpdate) {
+                    val map = ledgerMaps[entry.id] ?: continue
+                    tx.set(
+                        firestore.collection("ledger_entries").document(entry.id),
+                        map,
+                        SetOptions.merge()
+                    )
+                }
+                for (mv in movementsToUpsert) {
+                    val map = mvMaps[mv.id] ?: continue
+                    tx.set(
+                        firestore.collection("cash_drawer_movements").document(mv.id),
+                        map,
+                        SetOptions.merge()
+                    )
+                }
+                val committedCashBal = if (cashState != null && cashLedgerEntriesToWrite.isNotEmpty()) {
+                    writeCashLedgerTxState(
+                        firestore = firestore,
+                        tx = tx,
+                        prepared = cashState,
+                        incomingEntries = cashLedgerEntriesToWrite,
+                        updatedByName = updatedByName
+                    )
+                } else null
+
+                SupplierRefundRepairCommitResult(
+                    updatedSupplierBalances = nextBalances,
+                    cashBalances = committedCashBal
+                )
+            }.await()
+
+            Result.success(result)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Atomic supplier refund repair error",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "suppliers, ledger_entries, cash_drawer_movements, cash_ledger, cash_balances",
+                operation = "transaction"
+            )
             Result.failure(e)
         }
     }
@@ -9578,7 +11632,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             Result.success(latestBalances)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            DataSyncManager.recordError("Reconcile Galla credits error: ${e.message}", e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Reconcile Galla credits error",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "cash_drawer_movements, cash_ledger, cash_balances",
+                operation = "transaction"
+            )
             Result.failure(e)
         }
     }
@@ -9719,9 +11779,14 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 "productId" to line.productId,
                 "productName" to line.productName.take(200),
                 "unitType" to line.unitType.take(40),
+                "baseUnitType" to line.effectiveBaseUnitType().take(40),
+                "unitMultiplier" to line.effectiveUnitMultiplier(),
                 "sentQty" to line.sentQty,
                 "receivedQty" to line.receivedQty,
                 "shortQty" to line.shortQty,
+                "baseSentQty" to line.effectiveBaseSentQty(),
+                "baseReceivedQty" to line.effectiveBaseReceivedQty(),
+                "baseShortQty" to line.effectiveBaseShortQty(),
                 "unitPrice" to line.unitPrice,
                 "sentTotal" to line.sentTotal,
                 "receivedTotal" to line.receivedTotal,
@@ -9861,7 +11926,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Stock transfers sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Stock transfers snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "stock_transfers",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -9926,7 +11997,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Shop 2 payments sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Shop 2 payments snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "shop2_payments",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -9991,7 +12068,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Shop 2 shortages sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Shop 2 shortages snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "shop2_shortages",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -10065,7 +12148,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             Result.success(Unit)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            DataSyncManager.recordError("Stock transfer stock commit error: ${e.message}", e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Stock transfer stock commit error",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "stock_transfers, products, product_batches",
+                operation = "batch_commit"
+            )
             Result.failure(e)
         }
     }
@@ -10152,7 +12241,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            DataSyncManager.recordError("Shop 2 receive commit error: ${e.message}", e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Shop 2 receive commit error",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "stock_transfers, shop2_shortages, shop2_payments, cash_drawer_movements, cash_ledger",
+                operation = "transaction"
+            )
             Result.failure(e)
         }
     }
@@ -10191,7 +12286,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             Result.success(committedBalances)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            DataSyncManager.recordError("Shop 2 payment commit error: ${e.message}", e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Shop 2 payment commit error",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "shop2_payments, cash_drawer_movements, cash_ledger",
+                operation = "transaction"
+            )
             Result.failure(e)
         }
     }
@@ -10240,7 +12341,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             Result.success(committedBalances)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            DataSyncManager.recordError("Shop 2 payment reverse error: ${e.message}", e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Shop 2 payment reverse error",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "shop2_payments, cash_drawer_movements, cash_ledger",
+                operation = "transaction"
+            )
             Result.failure(e)
         }
     }
@@ -10285,7 +12392,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                         close()
                         return@addSnapshotListener
                     }
-                    DataSyncManager.recordError("Shop 2 charges sync error: ${error.message}")
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Shop 2 charges snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "shop2_charges",
+                        operation = "snapshot_listener"
+                    )
                     return@addSnapshotListener
                 }
                 if (snapshot != null) {
@@ -10355,7 +12468,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            DataSyncManager.recordError("Shop 2 charge commit error: ${e.message}", e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Shop 2 charge commit error",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "shop2_charges, cash_drawer_movements, cash_ledger",
+                operation = "transaction"
+            )
             Result.failure(e)
         }
     }
@@ -10411,7 +12530,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             }
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            DataSyncManager.recordError("Shop 2 charge reverse error: ${e.message}", e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Shop 2 charge reverse error",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "shop2_charges, cash_drawer_movements, cash_ledger",
+                operation = "transaction"
+            )
             Result.failure(e)
         }
     }
@@ -10477,7 +12602,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
             Result.success(Unit)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            DataSyncManager.recordError("Shop 2 shortage resolve error: ${e.message}", e.stackTraceToString(), e)
+            DataSyncManager.recordError(
+                errorMsg = e.message ?: "Shop 2 shortage resolve error",
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "shop2_shortages, products, product_batches, stock_out_entries, expenses",
+                operation = "batch_commit"
+            )
             Result.failure(e)
         }
     }
@@ -10502,6 +12633,104 @@ class FirestoreManager private constructor(private val appContext: Context) {
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             Result.failure(e)
+        }
+    }
+
+    /**
+     * Performs exactly 1 write and 1 server read on `migration_status/default_db_write_read_probe`
+     * in the connected Firestore database (`(default)`) to verify whether `(default)` allows
+     * writes and reads without billing errors before any bulk marking or upload begins.
+     */
+    suspend fun testDefaultDbWriteAndReadProbe(
+        deviceName: String,
+        isTablet: Boolean
+    ): DefaultDbPreflightResult {
+        val dbId = getConnectedDatabaseId()
+        val nowMs = System.currentTimeMillis()
+        val firestore = db ?: return DefaultDbPreflightResult(
+            passed = false,
+            isBillingRequired = false,
+            databaseId = dbId,
+            errorCode = "UNAVAILABLE",
+            rawMessage = "Sign in as authorized staff before testing (default) Firestore.",
+            testedAtMs = nowMs
+        )
+        return try {
+            ensureNetworkEnabled()
+            val probeDoc = firestore
+                .collection("migration_status")
+                .document("default_db_write_read_probe")
+            val payload = mapOf(
+                "probeId" to "default_db_write_read_probe",
+                "databaseId" to dbId,
+                "testedAtMs" to nowMs,
+                "deviceName" to deviceName.take(120),
+                "deviceRole" to if (isTablet) "TABLET" else "PHONE",
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            // 1 write
+            withTimeout(15_000L) {
+                probeDoc.set(payload, SetOptions.merge()).await()
+            }
+            QuotaCircuitBreaker.recordBackgroundWrites(appContext, 1)
+
+            // 1 server read
+            val snap = withTimeout(15_000L) {
+                probeDoc.getDocumentTracked(
+                    context = appContext,
+                    targetLabel = "migration_status/default_db_write_read_probe",
+                    source = Source.SERVER
+                )
+            }
+            val confirmedTs = snap.getLong("testedAtMs") ?: 0L
+            if (!snap.exists() || confirmedTs != nowMs) {
+                DefaultDbPreflightResult(
+                    passed = false,
+                    isBillingRequired = false,
+                    databaseId = dbId,
+                    errorCode = "DATA_MISMATCH",
+                    rawMessage = "Write/read probe verification mismatch on $dbId (exists=${snap.exists()}, testedAtMs=$confirmedTs, expected=$nowMs).",
+                    testedAtMs = nowMs
+                )
+            } else {
+                DefaultDbPreflightResult(
+                    passed = true,
+                    isBillingRequired = false,
+                    databaseId = dbId,
+                    errorCode = "OK",
+                    rawMessage = "1 write and 1 server read succeeded on $dbId.",
+                    testedAtMs = nowMs
+                )
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            val raw = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            val code = (e as? FirebaseFirestoreException)?.code?.name
+                ?: com.example.util.FirestoreSyncErrorHelper.buildRawErrorDetails(
+                    error = e,
+                    fallbackMessage = raw,
+                    collectionName = "migration_status",
+                    operation = "preflight_probe"
+                ).errorCode
+            val billing = DefaultDbPreflightResult.isBillingErrorMessage(code, raw)
+            if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
+                QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
+            }
+            DataSyncManager.recordError(
+                errorMsg = raw,
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "migration_status",
+                operation = "preflight_probe"
+            )
+            DefaultDbPreflightResult(
+                passed = false,
+                isBillingRequired = billing,
+                databaseId = dbId,
+                errorCode = code,
+                rawMessage = raw,
+                testedAtMs = nowMs
+            )
         }
     }
 

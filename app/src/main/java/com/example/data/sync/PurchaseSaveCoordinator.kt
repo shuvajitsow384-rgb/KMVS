@@ -47,6 +47,7 @@ data class PurchaseUpdateOutcome(
     val upsertedLedgerEntries: List<LedgerEntry>,
     val deletedLedgerEntries: List<LedgerEntry>,
     val updatedSuppliers: List<Supplier>,
+    val cashLedgerEntries: List<com.example.data.model.CashLedgerEntry> = emptyList(),
     val roomTxMs: Long = 0L,
     val totalMs: Long = 0L
 )
@@ -175,6 +176,11 @@ object PurchaseSaveCoordinator {
                         mrp = updatedMrp,
                         sellingPrice = updatedSellingPrice,
                         expiryDate = updatedExpiry,
+                        lowStockDismissed = com.example.util.LowStockAlertPolicy.resolveDismissedAfterStockOrThreshold(
+                            existingDismissed = currentProd.lowStockDismissed,
+                            newStock = newStock,
+                            threshold = currentProd.lowStockThreshold
+                        ),
                         needsSync = true
                     )
                     workingProductsById[pid] = updatedProd
@@ -290,7 +296,8 @@ object PurchaseSaveCoordinator {
         purchase: Purchase,
         items: List<PurchaseItem>,
         priceUpdates: Map<String, ProductPriceUpdate> = emptyMap(),
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        onReconcileCashLedgerInTx: (suspend (updatedPurchase: Purchase) -> List<com.example.data.model.CashLedgerEntry>)? = null
     ): PurchaseUpdateOutcome {
         val totalStartNs = System.nanoTime()
         val cleanPurchaseId = purchase.id.trim()
@@ -313,6 +320,7 @@ object PurchaseSaveCoordinator {
                     priceUpdates = priceUpdates,
                     nowMs = nowMs
                 )
+                val fallbackCashEntries = onReconcileCashLedgerInTx?.invoke(saveOut.purchase).orEmpty()
                 return@runInTransaction PurchaseUpdateOutcome(
                     purchase = saveOut.purchase,
                     items = saveOut.items,
@@ -323,7 +331,8 @@ object PurchaseSaveCoordinator {
                     deletedPurchaseItemIds = emptyList(),
                     upsertedLedgerEntries = saveOut.ledgerEntries,
                     deletedLedgerEntries = emptyList(),
-                    updatedSuppliers = listOfNotNull(saveOut.updatedSupplier)
+                    updatedSuppliers = listOfNotNull(saveOut.updatedSupplier),
+                    cashLedgerEntries = fallbackCashEntries
                 )
             }
 
@@ -409,12 +418,22 @@ object PurchaseSaveCoordinator {
                         mrp = updatedMrp,
                         sellingPrice = updatedSelling,
                         expiryDate = resolvedExpiry,
+                        lowStockDismissed = com.example.util.LowStockAlertPolicy.resolveDismissedAfterStockOrThreshold(
+                            existingDismissed = currentProd.lowStockDismissed,
+                            newStock = updatedStock,
+                            threshold = currentProd.lowStockThreshold
+                        ),
                         needsSync = true
                     )
                 } else if (deltaQty.compareTo(BigDecimal.ZERO) != 0) {
                     // Product removed from bill -> only reverse its stock contribution
                     workingProductsById[pid] = currentProd.copy(
                         currentStock = updatedStock,
+                        lowStockDismissed = com.example.util.LowStockAlertPolicy.resolveDismissedAfterStockOrThreshold(
+                            existingDismissed = currentProd.lowStockDismissed,
+                            newStock = updatedStock,
+                            threshold = currentProd.lowStockThreshold
+                        ),
                         needsSync = true
                     )
                 }
@@ -559,6 +578,8 @@ object PurchaseSaveCoordinator {
                 updatedSuppliers.add(supWithBal)
             }
 
+            val reconciledCashEntries = onReconcileCashLedgerInTx?.invoke(localPurchase).orEmpty()
+
             PurchaseUpdateOutcome(
                 purchase = localPurchase,
                 items = normalizedItems,
@@ -569,7 +590,8 @@ object PurchaseSaveCoordinator {
                 deletedPurchaseItemIds = deletedPurchaseItemIds,
                 upsertedLedgerEntries = upsertedLedgerEntries,
                 deletedLedgerEntries = deletedLedgerEntries,
-                updatedSuppliers = updatedSuppliers
+                updatedSuppliers = updatedSuppliers,
+                cashLedgerEntries = reconciledCashEntries
             )
         }
 

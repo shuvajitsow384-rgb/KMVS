@@ -488,4 +488,98 @@ class SupplierKhataHelperTest {
         val details = SupplierKhataHelper.buildStandalonePaymentDetails(standalonePay2, secondCleared)
         assertEquals("Bank Transfer", details.paymentMode)
     }
+
+    @Test
+    fun computeLiveSupplierBalance_matchesDetailAndListAndHandlesAdvanceAndDueAdded() {
+        val suri = Supplier(
+            id = "sup_suri_egg",
+            name = "Suri egg wholesale",
+            phone = "9876543210",
+            balance = -10.0 // stale stored balance before live recalculation
+        )
+        val advanceOnly = Supplier(
+            id = "sup_adv",
+            name = "Advance Supplier",
+            balance = 50.0 // stale stored balance
+        )
+        val noEntries = Supplier(
+            id = "sup_empty",
+            name = "No Ledger Supplier",
+            balance = 125.5
+        )
+        val entries = listOf(
+            LedgerEntry(
+                id = "e_pay_10",
+                partyType = "SUPPLIER",
+                partyId = suri.id,
+                partyName = suri.name,
+                type = "PAYMENT_MADE",
+                amount = 10.0,
+                datetime = 1_000L,
+                note = "Payment made via CASH"
+            ),
+            LedgerEntry(
+                id = "e_due_10",
+                partyType = "SUPPLIER",
+                partyId = suri.id,
+                partyName = suri.name,
+                type = "CREDIT_TAKEN",
+                amount = 10.0,
+                datetime = 2_000L,
+                note = "Supplier Due Added"
+            ),
+            LedgerEntry(
+                id = "e_deleted_ignored",
+                partyType = "SUPPLIER",
+                partyId = suri.id,
+                partyName = suri.name,
+                type = "CREDIT_TAKEN",
+                amount = 500.0,
+                datetime = 3_000L,
+                isDeleted = true
+            ),
+            LedgerEntry(
+                id = "e_adv_pay",
+                partyType = "SUPPLIER",
+                partyId = advanceOnly.id,
+                partyName = advanceOnly.name,
+                type = "PAYMENT_MADE",
+                amount = 10.0,
+                datetime = 1_500L
+            ),
+            // Legacy entry with blank partyId matched by name
+            LedgerEntry(
+                id = "e_legacy_name",
+                partyType = "SUPPLIER",
+                partyId = "",
+                partyName = "  suri egg wholesale ",
+                type = "CREDIT_TAKEN",
+                amount = 20.0,
+                datetime = 4_000L
+            )
+        )
+
+        // With legacy entry removed, Suri egg wholesale settles to exact 0.00
+        val entriesWithoutLegacy = entries.filterNot { it.id == "e_legacy_name" }
+        assertEquals(0.0, SupplierKhataHelper.computeLiveSupplierBalance(suri, entriesWithoutLegacy), 0.0)
+        val batchSettled = SupplierKhataHelper.computeLiveSupplierBalances(
+            listOf(suri, advanceOnly, noEntries),
+            entriesWithoutLegacy
+        )
+        assertEquals(0.0, batchSettled[suri.id]!!, 0.0)
+        assertEquals(-10.0, batchSettled[advanceOnly.id]!!, 0.0)
+        assertEquals(125.5, batchSettled[noEntries.id]!!, 0.0)
+
+        // With legacy blank-partyId entry included, single and batch functions still match exactly
+        val expectedWithLegacy = 20.0
+        assertEquals(expectedWithLegacy, SupplierKhataHelper.computeLiveSupplierBalance(suri, entries), 0.0)
+        val batchWithLegacy = SupplierKhataHelper.computeLiveSupplierBalances(listOf(suri), entries)
+        assertEquals(expectedWithLegacy, batchWithLegacy[suri.id]!!, 0.0)
+
+        // Display formatting never shows "₹-X"
+        assertEquals("Advance ₹10.00", SupplierKhataHelper.formatSupplierBalanceDisplay(-10.0))
+        assertEquals("₹0.00", SupplierKhataHelper.formatSupplierBalanceDisplay(0.0))
+        assertEquals("₹0.00", SupplierKhataHelper.formatSupplierBalanceDisplay(-0.001))
+        assertEquals("₹250.00", SupplierKhataHelper.formatSupplierBalanceDisplay(250.0))
+    }
 }

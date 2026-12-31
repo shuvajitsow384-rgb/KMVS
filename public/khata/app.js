@@ -1,6 +1,7 @@
 import { collection, doc, serverTimestamp, setDoc } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
-import { db } from "/khata/firebase-config.js";
+import { db, restConfig } from "/khata/firebase-config.js";
 import { initReadCounterDebugFooter, trackedGetDoc, trackedGetDocs } from "/shop/firestore-reads.js";
+import { fetchCollectionWithRestFallback, fetchDocWithRestFallback } from "/shared/firestore-rest.js";
 import { bindThemeToggleButton, initSharedTheme, loadSharedLang, saveSharedLang } from "/shared/theme.js";
 import {
   buildSafeUpiUrl, buildSingleBillWhatsAppText, buildStandaloneKhataWhatsAppText,
@@ -951,7 +952,14 @@ async function loadKhataPage() {
   $("invalidView").classList.add("hidden");
   $("loadingView").classList.remove("hidden");
   try {
-    const shareSnap = await trackedGetDoc(doc(db, "shareLinks", token), "shareLinks");
+    const shareSnap = await fetchDocWithRestFallback({
+      sdkFetch: () => trackedGetDoc(doc(db, "shareLinks", token), "shareLinks"),
+      restConfig,
+      pathSegments: ["shareLinks", token],
+      label: "Khata share link",
+      sdkTimeoutMs: 7000,
+      restTimeoutMs: 9000
+    });
     if (!shareSnap.exists()) { showInvalidLink(`shareLinks/${token} not found.`, false); return; }
     const linkData = shareSnap.data() || {};
     const revoked = linkData.revoked === true || linkData.active === false || String(linkData.status || "").toLowerCase() === "revoked";
@@ -966,8 +974,29 @@ async function loadKhataPage() {
     renderLastClaimNotes();
     updatePaidButtonCooldownUi();
 
-    const storeSnap = await trackedGetDoc(doc(db, "store_settings", "main_store_profile"), "store_settings");
-    if (storeSnap.exists()) {
+    const storeSnapPromise = fetchDocWithRestFallback({
+      sdkFetch: () => trackedGetDoc(doc(db, "store_settings", "main_store_profile"), "store_settings"),
+      restConfig,
+      pathSegments: ["store_settings", "main_store_profile"],
+      label: "Store profile",
+      sdkTimeoutMs: 6000,
+      restTimeoutMs: 8000
+    }).catch(() => null);
+
+    const snapshotPromise = fetchCollectionWithRestFallback({
+      sdkFetch: () => trackedGetDocs(
+        collection(db, "customers", customerId, "public_ledger"),
+        "customers/public_ledger"
+      ),
+      restConfig,
+      collectionPathSegments: ["customers", customerId, "public_ledger"],
+      label: "Khata ledger",
+      sdkTimeoutMs: 8000,
+      restTimeoutMs: 12000
+    });
+
+    const [storeSnap, snapshot] = await Promise.all([storeSnapPromise, snapshotPromise]);
+    if (storeSnap && storeSnap.exists()) {
       const s = storeSnap.data() || {};
       state.storeName = String(s.storeName || s.store_name || s.shopName || s.name || "KMVS").trim() || "KMVS";
       state.storePhone = String(s.phone || s.storePhone || s.shopPhone || s.mobile || "").trim();
@@ -975,11 +1004,7 @@ async function loadKhataPage() {
     }
     state.customerName = String(linkData.customerName || "").trim();
 
-    const snapshot = await trackedGetDocs(
-      collection(db, "customers", customerId, "public_ledger"),
-      "customers/public_ledger"
-    );
-    const rawEntries = snapshot.docs.map((d) => {
+    const rawEntries = (snapshot.docs || []).map((d) => {
       const data = d.data() || {};
       return {
         id: String(data.id || d.id), partyType: String(data.partyType || "CUSTOMER"),

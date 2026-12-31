@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -63,6 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -76,6 +78,7 @@ import com.example.data.model.Shop2Payment
 import com.example.data.model.Shop2ShortageItem
 import com.example.data.model.StockTransfer
 import com.example.ui.components.BarcodeScannerDialog
+import com.example.ui.components.TransferProductQuantityModal
 import com.example.ui.theme.adaptiveBodySize
 import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
@@ -87,6 +90,8 @@ import com.example.util.StockOutAccountingHelper
 import com.example.util.StockTransferEngine
 import com.example.util.StockTransferItemLine
 import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.floor
 import kotlin.math.min
 
 private data class DraftLineInput(
@@ -94,8 +99,12 @@ private data class DraftLineInput(
     val productId: String,
     val productName: String,
     val unitType: String,
+    val baseUnitType: String = "",
+    val unitMultiplier: Double = 1.0,
     val qtyText: String,
-    val priceText: String
+    val priceText: String,
+    val originalUnitPrice: Double = 0.0,
+    val priceEdited: Boolean = false
 )
 
 @Composable
@@ -107,12 +116,15 @@ fun NewStockTransferDialog(
     onDismiss: () -> Unit,
     onSendTransfer: (transferId: String, lines: List<StockTransferItemLine>, note: String) -> Unit
 ) {
+    val context = LocalContext.current
     val appColors = MaterialTheme.appColors
     val isTablet = isTabletWidth()
     val draftTransferId = remember { UUID.randomUUID().toString() }
 
     var searchQuery by remember { mutableStateOf("") }
     var showBarcodeScanner by remember { mutableStateOf(false) }
+    var modalProduct by remember { mutableStateOf<Product?>(null) }
+    var modalSuggestedUnit by remember { mutableStateOf<String?>(null) }
     var noteText by remember { mutableStateOf("") }
     var phonePaneTab by remember { mutableIntStateOf(0) } // 0 = Add Items, 1 = Transfer Cart
     val draftInputs = remember { androidx.compose.runtime.mutableStateListOf<DraftLineInput>() }
@@ -134,47 +146,45 @@ fun NewStockTransferDialog(
         }
     }
 
-    fun addOrIncrementProduct(product: Product) {
+    fun openQuantityModal(product: Product, suggestedUnit: String? = null) {
         if (product.currentStock <= 0.0005) return
-        val existingIdx = draftInputs.indexOfFirst { it.productId == product.id }
-        val allowDecimal = StockOutAccountingHelper.allowsDecimalQuantity(product.unitType)
-        if (existingIdx >= 0) {
-            val current = draftInputs[existingIdx]
-            val curQty = current.qtyText.toDoubleOrNull() ?: 0.0
-            val step = if (allowDecimal) 0.5 else 1.0
-            val nextQty = StockTransferEngine.roundQty(min(curQty + step, product.currentStock))
-            draftInputs[existingIdx] = current.copy(
-                qtyText = StockOutAccountingHelper.formatCleanQty(nextQty)
-            )
-        } else {
-            val initialQty = if (product.currentStock >= 1.0) 1.0 else StockTransferEngine.roundQty(product.currentStock)
-            draftInputs.add(
-                DraftLineInput(
-                    lineId = "line_${UUID.randomUUID().toString().take(8)}",
-                    productId = product.id,
-                    productName = product.nameEn.ifBlank { product.nameBn }.ifBlank { "Product" },
-                    unitType = product.unitType.ifBlank { "pcs" },
-                    qtyText = StockOutAccountingHelper.formatCleanQty(initialQty),
-                    priceText = StockTransferEngine.formatRupees(product.costPrice.coerceAtLeast(0.0))
-                )
-            )
-        }
+        modalProduct = product
+        modalSuggestedUnit = suggestedUnit
+    }
+
+    val draftLineByProductId = remember(draftInputs.toList()) {
+        draftInputs.associateBy { it.productId }
     }
 
     val draftLines = remember(draftInputs.toList(), productsById) {
         draftInputs.map { item ->
+            val prod = productsById[item.productId]
             val qty = item.qtyText.toDoubleOrNull() ?: 0.0
-            val unitPrice = item.priceText.toDoubleOrNull() ?: -1.0
+            val unitPrice = if (!item.priceEdited) {
+                item.originalUnitPrice
+            } else {
+                item.priceText.toDoubleOrNull() ?: -1.0
+            }
+            val baseUnit = item.baseUnitType.trim()
+                .ifBlank { prod?.unitType?.trim().orEmpty() }
+                .ifBlank { item.unitType }
+            val mult = StockTransferEngine.preserveMultiplier(item.unitMultiplier)
+            val baseQty = StockTransferEngine.calculateBaseQty(qty.coerceAtLeast(0.0), mult)
             StockTransferItemLine(
                 lineId = item.lineId,
                 productId = item.productId,
                 productName = item.productName,
                 unitType = item.unitType,
+                baseUnitType = baseUnit,
+                unitMultiplier = mult,
                 sentQty = qty,
                 receivedQty = qty,
                 shortQty = 0.0,
+                baseSentQty = baseQty,
+                baseReceivedQty = baseQty,
+                baseShortQty = 0.0,
                 unitPrice = unitPrice,
-                sentTotal = StockTransferEngine.roundMoney(qty.coerceAtLeast(0.0) * unitPrice.coerceAtLeast(0.0))
+                sentTotal = StockTransferEngine.calculateLineTotal(qty.coerceAtLeast(0.0), unitPrice.coerceAtLeast(0.0))
             )
         }
     }
@@ -194,12 +204,71 @@ fun NewStockTransferDialog(
             onBarcodeScanned = { scanned ->
                 val match = HardwareScannerManager.findProductByBarcode(activeProducts, scanned)
                 if (match != null && match.product.currentStock > 0.0005) {
-                    addOrIncrementProduct(match.product)
-                    if (!isTablet) phonePaneTab = 1
+                    openQuantityModal(match.product, suggestedUnit = match.unitType)
                 } else {
                     searchQuery = scanned
                 }
                 showBarcodeScanner = false
+            }
+        )
+    }
+
+    modalProduct?.let { targetProduct ->
+        val existingIdx = draftInputs.indexOfFirst { it.productId == targetProduct.id }
+        val existingLine = if (existingIdx >= 0) draftInputs[existingIdx] else null
+        val existingQty = existingLine?.qtyText?.toDoubleOrNull()?.takeIf { it > 0.0 }
+        val customEditedPrice = if (existingLine != null && existingLine.priceEdited) {
+            existingLine.priceText.toDoubleOrNull()?.takeIf { it >= 0.0 }
+        } else null
+
+        TransferProductQuantityModal(
+            product = targetProduct,
+            initialUnit = existingLine?.unitType ?: modalSuggestedUnit,
+            initialQty = existingQty,
+            customSameUnitPrice = customEditedPrice,
+            isEditing = existingLine != null,
+            isBn = isBn,
+            onDismissRequest = {
+                modalProduct = null
+                modalSuggestedUnit = null
+            },
+            onConfirm = { unitType, baseUnitType, unitMultiplier, qty, unitCostPrice, keepPriceEdited ->
+                val cleanPrice = StockTransferEngine.preserveUnitPrice(unitCostPrice)
+                val qtyStr = StockOutAccountingHelper.formatCleanQty(qty)
+                val priceStr = StockTransferEngine.formatUnitPrice(cleanPrice)
+                if (existingIdx >= 0 && existingLine != null) {
+                    draftInputs[existingIdx] = existingLine.copy(
+                        unitType = unitType,
+                        baseUnitType = baseUnitType,
+                        unitMultiplier = unitMultiplier,
+                        qtyText = qtyStr,
+                        priceText = priceStr,
+                        originalUnitPrice = if (keepPriceEdited) existingLine.originalUnitPrice else cleanPrice,
+                        priceEdited = keepPriceEdited
+                    )
+                } else {
+                    draftInputs.add(
+                        DraftLineInput(
+                            lineId = "line_${UUID.randomUUID().toString().take(8)}",
+                            productId = targetProduct.id,
+                            productName = targetProduct.nameEn.ifBlank { targetProduct.nameBn }.ifBlank { "Product" },
+                            unitType = unitType,
+                            baseUnitType = baseUnitType,
+                            unitMultiplier = unitMultiplier,
+                            qtyText = qtyStr,
+                            priceText = priceStr,
+                            originalUnitPrice = cleanPrice,
+                            priceEdited = false
+                        )
+                    )
+                }
+                modalProduct = null
+                modalSuggestedUnit = null
+                Toast.makeText(
+                    context,
+                    if (isBn) "যোগ করা হয়েছে" else "Added",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
         )
     }
@@ -314,10 +383,9 @@ fun NewStockTransferDialog(
                                     onSearchChange = { searchQuery = it },
                                     onScanClick = { showBarcodeScanner = true },
                                     products = filteredProducts,
-                                    draftQtyByProductId = draftLines.groupBy { it.productId }
-                                        .mapValues { (_, list) -> list.sumOf { it.sentQty } },
+                                    draftLineByProductId = draftLineByProductId,
                                     isBn = isBn,
-                                    onPickProduct = ::addOrIncrementProduct
+                                    onPickProduct = { prod -> openQuantityModal(prod) }
                                 )
                             }
                             // Right: Cart & summary
@@ -344,10 +412,9 @@ fun NewStockTransferDialog(
                                     onSearchChange = { searchQuery = it },
                                     onScanClick = { showBarcodeScanner = true },
                                     products = filteredProducts,
-                                    draftQtyByProductId = draftLines.groupBy { it.productId }
-                                        .mapValues { (_, list) -> list.sumOf { it.sentQty } },
+                                    draftLineByProductId = draftLineByProductId,
                                     isBn = isBn,
-                                    onPickProduct = ::addOrIncrementProduct
+                                    onPickProduct = { prod -> openQuantityModal(prod) }
                                 )
                             } else {
                                 TransferDraftCartPane(
@@ -452,7 +519,7 @@ private fun TransferProductPickerPane(
     onSearchChange: (String) -> Unit,
     onScanClick: () -> Unit,
     products: List<Product>,
-    draftQtyByProductId: Map<String, Double>,
+    draftLineByProductId: Map<String, DraftLineInput>,
     isBn: Boolean,
     onPickProduct: (Product) -> Unit
 ) {
@@ -494,7 +561,7 @@ private fun TransferProductPickerPane(
         ) {
             items(products, key = { it.id }) { prod ->
                 val inStock = prod.currentStock > 0.0005
-                val alreadyInDraft = draftQtyByProductId[prod.id] ?: 0.0
+                val existingDraft = draftLineByProductId[prod.id]
                 val displayName = prod.nameEn.ifBlank { prod.nameBn }.ifBlank { "Product" }
                 val stockText = "${StockOutAccountingHelper.formatCleanQty(prod.currentStock)} ${prod.unitType}"
                 Card(
@@ -507,7 +574,7 @@ private fun TransferProductPickerPane(
                     ),
                     border = BorderStroke(
                         1.dp,
-                        if (alreadyInDraft > 0.0) appColors.navyPrimary.copy(alpha = 0.6f) else appColors.cardBorder
+                        if (existingDraft != null) appColors.navyPrimary.copy(alpha = 0.6f) else appColors.cardBorder
                     )
                 ) {
                     Row(
@@ -527,19 +594,27 @@ private fun TransferProductPickerPane(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "${if (isBn) "স্টক:" else "Stock:"} $stockText • ${if (isBn) "ক্রয়মূল্য:" else "Cost:"} ₹${StockTransferEngine.formatRupees(prod.costPrice)}",
+                                text = "${if (isBn) "স্টক:" else "Stock:"} $stockText • ${if (isBn) "ক্রয়মূল্য:" else "Cost:"} ₹${StockTransferEngine.formatUnitPrice(prod.costPrice)}",
                                 fontSize = 12.sp,
                                 color = if (inStock) appColors.textSecondary else appColors.dangerAccent
                             )
                         }
                         Spacer(modifier = Modifier.width(8.dp))
-                        if (alreadyInDraft > 0.0) {
+                        if (existingDraft != null) {
+                            val draftQty = (existingDraft.qtyText.toDoubleOrNull() ?: 0.0).coerceAtLeast(0.0)
+                            val draftBaseUnit = existingDraft.baseUnitType.ifBlank { prod.unitType.ifBlank { "pcs" } }
+                            val qtyBadge = StockTransferEngine.formatQtyWithBase(
+                                qty = draftQty,
+                                unitType = existingDraft.unitType,
+                                unitMultiplier = existingDraft.unitMultiplier,
+                                baseUnitType = draftBaseUnit
+                            )
                             Surface(
                                 color = appColors.bottomBarSelectedPill,
                                 shape = RoundedCornerShape(8.dp)
                             ) {
                                 Text(
-                                    text = "+${StockOutAccountingHelper.formatCleanQty(alreadyInDraft)} ${prod.unitType}",
+                                    text = "+$qtyBadge",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = appColors.navyPrimary,
@@ -599,11 +674,15 @@ private fun TransferDraftCartPane(
                 itemsIndexed(draftInputs, key = { _, entry -> entry.lineId }) { idx, item ->
                     val prod = productsById[item.productId]
                     val maxStock = prod?.currentStock ?: 0.0
+                    val mult = StockTransferEngine.preserveMultiplier(item.unitMultiplier)
+                    val baseUnit = item.baseUnitType.ifBlank { prod?.unitType?.ifBlank { item.unitType } ?: item.unitType }
+                    val baseShort = StockTransferEngine.shortBaseUnitLabel(baseUnit)
                     val allowDecimal = StockOutAccountingHelper.allowsDecimalQuantity(item.unitType)
                     val qtyNum = item.qtyText.toDoubleOrNull() ?: 0.0
-                    val priceNum = item.priceText.toDoubleOrNull() ?: 0.0
-                    val lineTotal = StockTransferEngine.roundMoney(qtyNum.coerceAtLeast(0.0) * priceNum.coerceAtLeast(0.0))
-                    val exceedsStock = qtyNum > maxStock + 1e-4
+                    val baseReq = StockTransferEngine.calculateBaseQty(qtyNum.coerceAtLeast(0.0), mult)
+                    val priceNum = if (!item.priceEdited) item.originalUnitPrice else (item.priceText.toDoubleOrNull() ?: 0.0)
+                    val lineTotal = StockTransferEngine.calculateLineTotal(qtyNum.coerceAtLeast(0.0), priceNum.coerceAtLeast(0.0))
+                    val exceedsStock = baseReq > maxStock + 1e-4
 
                     Card(
                         colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
@@ -628,8 +707,14 @@ private fun TransferDraftCartPane(
                                         fontSize = adaptiveBodySize(14.sp, 15.sp),
                                         color = appColors.textPrimary
                                     )
+                                    val qtySummary = StockTransferEngine.formatQtyWithBase(
+                                        qty = qtyNum.coerceAtLeast(0.0),
+                                        unitType = item.unitType,
+                                        unitMultiplier = mult,
+                                        baseUnitType = baseUnit
+                                    )
                                     Text(
-                                        text = "${if (isBn) "সর্বোচ্চ:" else "Available:"} ${StockOutAccountingHelper.formatCleanQty(maxStock)} ${item.unitType}",
+                                        text = "$qtySummary • ${if (isBn) "স্টক:" else "Available:"} ${StockOutAccountingHelper.formatCleanQty(maxStock)} $baseShort",
                                         fontSize = 11.sp,
                                         color = if (exceedsStock) appColors.dangerAccent else appColors.textSecondary
                                     )
@@ -677,7 +762,13 @@ private fun TransferDraftCartPane(
                                 IconButton(
                                     onClick = {
                                         val step = if (allowDecimal) 0.5 else 1.0
-                                        val next = StockTransferEngine.roundQty(min(qtyNum + step, maxStock))
+                                        val maxInUnit = if (mult > 0.0) maxStock / mult else maxStock
+                                        val cappedMax = if (!allowDecimal) {
+                                            floor(maxInUnit + 1e-4)
+                                        } else {
+                                            StockTransferEngine.roundQty(maxInUnit)
+                                        }
+                                        val next = StockTransferEngine.roundQty(min(qtyNum + step, cappedMax.coerceAtLeast(0.0)))
                                         draftInputs[idx] = item.copy(qtyText = StockOutAccountingHelper.formatCleanQty(next))
                                     }
                                 ) {
@@ -688,7 +779,7 @@ private fun TransferDraftCartPane(
                                 OutlinedTextField(
                                     value = item.priceText,
                                     onValueChange = { raw ->
-                                        draftInputs[idx] = item.copy(priceText = raw)
+                                        draftInputs[idx] = item.copy(priceText = raw, priceEdited = true)
                                     },
                                     label = { Text(if (isBn) "দাম (₹)" else "Rate (₹)", fontSize = 11.sp) },
                                     singleLine = true,
@@ -743,6 +834,7 @@ fun ReceiveStockTransferDialog(
     onDismiss: () -> Unit,
     onConfirmReceive: (
         receivedQtyByLineId: Map<String, Double>,
+        receivedBaseQtyByLineId: Map<String, Double>,
         paymentOption: Shop2ReceivePaymentOption,
         partPayAmount: Double,
         note: String
@@ -759,19 +851,37 @@ fun ReceiveStockTransferDialog(
             lines.forEach { put(it.lineId, StockOutAccountingHelper.formatCleanQty(it.sentQty)) }
         }
     }
+    val receiveInBaseMap = remember(transfer.id) {
+        mutableStateMapOf<String, Boolean>().apply {
+            lines.forEach { put(it.lineId, false) }
+        }
+    }
     var selectedOption by remember { mutableStateOf(Shop2ReceivePaymentOption.CASH) }
     var partAmountText by remember { mutableStateOf("") }
     var noteText by remember { mutableStateOf("") }
 
-    val parsedQtyMap = lines.associate { line ->
+    val parsedQtyMap = mutableMapOf<String, Double>()
+    val parsedBaseQtyMap = mutableMapOf<String, Double>()
+    lines.forEach { line ->
         val raw = qtyTextMap[line.lineId]?.trim()
         val parsed = if (raw.isNullOrEmpty()) 0.0 else (raw.toDoubleOrNull() ?: -1.0)
-        line.lineId to parsed
+        val inBaseMode = line.isMultiUnitLine() && (receiveInBaseMap[line.lineId] == true)
+        if (inBaseMode) {
+            parsedBaseQtyMap[line.lineId] = parsed
+            parsedQtyMap[line.lineId] = if (parsed < 0.0) {
+                parsed
+            } else {
+                StockTransferEngine.roundQty(parsed / line.effectiveUnitMultiplier())
+            }
+        } else {
+            parsedQtyMap[line.lineId] = parsed
+        }
     }
 
     val draftResult = StockTransferEngine.buildReceiveDraftResult(
         transfer = transfer,
-        receivedQtyByLineId = parsedQtyMap
+        receivedQtyByLineId = parsedQtyMap,
+        receivedBaseQtyByLineId = parsedBaseQtyMap
     )
     val settlement = StockTransferEngine.computeAdvanceFirstSettlement(
         billTotal = draftResult.receivedTotalAmount,
@@ -838,12 +948,24 @@ fun ReceiveStockTransferDialog(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         lines.forEach { line ->
-                            val allowDecimal = StockOutAccountingHelper.allowsDecimalQuantity(line.unitType)
+                            val isMultiUnit = line.isMultiUnitLine()
+                            val mult = line.effectiveUnitMultiplier()
+                            val baseUnit = line.effectiveBaseUnitType()
+                            val baseSent = line.effectiveBaseSentQty()
+                            val inBaseMode = isMultiUnit && (receiveInBaseMap[line.lineId] == true)
+                            val activeInputUnit = if (inBaseMode) baseUnit else line.unitType
+                            val maxInputQty = if (inBaseMode) baseSent else line.sentQty
+                            val allowDecimal = StockOutAccountingHelper.allowsDecimalQuantity(activeInputUnit)
                             val rawText = qtyTextMap[line.lineId] ?: ""
                             val curQty = rawText.toDoubleOrNull() ?: 0.0
-                            val shortQty = StockTransferEngine.roundQty((line.sentQty - curQty).coerceAtLeast(0.0))
-                            val recLineTotal = StockTransferEngine.roundMoney(curQty.coerceAtLeast(0.0) * line.unitPrice)
-                            val overSent = curQty > line.sentQty + 1e-4
+                            val curBaseQty = if (inBaseMode) curQty else StockTransferEngine.calculateBaseQty(curQty, mult)
+                            val baseShortQty = StockTransferEngine.roundQty((baseSent - curBaseQty).coerceAtLeast(0.0))
+                            val recLineTotal = if (inBaseMode) {
+                                StockTransferEngine.calculateLineTotalFromBaseQty(curBaseQty.coerceAtLeast(0.0), mult, line.unitPrice)
+                            } else {
+                                StockTransferEngine.calculateLineTotal(curQty.coerceAtLeast(0.0), line.unitPrice)
+                            }
+                            val overSent = curQty > maxInputQty + 1e-4
 
                             Card(
                                 colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
@@ -875,10 +997,46 @@ fun ReceiveStockTransferDialog(
                                         )
                                     }
                                     Text(
-                                        text = "${if (isBn) "পাঠানো:" else "Sent:"} ${StockOutAccountingHelper.formatCleanQty(line.sentQty)} ${line.unitType} × ₹${StockTransferEngine.formatRupees(line.unitPrice)}",
+                                        text = "${if (isBn) "পাঠানো:" else "Sent:"} ${StockTransferEngine.formatLineQtyDisplay(line.sentQty, line, useBaseQty = baseSent)} × ₹${StockTransferEngine.formatUnitPrice(line.unitPrice)}",
                                         fontSize = 12.sp,
                                         color = appColors.textSecondary
                                     )
+                                    if (isMultiUnit) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            FilterChip(
+                                                selected = !inBaseMode,
+                                                onClick = {
+                                                    if (inBaseMode) {
+                                                        val converted = StockTransferEngine.roundQty((curQty / mult).coerceIn(0.0, line.sentQty))
+                                                        receiveInBaseMap[line.lineId] = false
+                                                        qtyTextMap[line.lineId] = StockOutAccountingHelper.formatCleanQty(converted)
+                                                    }
+                                                },
+                                                label = { Text(line.unitType, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                                                modifier = Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("receive_unit_pack_${line.lineId}")
+                                            )
+                                            FilterChip(
+                                                selected = inBaseMode,
+                                                onClick = {
+                                                    if (!inBaseMode) {
+                                                        val converted = StockTransferEngine.calculateBaseQty(curQty.coerceIn(0.0, line.sentQty), mult)
+                                                        receiveInBaseMap[line.lineId] = true
+                                                        qtyTextMap[line.lineId] = StockOutAccountingHelper.formatCleanQty(converted)
+                                                    }
+                                                },
+                                                label = { Text(baseUnit, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                                                modifier = Modifier
+                                                    .heightIn(min = 48.dp)
+                                                    .testTag("receive_unit_base_${line.lineId}")
+                                            )
+                                        }
+                                    }
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -896,17 +1054,19 @@ fun ReceiveStockTransferDialog(
                                         OutlinedTextField(
                                             value = rawText,
                                             onValueChange = { qtyTextMap[line.lineId] = it },
-                                            label = { Text(if (isBn) "প্রাপ্ত (${line.unitType})" else "Received (${line.unitType})", fontSize = 11.sp) },
+                                            label = { Text(if (isBn) "প্রাপ্ত ($activeInputUnit)" else "Received ($activeInputUnit)", fontSize = 11.sp) },
                                             singleLine = true,
                                             keyboardOptions = KeyboardOptions(
                                                 keyboardType = if (allowDecimal) KeyboardType.Decimal else KeyboardType.Number
                                             ),
-                                            modifier = Modifier.weight(1f)
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("receive_qty_input_${line.lineId}")
                                         )
                                         IconButton(
                                             onClick = {
                                                 val step = if (allowDecimal) 0.5 else 1.0
-                                                val next = StockTransferEngine.roundQty(min(curQty + step, line.sentQty))
+                                                val next = StockTransferEngine.roundQty(min(curQty + step, maxInputQty))
                                                 qtyTextMap[line.lineId] = StockOutAccountingHelper.formatCleanQty(next)
                                             }
                                         ) {
@@ -920,9 +1080,16 @@ fun ReceiveStockTransferDialog(
                                             color = appColors.dangerAccent,
                                             fontWeight = FontWeight.SemiBold
                                         )
-                                    } else if (shortQty > 0.0005) {
+                                    } else if (baseShortQty > 0.0005) {
+                                        val sentTotalLine = StockTransferEngine.calculateLineTotal(line.sentQty, line.unitPrice)
+                                        val shortLossAmt = StockTransferEngine.roundMoney((sentTotalLine - recLineTotal).coerceAtLeast(0.0))
+                                        val unitShortQty = if (abs(mult - 1.0) <= 1e-4) baseShortQty else StockTransferEngine.roundQty(baseShortQty / mult)
+                                        val previewShortLine = line.copy(
+                                            shortQty = unitShortQty,
+                                            baseShortQty = baseShortQty
+                                        )
                                         Text(
-                                            text = "${if (isBn) "ঘাটতি/নষ্ট:" else "Short/Damaged:"} ${StockOutAccountingHelper.formatCleanQty(shortQty)} ${line.unitType} (₹${StockTransferEngine.formatRupees(shortQty * line.unitPrice)})",
+                                            text = "${if (isBn) "ঘাটতি/নষ্ট:" else "Short/Damaged:"} ${StockTransferEngine.formatShortQtyLabel(previewShortLine)} (₹${StockTransferEngine.formatRupees(shortLossAmt)})",
                                             fontSize = 11.sp,
                                             color = appColors.warningAccent,
                                             fontWeight = FontWeight.SemiBold
@@ -1077,6 +1244,7 @@ fun ReceiveStockTransferDialog(
                                     onClick = {
                                         onConfirmReceive(
                                             parsedQtyMap,
+                                            parsedBaseQtyMap,
                                             selectedOption,
                                             partAmountText.toDoubleOrNull() ?: 0.0,
                                             noteText.trim()

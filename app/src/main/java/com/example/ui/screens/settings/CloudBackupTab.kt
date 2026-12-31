@@ -88,7 +88,12 @@ import com.example.data.model.Product
 import com.example.data.model.Sale
 import com.example.data.model.Supplier
 import com.example.data.repository.StoreRepository
+import com.example.data.sync.DataSyncManager
 import com.example.data.sync.SyncStatus
+import com.example.ui.components.DefaultDbMigrationProgressCard
+import com.example.ui.components.MissingLocalBillsCard
+import com.example.ui.components.RawFirestoreErrorCard
+import com.example.ui.components.resolveRawSyncErrorDetails
 import com.example.ui.screens.StaffActivityLog
 import com.example.ui.screens.StorePreferences
 import com.example.ui.screens.auth.SignInDiagnosticsDialog
@@ -174,7 +179,21 @@ fun CloudBackupTab(
     onResetTransferWizard: () -> Unit = {},
     isRepairingProducts: Boolean = false,
     recoverableProductsCount: Int = 0,
-    onRepairBlankOrZeroProducts: (onResult: (Result<com.example.util.ProductRecoveryReport>) -> Unit) -> Unit = {}
+    dismissedRecoveryCount: Int = 0,
+    onOpenRecoveryReview: (initialShowDismissed: Boolean) -> Unit = {},
+    onRepairBlankOrZeroProducts: (onResult: (Result<com.example.util.ProductRecoveryReport>) -> Unit) -> Unit = {},
+    defaultDbMigrationProgress: StoreRepository.DefaultDbMigrationProgress = StoreRepository.DefaultDbMigrationProgress(),
+    onResumeDefaultDbMigration: ((onResult: (Result<String>) -> Unit) -> Unit)? = null,
+    onTestDefaultDbWriteRead: ((onResult: (Result<com.example.data.firestore.DefaultDbPreflightResult>) -> Unit) -> Unit)? = null,
+    onExportFullLocalDatabaseToUri: ((android.net.Uri, onResult: (Result<com.example.util.FullLocalExportSummary>) -> Unit) -> Unit)? = null,
+    isExportingFullLocalDb: Boolean = false,
+    missingBillsReport: com.example.data.sync.MissingSalesReconciler.MissingBillsReport =
+        com.example.data.sync.MissingSalesReconciler.MissingBillsReport(),
+    isCheckingMissingBills: Boolean = false,
+    onCheckMissingBills: ((onResult: (Result<com.example.data.sync.MissingSalesReconciler.MissingBillsReport>) -> Unit) -> Unit)? = null,
+    onUploadMissingBills: ((List<String>, onResult: (Result<String>) -> Unit) -> Unit)? = null,
+    onCheckTabletMigrationStatus: ((onResult: (Result<Boolean>) -> Unit) -> Unit)? = null,
+    onUnlockPhoneAfterTabletMigration: ((onResult: (Result<String>) -> Unit) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -233,8 +252,28 @@ fun CloudBackupTab(
                         Toast.LENGTH_SHORT
                     ).show()
                 } catch (e: Exception) {
-                    Toast.makeText(context, "Backup failed: ${e.message}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(context, e.message ?: "Export failed", Toast.LENGTH_LONG).show()
                 }
+            }
+        }
+    }
+
+    val exportFullLocalDbLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            onExportFullLocalDatabaseToUri?.invoke(uri) { res ->
+                val msg = res.fold(
+                    onSuccess = { summary ->
+                        if (isBn) {
+                            "সম্পূর্ণ লোকাল ডাটাবেজ সেভ হয়েছে: ${summary.tableCount}টি টেবিল, ${summary.totalRecords}টি রেকর্ড"
+                        } else {
+                            "Full local database saved: ${summary.totalRecords} records across ${summary.tableCount} tables"
+                        }
+                    },
+                    onFailure = { it.message ?: if (isBn) "ডাটাবেজ এক্সপোর্ট ব্যর্থ হয়েছে" else "Full local DB export failed" }
+                )
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -442,6 +481,10 @@ fun CloudBackupTab(
                             val quotaState by QuotaCircuitBreaker.state.collectAsState()
                             val telemetryState by FirestoreReadTelemetry.state.collectAsState()
                             val activeProjectId = remember { FirestoreProvider.getConnectedProjectId() }
+                            val activeDatabaseId = remember { FirestoreProvider.resolveDatabaseId(context) }
+                            val activeDatabaseLabel = remember(isBn, activeDatabaseId) {
+                                FirestoreProvider.formatDatabaseBadgeLabel(activeDatabaseId, isBn)
+                            }
 
                             Surface(
                                 shape = RoundedCornerShape(10.dp),
@@ -459,7 +502,7 @@ fun CloudBackupTab(
                                             color = SettingsPalette.TextSecondary
                                         )
                                         Text(
-                                            text = activeProjectId,
+                                            text = "$activeProjectId • $activeDatabaseLabel",
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.Bold,
                                             color = SettingsPalette.TextPrimary
@@ -736,35 +779,154 @@ fun CloudBackupTab(
                                 }
                             }
 
-                            val friendlyErr = remember(lastError, isBn) {
-                                lastError?.takeIf { it.isNotBlank() }?.let {
-                                    FirestoreSyncErrorHelper.classifyMessage(it)
-                                }?.takeUnless { it.isCancellation }?.message(isBn)
-                            }
-                            if (!friendlyErr.isNullOrBlank() && !quotaState.isQuotaPaused) {
+                            val observedErrorDetails by DataSyncManager.lastErrorDetails.collectAsState()
+                            val rawBackupErrorDetails = resolveRawSyncErrorDetails(
+                                lastError = lastError,
+                                explicitDetails = observedErrorDetails
+                            )
+                            if (rawBackupErrorDetails != null && !quotaState.isQuotaPaused) {
                                 Spacer(modifier = Modifier.height(10.dp))
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = SettingsPalette.MaroonSoftBg,
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Text(
-                                            text = friendlyErr,
-                                            fontSize = 11.5.sp,
-                                            lineHeight = 16.sp,
-                                            color = SettingsPalette.Maroon,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        TextButton(onClick = onClearSyncError) {
-                                            Text(if (isBn) "পরিষ্কার" else "Dismiss", fontSize = 11.sp)
+                                RawFirestoreErrorCard(
+                                    details = rawBackupErrorDetails,
+                                    projectId = activeProjectId,
+                                    databaseId = FirestoreProvider.resolveDatabaseId(context),
+                                    isBn = isBn,
+                                    onClearError = onClearSyncError
+                                )
+                            }
+
+                            if (defaultDbMigrationProgress.isMigrationPending ||
+                                defaultDbMigrationProgress.isUploading ||
+                                defaultDbMigrationProgress.isPreflightRunning ||
+                                defaultDbMigrationProgress.isBillingRequired ||
+                                (defaultDbMigrationProgress.isTabletDevice &&
+                                    defaultDbMigrationProgress.totalRecords > 0 &&
+                                    defaultDbMigrationProgress.remainingRecords > 0)
+                            ) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                DefaultDbMigrationProgressCard(
+                                    progress = defaultDbMigrationProgress,
+                                    isBn = isBn,
+                                    isBusy = isDirectionalSyncBusy,
+                                    onStartOrResume = onResumeDefaultDbMigration?.let { resumeFn ->
+                                        {
+                                            resumeFn { res ->
+                                                val msg = res.fold(
+                                                    onSuccess = { it },
+                                                    onFailure = { it.message ?: if (isBn) "আপলোড ব্যর্থ হয়েছে" else "Upload failed" }
+                                                )
+                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    },
+                                    onTestDefaultDbWriteRead = onTestDefaultDbWriteRead?.let { testFn ->
+                                        {
+                                            testFn { res ->
+                                                val msg = res.fold(
+                                                    onSuccess = { probe ->
+                                                        if (isBn) {
+                                                            "${probe.databaseId} এ ১টি রাইট ও ১টি রিড সফল হয়েছে"
+                                                        } else {
+                                                            "1 write & 1 read succeeded on ${probe.databaseId}"
+                                                        }
+                                                    },
+                                                    onFailure = { it.message ?: if (isBn) "পরীক্ষা ব্যর্থ হয়েছে" else "Preflight test failed" }
+                                                )
+                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    },
+                                    onExportFullLocalDatabaseToUri = onExportFullLocalDatabaseToUri?.let { exportFn ->
+                                        { uri ->
+                                            exportFn(uri) { res ->
+                                                val msg = res.fold(
+                                                    onSuccess = { summary ->
+                                                        if (isBn) {
+                                                            "সম্পূর্ণ লোকাল ডাটাবেজ সেভ হয়েছে: ${summary.tableCount}টি টেবিল, ${summary.totalRecords}টি রেকর্ড"
+                                                        } else {
+                                                            "Full local database saved: ${summary.totalRecords} records across ${summary.tableCount} tables"
+                                                        }
+                                                    },
+                                                    onFailure = { it.message ?: if (isBn) "এক্সপোর্ট ব্যর্থ হয়েছে" else "Full local DB export failed" }
+                                                )
+                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    },
+                                    onCheckTabletStatus = onCheckTabletMigrationStatus?.let { checkFn ->
+                                        {
+                                            checkFn { res ->
+                                                val msg = res.fold(
+                                                    onSuccess = { unlocked ->
+                                                        if (unlocked) {
+                                                            if (isBn) "ট্যাবলেট মাইগ্রেশন নিশ্চিত হয়েছে! ফোন আনলক হয়েছে।" else "Tablet migration confirmed! Phone unlocked safely."
+                                                        } else {
+                                                            if (isBn) "ট্যাবলেট ফ্ল্যাগ এখনো পাওয়া যায়নি। ট্যাবলেটে Sync Now চাপুন অথবা ফোন আনলক করুন।" else "Tablet completion flag not found yet. Tap Sync Now on tablet or Unlock Phone."
+                                                        }
+                                                    },
+                                                    onFailure = { it.message ?: if (isBn) "স্ট্যাটাস যাচাই ব্যর্থ হয়েছে" else "Status check failed" }
+                                                )
+                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    },
+                                    onUnlockPhoneAfterTabletMigration = onUnlockPhoneAfterTabletMigration?.let { unlockFn ->
+                                        {
+                                            unlockFn { res ->
+                                                val msg = res.fold(
+                                                    onSuccess = { it },
+                                                    onFailure = { it.message ?: if (isBn) "ফোন আনলক ব্যর্থ হয়েছে" else "Unlock failed" }
+                                                )
+                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    },
+                                    isExportingLocalDb = isExportingFullLocalDb,
+                                    storeName = storeName
+                                )
+                            }
+
+                            if (missingBillsReport.totalMissingCount > 0 ||
+                                missingBillsReport.isCloudComparisonDone ||
+                                !defaultDbMigrationProgress.isTabletDevice
+                            ) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                MissingLocalBillsCard(
+                                    report = missingBillsReport,
+                                    isPhoneDownloadOnly = !defaultDbMigrationProgress.isTabletDevice &&
+                                        defaultDbMigrationProgress.isMigrationPending,
+                                    isChecking = isCheckingMissingBills,
+                                    isUploading = isDirectionalSyncBusy,
+                                    isBn = isBn,
+                                    onCheckNow = onCheckMissingBills?.let { checkFn ->
+                                        {
+                                            checkFn { res ->
+                                                val msg = res.fold(
+                                                    onSuccess = { rep ->
+                                                        if (rep.totalMissingCount == 0) {
+                                                            if (isBn) "গতকাল ও আজকের সব বিল ক্লাউডের সাথে মিলেছে" else "All local bills match (default) cloud"
+                                                        } else {
+                                                            if (isBn) "${rep.totalMissingCount}টি বিল ক্লাউডে বাকি আছে" else "Found ${rep.totalMissingCount} local bill(s) missing from cloud"
+                                                        }
+                                                    },
+                                                    onFailure = { it.message ?: if (isBn) "বিল যাচাই ব্যর্থ" else "Bill check failed" }
+                                                )
+                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    },
+                                    onUploadVerified = onUploadMissingBills?.let { uploadFn ->
+                                        { ids ->
+                                            uploadFn(ids) { res ->
+                                                val msg = res.fold(
+                                                    onSuccess = { it },
+                                                    onFailure = { it.message ?: if (isBn) "আপলোড ব্যর্থ হয়েছে" else "Upload failed" }
+                                                )
+                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                            }
                                         }
                                     }
-                                }
+                                )
                             }
 
                             Spacer(modifier = Modifier.height(12.dp))
@@ -863,9 +1025,9 @@ fun CloudBackupTab(
                                             isRefreshingFromCloud = false
                                             res.onSuccess { s ->
                                                 val msg = if (isBn) {
-                                                    "ক্লাউড থেকে লোড হয়েছে: ${s.products} পণ্য, ${s.batches} ব্যাচ, ${s.customers} গ্রাহক"
+                                                    "ক্লাউড থেকে লোড হয়েছে: ${s.products} পণ্য, ${s.batches} ব্যাচ, ${s.customers} গ্রাহক, ${s.suppliers} মহাজন, ${s.sales} বিল, ${s.ledgers} খাতা এন্ট্রি"
                                                 } else {
-                                                    "Pulled from cloud: ${s.products} products, ${s.batches} batches, ${s.customers} customers"
+                                                    "Pulled from cloud: ${s.products} products, ${s.batches} batches, ${s.customers} customers, ${s.suppliers} suppliers, ${s.sales} bills, ${s.ledgers} ledgers"
                                                 }
                                                 onRecordActivity(msg)
                                                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
@@ -1329,6 +1491,47 @@ fun CloudBackupTab(
 
                             Spacer(modifier = Modifier.height(12.dp))
 
+                            if (onExportFullLocalDatabaseToUri != null) {
+                                Button(
+                                    onClick = {
+                                        exportFullLocalDbLauncher.launch(
+                                            com.example.util.FullLocalDatabaseExporter.suggestedFileName(storeName)
+                                        )
+                                    },
+                                    enabled = !isExportingFullLocalDb,
+                                    colors = ButtonDefaults.buttonColors(containerColor = SettingsPalette.Navy),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
+                                        .testTag("export_full_local_db_settings_button")
+                                ) {
+                                    if (isExportingFullLocalDb) {
+                                        CircularProgressIndicator(
+                                            color = Color.White,
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                    } else {
+                                        Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                    }
+                                    Text(
+                                        text = if (isExportingFullLocalDb) {
+                                            if (isBn) "সম্পূর্ণ লোকাল ডাটাবেজ এক্সপোর্ট হচ্ছে..." else "Exporting Full Local Database..."
+                                        } else {
+                                            if (isBn) "সম্পূর্ণ লোকাল ডাটাবেজ এক্সপোর্ট করুন (৩০ টেবিল)" else "Export full local database (All 30 Tables)"
+                                        },
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(10.dp))
+                            }
+
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1441,33 +1644,18 @@ fun CloudBackupTab(
                                 }
                             }
 
-                            if (recoverableProductsCount > 0) {
+                            if (recoverableProductsCount > 0 || dismissedRecoveryCount > 0) {
                                 Spacer(modifier = Modifier.height(8.dp))
+                                val openDismissedOnly = recoverableProductsCount == 0 && dismissedRecoveryCount > 0
                                 OutlinedButton(
-                                    onClick = {
-                                        onRepairBlankOrZeroProducts { res ->
-                                            res.onSuccess { report ->
-                                                val msg = if (report.repairedProductsCount == 0) {
-                                                    if (isBn) "সব পণ্যের নাম, দাম ও স্টক সঠিক আছে।" else "All products already have names, prices, and stock."
-                                                } else if (isBn) {
-                                                    "মেরামত সম্পন্ন (${report.repairedProductsCount}টি): নাম ${report.namesRecovered}, স্টক ${report.stockRecovered}, ক্রয়মূল্য ${report.costsRecovered}, বিক্রয়মূল্য ${report.pricesRecovered}"
-                                                } else {
-                                                    "Repaired ${report.repairedProductsCount}: ${report.namesRecovered} names, ${report.stockRecovered} stocks, ${report.costsRecovered} costs, ${report.pricesRecovered} prices"
-                                                }
-                                                onRecordActivity(msg)
-                                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                                            }.onFailure { err ->
-                                                Toast.makeText(context, err.message ?: "Repair failed", Toast.LENGTH_LONG).show()
-                                            }
-                                        }
-                                    },
+                                    onClick = { onOpenRecoveryReview(openDismissedOnly) },
                                     enabled = !isRepairingProducts,
                                     shape = RoundedCornerShape(10.dp),
                                     border = BorderStroke(1.dp, SettingsPalette.AmberText.copy(alpha = 0.5f)),
                                     colors = ButtonDefaults.outlinedButtonColors(containerColor = SettingsPalette.AmberBg),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .heightIn(min = 44.dp)
+                                        .heightIn(min = 48.dp)
                                         .testTag("repair_restored_products_button")
                                 ) {
                                     if (isRepairingProducts) {
@@ -1487,10 +1675,15 @@ fun CloudBackupTab(
                                         Spacer(modifier = Modifier.width(6.dp))
                                     }
                                     Text(
-                                        text = if (isBn) {
-                                            "পণ্য ডেটা মেরামত করুন ($recoverableProductsCount)"
-                                        } else {
-                                            "Repair Restored Products ($recoverableProductsCount)"
+                                        text = when {
+                                            openDismissedOnly && isBn ->
+                                                "উপেক্ষিত পণ্য দেখুন ($dismissedRecoveryCount)"
+                                            openDismissedOnly ->
+                                                "Review Dismissed Products ($dismissedRecoveryCount)"
+                                            isBn ->
+                                                "পণ্য যাচাই ও মেরামত ($recoverableProductsCount)"
+                                            else ->
+                                                "Review & Fix Products ($recoverableProductsCount)"
                                         },
                                         fontSize = 12.sp,
                                         fontWeight = FontWeight.Bold,

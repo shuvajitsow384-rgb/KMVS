@@ -36,6 +36,38 @@ enum class SupplierCashSource(val key: String) {
         DRAWER -> if (isBn) "গাল্লা ড্রয়ার" else "Drawer"
         RESERVE -> if (isBn) "রিজার্ভ ক্যাশ" else "Reserve"
     }
+
+    companion object {
+        fun fromKeyOrNull(raw: String?): SupplierCashSource? {
+            val norm = raw?.trim()?.uppercase(Locale.ROOT).orEmpty()
+            return entries.firstOrNull { it.key == norm }
+        }
+    }
+}
+
+enum class CustomerCreditCashSource(val key: String) {
+    DRAWER("DRAWER"),
+    RESERVE("RESERVE"),
+    NONE("NONE");
+
+    fun label(isBn: Boolean): String = when (this) {
+        DRAWER -> if (isBn) "গাল্লা (ড্রয়ার)" else "Galla (Drawer)"
+        RESERVE -> if (isBn) "রিজার্ভ" else "Reserve"
+        NONE -> if (isBn) "নগদ দেওয়া হয়নি (মাল / পুরানো বাকি)" else "No cash given (goods/old due)"
+    }
+
+    fun shortLabel(isBn: Boolean): String = when (this) {
+        DRAWER -> if (isBn) "গাল্লা" else "Galla"
+        RESERVE -> if (isBn) "রিজার্ভ" else "Reserve"
+        NONE -> if (isBn) "নগদ নয়" else "No cash"
+    }
+
+    companion object {
+        fun fromKeyOrNull(raw: String?): CustomerCreditCashSource? {
+            val norm = raw?.trim()?.uppercase(Locale.ROOT).orEmpty()
+            return entries.firstOrNull { it.key == norm }
+        }
+    }
 }
 
 enum class VarianceReason(
@@ -146,6 +178,12 @@ object CashLedgerIds {
 
     fun shop2ChargeOut(chargeId: String): String =
         "shop2_out_${clean(chargeId)}"
+
+    fun customerCreditReserveOut(ledgerId: String): String =
+        "cust_credit_res_out_${clean(ledgerId)}"
+
+    fun supplierRefundLeg(refundId: String, leg: String): String =
+        "sup_ref_${clean(refundId)}_${clean(leg).lowercase(Locale.ROOT)}"
 }
 
 data class SupplierCashPaymentPlan(
@@ -183,10 +221,61 @@ data class PreparedClosingSubmission(
     val desiredLedgerEntries: List<CashLedgerEntry>
 )
 
+data class PurchaseEditCashContext(
+    val savedPocket: SupplierCashSource? = null,
+    val ledgerPocket: SupplierCashSource? = null,
+    val oldDrawerPaid: Double = 0.0,
+    val oldReservePaid: Double = 0.0,
+    val oldBankPaid: Double = 0.0,
+    val drawerAddBack: Double = 0.0,
+    val reserveAddBack: Double = 0.0,
+    val existingShiftId: String = "",
+    val hasExistingLedgerRows: Boolean = false
+)
+
+data class CustomerCreditCashValidation(
+    val selectedSource: CustomerCreditCashSource,
+    val amount: Double,
+    val availableBalance: Double?,
+    val isInsufficient: Boolean
+)
+
 object CashPocketEngine {
 
     private const val EPS = 0.01
     private const val VARIANCE_REASON_THRESHOLD = 0.50
+
+    fun validateCustomerCreditCashSource(
+        source: CustomerCreditCashSource,
+        amount: Double,
+        drawerAvailable: Double?,
+        reserveAvailable: Double?,
+        drawerAddBack: Double = 0.0,
+        reserveAddBack: Double = 0.0
+    ): CustomerCreditCashValidation {
+        val safeAmount = BillDiscountCalculator.round2(amount.coerceAtLeast(0.0))
+        if (source == CustomerCreditCashSource.NONE) {
+            return CustomerCreditCashValidation(
+                selectedSource = source,
+                amount = safeAmount,
+                availableBalance = null,
+                isInsufficient = false
+            )
+        }
+        val rawAvail = when (source) {
+            CustomerCreditCashSource.DRAWER -> drawerAvailable?.let { it + drawerAddBack }
+            CustomerCreditCashSource.RESERVE -> reserveAvailable?.let { it + reserveAddBack }
+            CustomerCreditCashSource.NONE -> null
+        }
+        val roundedAvail = rawAvail?.let { BillDiscountCalculator.round2(it) }
+        val isInsufficient = roundedAvail != null && safeAmount > 0.005 && safeAmount > roundedAvail + 0.005
+        return CustomerCreditCashValidation(
+            selectedSource = source,
+            amount = safeAmount,
+            availableBalance = roundedAvail,
+            isInsufficient = isInsufficient
+        )
+    }
 
     /**
      * Plans how a supplier cash payment of [requestedCash] is funded across Drawer, Reserve,
@@ -237,6 +326,146 @@ object CashPocketEngine {
             endDrawer = endDrawer,
             endReserve = endReserve
         )
+    }
+
+    fun resolvePurchaseEditCashContext(
+        purchase: com.example.data.model.Purchase,
+        cashLedgerEntries: List<CashLedgerEntry>,
+        activeShiftId: String = "",
+        isLegacyBillInCurrentShift: Boolean = true
+    ): PurchaseEditCashContext {
+        val savedSource = SupplierCashSource.fromKeyOrNull(purchase.cashPocket)
+        val cleanId = purchase.id.trim()
+        val matchingEntries = if (cleanId.isBlank()) {
+            emptyList()
+        } else {
+            cashLedgerEntries
+                .distinctBy { it.id }
+                .filter { !it.isDeleted && it.amount > 0.005 && it.sourceRef.trim() == cleanId }
+        }
+
+        if (matchingEntries.isNotEmpty()) {
+            var drawerOut = 0.0
+            var ownerAddedIn = 0.0
+            var reserveOut = 0.0
+            var reserveIn = 0.0
+            var bankOut = 0.0
+            var bankIn = 0.0
+            var drawerOutCurrentShift = 0.0
+            var ownerAddedCurrentShift = 0.0
+            val existingShiftId = matchingEntries.firstOrNull { it.shiftId.isNotBlank() }?.shiftId.orEmpty()
+
+            for (entry in matchingEntries) {
+                val isOut = entry.direction.trim().equals(LedgerDirection.OUT.key, ignoreCase = true)
+                val isIn = entry.direction.trim().equals(LedgerDirection.IN.key, ignoreCase = true)
+                val inActiveShift = activeShiftId.isBlank() ||
+                    entry.shiftId.isBlank() ||
+                    entry.shiftId.trim() == activeShiftId.trim()
+                when (entry.pocket.trim().uppercase(Locale.ROOT)) {
+                    CashPocket.DRAWER.key -> {
+                        if (isOut) {
+                            drawerOut += entry.amount
+                            if (inActiveShift) drawerOutCurrentShift += entry.amount
+                        } else if (isIn && entry.type.trim().equals("OWNER_ADDED_CASH", ignoreCase = true)) {
+                            ownerAddedIn += entry.amount
+                            if (inActiveShift) ownerAddedCurrentShift += entry.amount
+                        }
+                    }
+                    CashPocket.RESERVE.key -> {
+                        if (isOut) reserveOut += entry.amount else if (isIn) reserveIn += entry.amount
+                    }
+                    CashPocket.BANK.key -> {
+                        if (isOut) bankOut += entry.amount else if (isIn) bankIn += entry.amount
+                    }
+                }
+            }
+
+            val oldDrawer = BillDiscountCalculator.round2((drawerOut - ownerAddedIn).coerceAtLeast(0.0))
+            val oldReserve = BillDiscountCalculator.round2((reserveOut - reserveIn).coerceAtLeast(0.0))
+            val oldBank = BillDiscountCalculator.round2((bankOut - bankIn).coerceAtLeast(0.0))
+            val drawerAddBack = BillDiscountCalculator.round2(
+                (drawerOutCurrentShift - ownerAddedCurrentShift).coerceAtLeast(0.0)
+            )
+            val ledgerPocket = when {
+                oldReserve > 0.005 && oldDrawer <= 0.005 -> SupplierCashSource.RESERVE
+                oldDrawer > 0.005 -> SupplierCashSource.DRAWER
+                else -> null
+            }
+            return PurchaseEditCashContext(
+                savedPocket = savedSource,
+                ledgerPocket = ledgerPocket,
+                oldDrawerPaid = oldDrawer,
+                oldReservePaid = oldReserve,
+                oldBankPaid = oldBank,
+                drawerAddBack = drawerAddBack,
+                reserveAddBack = oldReserve,
+                existingShiftId = existingShiftId,
+                hasExistingLedgerRows = true
+            )
+        }
+
+        // Legacy bill saved before cash_ledger rows existed
+        val oldCashPayout = SupplierPaymentModeHelper.extractCashPayout(
+            paidVia = purchase.paidVia.ifBlank { purchase.paymentMode },
+            totalPaid = purchase.amountPaid
+        )
+        val oldDrawer = if (savedSource == SupplierCashSource.RESERVE) 0.0 else oldCashPayout
+        val oldReserve = if (savedSource == SupplierCashSource.RESERVE) oldCashPayout else 0.0
+        val oldBank = BillDiscountCalculator.round2((purchase.amountPaid - oldCashPayout).coerceAtLeast(0.0))
+        return PurchaseEditCashContext(
+            savedPocket = savedSource,
+            ledgerPocket = null,
+            oldDrawerPaid = oldDrawer,
+            oldReservePaid = oldReserve,
+            oldBankPaid = oldBank,
+            drawerAddBack = if (isLegacyBillInCurrentShift) oldDrawer else 0.0,
+            reserveAddBack = oldReserve,
+            existingShiftId = "",
+            hasExistingLedgerRows = false
+        )
+    }
+
+    fun resolveInitialEditCashSource(
+        savedCashPocket: String,
+        ledgerCashPocket: String,
+        cashPayout: Double,
+        effectiveDrawerAvailable: Double?,
+        effectiveReserveAvailable: Double?
+    ): SupplierCashSource {
+        SupplierCashSource.fromKeyOrNull(savedCashPocket)?.let { return it }
+        SupplierCashSource.fromKeyOrNull(ledgerCashPocket)?.let { return it }
+        if (effectiveDrawerAvailable != null) {
+            return if (effectiveDrawerAvailable >= cashPayout - 0.005) {
+                SupplierCashSource.DRAWER
+            } else {
+                SupplierCashSource.RESERVE
+            }
+        }
+        if (effectiveReserveAvailable != null && cashPayout > 0.005 && effectiveReserveAvailable >= cashPayout - 0.005) {
+            return SupplierCashSource.DRAWER
+        }
+        return SupplierCashSource.DRAWER
+    }
+
+    fun resolvePrimaryCashPocketKey(
+        paidVia: String,
+        amountPaid: Double,
+        plan: SupplierCashPaymentPlan?,
+        selectedSource: SupplierCashSource = SupplierCashSource.DRAWER
+    ): String {
+        val cashPayout = SupplierPaymentModeHelper.extractCashPayout(
+            paidVia = paidVia,
+            totalPaid = amountPaid
+        )
+        if (cashPayout <= 0.005) return ""
+        if (plan == null) return selectedSource.key
+        return when {
+            plan.preferredSource == SupplierCashSource.RESERVE && plan.reservePart > 0.005 -> SupplierCashSource.RESERVE.key
+            plan.preferredSource == SupplierCashSource.DRAWER && plan.drawerPart > 0.005 -> SupplierCashSource.DRAWER.key
+            plan.reservePart > 0.005 && plan.drawerPart <= 0.005 -> SupplierCashSource.RESERVE.key
+            plan.drawerPart > 0.005 -> SupplierCashSource.DRAWER.key
+            else -> plan.preferredSource.key
+        }
     }
 
     /**
@@ -330,6 +559,66 @@ object CashPocketEngine {
             )
         }
         return out
+    }
+
+    /**
+     * Builds the deterministic `cash_ledger` IN entry for a Supplier Refund received into
+     * [pocket] (`DRAWER`, `RESERVE`, or `BANK`).
+     * - `DRAWER`: `pendingBalanceDelta = 0.0` (live Drawer is computed from `CashDrawerMovement` in Galla).
+     * - `RESERVE` / `BANK`: `pendingBalanceDelta = +amount` so `cash_balances/main` updates accurately.
+     */
+    fun buildSupplierRefundCashLedger(
+        refundId: String,
+        pocket: CashPocket,
+        amount: Double,
+        supplierName: String,
+        note: String,
+        shiftId: String,
+        createdAtMs: Long,
+        createdByName: String
+    ): CashLedgerEntry? {
+        val safeAmount = BillDiscountCalculator.round2(amount)
+        if (safeAmount <= 0.005) return null
+        val party = supplierName.trim().ifBlank { "Supplier" }
+        val cleanNote = note.trim()
+        val leg = when (pocket) {
+            CashPocket.DRAWER -> "drawer_in"
+            CashPocket.RESERVE -> "reserve_in"
+            CashPocket.BANK -> "bank_in"
+        }
+        val modeLabel = when (pocket) {
+            CashPocket.DRAWER -> "Cash (Drawer)"
+            CashPocket.RESERVE -> "Cash (Reserve)"
+            CashPocket.BANK -> "UPI / Bank"
+        }
+        val entryNote = buildString {
+            append("Supplier refund from ")
+            append(party)
+            append(" • ")
+            append(modeLabel)
+            if (cleanNote.isNotBlank()) {
+                append(" — ")
+                append(cleanNote)
+            }
+        }
+        val balanceDelta = if (pocket == CashPocket.DRAWER) 0.0 else safeAmount
+        return CashLedgerEntry(
+            id = CashLedgerIds.supplierRefundLeg(refundId, leg),
+            pocket = pocket.key,
+            direction = LedgerDirection.IN.key,
+            amount = safeAmount,
+            type = "SUPPLIER_REFUND",
+            note = entryNote,
+            shiftId = shiftId,
+            createdAt = createdAtMs,
+            createdByName = createdByName,
+            sourceRef = refundId,
+            pendingBalanceDelta = balanceDelta,
+            updatedAt = createdAtMs,
+            isDeleted = false,
+            deletedAt = 0L,
+            needsSync = true
+        )
     }
 
     fun validateClosingAllocation(

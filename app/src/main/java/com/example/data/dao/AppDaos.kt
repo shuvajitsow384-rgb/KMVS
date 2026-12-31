@@ -51,7 +51,7 @@ interface ProductDao {
     @Query("SELECT * FROM products WHERE barcode = :barcode AND isDeleted = 0 LIMIT 1")
     suspend fun getProductByBarcode(barcode: String): Product?
 
-    @Query("SELECT * FROM products WHERE isDeleted = 0 AND currentStock <= lowStockThreshold ORDER BY currentStock ASC")
+    @Query("SELECT * FROM products WHERE isDeleted = 0 AND lowStockDismissed = 0 AND currentStock <= lowStockThreshold ORDER BY currentStock ASC")
     fun getLowStockProducts(): Flow<List<Product>>
 
     @Query("SELECT * FROM products WHERE isDeleted = 0 AND needsSync = 1")
@@ -773,6 +773,15 @@ interface EmployeeDao {
 
     @Query("DELETE FROM employees WHERE id = :id")
     suspend fun deleteEmployeeById(id: String)
+
+    @Query("SELECT * FROM employees WHERE needsSync = 1")
+    suspend fun getEmployeesNeedingSync(): List<Employee>
+
+    @Query("SELECT COUNT(*) FROM employees WHERE needsSync = 1")
+    suspend fun countPendingSync(): Int
+
+    @Query("UPDATE employees SET needsSync = 1")
+    suspend fun markAllEmployeesNeedsSync(): Int
 }
 
 @Dao
@@ -780,11 +789,23 @@ interface EmployeeAttendanceDao {
     @Query("SELECT * FROM employee_attendance ORDER BY date DESC")
     fun getAllAttendance(): Flow<List<EmployeeAttendance>>
 
+    @Query("SELECT * FROM employee_attendance ORDER BY date DESC")
+    suspend fun getAllAttendanceSync(): List<EmployeeAttendance>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAttendance(attendance: EmployeeAttendance)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAttendances(entries: List<EmployeeAttendance>)
+
+    @Query("SELECT * FROM employee_attendance WHERE needsSync = 1")
+    suspend fun getAttendanceNeedingSync(): List<EmployeeAttendance>
+
+    @Query("SELECT COUNT(*) FROM employee_attendance WHERE needsSync = 1")
+    suspend fun countPendingSync(): Int
+
+    @Query("UPDATE employee_attendance SET needsSync = 1")
+    suspend fun markAllAttendanceNeedsSync(): Int
 }
 
 @Dao
@@ -792,11 +813,20 @@ interface EmployeeSalaryDao {
     @Query("SELECT * FROM employee_salary_dues ORDER BY calculatedDate DESC")
     fun getAllSalaryDues(): Flow<List<EmployeeSalaryDue>>
 
+    @Query("SELECT * FROM employee_salary_dues ORDER BY calculatedDate DESC")
+    suspend fun getAllSalaryDuesSync(): List<EmployeeSalaryDue>
+
     @Query("SELECT * FROM employee_salary_payments ORDER BY paymentDate DESC")
     fun getAllSalaryPayments(): Flow<List<EmployeeSalaryPayment>>
 
+    @Query("SELECT * FROM employee_salary_payments ORDER BY paymentDate DESC")
+    suspend fun getAllSalaryPaymentsSync(): List<EmployeeSalaryPayment>
+
     @Query("SELECT * FROM employee_advances ORDER BY date DESC")
     fun getAllAdvances(): Flow<List<EmployeeAdvance>>
+
+    @Query("SELECT * FROM employee_advances ORDER BY date DESC")
+    suspend fun getAllAdvancesSync(): List<EmployeeAdvance>
 
     @Query("SELECT * FROM employee_advances WHERE employeeId = :employeeId AND status = 'PENDING'")
     suspend fun getPendingAdvancesForEmployeeSync(employeeId: String): List<EmployeeAdvance>
@@ -818,12 +848,42 @@ interface EmployeeSalaryDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAdvances(advances: List<EmployeeAdvance>)
+
+    @Query("SELECT * FROM employee_salary_dues WHERE needsSync = 1")
+    suspend fun getSalaryDuesNeedingSync(): List<EmployeeSalaryDue>
+
+    @Query("SELECT COUNT(*) FROM employee_salary_dues WHERE needsSync = 1")
+    suspend fun countSalaryDuesPendingSync(): Int
+
+    @Query("UPDATE employee_salary_dues SET needsSync = 1")
+    suspend fun markAllSalaryDuesNeedsSync(): Int
+
+    @Query("SELECT * FROM employee_salary_payments WHERE needsSync = 1")
+    suspend fun getSalaryPaymentsNeedingSync(): List<EmployeeSalaryPayment>
+
+    @Query("SELECT COUNT(*) FROM employee_salary_payments WHERE needsSync = 1")
+    suspend fun countSalaryPaymentsPendingSync(): Int
+
+    @Query("UPDATE employee_salary_payments SET needsSync = 1")
+    suspend fun markAllSalaryPaymentsNeedsSync(): Int
+
+    @Query("SELECT * FROM employee_advances WHERE needsSync = 1")
+    suspend fun getAdvancesNeedingSync(): List<EmployeeAdvance>
+
+    @Query("SELECT COUNT(*) FROM employee_advances WHERE needsSync = 1")
+    suspend fun countAdvancesPendingSync(): Int
+
+    @Query("UPDATE employee_advances SET needsSync = 1")
+    suspend fun markAllAdvancesNeedsSync(): Int
 }
 
 @Dao
 interface OfferDao {
     @Query("SELECT * FROM offers WHERE isActive = 1")
     fun getActiveOffers(): Flow<List<Offer>>
+
+    @Query("SELECT * FROM offers ORDER BY createdAt DESC")
+    suspend fun getAllOffersSync(): List<Offer>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertOffer(offer: Offer)
@@ -836,6 +896,9 @@ interface OfferDao {
 interface PaymentClaimDao {
     @Query("SELECT * FROM payment_claims ORDER BY timestamp DESC")
     fun getAllClaims(): Flow<List<PaymentClaim>>
+
+    @Query("SELECT * FROM payment_claims ORDER BY timestamp DESC")
+    suspend fun getAllClaimsSync(): List<PaymentClaim>
 
     @Query("SELECT * FROM payment_claims WHERE customerId = :customerId ORDER BY timestamp DESC")
     fun getClaimsForCustomer(customerId: String): Flow<List<PaymentClaim>>
@@ -1119,6 +1182,9 @@ interface CashLedgerDao {
     @Query("DELETE FROM cash_ledger WHERE id IN (:ids)")
     suspend fun deleteEntriesByIdsFromSync(ids: List<String>)
 
+    @Query("UPDATE cash_ledger SET needsSync = 1 WHERE isDeleted = 0")
+    suspend fun markAllEntriesNeedsSync(): Int
+
     @Query("DELETE FROM cash_ledger")
     suspend fun deleteAllEntries()
 }
@@ -1133,6 +1199,9 @@ interface CashBalancesDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMainBalances(balances: CashBalancesEntity)
+
+    @Query("UPDATE cash_balances SET needsSync = 1 WHERE id = 'main'")
+    suspend fun markMainBalancesNeedsSync(): Int
 
     @Query("DELETE FROM cash_balances")
     suspend fun deleteAllBalances()

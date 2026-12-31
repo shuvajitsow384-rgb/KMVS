@@ -71,7 +71,9 @@ fun StockScreen(
     val isUpdatingCategories by viewModel.isUpdatingCategories.collectAsState()
     val allBatches by viewModel.allBatches.collectAsState()
     val syncStatus by viewModel.syncStatus.collectAsState()
+    val pendingSyncCount by viewModel.pendingSyncCount.collectAsState()
     val lastSyncTime by viewModel.lastSyncTimestamp.collectAsState()
+    val lastSyncError by viewModel.lastError.collectAsState()
     val shop2Summary by viewModel.shop2AccountSummary.collectAsState()
     val storeInfo by com.example.data.store.StoreInfoManager.state.collectAsState()
     val shop2DisplayName = storeInfo.shop2Name.trim().ifBlank { if (isBn) "দোকান ২" else "Shop 2" }
@@ -122,6 +124,7 @@ fun StockScreen(
     var showOfflineSyncDialog by remember { mutableStateOf(false) }
     var showManageCategoriesDialog by remember { mutableStateOf(false) }
     var showShop2HubDialog by rememberSaveable { mutableStateOf(false) }
+    var showRecoveryReviewDialog by remember { mutableStateOf(false) }
     var categoryManagerFromProductForm by remember { mutableStateOf(false) }
     var categoryOverrideSignal by remember { mutableStateOf<Pair<Int, String>?>(null) }
     var categoryRenameSignal by remember { mutableStateOf<Triple<Int, String, String>?>(null) }
@@ -155,7 +158,8 @@ fun StockScreen(
         showExpiryAlertDialog ||
         showOfflineSyncDialog ||
         showManageCategoriesDialog ||
-        showShop2HubDialog
+        showShop2HubDialog ||
+        showRecoveryReviewDialog
 
     DisposableEffect(isStockModalOpen) {
         HardwareScannerManager.setOtherTextFieldFocused("STOCK_MODAL", isStockModalOpen)
@@ -202,7 +206,7 @@ fun StockScreen(
 
     val lowStockUrgentList = remember(products) {
         products
-            .filter { it.currentStock <= it.lowStockThreshold }
+            .filter { com.example.util.LowStockAlertPolicy.isActiveLowStockAlert(it) }
             .sortedWith(
                 compareBy<Product> { if (it.currentStock <= 0.0) 0 else 1 }
                     .thenBy {
@@ -216,6 +220,11 @@ fun StockScreen(
         lowStockUrgentList.count { it.currentStock <= 0.0 }
     }
     val lowStockCount = lowStockUrgentList.size
+    LaunchedEffect(lowStockCount) {
+        if (lowStockCount == 0 && filterOnlyLowStock) {
+            filterOnlyLowStock = false
+        }
+    }
     val discountCount = remember(products) {
         products.count { it.mrp > it.sellingPrice && it.sellingPrice > 0 }
     }
@@ -252,7 +261,8 @@ fun StockScreen(
     // Batch & Date-Aware Expiry Calculations (30-day threshold)
     val batchesByProduct = remember(allBatches) { allBatches.groupBy { it.productId } }
     val isRepairingProducts by viewModel.isRepairingProducts.collectAsState()
-    val recoverableProductsCount by viewModel.recoverableProductsCount.collectAsState()
+    val recoveryInspection by viewModel.productRecoveryInspection.collectAsState()
+    val recoverableProductsCount = recoveryInspection.activeCount
     val expirySummary = remember(products, allBatches) {
         ExpiryUtils.buildExpirySummary(products, allBatches, thresholdDays = 30)
     }
@@ -302,7 +312,7 @@ fun StockScreen(
                 prod.barcodeVariantsJson.contains(searchQuery, ignoreCase = true)
 
             val matchesCategory = selectedCategory == "All Items" || prod.category.equals(selectedCategory, ignoreCase = true)
-            val matchesLowStock = !filterOnlyLowStock || (prod.currentStock <= prod.lowStockThreshold)
+            val matchesLowStock = !filterOnlyLowStock || com.example.util.LowStockAlertPolicy.isActiveLowStockAlert(prod)
             val prodBatches = batchesByProduct[prod.id].orEmpty()
             val matchesExpiry = if (!filterExpiryOnly) {
                 true
@@ -356,9 +366,34 @@ fun StockScreen(
                     }
                 }
             },
-            onCustomRestock = { targetProduct, suggestedQty ->
+            onCustomRestock = { targetProduct, _ ->
                 stockInProduct = targetProduct
             },
+            onDismissAlertsWithFeedback = { ids, onOutcome ->
+                viewModel.setLowStockDismissed(ids, dismissed = true) { res ->
+                    val outcome = res.getOrNull()
+                    if (outcome != null) {
+                        onOutcome(outcome.syncedToCloud, outcome.statusMessage)
+                    } else {
+                        onOutcome(false, res.exceptionOrNull()?.message)
+                    }
+                }
+            },
+            onRestoreAlertsWithFeedback = { ids, onOutcome ->
+                viewModel.setLowStockDismissed(ids, dismissed = false) { res ->
+                    val outcome = res.getOrNull()
+                    if (outcome != null) {
+                        onOutcome(outcome.syncedToCloud, outcome.statusMessage)
+                    } else {
+                        onOutcome(false, res.exceptionOrNull()?.message)
+                    }
+                }
+            },
+            syncStatus = syncStatus,
+            pendingSyncCount = pendingSyncCount,
+            lastSyncTimestamp = lastSyncTime,
+            lastSyncError = lastSyncError,
+            onSyncNow = { viewModel.triggerManualSync() },
             onDismissRequest = { showReorderHubDialog = false }
         )
     }
@@ -390,6 +425,20 @@ fun StockScreen(
         val suppliers by viewModel.suppliers.collectAsState()
         val purchaseBillDraft by viewModel.purchaseBillDraft.collectAsState()
         val isSavingPurchaseBill by viewModel.isSavingPurchaseBill.collectAsState()
+        val cashBalances by viewModel.cashBalances.collectAsState()
+        val cashLedgerEntries by viewModel.cashLedgerEntries.collectAsState()
+        val cashRegisterClosings by viewModel.cashRegisterClosings.collectAsState()
+        val cashDrawerMovements by viewModel.cashDrawerMovements.collectAsState()
+        val allPurchases by viewModel.purchases.collectAsState()
+        val reserveAvailable = cashBalances?.reserveBalance ?: 0.0
+        val drawerAvailable = remember(
+            cashLedgerEntries,
+            cashRegisterClosings,
+            cashDrawerMovements,
+            allPurchases
+        ) {
+            viewModel.buildLiveGallaSummary().expectedCash
+        }
         SupplierPurchaseBillDialog(
             suppliers = suppliers,
             products = products,
@@ -402,6 +451,8 @@ fun StockScreen(
             },
             managedCategories = managedCategories,
             isSaving = isSavingPurchaseBill,
+            drawerAvailable = drawerAvailable,
+            reserveAvailable = reserveAvailable,
             onSaveNewProduct = { newProd, onResult ->
                 viewModel.saveProduct(newProd, onResult)
             },
@@ -410,11 +461,13 @@ fun StockScreen(
                     showEditPurchaseBillDialog = false
                 }
             },
-            onSavePurchaseBill = { purchase, items, _, priceUpdates ->
+            onSavePurchaseBillWithCashPlan = { purchase, items, _, priceUpdates, cashPlan, includeOwnerAdded ->
                 viewModel.updatePurchase(
                     purchase = purchase,
                     items = items,
                     priceUpdates = priceUpdates,
+                    cashSourcePlan = cashPlan,
+                    includeOwnerAddedCash = includeOwnerAdded,
                     onError = { errMsg ->
                         Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
                     },
@@ -428,7 +481,8 @@ fun StockScreen(
                         ).show()
                     }
                 )
-            }
+            },
+            onSavePurchaseBill = { _, _, _, _ -> }
         )
     }
 
@@ -655,6 +709,78 @@ fun StockScreen(
         )
     }
 
+    if (showRecoveryReviewDialog) {
+        ProductRecoveryReviewDialog(
+            inspection = recoveryInspection,
+            isBn = isBn,
+            isBusy = isRepairingProducts,
+            onApplyCandidateFix = { candidate, restoreStock ->
+                viewModel.applyProductRecoveryCandidate(
+                    candidate = candidate,
+                    restoreStockFromBatches = restoreStock
+                ) { res ->
+                    res.onSuccess { updated ->
+                        val msg = if (restoreStock && candidate.hasZeroStockWithBatch) {
+                            if (isBn) "${candidate.displayName}-এর স্টক ফেরত এসেছে" else "Restored stock for ${candidate.displayName}"
+                        } else {
+                            if (isBn) "${updated.nameEn.ifBlank { candidate.displayName }} মেরামত হয়েছে" else "Fixed ${candidate.displayName}"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "Fix failed", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onKeepZeroAndClearBatches = { candidate ->
+                viewModel.keepZeroStockAndClearBatches(candidate) { res ->
+                    res.onSuccess { cleared ->
+                        val msg = if (isBn) {
+                            "${candidate.displayName}-এর স্টক ০ রাখা হয়েছে ($cleared টি পুরনো ব্যাচ পরিষ্কার)"
+                        } else {
+                            "Kept 0 stock & cleared $cleared old batch(es) for ${candidate.displayName}"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "Failed to clear batches", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onEditProduct = { productToEdit ->
+                showRecoveryReviewDialog = false
+                editingProduct = productToEdit
+            },
+            onDismissCandidate = { candidate ->
+                viewModel.dismissProductRecovery(candidate)
+                Toast.makeText(
+                    context,
+                    if (isBn) "${candidate.displayName} উপেক্ষা করা হয়েছে" else "Dismissed ${candidate.displayName}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onUndismissCandidate = { candidate ->
+                viewModel.undismissProductRecovery(candidate.productId)
+            },
+            onFixSafeAll = { safeCandidates ->
+                viewModel.repairSafeProductMetadata(safeCandidates) { res ->
+                    res.onSuccess { report ->
+                        Toast.makeText(context, report.toSummaryText(isBn), Toast.LENGTH_LONG).show()
+                    }.onFailure { err ->
+                        Toast.makeText(context, err.message ?: "Repair failed", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+            onDismissAll = { candidates ->
+                viewModel.dismissAllProductRecoveries(candidates)
+                Toast.makeText(
+                    context,
+                    if (isBn) "${candidates.size} টি আইটেম উপেক্ষা করা হয়েছে" else "Dismissed ${candidates.size} item(s)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            },
+            onDismissRequest = { showRecoveryReviewDialog = false }
+        )
+    }
+
     if (managingBatchesProduct != null) {
         val targetProduct = managingBatchesProduct!!
         val productBatches = allBatches.filter { it.productId == targetProduct.id }
@@ -707,6 +833,8 @@ fun StockScreen(
     if (showOfflineSyncDialog) {
         val cloudDiagnosticsState by viewModel.cloudDiagnosticsState.collectAsState()
         val isDirectionalSyncBusy by viewModel.isDirectionalCloudSyncRunning.collectAsState()
+        val defaultDbMigrationProgress by viewModel.defaultDbMigrationProgress.collectAsState()
+        val isExportingFullLocalDb by viewModel.isExportingFullLocalDb.collectAsState()
         OfflineLocalModeDialog(
             syncStatus = syncStatus,
             currentUser = currentUser,
@@ -730,9 +858,9 @@ fun StockScreen(
                     val msg = res.fold(
                         onSuccess = { s ->
                             if (isBn) {
-                                "ক্লাউড থেকে আনা হয়েছে: ${s.products} পণ্য, ${s.batches} ব্যাচ, ${s.customers} গ্রাহক, ${s.sales} বিল"
+                                "ক্লাউড থেকে আনা হয়েছে: ${s.products} পণ্য, ${s.batches} ব্যাচ, ${s.customers} গ্রাহক, ${s.suppliers} মহাজন, ${s.sales} বিল, ${s.ledgers} খাতা এন্ট্রি"
                             } else {
-                                "Pulled from cloud: ${s.products} products, ${s.batches} batches, ${s.customers} customers, ${s.sales} bills"
+                                "Pulled from cloud: ${s.products} products, ${s.batches} batches, ${s.customers} customers, ${s.suppliers} suppliers, ${s.sales} bills, ${s.ledgers} ledgers"
                             }
                         },
                         onFailure = { it.message ?: if (isBn) "ডাউনলোড ব্যর্থ হয়েছে" else "Pull from cloud failed" }
@@ -740,7 +868,72 @@ fun StockScreen(
                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 }
             },
-            isDirectionalSyncBusy = isDirectionalSyncBusy
+            isDirectionalSyncBusy = isDirectionalSyncBusy,
+            defaultDbMigrationProgress = defaultDbMigrationProgress,
+            onResumeDefaultDbMigration = {
+                viewModel.startOrResumeDefaultDbMigrationUpload { res ->
+                    val msg = res.fold(
+                        onSuccess = { it },
+                        onFailure = { it.message ?: if (isBn) "আপলোড ব্যর্থ হয়েছে" else "Upload failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onTestDefaultDbWriteRead = {
+                viewModel.testDefaultDbWriteAndRead { res ->
+                    val msg = res.fold(
+                        onSuccess = { probe ->
+                            if (isBn) {
+                                "${probe.databaseId} এ ১টি রাইট ও ১টি রিড সফল হয়েছে"
+                            } else {
+                                "1 write & 1 read succeeded on ${probe.databaseId}"
+                            }
+                        },
+                        onFailure = { it.message ?: if (isBn) "পরীক্ষা ব্যর্থ হয়েছে" else "Preflight test failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onExportFullLocalDatabaseToUri = { uri ->
+                viewModel.exportFullLocalDatabaseToUri(uri = uri) { res ->
+                    val msg = res.fold(
+                        onSuccess = { summary ->
+                            if (isBn) {
+                                "সম্পূর্ণ লোকাল ডাটাবেজ সেভ হয়েছে: ${summary.tableCount}টি টেবিল, ${summary.totalRecords}টি রেকর্ড"
+                            } else {
+                                "Full local database saved: ${summary.totalRecords} records across ${summary.tableCount} tables"
+                            }
+                        },
+                        onFailure = { it.message ?: if (isBn) "এক্সপোর্ট ব্যর্থ হয়েছে" else "Full local DB export failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onCheckTabletStatus = {
+                viewModel.checkTabletMigrationStatus { res ->
+                    val msg = res.fold(
+                        onSuccess = { unlocked ->
+                            if (unlocked) {
+                                if (isBn) "ট্যাবলেট মাইগ্রেশন নিশ্চিত হয়েছে! ফোন আনলক হয়েছে।" else "Tablet migration confirmed! Phone unlocked safely."
+                            } else {
+                                if (isBn) "ট্যাবলেট ফ্ল্যাগ এখনো পাওয়া যায়নি। ট্যাবলেটে Sync Now চাপুন অথবা ফোন আনলক করুন।" else "Tablet completion flag not found yet. Tap Sync Now on tablet or Unlock Phone."
+                            }
+                        },
+                        onFailure = { it.message ?: if (isBn) "স্ট্যাটাস যাচাই ব্যর্থ হয়েছে" else "Status check failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onUnlockPhoneAfterTabletMigration = {
+                viewModel.unlockPhoneAfterTabletMigration { res ->
+                    val msg = res.fold(
+                        onSuccess = { it },
+                        onFailure = { it.message ?: if (isBn) "ফোন আনলক ব্যর্থ হয়েছে" else "Unlock failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            isExportingLocalDb = isExportingFullLocalDb
         )
     }
 
@@ -1180,11 +1373,14 @@ fun StockScreen(
                 item { Spacer(modifier = Modifier.height(4.dp)) }
 
                 if (recoverableProductsCount > 0) {
+                    val onlyStockMismatches = recoveryInspection.activeCandidates.all { it.hasOnlyStockMismatch }
                     item {
                         Card(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 14.dp, vertical = 4.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable { showRecoveryReviewDialog = true }
                                 .testTag("stock_repair_products_card"),
                             shape = RoundedCornerShape(16.dp),
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.appColors.lightGoldTint),
@@ -1213,43 +1409,37 @@ fun StockScreen(
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = if (isBn) {
-                                            "$recoverableProductsCount টি পণ্যের নাম/স্টক/দাম পুনরুদ্ধারযোগ্য"
-                                        } else {
-                                            "$recoverableProductsCount Products Missing Name, Stock or Price"
+                                        text = when {
+                                            onlyStockMismatches && isBn ->
+                                                "$recoverableProductsCount টি পণ্যের স্টক ও ব্যাচ অমিল"
+                                            onlyStockMismatches ->
+                                                "$recoverableProductsCount Product Stock/Batch Mismatch"
+                                            isBn ->
+                                                "$recoverableProductsCount টি পণ্যের নাম/স্টক/দাম যাচাইযোগ্য"
+                                            else ->
+                                                "$recoverableProductsCount Products Missing Name, Stock or Price"
                                         },
                                         fontSize = 12.5.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.appColors.navyPrimary
                                     )
                                     Text(
-                                        text = if (isBn) {
-                                            "রিস্টোর করা ${allBatches.size}টি ব্যাচ ও বিল থেকে স্বয়ংক্রিয়ভাবে পূরণ করুন।"
-                                        } else {
-                                            "Restore missing names, stock & prices from your ${allBatches.size} batches & bills."
+                                        text = when {
+                                            onlyStockMismatches && isBn ->
+                                                "স্টক ০ কিন্তু পুরনো ব্যাচে পরিমাণ আছে। স্টক ০ রাখতে বা ফেরত আনতে যাচাই করুন।"
+                                            onlyStockMismatches ->
+                                                "Zero stock with active batches detected. Review to keep 0 or restore."
+                                            isBn ->
+                                                "ব্যাচ ও বিল থেকে প্রতিটি পণ্যের তথ্য যাচাই করে ঠিক বা উপেক্ষা করুন।"
+                                            else ->
+                                                "Inspect affected items to fix, clear stale batches, or dismiss cleanly."
                                         },
                                         fontSize = 11.sp,
                                         color = MaterialTheme.appColors.textSecondary
                                     )
                                 }
                                 Button(
-                                    onClick = {
-                                        viewModel.repairBlankAndZeroStockProducts { res ->
-                                            res.onSuccess { report ->
-                                                Toast.makeText(
-                                                    context,
-                                                    report.toSummaryText(isBn),
-                                                    Toast.LENGTH_LONG
-                                                ).show()
-                                            }.onFailure { err ->
-                                                Toast.makeText(
-                                                    context,
-                                                    err.message ?: "Repair failed",
-                                                    Toast.LENGTH_LONG
-                                                ).show()
-                                            }
-                                        }
-                                    },
+                                    onClick = { showRecoveryReviewDialog = true },
                                     enabled = !isRepairingProducts,
                                     shape = RoundedCornerShape(10.dp),
                                     colors = ButtonDefaults.buttonColors(
@@ -1263,9 +1453,9 @@ fun StockScreen(
                                 ) {
                                     Text(
                                         text = if (isRepairingProducts) {
-                                            if (isBn) "মেরামত..." else "Repairing..."
+                                            if (isBn) "অপেক্ষা..." else "Working..."
                                         } else {
-                                            if (isBn) "মেরামত করুন" else "Repair Now"
+                                            if (isBn) "যাচাই ও ঠিক" else "Review & Fix"
                                         },
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.Bold
@@ -2010,7 +2200,8 @@ private fun ProductStockCard(
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
-    val isLowStock = product.currentStock <= 0.0 || product.currentStock <= product.lowStockThreshold
+    val isLowStock = com.example.util.LowStockAlertPolicy.isActiveLowStockAlert(product)
+    val isDismissedLowStock = com.example.util.LowStockAlertPolicy.isDismissedLowStockAlert(product)
     val productMargin = ProductMarginCalculator.calculateProductMargin(product)
     val profitAmount = productMargin?.profitPerBaseUnit ?: 0.0
     val marginPercent = productMargin?.marginPercent
@@ -2222,7 +2413,7 @@ private fun ProductStockCard(
             ) {
                 if (canViewCostPrice) {
                     Text(
-                        text = "Cost: ₹${"%.2f".format(product.costPrice)}",
+                        text = "Cost: ₹${com.example.util.StockTransferEngine.formatUnitPrice(product.costPrice)}",
                         fontSize = 12.sp,
                         color = MaterialTheme.appColors.textSecondary,
                         modifier = Modifier.align(Alignment.CenterVertically)
@@ -2371,24 +2562,40 @@ private fun ProductStockCard(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Small Green Stock Chip (Red when 0 or low)
+            // Small Green Stock Chip (Red when active alert; neutral muted when dismissed)
+            val stockChipBg = when {
+                isLowStock -> MaterialTheme.appColors.lightRedTint
+                isDismissedLowStock -> MaterialTheme.appColors.elevatedSurface
+                else -> MaterialTheme.appColors.lightGreenTint
+            }
+            val stockChipBorder = when {
+                isLowStock -> MaterialTheme.appColors.dangerAccent.copy(alpha = 0.5f)
+                isDismissedLowStock -> MaterialTheme.appColors.cardBorder
+                else -> MaterialTheme.appColors.successGreen.copy(alpha = 0.45f)
+            }
+            val stockChipTint = when {
+                isLowStock -> MaterialTheme.appColors.dangerAccent
+                isDismissedLowStock -> MaterialTheme.appColors.textSecondary
+                else -> MaterialTheme.appColors.successGreen
+            }
+            val stockChipIcon = when {
+                isLowStock -> Icons.Default.Warning
+                isDismissedLowStock -> Icons.Default.Inventory2
+                else -> Icons.Default.CheckCircle
+            }
             Surface(
                 shape = RoundedCornerShape(8.dp),
-                color = if (isLowStock) MaterialTheme.appColors.lightRedTint else MaterialTheme.appColors.lightGreenTint,
-                border = BorderStroke(
-                    1.dp,
-                    if (isLowStock) MaterialTheme.appColors.dangerAccent.copy(alpha = 0.5f)
-                    else MaterialTheme.appColors.successGreen.copy(alpha = 0.45f)
-                )
+                color = stockChipBg,
+                border = BorderStroke(1.dp, stockChipBorder)
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = if (isLowStock) Icons.Default.Warning else Icons.Default.CheckCircle,
+                        imageVector = stockChipIcon,
                         contentDescription = null,
-                        tint = if (isLowStock) MaterialTheme.appColors.dangerAccent else MaterialTheme.appColors.successGreen,
+                        tint = stockChipTint,
                         modifier = Modifier.size(14.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
@@ -2408,7 +2615,7 @@ private fun ProductStockCard(
                         text = "$stockText$secondaryText",
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
-                        color = if (isLowStock) MaterialTheme.appColors.dangerAccent else MaterialTheme.appColors.successGreen
+                        color = stockChipTint
                     )
                 }
             }

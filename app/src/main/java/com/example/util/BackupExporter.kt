@@ -132,6 +132,7 @@ object BackupExporter {
                     put("bulkUnitType", p.bulkUnitType)
                     put("bulkQuantity", p.bulkQuantity)
                     put("bulkPrice", p.bulkPrice)
+                    put("lowStockDismissed", p.lowStockDismissed)
                 })
             }
         })
@@ -181,6 +182,7 @@ object BackupExporter {
                     put("note", l.note)
                     put("referenceId", l.referenceId)
                     put("dueDate", l.dueDate)
+                    put("proofPhotoUri", l.proofPhotoUri)
                 })
             }
         })
@@ -457,6 +459,7 @@ object BackupExporter {
                             bulkUnitType = o.optString("bulkUnitType"),
                             bulkQuantity = o.optDouble("bulkQuantity", 0.0).let { if (it.isNaN()) 0.0 else it },
                             bulkPrice = o.optDouble("bulkPrice", 0.0).let { if (it.isNaN()) 0.0 else it },
+                            lowStockDismissed = o.optBoolean("lowStockDismissed", false),
                             needsSync = true
                         )
                     )
@@ -527,6 +530,7 @@ object BackupExporter {
                             note = o.optString("note"),
                             referenceId = o.optString("referenceId"),
                             dueDate = o.optString("dueDate"),
+                            proofPhotoUri = o.optString("proofPhotoUri"),
                             needsSync = true
                         )
                     )

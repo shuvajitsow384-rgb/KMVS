@@ -45,11 +45,55 @@ class SyncAndWipeResilienceTest {
     }
 
     @Test
-    fun `classify detects PERMISSION_DENIED cleanly`() {
-        val result = FirestoreSyncErrorHelper.classifyMessage("PERMISSION_DENIED: Missing or insufficient permissions.")
+    fun `classify detects PERMISSION_DENIED cleanly without generic account replacement`() {
+        val rawMsg = "PERMISSION_DENIED: Missing or insufficient permissions on products/p123."
+        val result = FirestoreSyncErrorHelper.classifyMessage(rawMsg)
         assertFalse(result.isQuotaOrServerError)
-        assertTrue(result.canOfferLocalWipeFallback)
-        assertTrue(result.messageEn.contains("permission", ignoreCase = true))
+        assertEquals("PERMISSION_DENIED", result.titleEn)
+        assertEquals(rawMsg, result.messageEn)
+        assertFalse(result.messageEn.contains("Your current account does not have permission", ignoreCase = true))
+    }
+
+    @Test
+    fun `buildRawErrorDetails and DataSyncManager capture error code collection complete message and time`() {
+        val fsEx = com.google.firebase.firestore.FirebaseFirestoreException(
+            "PERMISSION_DENIED: Missing or insufficient permissions for projects/kmvs-49221/databases/db/documents/products/p9",
+            com.google.firebase.firestore.FirebaseFirestoreException.Code.PERMISSION_DENIED
+        )
+        val details = FirestoreSyncErrorHelper.buildRawErrorDetails(
+            error = fsEx,
+            fallbackMessage = "Write rejected",
+            collectionName = "products",
+            operation = "batch_commit",
+            timestampMs = 1_700_000_000_000L
+        )
+        assertEquals("PERMISSION_DENIED", details.errorCode)
+        assertEquals("products", details.collectionName)
+        assertTrue(details.fullMessage.contains("Missing or insufficient permissions"))
+        assertTrue(details.timestampMs == 1_700_000_000_000L)
+
+        val clipboard = details.formatClipboardText(projectId = "kmvs-49221", databaseId = "custom-db")
+        assertTrue(clipboard.contains("Error Code: PERMISSION_DENIED"))
+        assertTrue(clipboard.contains("Collection: products"))
+        assertTrue(clipboard.contains("Time: ${details.formattedTime()}"))
+        assertTrue(clipboard.contains("Message: ${details.fullMessage}"))
+
+        DataSyncManager.recordError(
+            errorMsg = details.fullMessage,
+            error = fsEx,
+            collectionName = "products",
+            operation = "batch_commit"
+        )
+        val captured = DataSyncManager.lastErrorDetails.value
+        assertEquals("PERMISSION_DENIED", captured?.errorCode)
+        assertEquals("products", captured?.collectionName)
+        assertTrue(captured?.fullMessage?.contains("products/p9") == true)
+        assertTrue((captured?.timestampMs ?: 0L) > 0L)
+        assertTrue(DataSyncManager.lastError.value?.contains("PERMISSION_DENIED") == true)
+        assertFalse(DataSyncManager.lastError.value.orEmpty().contains("Your current account does not have permission", ignoreCase = true))
+
+        DataSyncManager.clearError()
+        assertNull(DataSyncManager.lastErrorDetails.value)
     }
 
     @Test
@@ -150,34 +194,40 @@ class SyncAndWipeResilienceTest {
     }
 
     @Test
-    fun `FirestoreProvider isolates wipe epoch keys and formats AI Shared Quota badge cleanly`() {
-        val enterpriseDbId = "ai-studio-android-kalimata-37ec5cbc-d58b-47ac-b0be-8abf5ccd71fe"
+    fun `FirestoreProvider isolates wipe epoch keys and formats (default) Spark badge cleanly`() {
+        val namedDbId = "legacy-named-db-id"
 
-        assertEquals(enterpriseDbId, com.example.data.firestore.FirestoreProvider.normalizeDatabaseId("  $enterpriseDbId  "))
+        assertEquals(namedDbId, com.example.data.firestore.FirestoreProvider.normalizeDatabaseId("  $namedDbId  "))
         assertEquals("(default)", com.example.data.firestore.FirestoreProvider.normalizeDatabaseId(""))
         assertEquals("(default)", com.example.data.firestore.FirestoreProvider.normalizeDatabaseId(null))
 
-        val label = com.example.data.firestore.FirestoreProvider.formatDatabaseBadgeLabel(enterpriseDbId)
-        assertTrue(label.startsWith("AI Shared Quota"))
-        assertTrue(label.contains("ccd71fe"))
-        assertEquals("(default)", com.example.data.firestore.FirestoreProvider.formatDatabaseBadgeLabel("(default)"))
+        val namedLabel = com.example.data.firestore.FirestoreProvider.formatDatabaseBadgeLabel(namedDbId)
+        assertTrue(namedLabel.startsWith("Named DB"))
+        assertTrue(namedLabel.contains("d-db-id"))
+        assertEquals("(default) • Spark", com.example.data.firestore.FirestoreProvider.formatDatabaseBadgeLabel("(default)"))
 
         val defaultKey = com.example.data.firestore.FirestoreProvider.wipeEpochPrefsKey("(default)")
-        val enterpriseKey = com.example.data.firestore.FirestoreProvider.wipeEpochPrefsKey(enterpriseDbId)
-        assertFalse(defaultKey == enterpriseKey)
-        assertTrue(enterpriseKey.contains(enterpriseDbId))
+        val namedKey = com.example.data.firestore.FirestoreProvider.wipeEpochPrefsKey(namedDbId)
+        assertFalse(defaultKey == namedKey)
+        assertTrue(namedKey.contains(namedDbId))
 
-        val enterpriseGuidance = CloudDiagnosticsEvaluator.evaluate(
-            CloudServerDiagnostics(
-                projectId = "kmvs-49221",
-                databaseId = enterpriseDbId,
-                cloudProducts = 0,
-                localProducts = 0
-            )
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        // Simulate existing install moving from named DB to (default): must flag migration without wiping
+        assertTrue(com.example.ui.screens.StorePreferences.ensureActiveDatabaseBinding(context, namedDbId))
+        assertFalse(com.example.ui.screens.StorePreferences.isDefaultDbMigrationPending(context))
+        assertTrue(com.example.ui.screens.StorePreferences.ensureActiveDatabaseBinding(context, "(default)"))
+        assertTrue(com.example.ui.screens.StorePreferences.isDefaultDbMigrationPending(context))
+        assertFalse(com.example.ui.screens.StorePreferences.isDefaultDbMigrationPrepared(context))
+
+        val progress = com.example.data.repository.StoreRepository.DefaultDbMigrationProgress(
+            isMigrationPending = true,
+            isMigrationCompleted = false,
+            isUploading = true,
+            totalRecords = 100,
+            remainingRecords = 25,
+            uploadedRecords = 75
         )
-        assertEquals(CloudDiagnosticGuidanceKind.CLOUD_EMPTY_NEEDS_RESTORE, enterpriseGuidance.kind)
-        assertTrue(enterpriseGuidance.messageEn.contains("AI Shared Quota"))
-        assertTrue(enterpriseGuidance.messageEn.contains("Restore Backup"))
+        assertEquals(0.75f, progress.fraction, 0.001f)
     }
 
     @Test
@@ -264,5 +314,185 @@ class SyncAndWipeResilienceTest {
         assertEquals(1, restored.saleItems.size)
         assertEquals(listOf("Grocery", "Spices"), restored.productCategories)
     }
+
+    @Test
+    fun `switching to default keeps userStarted false preflight untested and never auto-marks`() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val namedDbId = "legacy-named-db-id"
+        com.example.ui.screens.StorePreferences.ensureActiveDatabaseBinding(context, namedDbId)
+        assertTrue(com.example.ui.screens.StorePreferences.ensureActiveDatabaseBinding(context, "(default)"))
+
+        assertTrue(com.example.ui.screens.StorePreferences.isDefaultDbMigrationPending(context))
+        assertFalse(com.example.ui.screens.StorePreferences.isDefaultDbMigrationUserStarted(context))
+        assertFalse(com.example.ui.screens.StorePreferences.isDefaultDbMigrationPrepared(context))
+        assertFalse(com.example.ui.screens.StorePreferences.isDefaultDbPreflightTested(context))
+        assertFalse(com.example.ui.screens.StorePreferences.isDefaultDbPreflightPassed(context))
+        assertFalse(com.example.ui.screens.StorePreferences.isDefaultDbPreflightBillingBlocked(context))
+    }
+
+    @Test
+    fun `PhoneOldRecordGuard blocks pre-existing phone IDs but allows tablet or newly created phone records`() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        PhoneOldRecordGuard.clearSnapshot(context)
+        PhoneOldRecordGuard.resetCacheForTest()
+        try {
+            DeviceRoleHelper.setIsTabletOverrideForTest(false)
+            assertTrue(
+                PhoneOldRecordGuard.saveSnapshotIfAbsent(
+                    context = context,
+                    idsByTable = mapOf(
+                        "products" to setOf("old-prod-1", "old-prod-2"),
+                        "sales" to setOf("old-sale-1")
+                    ),
+                    capturedAtMs = 1_700_000_000_000L
+                )
+            )
+            // Saving a second time is a no-op once snapshot exists
+            assertFalse(
+                PhoneOldRecordGuard.saveSnapshotIfAbsent(
+                    context = context,
+                    idsByTable = mapOf("products" to setOf("brand-new-id")),
+                    capturedAtMs = 1_700_000_005_000L
+                )
+            )
+
+            assertTrue(PhoneOldRecordGuard.isOldRecordBlocked(context, "products", "old-prod-1"))
+            assertTrue(PhoneOldRecordGuard.isOldRecordBlocked(context, "sales", "old-sale-1"))
+            assertFalse(PhoneOldRecordGuard.isOldRecordBlocked(context, "products", "new-prod-after-switch"))
+
+            // On tablet, PhoneOldRecordGuard never blocks
+            DeviceRoleHelper.setIsTabletOverrideForTest(true)
+            assertFalse(PhoneOldRecordGuard.isOldRecordBlocked(context, "products", "old-prod-1"))
+        } finally {
+            DeviceRoleHelper.setIsTabletOverrideForTest(null)
+            PhoneOldRecordGuard.clearSnapshot(context)
+            PhoneOldRecordGuard.resetCacheForTest()
+        }
+    }
+
+    @Test
+    fun `DefaultDbPreflightResult detects billing-required errors accurately`() {
+        assertTrue(
+            com.example.data.firestore.DefaultDbPreflightResult.isBillingErrorMessage(
+                "FAILED_PRECONDITION",
+                "This project requires upgrade to Blaze plan or Cloud Billing enabled."
+            )
+        )
+        assertTrue(
+            com.example.data.firestore.DefaultDbPreflightResult.isBillingErrorMessage(
+                "PERMISSION_DENIED",
+                "Cloud Firestore API requires a paid billing account."
+            )
+        )
+        assertTrue(
+            com.example.data.firestore.DefaultDbPreflightResult.isBillingErrorMessage(
+                "ABORTED",
+                "Project is not linked to a billing account or payment method is delinquent."
+            )
+        )
+        assertFalse(
+            com.example.data.firestore.DefaultDbPreflightResult.isBillingErrorMessage(
+                "PERMISSION_DENIED",
+                "Missing or insufficient permissions."
+            )
+        )
+        assertFalse(
+            com.example.data.firestore.DefaultDbPreflightResult.isBillingErrorMessage(
+                "RESOURCE_EXHAUSTED",
+                "Quota exceeded."
+            )
+        )
+    }
+
+    @Test
+    fun `FullLocalDatabaseExporter exports all 30 Room tables and settings without setting needsSync`() =
+        kotlinx.coroutines.runBlocking {
+            val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+            val db = androidx.room.Room.inMemoryDatabaseBuilder(
+                context,
+                com.example.data.database.AppDatabase::class.java
+            ).allowMainThreadQueries().build()
+            try {
+                DeviceRoleHelper.setIsTabletOverrideForTest(false)
+                db.productDao().insertProduct(
+                    com.example.data.model.Product(
+                        id = "exp-p1",
+                        nameEn = "Mustard Oil 1L",
+                        sellingPrice = 165.0,
+                        costPrice = 145.0,
+                        currentStock = 12.0,
+                        needsSync = false
+                    )
+                )
+                db.customerDao().insertCustomer(
+                    com.example.data.model.Customer(
+                        id = "exp-c1",
+                        name = "Suman",
+                        phone = "9876543210",
+                        balance = 50.0,
+                        needsSync = false
+                    )
+                )
+                db.supplierDao().insertSupplier(
+                    com.example.data.model.Supplier(
+                        id = "exp-sup1",
+                        name = "Poltu",
+                        phone = "9123456789",
+                        balance = 0.0,
+                        needsSync = false
+                    )
+                )
+                db.saleDao().insertSale(
+                    com.example.data.model.Sale(
+                        id = "exp-s1",
+                        datetime = 1_700_000_000_000L,
+                        totalAmount = 165.0,
+                        finalAmount = 165.0,
+                        needsSync = false
+                    )
+                )
+
+                val baos = java.io.ByteArrayOutputStream()
+                val summary = FullLocalDatabaseExporter.exportToStream(
+                    context = context,
+                    database = db,
+                    outputStream = baos,
+                    storeName = "Kali Mata Vandar"
+                )
+
+                assertEquals(30, summary.tableCount)
+                assertEquals(4, summary.totalRecords)
+                assertEquals(1, summary.tableCounts["products"])
+                assertEquals(1, summary.tableCounts["customers"])
+                assertEquals(1, summary.tableCounts["suppliers"])
+                assertEquals(1, summary.tableCounts["sales"])
+
+                val json = org.json.JSONObject(baos.toString(Charsets.UTF_8.name()))
+                assertEquals(3, json.getInt("formatVersion"))
+                assertEquals("FULL_LOCAL_DATABASE", json.getString("exportType"))
+                assertEquals("Kali Mata Vandar", json.getString("storeName"))
+                assertEquals("Phone", json.getString("deviceRole"))
+                assertTrue(json.has("storeSettings"))
+                assertTrue(json.has("voiceAliases"))
+                val dbCounts = json.getJSONObject("databaseCounts")
+                assertEquals(30, dbCounts.length())
+                assertEquals(1, json.getJSONArray("products").length())
+                assertEquals(0, json.getJSONArray("employeeAttendances").length())
+                assertTrue(json.has("cashBalances"))
+                assertTrue(json.has("shop2Charges"))
+                summary.tableCounts.keys.forEach { tableKey ->
+                    assertTrue("Missing table $tableKey in databaseCounts", dbCounts.has(tableKey))
+                }
+
+                // Verify exporting did NOT mutate any local needsSync flags
+                assertFalse(db.productDao().getProductById("exp-p1")!!.needsSync)
+                assertFalse(db.customerDao().getCustomerById("exp-c1")!!.needsSync)
+                assertFalse(db.supplierDao().getSupplierById("exp-sup1")!!.needsSync)
+                assertFalse(db.saleDao().getSaleById("exp-s1")!!.needsSync)
+            } finally {
+                DeviceRoleHelper.setIsTabletOverrideForTest(null)
+                db.close()
+            }
+        }
 }
 

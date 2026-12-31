@@ -35,7 +35,9 @@ data class StoreInfoState(
     val paymentModes: List<com.example.data.model.PaymentModeOption> = com.example.data.model.PaymentModeRegistry.BUILT_IN_MODES,
     val paymentModeBehaviorHistory: Map<String, String> = emptyMap(),
     val shop2Name: String = "",
-    val shop2Phone: String = ""
+    val shop2Phone: String = "",
+    val reviewedOldSupplierRefundIds: Set<String> = emptySet(),
+    val pendingReviewedOldSupplierRefundIds: Set<String> = emptySet()
 )
 
 /**
@@ -61,6 +63,8 @@ object StoreInfoManager {
     private val KEY_PAYMENT_MODE_BEHAVIOR_HISTORY_JSON = stringPreferencesKey("payment_mode_behavior_history_json")
     private val KEY_SHOP2_NAME = stringPreferencesKey("shop2_name")
     private val KEY_SHOP2_PHONE = stringPreferencesKey("shop2_phone")
+    private val KEY_REVIEWED_OLD_REFUND_IDS_JSON = stringPreferencesKey("reviewed_old_supplier_refund_ids_json")
+    private val KEY_PENDING_REVIEWED_OLD_REFUND_IDS_JSON = stringPreferencesKey("pending_reviewed_old_supplier_refund_ids_json")
 
     private val _state = MutableStateFlow(StoreInfoState())
     val state: StateFlow<StoreInfoState> = _state.asStateFlow()
@@ -124,6 +128,8 @@ object StoreInfoManager {
 
         val storedShop2Name = (prefs[KEY_SHOP2_NAME] ?: "").trim()
         val storedShop2Phone = (prefs[KEY_SHOP2_PHONE] ?: "").trim()
+        val storedPendingReviewedIds = decodeStringSetJson(prefs[KEY_PENDING_REVIEWED_OLD_REFUND_IDS_JSON])
+        val storedReviewedIds = decodeStringSetJson(prefs[KEY_REVIEWED_OLD_REFUND_IDS_JSON]) + storedPendingReviewedIds
 
         val loaded = StoreInfoState(
             storeName = storedName,
@@ -141,7 +147,9 @@ object StoreInfoManager {
             paymentModes = storedPaymentModes,
             paymentModeBehaviorHistory = storedBehaviorHistory,
             shop2Name = storedShop2Name,
-            shop2Phone = storedShop2Phone
+            shop2Phone = storedShop2Phone,
+            reviewedOldSupplierRefundIds = storedReviewedIds,
+            pendingReviewedOldSupplierRefundIds = storedPendingReviewedIds
         )
         _state.value = loaded
         syncToLegacyPrefs(appCtx, loaded)
@@ -156,27 +164,51 @@ object StoreInfoManager {
         profile: StoreSettingsProfile
     ): StoreInfoState {
         val appCtx = context.applicationContext
-        val cleanName = profile.storeName.trim()
-        val cleanNameBn = profile.storeNameBn.trim()
-        val cleanAddress = profile.address.trim()
-        val cleanPhone = profile.phone.trim()
-        val cleanVpa = sanitizeVpa(profile.upiVpa)
+        val current = _state.value
+        val migrationPending = StorePreferences.isDefaultDbMigrationPending(appCtx) ||
+            StorePreferences.isStoreSettingsPendingSync(appCtx)
+        if (profile.isEmptyRemoteSnapshot && (
+                migrationPending ||
+                    current.storeName.isNotBlank() ||
+                    current.phone.isNotBlank() ||
+                    current.upiVpa.isNotBlank() ||
+                    current.productCategories.isNotEmpty() ||
+                    current.reviewedOldSupplierRefundIds.isNotEmpty()
+                )
+        ) {
+            return current
+        }
+        val cleanName = profile.storeName.trim().let {
+            if (migrationPending && it.isBlank()) current.storeName else it
+        }
+        val cleanNameBn = profile.storeNameBn.trim().let {
+            if (migrationPending && it.isBlank()) current.storeNameBn else it
+        }
+        val cleanAddress = profile.address.trim().let {
+            if (migrationPending && it.isBlank()) current.address else it
+        }
+        val cleanPhone = profile.phone.trim().let {
+            if (migrationPending && it.isBlank()) current.phone else it
+        }
+        val cleanVpa = sanitizeVpa(profile.upiVpa).let {
+            if (migrationPending && it.isBlank()) sanitizeVpa(current.upiVpa) else it
+        }
         val shouldApplyRemoteCategories = profile.hasCategoriesMetadata &&
             !StorePreferences.isCategoriesPendingSync(appCtx)
         val nextCategories = if (shouldApplyRemoteCategories) {
             com.example.util.CategoryPolicy.deduplicateCaseInsensitive(profile.productCategories)
         } else {
-            _state.value.productCategories
+            current.productCategories
         }
         val nextCustomized = if (shouldApplyRemoteCategories) {
             profile.categoriesCustomized
         } else {
-            _state.value.categoriesCustomized
+            current.categoriesCustomized
         }
         val nextPaymentModes = if (profile.hasPaymentModesMetadata) {
             com.example.data.model.PaymentModeRegistry.normalizeModes(profile.paymentModes)
         } else {
-            _state.value.paymentModes
+            current.paymentModes
         }
         val nextBehaviorHistory = com.example.data.model.PaymentModeRegistry.buildUpdatedBehaviorHistory(
             existing = _state.value.paymentModeBehaviorHistory + profile.paymentModeBehaviorHistory,
@@ -185,6 +217,17 @@ object StoreInfoManager {
 
         val nextShop2Name = if (profile.hasShop2Metadata) profile.shop2Name.trim() else _state.value.shop2Name
         val nextShop2Phone = if (profile.hasShop2Metadata) profile.shop2Phone.trim() else _state.value.shop2Phone
+        val currentPendingReviewed = _state.value.pendingReviewedOldSupplierRefundIds
+        val nextPendingReviewed = if (profile.hasReviewedOldSupplierRefundsMetadata && !profile.isFromCache) {
+            currentPendingReviewed - profile.reviewedOldSupplierRefundIds
+        } else {
+            currentPendingReviewed
+        }
+        val nextReviewedOldRefundIds = if (profile.hasReviewedOldSupplierRefundsMetadata) {
+            profile.reviewedOldSupplierRefundIds + nextPendingReviewed
+        } else {
+            _state.value.reviewedOldSupplierRefundIds + nextPendingReviewed
+        }
 
         appCtx.storeInfoDataStore.edit { prefs ->
             prefs[KEY_STORE_NAME] = cleanName
@@ -206,6 +249,10 @@ object StoreInfoManager {
                 prefs[KEY_SHOP2_NAME] = nextShop2Name
                 prefs[KEY_SHOP2_PHONE] = nextShop2Phone
             }
+            if (profile.hasReviewedOldSupplierRefundsMetadata) {
+                prefs[KEY_REVIEWED_OLD_REFUND_IDS_JSON] = encodeStringSetJson(nextReviewedOldRefundIds)
+                prefs[KEY_PENDING_REVIEWED_OLD_REFUND_IDS_JSON] = encodeStringSetJson(nextPendingReviewed)
+            }
         }
 
         val updated = _state.value.copy(
@@ -220,7 +267,9 @@ object StoreInfoManager {
             paymentModes = nextPaymentModes,
             paymentModeBehaviorHistory = nextBehaviorHistory,
             shop2Name = nextShop2Name,
-            shop2Phone = nextShop2Phone
+            shop2Phone = nextShop2Phone,
+            reviewedOldSupplierRefundIds = nextReviewedOldRefundIds,
+            pendingReviewedOldSupplierRefundIds = nextPendingReviewed
         )
         _state.value = updated
         if (profile.deliveryChargeEnabled != null) {
@@ -285,6 +334,45 @@ object StoreInfoManager {
         val updated = _state.value.copy(
             shop2Name = cleanName,
             shop2Phone = cleanPhone,
+            dataStoreLoaded = true
+        )
+        _state.value = updated
+        return updated
+    }
+
+    suspend fun addLocalReviewedOldSupplierRefundId(
+        context: Context,
+        candidateId: String
+    ): StoreInfoState {
+        val cleanId = candidateId.trim()
+        if (cleanId.isBlank()) return _state.value
+        val appCtx = context.applicationContext
+        val nextReviewed = _state.value.reviewedOldSupplierRefundIds + cleanId
+        val nextPending = _state.value.pendingReviewedOldSupplierRefundIds + cleanId
+        appCtx.storeInfoDataStore.edit { prefs ->
+            prefs[KEY_REVIEWED_OLD_REFUND_IDS_JSON] = encodeStringSetJson(nextReviewed)
+            prefs[KEY_PENDING_REVIEWED_OLD_REFUND_IDS_JSON] = encodeStringSetJson(nextPending)
+        }
+        val updated = _state.value.copy(
+            reviewedOldSupplierRefundIds = nextReviewed,
+            pendingReviewedOldSupplierRefundIds = nextPending,
+            dataStoreLoaded = true
+        )
+        _state.value = updated
+        return updated
+    }
+
+    suspend fun markReviewedOldSupplierRefundIdsSynced(
+        context: Context,
+        syncedIds: Set<String>
+    ): StoreInfoState {
+        val appCtx = context.applicationContext
+        val nextPending = _state.value.pendingReviewedOldSupplierRefundIds - syncedIds
+        appCtx.storeInfoDataStore.edit { prefs ->
+            prefs[KEY_PENDING_REVIEWED_OLD_REFUND_IDS_JSON] = encodeStringSetJson(nextPending)
+        }
+        val updated = _state.value.copy(
+            pendingReviewedOldSupplierRefundIds = nextPending,
             dataStoreLoaded = true
         )
         _state.value = updated
@@ -465,6 +553,24 @@ object StoreInfoManager {
             com.example.util.CategoryPolicy.deduplicateCaseInsensitive(parsed)
         } catch (_: Exception) {
             emptyList()
+        }
+    }
+
+    private fun encodeStringSetJson(values: Set<String>): String {
+        val arr = org.json.JSONArray()
+        values.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.sorted().forEach { arr.put(it) }
+        return arr.toString()
+    }
+
+    private fun decodeStringSetJson(raw: String?): Set<String> {
+        if (raw.isNullOrBlank()) return emptySet()
+        return try {
+            val arr = org.json.JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optString(i, "").trim().takeIf { it.isNotEmpty() }
+            }.toSet()
+        } catch (_: Exception) {
+            emptySet()
         }
     }
 }

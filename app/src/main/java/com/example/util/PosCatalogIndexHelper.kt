@@ -68,10 +68,17 @@ object PosCatalogIndexHelper {
             .asSequence()
             .filter { !it.isBulkTier && !it.isSecondaryTier }
             .map { rec ->
-                val resolvedQty = rec.effectivePackQty()
+                val resolvedQty = ProductVariantParser.resolveEffectivePackQty(product, rec)
                 val resolvedPrice = if (rec.unitPrice > 0.0) rec.unitPrice else product.sellingPrice
+                val unscaledCost = VariantPackSizeHelper.isLikelyUnscaledCost(
+                    enteredCost = rec.costPrice,
+                    enteredSell = resolvedPrice,
+                    basePackQty = resolvedQty,
+                    baseCostPrice = product.costPrice,
+                    baseSellingPrice = product.sellingPrice
+                )
                 val resolvedCost = when {
-                    rec.costPrice > 0.0 -> rec.costPrice
+                    !unscaledCost && rec.costPrice > 0.0 -> rec.costPrice
                     product.costPrice > 0.0 -> PosCartLogic.roundClean(product.costPrice * resolvedQty, 4)
                     else -> 0.0
                 }
@@ -191,7 +198,7 @@ object PosCatalogIndexHelper {
             .ifBlank { null }
 
         val isOutOfStock = product.currentStock <= 0.0
-        val isLowStock = !isOutOfStock && product.currentStock <= product.lowStockThreshold
+        val isLowStock = !isOutOfStock && LowStockAlertPolicy.isActiveLowStockAlert(product)
         val stockFormatted = PosCartLogic.formatCleanNumber(product.currentStock)
         val stockUnit = if (product.unitType.equals("piece", ignoreCase = true)) {
             if (isOutOfStock) "pcs" else "pieces"

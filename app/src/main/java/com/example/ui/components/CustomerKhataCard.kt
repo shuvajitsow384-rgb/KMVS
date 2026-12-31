@@ -105,7 +105,8 @@ fun CustomerKhataCard(
     onShareKhataLink: () -> Unit,
     onRegenerateKhataLink: () -> Unit,
     onSendSmsClick: () -> Unit,
-    onSendWhatsAppClick: () -> Unit
+    onSendWhatsAppClick: () -> Unit,
+    sharedShortDateFormat: SimpleDateFormat? = null
 ) {
     val context = LocalContext.current
     val roundedBalance = com.example.utils.LedgerCalculator.roundMoney(customer.balance)
@@ -113,7 +114,7 @@ fun CustomerKhataCard(
     val isAdvance = roundedBalance < 0.0
     val isOverdue = isDue && agingInfo.oldestUnpaidDays > 0L
     val hasActiveLink = KhataLinkHelper.isValidShareToken(customer.shareToken)
-    val shortDateFormat = remember { SimpleDateFormat("dd MMM", Locale.getDefault()) }
+    val shortDateFormat = sharedShortDateFormat ?: remember { SimpleDateFormat("dd MMM", Locale.getDefault()) }
 
     val limit = customer.creditLimit.coerceAtLeast(1.0)
     val usedRatio = (customer.balance / limit).coerceIn(0.0, 1.0)

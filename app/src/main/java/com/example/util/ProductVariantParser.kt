@@ -119,6 +119,23 @@ object ProductVariantParser {
         }
     }
 
+    fun resolveEffectivePackQty(product: Product, rec: ProductVariantRecord): Double {
+        val rawQty = rec.effectivePackQty()
+        if (abs(rawQty - 1.0) > 1e-4) {
+            return rawQty
+        }
+        if (rec.isSecondaryTier && product.secondaryUnitRatio > 0.0) {
+            return product.secondaryUnitRatio
+        }
+        if (rec.isBulkTier && rec.isPrimaryBulk && product.bulkQuantity > 0.0) {
+            return product.bulkQuantity
+        }
+        if (rec.unitLabel.isBlank() && !rec.isSecondaryTier) {
+            BarcodeVariantPrintHelper.inferLegacyPackQtyFromName(rec.name, product)?.let { return it }
+        }
+        return rawQty
+    }
+
     /**
      * Returns regular Barcode Variants (`tierType == "VARIANT"`, including all legacy entries)
      * with sensible fallback prices resolved against [product].
@@ -127,10 +144,17 @@ object ProductVariantParser {
         return parseRawJson(product.barcodeVariantsJson)
             .filter { !it.isBulkTier && !it.isSecondaryTier }
             .map { rec ->
-                val resolvedQty = rec.effectivePackQty()
+                val resolvedQty = resolveEffectivePackQty(product, rec)
                 val resolvedPrice = if (rec.unitPrice > 0.0) rec.unitPrice else product.sellingPrice
+                val unscaledCost = VariantPackSizeHelper.isLikelyUnscaledCost(
+                    enteredCost = rec.costPrice,
+                    enteredSell = resolvedPrice,
+                    basePackQty = resolvedQty,
+                    baseCostPrice = product.costPrice,
+                    baseSellingPrice = product.sellingPrice
+                )
                 val resolvedCost = when {
-                    rec.costPrice > 0.0 -> rec.costPrice
+                    !unscaledCost && rec.costPrice > 0.0 -> rec.costPrice
                     product.costPrice > 0.0 -> PosCartLogic.roundClean(product.costPrice * resolvedQty, 4)
                     else -> 0.0
                 }

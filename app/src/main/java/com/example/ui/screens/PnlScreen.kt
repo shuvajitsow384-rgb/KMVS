@@ -131,6 +131,7 @@ fun PnlScreen(
     val syncStatus by viewModel.syncStatus.collectAsState()
     val pendingSyncCount by viewModel.pendingSyncCount.collectAsState()
     val lastSyncTimestamp by viewModel.lastSyncTimestamp.collectAsState()
+    val lastSyncError by viewModel.lastError.collectAsState()
     val isLoadingOlderSales by viewModel.isLoadingOlderSales.collectAsState()
     val isPnlStatsLoaded by viewModel.isPnlStatsLoaded.collectAsState()
     val aiAdvisorState by viewModel.aiAdvisorState.collectAsState()
@@ -261,6 +262,8 @@ fun PnlScreen(
     if (showSyncDialog) {
         val cloudDiagnosticsState by viewModel.cloudDiagnosticsState.collectAsState()
         val isDirectionalSyncBusy by viewModel.isDirectionalCloudSyncRunning.collectAsState()
+        val defaultDbMigrationProgress by viewModel.defaultDbMigrationProgress.collectAsState()
+        val isExportingFullLocalDb by viewModel.isExportingFullLocalDb.collectAsState()
         OfflineLocalModeDialog(
             syncStatus = syncStatus,
             currentUser = currentUser,
@@ -291,9 +294,9 @@ fun PnlScreen(
                     val msg = res.fold(
                         onSuccess = { s ->
                             if (isBn) {
-                                "ক্লাউড থেকে আনা হয়েছে: ${s.products} পণ্য, ${s.batches} ব্যাচ, ${s.customers} গ্রাহক, ${s.sales} বিল"
+                                "ক্লাউড থেকে আনা হয়েছে: ${s.products} পণ্য, ${s.batches} ব্যাচ, ${s.customers} গ্রাহক, ${s.suppliers} মহাজন, ${s.sales} বিল, ${s.ledgers} খাতা এন্ট্রি"
                             } else {
-                                "Pulled from cloud: ${s.products} products, ${s.batches} batches, ${s.customers} customers, ${s.sales} bills"
+                                "Pulled from cloud: ${s.products} products, ${s.batches} batches, ${s.customers} customers, ${s.suppliers} suppliers, ${s.sales} bills, ${s.ledgers} ledgers"
                             }
                         },
                         onFailure = { it.message ?: if (isBn) "ডাউনলোড ব্যর্থ হয়েছে" else "Pull from cloud failed" }
@@ -301,7 +304,72 @@ fun PnlScreen(
                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 }
             },
-            isDirectionalSyncBusy = isDirectionalSyncBusy
+            isDirectionalSyncBusy = isDirectionalSyncBusy,
+            defaultDbMigrationProgress = defaultDbMigrationProgress,
+            onResumeDefaultDbMigration = {
+                viewModel.startOrResumeDefaultDbMigrationUpload { res ->
+                    val msg = res.fold(
+                        onSuccess = { it },
+                        onFailure = { it.message ?: if (isBn) "আপলোড ব্যর্থ হয়েছে" else "Upload failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onTestDefaultDbWriteRead = {
+                viewModel.testDefaultDbWriteAndRead { res ->
+                    val msg = res.fold(
+                        onSuccess = { probe ->
+                            if (isBn) {
+                                "${probe.databaseId} এ ১টি রাইট ও ১টি রিড সফল হয়েছে"
+                            } else {
+                                "1 write & 1 read succeeded on ${probe.databaseId}"
+                            }
+                        },
+                        onFailure = { it.message ?: if (isBn) "পরীক্ষা ব্যর্থ হয়েছে" else "Preflight test failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onExportFullLocalDatabaseToUri = { uri ->
+                viewModel.exportFullLocalDatabaseToUri(uri = uri) { res ->
+                    val msg = res.fold(
+                        onSuccess = { summary ->
+                            if (isBn) {
+                                "সম্পূর্ণ লোকাল ডাটাবেজ সেভ হয়েছে: ${summary.tableCount}টি টেবিল, ${summary.totalRecords}টি রেকর্ড"
+                            } else {
+                                "Full local database saved: ${summary.totalRecords} records across ${summary.tableCount} tables"
+                            }
+                        },
+                        onFailure = { it.message ?: if (isBn) "এক্সপোর্ট ব্যর্থ হয়েছে" else "Full local DB export failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onCheckTabletStatus = {
+                viewModel.checkTabletMigrationStatus { res ->
+                    val msg = res.fold(
+                        onSuccess = { unlocked ->
+                            if (unlocked) {
+                                if (isBn) "ট্যাবলেট মাইগ্রেশন নিশ্চিত হয়েছে! ফোন আনলক হয়েছে।" else "Tablet migration confirmed! Phone unlocked safely."
+                            } else {
+                                if (isBn) "ট্যাবলেট ফ্ল্যাগ এখনো পাওয়া যায়নি। ট্যাবলেটে Sync Now চাপুন অথবা ফোন আনলক করুন।" else "Tablet completion flag not found yet. Tap Sync Now on tablet or Unlock Phone."
+                            }
+                        },
+                        onFailure = { it.message ?: if (isBn) "স্ট্যাটাস যাচাই ব্যর্থ হয়েছে" else "Status check failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onUnlockPhoneAfterTabletMigration = {
+                viewModel.unlockPhoneAfterTabletMigration { res ->
+                    val msg = res.fold(
+                        onSuccess = { it },
+                        onFailure = { it.message ?: if (isBn) "ফোন আনলক ব্যর্থ হয়েছে" else "Unlock failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            isExportingLocalDb = isExportingFullLocalDb
         )
     }
 
@@ -628,6 +696,31 @@ fun PnlScreen(
             onCustomRestock = { targetProduct, _ ->
                 stockInProduct = targetProduct
             },
+            onDismissAlertsWithFeedback = { ids, onOutcome ->
+                viewModel.setLowStockDismissed(ids, dismissed = true) { res ->
+                    val outcome = res.getOrNull()
+                    if (outcome != null) {
+                        onOutcome(outcome.syncedToCloud, outcome.statusMessage)
+                    } else {
+                        onOutcome(false, res.exceptionOrNull()?.message)
+                    }
+                }
+            },
+            onRestoreAlertsWithFeedback = { ids, onOutcome ->
+                viewModel.setLowStockDismissed(ids, dismissed = false) { res ->
+                    val outcome = res.getOrNull()
+                    if (outcome != null) {
+                        onOutcome(outcome.syncedToCloud, outcome.statusMessage)
+                    } else {
+                        onOutcome(false, res.exceptionOrNull()?.message)
+                    }
+                }
+            },
+            syncStatus = syncStatus,
+            pendingSyncCount = pendingSyncCount,
+            lastSyncTimestamp = lastSyncTimestamp,
+            lastSyncError = lastSyncError,
+            onSyncNow = { viewModel.triggerManualSync() },
             onDismissRequest = { showReorderHubDialog = false }
         )
     }

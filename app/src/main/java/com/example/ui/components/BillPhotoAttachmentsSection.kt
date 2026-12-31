@@ -99,7 +99,9 @@ fun BillPhotoAttachmentsSection(
     onPhotosChange: (List<String>) -> Unit,
     isBn: Boolean,
     modifier: Modifier = Modifier,
-    maxPhotos: Int = BillPhotoHelper.MAX_BILL_PHOTOS
+    maxPhotos: Int = BillPhotoHelper.MAX_BILL_PHOTOS,
+    labelText: String? = null,
+    viewerTitlePrefix: String? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -227,7 +229,7 @@ fun BillPhotoAttachmentsSection(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = if (isBn) "বিলের ছবি / ইনভয়েস স্ন্যাপশট:" else "Bill Photos / Invoice Snapshots:",
+                text = labelText ?: if (isBn) "বিলের ছবি / ইনভয়েস স্ন্যাপশট:" else "Bill Photos / Invoice Snapshots:",
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold,
                 color = appColors.textSecondary
@@ -378,6 +380,7 @@ fun BillPhotoAttachmentsSection(
                 initialIndex = startIdx.coerceIn(0, photos.lastIndex),
                 isBn = isBn,
                 onDismiss = { viewerStartIndex = null },
+                titlePrefix = viewerTitlePrefix,
                 onDeletePhoto = { deleteIdx ->
                     val updated = photos.toMutableList().apply {
                         if (deleteIdx in indices) removeAt(deleteIdx)
@@ -496,6 +499,8 @@ fun BillPhotoViewerDialog(
     initialIndex: Int,
     isBn: Boolean,
     onDismiss: () -> Unit,
+    titlePrefix: String? = null,
+    subtitleText: String? = null,
     onDeletePhoto: ((Int) -> Unit)? = null
 ) {
     if (photos.isEmpty()) return
@@ -580,12 +585,9 @@ fun BillPhotoViewerDialog(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val resolvedTitlePrefix = titlePrefix ?: if (isBn) "বিলের ছবি" else "Bill Photo"
                 Text(
-                    text = if (isBn) {
-                        "বিলের ছবি ${currentIndex + 1} / ${photos.size}"
-                    } else {
-                        "Bill Photo ${currentIndex + 1} / ${photos.size}"
-                    },
+                    text = "$resolvedTitlePrefix ${currentIndex + 1} / ${photos.size}",
                     color = Color.White,
                     fontSize = 15.sp,
                     fontWeight = FontWeight.Bold
@@ -668,11 +670,25 @@ fun BillPhotoViewerDialog(
                     Spacer(modifier = Modifier.width(48.dp))
                 }
 
-                Text(
-                    text = if (isBn) "জুম করতে পিঞ্চ বা ডাবল-ট্যাপ করুন" else "Pinch or double-tap to zoom",
-                    color = Color(0xFFCBD5E1),
-                    fontSize = 12.sp
-                )
+                Column(
+                    modifier = Modifier.weight(1f, fill = false),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    if (!subtitleText.isNullOrBlank()) {
+                        Text(
+                            text = subtitleText,
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1
+                        )
+                    }
+                    Text(
+                        text = if (isBn) "জুম করতে পিঞ্চ বা ডাবল-ট্যাপ করুন" else "Pinch or double-tap to zoom",
+                        color = Color(0xFFCBD5E1),
+                        fontSize = 12.sp
+                    )
+                }
 
                 if (photos.size > 1) {
                     IconButton(
@@ -705,7 +721,7 @@ internal fun BillPhotoImage(
         imageData = photoData,
         contentDescription = contentDescription,
         contentScale = contentScale,
-        maxDimensionPx = if (contentScale == ContentScale.Fit) 900 else 320,
+        maxDimensionPx = if (contentScale == ContentScale.Fit) 1200 else 320,
         preferRgb565 = contentScale != ContentScale.Fit,
         modifier = modifier
     )

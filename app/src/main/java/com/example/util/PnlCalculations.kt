@@ -948,7 +948,7 @@ object PnlCalculations {
         )
 
         // Low stock alert data
-        val lowStockList = products.filter { it.currentStock <= it.lowStockThreshold }
+        val lowStockList = products.filter { LowStockAlertPolicy.isActiveLowStockAlert(it) }
             .sortedBy { it.currentStock - it.lowStockThreshold }
         val outOfStockCount = lowStockList.count { it.currentStock <= 0.0 }
         val estReorderCost = lowStockList.sumOf { p ->

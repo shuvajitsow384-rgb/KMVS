@@ -1,6 +1,7 @@
 import { doc } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
-import { db } from "/shop/firebase-config.js";
+import { db, restConfig } from "/shop/firebase-config.js";
 import { initReadCounterDebugFooter, trackedGetDoc, trackedOnSnapshot } from "/shop/firestore-reads.js";
+import { fetchDocWithRestFallback, fetchRestDocument, isRetryableFirestoreError } from "/shared/firestore-rest.js";
 import { formatErrorDetail, loadSavedLang, saveLang, toBnDigits } from "/shop/cart.js";
 import { resolveTrackOrderBillSummary } from "/shop/delivery-pricing.js";
 
@@ -352,6 +353,28 @@ function subscribeToOrderRef(orderNumber) {
         renderView();
       },
       (err) => {
+        if (isRetryableFirestoreError(err)) {
+          fetchRestDocument({
+            ...restConfig,
+            pathSegments: ["order_refs", clean],
+            timeoutMs: 9000
+          }).then((snap) => {
+            if (state.orderNumber !== clean) return;
+            if (!snap.exists()) {
+              state.statusMode = "not_found";
+              state.orderData = null;
+              renderView();
+              return;
+            }
+            state.orderData = snap.data() || {};
+            state.statusMode = "ready";
+            renderView();
+          }).catch((restErr) => {
+            if (state.orderNumber !== clean) return;
+            showTrackError("errorDesc", restErr || err);
+          });
+          return;
+        }
         showTrackError("errorDesc", err);
       },
       "order_refs"
@@ -363,7 +386,14 @@ function subscribeToOrderRef(orderNumber) {
 
 async function fetchStoreName() {
   try {
-    const snap = await trackedGetDoc(doc(db, "store_settings", "main_store_profile"), "store_settings");
+    const snap = await fetchDocWithRestFallback({
+      sdkFetch: () => trackedGetDoc(doc(db, "store_settings", "main_store_profile"), "store_settings"),
+      restConfig,
+      pathSegments: ["store_settings", "main_store_profile"],
+      label: "Store profile",
+      sdkTimeoutMs: 6000,
+      restTimeoutMs: 8000
+    });
     if (snap.exists()) {
       const s = snap.data() || {};
       state.storeNameEn = String(s.storeName || s.store_name || s.shopName || "KMVS Store").trim();

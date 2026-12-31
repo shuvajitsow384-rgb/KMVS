@@ -266,7 +266,7 @@ object AdvisorIntelligenceEngine {
         val restockItems = activeProducts
             .asSequence()
             .filter { prod ->
-                prod.currentStock <= prod.lowStockThreshold &&
+                com.example.util.LowStockAlertPolicy.isActiveLowStockAlert(prod) &&
                     (sold30dByProduct[prod.id] ?: 0.0) > 0.0
             }
             .mapNotNull { prod ->
@@ -310,7 +310,7 @@ object AdvisorIntelligenceEngine {
         val totalRestockBudget = restockItems.mapNotNull { it.estimatedCost }.sum()
         val missingCostPriceCount = restockItems.count { it.estimatedCost == null }
         val outOfStockFastCount = restockItems.count { it.isOutOfStock && it.soldLast7Days > 0.0 }
-        val totalLowStockCount = activeProducts.count { it.currentStock <= it.lowStockThreshold }
+        val totalLowStockCount = activeProducts.count { com.example.util.LowStockAlertPolicy.isActiveLowStockAlert(it) }
         val lowStockNeverSoldCount = (totalLowStockCount - restockItems.size).coerceAtLeast(0)
 
         // 5. 30-day Slow Movers

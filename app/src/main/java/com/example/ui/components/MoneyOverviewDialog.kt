@@ -28,11 +28,9 @@ import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.PointOfSale
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.Savings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -120,7 +118,11 @@ fun MoneyOverviewDialog(
 
     val cashBalances by viewModel.cashBalances.collectAsState()
     val shiftCashLedger by viewModel.cashLedgerEntries.collectAsState()
+    val ledgerEntries by viewModel.ledgerEntries.collectAsState()
+    val cashDrawerMovements by viewModel.cashDrawerMovements.collectAsState()
     val customers by viewModel.customers.collectAsState()
+    val suppliers by viewModel.suppliers.collectAsState()
+    val storeInfoState by com.example.data.store.StoreInfoManager.state.collectAsState()
     val isActionInFlight by viewModel.gallaActionInFlight.collectAsState()
 
     val drawerCash = BillDiscountCalculator.round2(liveGallaSummary.expectedCash)
@@ -138,14 +140,39 @@ fun MoneyOverviewDialog(
     var isLoadingLedger by remember { mutableStateOf(false) }
 
     var pocketForOpening by remember { mutableStateOf<CashPocket?>(null) }
-    var pocketForAdjustment by remember { mutableStateOf<CashPocket?>(null) }
     var isLoadingRecalc by remember { mutableStateOf(false) }
     var recalcPreview by remember { mutableStateOf<RecalculatedPocketBalancesPreview?>(null) }
     var showAddCustomerCreditDialog by remember { mutableStateOf(false) }
     var isSavingCustomerCredit by remember { mutableStateOf(false) }
     var showReconcileCreditsDialog by remember { mutableStateOf(false) }
     var isReconcilingCredits by remember { mutableStateOf(false) }
+    var showSupplierRefundDialog by remember { mutableStateOf(false) }
+    var isSavingSupplierRefund by remember { mutableStateOf(false) }
+    var oldRefundCandidates by remember { mutableStateOf<List<com.example.util.OldSupplierRefundCandidate>>(emptyList()) }
+    var showOldRefundsDialog by remember { mutableStateOf(false) }
+    var brokenRefundCandidates by remember { mutableStateOf<List<com.example.util.BrokenSupplierRefundCandidate>>(emptyList()) }
+    var showBrokenRefundsDialog by remember { mutableStateOf(false) }
+    var isApplyingBrokenRefunds by remember { mutableStateOf(false) }
     var refreshTrigger by remember { mutableStateOf(0) }
+
+    LaunchedEffect(
+        refreshTrigger,
+        shiftCashLedger,
+        ledgerEntries,
+        cashDrawerMovements,
+        suppliers,
+        storeInfoState.reviewedOldSupplierRefundIds
+    ) {
+        oldRefundCandidates = runCatching { viewModel.findOldSupplierRefundCandidates() }.getOrDefault(emptyList())
+        brokenRefundCandidates = runCatching { viewModel.findBrokenSupplierRefundCandidates() }.getOrDefault(emptyList())
+    }
+
+    val visibleOldRefundCandidates = remember(
+        oldRefundCandidates,
+        storeInfoState.reviewedOldSupplierRefundIds
+    ) {
+        oldRefundCandidates.filter { it.id !in storeInfoState.reviewedOldSupplierRefundIds }
+    }
 
     val drawerShiftEntries = remember(liveGallaSummary, isBn) {
         GallaRegisterCalculator.buildCurrentShiftDrawerLedgerEntries(liveGallaSummary, isBn)
@@ -197,38 +224,6 @@ fun MoneyOverviewDialog(
                 }
             },
             onDismiss = { if (!isActionInFlight) pocketForOpening = null }
-        )
-    }
-
-    if (pocketForAdjustment != null) {
-        val targetPocket = pocketForAdjustment!!
-        val currentBal = if (targetPocket == CashPocket.RESERVE) reserveCash else bankCash
-        AdjustPocketBalanceDialog(
-            pocket = targetPocket,
-            currentBalance = currentBal,
-            isSaving = isActionInFlight,
-            isBn = isBn,
-            onConfirm = { signedDelta, note ->
-                viewModel.adjustPocketBalance(targetPocket.key, signedDelta, note) { res ->
-                    res.onSuccess {
-                        pocketForAdjustment = null
-                        selectedPocket = targetPocket
-                        refreshTrigger++
-                        Toast.makeText(
-                            context,
-                            if (isBn) "ব্যালেন্স সমন্বয় সংরক্ষিত হয়েছে" else "Balance adjusted",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }.onFailure { err ->
-                        Toast.makeText(
-                            context,
-                            err.message ?: if (isBn) "সংরক্ষণ ব্যর্থ হয়েছে" else "Adjustment failed",
-                            Toast.LENGTH_LONG
-                        ).show()
-                    }
-                }
-            },
-            onDismiss = { if (!isActionInFlight) pocketForAdjustment = null }
         )
     }
 
@@ -299,7 +294,144 @@ fun MoneyOverviewDialog(
                     }
                 }
             },
-            onDismiss = { if (!isSavingCustomerCredit) showAddCustomerCreditDialog = false }
+            onDismiss = { if (!isSavingCustomerCredit) showAddCustomerCreditDialog = false },
+            onOpenSupplierRefund = {
+                showAddCustomerCreditDialog = false
+                showSupplierRefundDialog = true
+            }
+        )
+    }
+
+    if (showSupplierRefundDialog) {
+        SupplierRefundDialog(
+            suppliers = suppliers,
+            isSaving = isSavingSupplierRefund || isActionInFlight,
+            isBn = isBn,
+            onSave = { refundId, supplierId, amount, pocket, note, datetimeMs ->
+                if (!isSavingSupplierRefund && !isActionInFlight) {
+                    isSavingSupplierRefund = true
+                    viewModel.saveSupplierRefund(
+                        refundId = refundId,
+                        supplierId = supplierId,
+                        amount = amount,
+                        pocket = pocket,
+                        note = note,
+                        datetimeMs = datetimeMs
+                    ) { res ->
+                        isSavingSupplierRefund = false
+                        res.onSuccess {
+                            showSupplierRefundDialog = false
+                            refreshTrigger++
+                            Toast.makeText(
+                                context,
+                                if (isBn) "সাপ্লায়ার রিফান্ড সংরক্ষিত হয়েছে" else "Supplier refund saved",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }.onFailure { err ->
+                            Toast.makeText(
+                                context,
+                                err.message ?: if (isBn) "সংরক্ষণ ব্যর্থ হয়েছে" else "Failed to save",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            },
+            onDismiss = { if (!isSavingSupplierRefund) showSupplierRefundDialog = false }
+        )
+    }
+
+    if (showOldRefundsDialog) {
+        OldSupplierRefundsReviewDialog(
+            candidates = visibleOldRefundCandidates,
+            isBn = isBn,
+            suppliers = suppliers,
+            isLinking = isActionInFlight,
+            onLinkGallaRefundToSupplier = { movementId, supplierId ->
+                viewModel.linkOldGallaRefundToSupplier(movementId, supplierId) { res ->
+                    res.onSuccess {
+                        val remaining = oldRefundCandidates.filterNot {
+                            it.id == "mv_$movementId" || it.rawId == movementId
+                        }
+                        oldRefundCandidates = remaining
+                        refreshTrigger++
+                        if (remaining.none { it.id !in storeInfoState.reviewedOldSupplierRefundIds }) {
+                            showOldRefundsDialog = false
+                        }
+                        Toast.makeText(
+                            context,
+                            if (isBn) "সাপ্লায়ার ব্যালেন্স আপডেট হয়েছে (টাকার ব্যালেন্স অপরিবর্তিত)" else "Linked to supplier (only supplier balance updated)",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            err.message ?: if (isBn) "লিঙ্ক ব্যর্থ হয়েছে" else "Failed to link",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            },
+            onMarkReviewed = { candidateId ->
+                viewModel.markOldSupplierRefundReviewed(candidateId) { res ->
+                    res.onSuccess { syncedNow ->
+                        val remaining = oldRefundCandidates.filterNot { it.id == candidateId }
+                        oldRefundCandidates = remaining
+                        refreshTrigger++
+                        if (remaining.none { it.id !in storeInfoState.reviewedOldSupplierRefundIds }) {
+                            showOldRefundsDialog = false
+                        }
+                        Toast.makeText(
+                            context,
+                            if (syncedNow) {
+                                if (isBn) "সব ডিভাইস থেকে সতর্কতা লুকানো হয়েছে" else "Hidden from warning across all devices"
+                            } else {
+                                if (isBn) "স্থানীয়ভাবে লুকানো হয়েছে • অনলাইনে সব ডিভাইসে সিঙ্ক হবে" else "Hidden locally • Will sync to all devices when online"
+                            },
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            err.message ?: if (isBn) "চিহ্নিত করতে ব্যর্থ হয়েছে" else "Failed to mark as reviewed",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            },
+            onDismiss = { showOldRefundsDialog = false }
+        )
+    }
+
+    if (showBrokenRefundsDialog) {
+        BrokenSupplierRefundsReviewDialog(
+            candidates = brokenRefundCandidates,
+            isApplying = isApplyingBrokenRefunds || isActionInFlight,
+            isBn = isBn,
+            onApplyRepairs = { selections ->
+                if (!isApplyingBrokenRefunds && !isActionInFlight) {
+                    isApplyingBrokenRefunds = true
+                    viewModel.applySupplierRefundRepairs(selections) { res ->
+                        isApplyingBrokenRefunds = false
+                        res.onSuccess { count ->
+                            showBrokenRefundsDialog = false
+                            refreshTrigger++
+                            Toast.makeText(
+                                context,
+                                if (isBn) "$count টি রিফান্ড সংশোধন করা হয়েছে" else "Fixed $count supplier refund(s)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }.onFailure { err ->
+                            Toast.makeText(
+                                context,
+                                err.message ?: if (isBn) "সংশোধন ব্যর্থ হয়েছে" else "Failed to fix refunds",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            },
+            onDismiss = { if (!isApplyingBrokenRefunds) showBrokenRefundsDialog = false }
         )
     }
 
@@ -470,6 +602,20 @@ fun MoneyOverviewDialog(
                                     }
                                 }
 
+                                OldSupplierRefundsBanner(
+                                    count = visibleOldRefundCandidates.size,
+                                    isBn = isBn,
+                                    onClick = { showOldRefundsDialog = true },
+                                    testTag = "money_old_supplier_refunds_banner"
+                                )
+
+                                BrokenSupplierRefundsBanner(
+                                    count = brokenRefundCandidates.size,
+                                    isBn = isBn,
+                                    onClick = { showBrokenRefundsDialog = true },
+                                    testTag = "money_broken_supplier_refunds_banner"
+                                )
+
                                 // Pocket 1: Drawer Cash
                                 PocketBalanceCard(
                                     title = if (isBn) "ড্রয়ার ক্যাশ (দৈনিক গাল্লা)" else "Drawer Cash",
@@ -528,7 +674,6 @@ fun MoneyOverviewDialog(
                                 )
 
                                 // Pocket 2: Reserve Cash
-                                val reserveOpeningSet = cashBalances?.reserveOpeningSet == true
                                 PocketBalanceCard(
                                     title = if (isBn) "রিজার্ভ ক্যাশ (সেফ)" else "Reserve Cash",
                                     subtitle = if (isBn) "মহাজন পেমেন্ট ও বড় কেনাকাটার নগদ" else "Cash kept aside for suppliers & purchases",
@@ -539,52 +684,7 @@ fun MoneyOverviewDialog(
                                     selected = selectedPocket == CashPocket.RESERVE,
                                     isNegativeWarning = reserveCash < -0.005,
                                     testTag = "money_pocket_RESERVE",
-                                    onClick = { selectedPocket = CashPocket.RESERVE },
-                                    actionsContent = {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            if (!reserveOpeningSet) {
-                                                OutlinedButton(
-                                                    onClick = { pocketForOpening = CashPocket.RESERVE },
-                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                                    shape = RoundedCornerShape(10.dp),
-                                                    modifier = Modifier
-                                                        .weight(1f)
-                                                        .heightIn(min = 48.dp)
-                                                        .testTag("money_reserve_set_opening_btn")
-                                                ) {
-                                                    Text(
-                                                        text = if (isBn) "ওপেনিং ব্যালেন্স" else "Set Opening",
-                                                        fontSize = 11.5.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                }
-                                            }
-                                            OutlinedButton(
-                                                onClick = { pocketForAdjustment = CashPocket.RESERVE },
-                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                                shape = RoundedCornerShape(10.dp),
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .heightIn(min = 48.dp)
-                                                    .testTag("money_reserve_adjust_btn")
-                                            ) {
-                                                Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text(
-                                                    text = if (isBn) "সমন্বয় (Adjust)" else "Adjust Balance",
-                                                    fontSize = 11.5.sp,
-                                                    fontWeight = FontWeight.Bold,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                            }
-                                        }
-                                    }
+                                    onClick = { selectedPocket = CashPocket.RESERVE }
                                 )
 
                                 // Pocket 3: UPI / Bank Balance
@@ -600,43 +700,19 @@ fun MoneyOverviewDialog(
                                     isNegativeWarning = false,
                                     testTag = "money_pocket_BANK",
                                     onClick = { selectedPocket = CashPocket.BANK },
-                                    actionsContent = {
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            if (!bankOpeningSet) {
-                                                OutlinedButton(
-                                                    onClick = { pocketForOpening = CashPocket.BANK },
-                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                                    shape = RoundedCornerShape(10.dp),
-                                                    modifier = Modifier
-                                                        .weight(1f)
-                                                        .heightIn(min = 48.dp)
-                                                        .testTag("money_bank_set_opening_btn")
-                                                ) {
-                                                    Text(
-                                                        text = if (isBn) "ওপেনিং ব্যালেন্স" else "Set Opening",
-                                                        fontSize = 11.5.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                }
-                                            }
+                                    actionsContent = if (!bankOpeningSet) {
+                                        {
                                             OutlinedButton(
-                                                onClick = { pocketForAdjustment = CashPocket.BANK },
+                                                onClick = { pocketForOpening = CashPocket.BANK },
                                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                                 shape = RoundedCornerShape(10.dp),
                                                 modifier = Modifier
-                                                    .weight(1f)
+                                                    .fillMaxWidth()
                                                     .heightIn(min = 48.dp)
-                                                    .testTag("money_bank_adjust_btn")
+                                                    .testTag("money_bank_set_opening_btn")
                                             ) {
-                                                Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(14.dp))
-                                                Spacer(modifier = Modifier.width(4.dp))
                                                 Text(
-                                                    text = if (isBn) "সমন্বয় (Adjust)" else "Adjust Balance",
+                                                    text = if (isBn) "ওপেনিং ব্যালেন্স" else "Set Opening",
                                                     fontSize = 11.5.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     maxLines = 1,
@@ -644,7 +720,7 @@ fun MoneyOverviewDialog(
                                                 )
                                             }
                                         }
-                                    }
+                                    } else null
                                 )
 
                                 // Separately below total: Udhar to collect (NOT included in total)
@@ -1277,268 +1353,6 @@ private fun SetPocketOpeningBalanceDialog(
                         if (isBn) "সংরক্ষণ হচ্ছে..." else "Saving..."
                     } else {
                         if (isBn) "সংরক্ষণ করুন" else "Save"
-                    },
-                    fontWeight = FontWeight.Bold
-                )
-            }
-        }
-    )
-}
-
-private enum class AdjustPocketMode { ADD, SUB, SET }
-
-@Composable
-private fun AdjustPocketBalanceDialog(
-    pocket: CashPocket,
-    currentBalance: Double,
-    isSaving: Boolean,
-    isBn: Boolean,
-    onConfirm: (signedDelta: Double, note: String) -> Unit,
-    onDismiss: () -> Unit
-) {
-    val appColors = MaterialTheme.appColors
-    var mode by remember { mutableStateOf(AdjustPocketMode.ADD) }
-    var amountText by remember { mutableStateOf("") }
-    var noteText by remember { mutableStateOf("") }
-
-    val parsedOrNull = amountText.trim().toDoubleOrNull()
-    val parsedAmount = parsedOrNull ?: 0.0
-    val signedDelta = when (mode) {
-        AdjustPocketMode.ADD -> BillDiscountCalculator.round2(parsedAmount)
-        AdjustPocketMode.SUB -> BillDiscountCalculator.round2(-parsedAmount)
-        AdjustPocketMode.SET -> BillDiscountCalculator.round2(parsedAmount - currentBalance)
-    }
-    val resultingBalance = BillDiscountCalculator.round2(currentBalance + signedDelta)
-    val validAmount = when (mode) {
-        AdjustPocketMode.ADD, AdjustPocketMode.SUB -> parsedOrNull != null && parsedAmount > 0.005
-        AdjustPocketMode.SET -> parsedOrNull != null && parsedAmount >= 0.0 && kotlin.math.abs(signedDelta) >= 0.01
-    }
-    val cleanNote = noteText.trim()
-    val canSubmit = validAmount && cleanNote.isNotBlank() && !isSaving
-
-    val pocketName = if (pocket == CashPocket.RESERVE) {
-        if (isBn) "রিজার্ভ ক্যাশ" else "Reserve Cash"
-    } else {
-        if (isBn) "UPI / ব্যাংক" else "UPI / Bank"
-    }
-
-    AlertDialog(
-        onDismissRequest = { if (!isSaving) onDismiss() },
-        title = {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(
-                    text = if (isBn) "$pocketName ব্যালেন্স সমন্বয়" else "Adjust $pocketName Balance",
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = if (isBn) {
-                        "বর্তমান ব্যালেন্স: ₹${formatGallaAmount(currentBalance)}"
-                    } else {
-                        "Current balance: ₹${formatGallaAmount(currentBalance)}"
-                    },
-                    fontSize = 12.sp,
-                    color = appColors.textSecondary
-                )
-            }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    val isAdd = mode == AdjustPocketMode.ADD
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (isAdd) appColors.lightGreenTint else appColors.elevatedSurface,
-                        border = BorderStroke(
-                            1.dp,
-                            if (isAdd) appColors.successGreen else appColors.cardBorder
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(enabled = !isSaving) { mode = AdjustPocketMode.ADD }
-                            .testTag("pocket_adjust_add_chip")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                Icons.Default.Add,
-                                contentDescription = null,
-                                tint = if (isAdd) appColors.successGreen else appColors.textSecondary,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(3.dp))
-                            Text(
-                                text = if (isBn) "যোগ (+)" else "Add (+)",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                color = if (isAdd) appColors.successGreen else appColors.textPrimary
-                            )
-                        }
-                    }
-
-                    val isSub = mode == AdjustPocketMode.SUB
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (isSub) appColors.lightRedTint else appColors.elevatedSurface,
-                        border = BorderStroke(
-                            1.dp,
-                            if (isSub) appColors.dangerAccent else appColors.cardBorder
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(enabled = !isSaving) { mode = AdjustPocketMode.SUB }
-                            .testTag("pocket_adjust_sub_chip")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(
-                                Icons.Default.Remove,
-                                contentDescription = null,
-                                tint = if (isSub) appColors.dangerAccent else appColors.textSecondary,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(3.dp))
-                            Text(
-                                text = if (isBn) "বাদ (−)" else "Sub (−)",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                color = if (isSub) appColors.dangerAccent else appColors.textPrimary
-                            )
-                        }
-                    }
-
-                    val isSet = mode == AdjustPocketMode.SET
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = if (isSet) MaterialTheme.colorScheme.primaryContainer else appColors.elevatedSurface,
-                        border = BorderStroke(
-                            1.dp,
-                            if (isSet) MaterialTheme.colorScheme.primary else appColors.cardBorder
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable(enabled = !isSaving) { mode = AdjustPocketMode.SET }
-                            .testTag("pocket_adjust_set_chip")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = if (isBn) "সেট (=)" else "Set (=)",
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 12.sp,
-                                color = if (isSet) MaterialTheme.colorScheme.primary else appColors.textPrimary
-                            )
-                        }
-                    }
-                }
-
-                OutlinedTextField(
-                    value = amountText,
-                    onValueChange = { raw -> amountText = raw.filter { it.isDigit() || it == '.' } },
-                    enabled = !isSaving,
-                    label = {
-                        Text(
-                            when (mode) {
-                                AdjustPocketMode.SET -> if (isBn) "নতুন মোট ব্যালেন্স (₹)" else "Target New Balance (₹)"
-                                else -> if (isBn) "পরিমাণ (₹)" else "Amount (₹)"
-                            }
-                        )
-                    },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("pocket_adjust_amount_input")
-                )
-
-                if (parsedOrNull != null && kotlin.math.abs(signedDelta) >= 0.01) {
-                    val deltaSign = if (signedDelta >= 0.0) "+" else "−"
-                    val deltaColor = if (signedDelta >= 0.0) appColors.successGreen else appColors.dangerAccent
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = appColors.elevatedSurface,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text(
-                            text = if (isBn) {
-                                "সমন্বয়: ${deltaSign}₹${formatGallaAmount(kotlin.math.abs(signedDelta))} • নতুন ব্যালেন্স: ₹${formatGallaAmount(resultingBalance)}"
-                            } else {
-                                "Adjustment: ${deltaSign}₹${formatGallaAmount(kotlin.math.abs(signedDelta))} • New balance: ₹${formatGallaAmount(resultingBalance)}"
-                            },
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = deltaColor,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                        )
-                    }
-                }
-
-                OutlinedTextField(
-                    value = noteText,
-                    onValueChange = { noteText = it },
-                    enabled = !isSaving,
-                    label = { Text(if (isBn) "কারণ / নোট * (আবশ্যিক)" else "Reason / Note * (Required)") },
-                    placeholder = {
-                        Text(
-                            if (isBn) "যেমন: ব্যাংক চার্জ বা পুরোনো হিসাব সমন্বয়"
-                            else "e.g., Bank charges or balance reconciliation"
-                        )
-                    },
-                    isError = noteText.isNotEmpty() && cleanNote.isBlank(),
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("pocket_adjust_note_input")
-                )
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !isSaving) {
-                Text(if (isBn) "বাতিল" else "Cancel")
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { if (canSubmit) onConfirm(signedDelta, cleanNote) },
-                enabled = canSubmit,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary
-                ),
-                modifier = Modifier.testTag("pocket_adjust_confirm_btn")
-            ) {
-                if (isSaving) {
-                    CircularProgressIndicator(
-                        strokeWidth = 2.dp,
-                        color = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                }
-                Text(
-                    text = if (isSaving) {
-                        if (isBn) "সংরক্ষণ হচ্ছে..." else "Saving..."
-                    } else {
-                        if (isBn) "সংরক্ষণ করুন" else "Save Adjustment"
                     },
                     fontWeight = FontWeight.Bold
                 )

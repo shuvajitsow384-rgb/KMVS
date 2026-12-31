@@ -153,6 +153,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     val posSelectedTab = mutableIntStateOf(0)
     val posSearchQuery = mutableStateOf("")
     val posSelectedCategory = mutableStateOf("All Items")
+    var posCatalogScrollBookmark = com.example.util.PosCatalogScrollBookmark()
     val posIsGlobalWholesaleMode = mutableStateOf(false)
     val posSelectedCustomer = mutableStateOf<Customer?>(null)
     val posSelectedPaymentMode = mutableStateOf(PosCreditSaleLogic.PAYMENT_MODE_CASH)
@@ -215,7 +216,18 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     val pendingSyncCount: StateFlow<Int> = DataSyncManager.pendingSyncCount
     val lastSyncTimestamp: StateFlow<Long?> = DataSyncManager.lastSyncTimestamp
     val lastError: StateFlow<String?> = DataSyncManager.lastError
+    val lastErrorDetails: StateFlow<com.example.util.RawSyncErrorDetails?> = DataSyncManager.lastErrorDetails
     val syncLogs: StateFlow<List<SyncLog>> = DataSyncManager.logs
+    val defaultDbMigrationProgress: StateFlow<StoreRepository.DefaultDbMigrationProgress> =
+        repository.defaultDbMigrationProgress
+    val missingBillsReport: StateFlow<com.example.data.sync.MissingSalesReconciler.MissingBillsReport> =
+        repository.missingBillsReport
+    private val _isCheckingMissingBills = MutableStateFlow(false)
+    val isCheckingMissingBills: StateFlow<Boolean> = _isCheckingMissingBills.asStateFlow()
+    val khataSyncReport: StateFlow<com.example.data.sync.KhataSyncReconciler.KhataSyncReport> =
+        repository.khataSyncReport
+    private val _isCheckingKhataSync = MutableStateFlow(false)
+    val isCheckingKhataSync: StateFlow<Boolean> = _isCheckingKhataSync.asStateFlow()
 
     private val _hasProductsLoaded = MutableStateFlow(false)
     private val _hasSalesLoaded = MutableStateFlow(false)
@@ -296,7 +308,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
     val lowStockProducts: StateFlow<List<Product>> = combine(products) { (productList) ->
-        productList.filter { it.currentStock <= it.lowStockThreshold }.sortedBy { it.currentStock }
+        productList.filter { com.example.util.LowStockAlertPolicy.isActiveLowStockAlert(it) }.sortedBy { it.currentStock }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     val allBatches: StateFlow<List<ProductBatch>> = repository.allBatches
@@ -305,22 +317,54 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
     val stockOutEntries: StateFlow<List<StockOutEntry>> = repository.stockOutEntries
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val recoverableProductsCount: StateFlow<Int> = combine(
-        products,
-        allBatches,
-        allPurchaseItems,
-        allSaleItems,
-        stockOutEntries
-    ) { prodList, batchList, purchItemList, saleItemList, stockOutList ->
-        com.example.util.ProductRecoveryEngine.previewRecoverableCount(
+    private val _recentlyResolvedRecoverySignatures = MutableStateFlow<Map<String, String>>(emptyMap())
+
+    private val rawProductRecoveryInspection: StateFlow<com.example.util.ProductRecoveryInspection> = combine(
+        combine(products, allBatches, allPurchaseItems) { prodList, batchList, purchList ->
+            Triple(prodList, batchList, purchList)
+        },
+        combine(allSaleItems, stockOutEntries, repository.dismissedProductRecovery) { saleList, stockOutList, dismissedMap ->
+            Triple(saleList, stockOutList, dismissedMap)
+        }
+    ) { (prodList, batchList, purchList), (saleList, stockOutList, dismissedMap) ->
+        com.example.util.ProductRecoveryEngine.inspectCandidates(
             products = prodList,
             batches = batchList,
-            purchaseItems = purchItemList,
-            saleItems = saleItemList,
-            stockOutEntries = stockOutList
+            purchaseItems = purchList,
+            saleItems = saleList,
+            stockOutEntries = stockOutList,
+            dismissedSignatures = dismissedMap
         )
     }
         .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), com.example.util.ProductRecoveryInspection())
+
+    val productRecoveryInspection: StateFlow<com.example.util.ProductRecoveryInspection> = combine(
+        rawProductRecoveryInspection,
+        _recentlyResolvedRecoverySignatures
+    ) { inspection, recentlyResolved ->
+        if (recentlyResolved.isEmpty()) {
+            inspection
+        } else {
+            val activeKeys = inspection.activeCandidates.associate { it.productId to it.issueSignature }
+            val stillRelevant = recentlyResolved.filter { (pid, sig) -> activeKeys[pid] == sig }
+            if (stillRelevant.size != recentlyResolved.size) {
+                _recentlyResolvedRecoverySignatures.value = stillRelevant
+            }
+            if (stillRelevant.isEmpty()) {
+                inspection
+            } else {
+                inspection.copy(
+                    activeCandidates = inspection.activeCandidates.filterNot { cand ->
+                        stillRelevant[cand.productId] == cand.issueSignature
+                    }
+                )
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), com.example.util.ProductRecoveryInspection())
+
+    val recoverableProductsCount: StateFlow<Int> = productRecoveryInspection
+        .map { it.activeCount }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), 0)
 
     val paymentClaims: StateFlow<List<PaymentClaim>> = repository.paymentClaims
@@ -1063,6 +1107,17 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setLowStockDismissed(
+        productIds: List<String>,
+        dismissed: Boolean,
+        onResult: (Result<com.example.data.repository.LowStockDismissSyncResult>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.setLowStockDismissed(productIds, dismissed)
+            onResult(res)
+        }
+    }
+
     suspend fun resolveProductFullImageFile(product: Product): java.io.File? {
         return repository.resolveProductFullImageFile(product)
     }
@@ -1175,6 +1230,24 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun createCustomerWithOpeningDue(
+        customer: Customer,
+        openingDue: Double = 0.0,
+        openingDueNote: String = "",
+        proofPhotoUri: String = "",
+        onResult: (Result<Customer>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.createCustomerWithOpeningDue(
+                customer = customer,
+                openingDue = openingDue,
+                openingDueNote = openingDueNote,
+                proofPhotoUri = proofPhotoUri
+            )
+            onResult(res)
+        }
+    }
+
     fun ensureCustomerShareLink(
         customerId: String,
         regenerate: Boolean = false,
@@ -1198,6 +1271,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         amount: Double,
         paymentMode: String,
         note: String,
+        proofPhotoUri: String = "",
         onComplete: () -> Unit = {},
         onResult: (Result<Unit>) -> Unit = {}
     ) {
@@ -1206,7 +1280,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            val res = repository.recordCustomerPayment(customerId, amount, paymentMode, note)
+            val res = repository.recordCustomerPayment(customerId, amount, paymentMode, note, proofPhotoUri)
             if (res.isSuccess) onComplete()
             onResult(res)
         }
@@ -1394,6 +1468,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         note: String,
         cashSourcePlan: SupplierCashPaymentPlan? = null,
         includeOwnerAddedCash: Boolean = false,
+        proofPhotoUri: String = "",
         onComplete: () -> Unit = {}
     ) {
         if (amount <= 0.0) return
@@ -1405,7 +1480,8 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                 note = note,
                 cashSourcePlan = cashSourcePlan,
                 includeOwnerAddedCash = includeOwnerAddedCash,
-                createdByName = _activeStaffName.value
+                createdByName = _activeStaffName.value,
+                proofPhotoUri = proofPhotoUri
             )
             onComplete()
         }
@@ -1439,12 +1515,19 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         purchase: Purchase,
         items: List<PurchaseItem>
     ) {
+        val closings = cashRegisterClosings.value
+        val activeShiftId = GallaRegisterCalculator.resolveActiveShiftId(closings)
+        val latestClosedAt = closings.maxOfOrNull { it.closedAt } ?: 0L
+        val isLegacyInCurrentShift = latestClosedAt <= 0L || purchase.datetime >= latestClosedAt
         _purchaseBillDraft.value = PurchaseBillHelper.buildEditDraftState(
             purchase = purchase,
             items = items,
             products = products.value,
             suppliers = suppliers.value,
-            batches = allBatches.value
+            batches = allBatches.value,
+            cashLedgerEntries = cashLedgerEntries.value,
+            activeShiftId = activeShiftId,
+            isLegacyBillInCurrentShift = isLegacyInCurrentShift
         )
     }
 
@@ -1524,6 +1607,8 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         purchase: Purchase,
         items: List<PurchaseItem>,
         priceUpdates: Map<String, com.example.util.ProductPriceUpdate> = emptyMap(),
+        cashSourcePlan: SupplierCashPaymentPlan? = null,
+        includeOwnerAddedCash: Boolean = false,
         onError: (String) -> Unit = {},
         onComplete: () -> Unit = {}
     ) {
@@ -1537,7 +1622,14 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         val tapStartNs = System.nanoTime()
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val outcome = repository.updatePurchase(purchase, items, priceUpdates)
+                val outcome = repository.updatePurchase(
+                    purchase = purchase,
+                    items = items,
+                    priceUpdates = priceUpdates,
+                    cashSourcePlan = cashSourcePlan,
+                    includeOwnerAddedCash = includeOwnerAddedCash,
+                    createdByName = _activeStaffName.value
+                )
                 val uiRoundTripMs = (System.nanoTime() - tapStartNs) / 1_000_000L
                 android.util.Log.i(
                     "PurchaseBillUpdate",
@@ -2269,9 +2361,9 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (e: Exception) {
-                val friendly = com.example.util.FirestoreSyncErrorHelper.classify(e)
+                val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
                 _cloudDiagnosticsState.value = com.example.util.CloudDiagnosticsUiState.Error(
-                    message = friendly.messageEn,
+                    message = rawMsg,
                     projectId = repository.getConnectedProjectId()
                 )
             }
@@ -2297,6 +2389,183 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    private val _isExportingFullLocalDb = MutableStateFlow(false)
+    val isExportingFullLocalDb: StateFlow<Boolean> = _isExportingFullLocalDb.asStateFlow()
+
+    fun exportFullLocalDatabaseToUri(
+        uri: android.net.Uri,
+        storeName: String = "",
+        onResult: (Result<com.example.util.FullLocalExportSummary>) -> Unit = {}
+    ) {
+        if (_isExportingFullLocalDb.value) return
+        viewModelScope.launch {
+            _isExportingFullLocalDb.value = true
+            try {
+                val res = repository.exportFullLocalDatabaseToUri(uri = uri, storeName = storeName)
+                res.onSuccess { summary ->
+                    logStaffActivity(
+                        "Exported full local database (${summary.totalRecords} records across ${summary.tableCount} tables)",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _isExportingFullLocalDb.value = false
+            }
+        }
+    }
+
+    fun testDefaultDbWriteAndRead(
+        onResult: (Result<com.example.data.firestore.DefaultDbPreflightResult>) -> Unit = {}
+    ) {
+        if (_isDirectionalCloudSyncRunning.value) return
+        viewModelScope.launch {
+            _isDirectionalCloudSyncRunning.value = true
+            try {
+                val res = repository.testDefaultDbWriteAndRead()
+                res.onSuccess { probe ->
+                    logStaffActivity(
+                        "Preflight write+read probe passed on ${probe.databaseId}",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _isDirectionalCloudSyncRunning.value = false
+            }
+        }
+    }
+
+    fun startOrResumeDefaultDbMigrationUpload(
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        if (_isDirectionalCloudSyncRunning.value) return
+        viewModelScope.launch {
+            _isDirectionalCloudSyncRunning.value = true
+            try {
+                val res = repository.startOrResumeDefaultDbMigrationUpload()
+                res.onSuccess { msg ->
+                    logStaffActivity("Default DB migration upload: $msg", category = "OPERATIONS")
+                    verifyCloudServerCounts(force = true)
+                }
+                onResult(res)
+            } finally {
+                _isDirectionalCloudSyncRunning.value = false
+            }
+        }
+    }
+
+    fun checkTabletMigrationStatus(
+        onResult: (Result<Boolean>) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val res = repository.checkTabletMigrationStatusFromCloud()
+            res.onSuccess { unlocked ->
+                if (unlocked) {
+                    logStaffActivity("Phone unlocked after tablet completion flag confirmed", category = "OPERATIONS")
+                    verifyCloudServerCounts(force = true)
+                }
+            }
+            onResult(res)
+        }
+    }
+
+    fun unlockPhoneAfterTabletMigration(
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        if (_isDirectionalCloudSyncRunning.value) return
+        viewModelScope.launch {
+            _isDirectionalCloudSyncRunning.value = true
+            try {
+                val res = repository.unlockPhoneAfterTabletMigration()
+                res.onSuccess { msg ->
+                    logStaffActivity("Phone manually unlocked after tablet migration: $msg", category = "OPERATIONS")
+                    verifyCloudServerCounts(force = true)
+                }
+                onResult(res)
+            } finally {
+                _isDirectionalCloudSyncRunning.value = false
+            }
+        }
+    }
+
+    fun checkMissingBillsAgainstCloud(
+        daysBack: Int = 2,
+        onResult: (Result<com.example.data.sync.MissingSalesReconciler.MissingBillsReport>) -> Unit = {}
+    ) {
+        if (_isCheckingMissingBills.value) return
+        viewModelScope.launch {
+            _isCheckingMissingBills.value = true
+            try {
+                val res = repository.checkMissingLocalBillsAgainstCloud(daysBack = daysBack)
+                onResult(res)
+            } finally {
+                _isCheckingMissingBills.value = false
+            }
+        }
+    }
+
+    fun uploadVerifiedMissingBills(
+        saleIds: List<String>,
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        if (_isDirectionalCloudSyncRunning.value) return
+        viewModelScope.launch {
+            _isDirectionalCloudSyncRunning.value = true
+            try {
+                val res = repository.uploadVerifiedMissingBills(saleIds)
+                res.onSuccess { msg ->
+                    logStaffActivity("Missing bills upload: $msg", category = "OPERATIONS")
+                    verifyCloudServerCounts(force = true)
+                }
+                onResult(res)
+            } finally {
+                _isDirectionalCloudSyncRunning.value = false
+            }
+        }
+    }
+
+    fun refreshKhataSyncReport() {
+        viewModelScope.launch {
+            repository.refreshKhataSyncReport()
+        }
+    }
+
+    fun checkKhataSyncAgainstCloud(
+        onResult: (Result<com.example.data.sync.KhataSyncReconciler.KhataSyncReport>) -> Unit = {}
+    ) {
+        if (_isCheckingKhataSync.value) return
+        viewModelScope.launch {
+            _isCheckingKhataSync.value = true
+            try {
+                val res = repository.checkKhataSyncAgainstCloud()
+                onResult(res)
+            } finally {
+                _isCheckingKhataSync.value = false
+            }
+        }
+    }
+
+    fun uploadVerifiedKhataEntries(
+        entryIds: List<String>,
+        onResult: (Result<String>) -> Unit = {}
+    ) {
+        if (_isDirectionalCloudSyncRunning.value) return
+        viewModelScope.launch {
+            _isDirectionalCloudSyncRunning.value = true
+            try {
+                val res = repository.uploadVerifiedKhataEntries(entryIds)
+                res.onSuccess { msg ->
+                    logStaffActivity("Khata & Supplier upload: $msg", category = "OPERATIONS")
+                    verifyCloudServerCounts(force = true)
+                }
+                onResult(res)
+            } finally {
+                _isDirectionalCloudSyncRunning.value = false
+            }
+        }
+    }
+
     fun pullAllDataFromCloud(
         onResult: (Result<StoreRepository.CloudPullSummary>) -> Unit = {}
     ) {
@@ -2307,7 +2576,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                 val res = repository.pullAllDataFromCloud()
                 res.onSuccess { summary ->
                     logStaffActivity(
-                        "Pulled cloud data (${summary.products} products, ${summary.batches} batches, ${summary.customers} customers, ${summary.sales} POS bills)",
+                        "Pulled cloud data (${summary.products} products, ${summary.batches} batches, ${summary.customers} customers, ${summary.suppliers} suppliers, ${summary.sales} POS bills, ${summary.ledgers} ledgers)",
                         category = "OPERATIONS"
                     )
                 }
@@ -2703,6 +2972,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         posSelectedTab.intValue = 0
         posSearchQuery.value = ""
         posSelectedCategory.value = "All Items"
+        posCatalogScrollBookmark = com.example.util.PosCatalogScrollBookmark()
         posIsGlobalWholesaleMode.value = false
         posSelectedCustomer.value = null
         posSelectedPaymentMode.value = PosCreditSaleLogic.PAYMENT_MODE_CASH
@@ -2989,6 +3259,120 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         _legacyServiceAccount.value = null
     }
 
+    fun dismissProductRecovery(candidate: com.example.util.ProductRecoveryCandidate) {
+        repository.dismissProductRecovery(candidate.productId, candidate.issueSignature)
+    }
+
+    fun dismissAllProductRecoveries(candidates: List<com.example.util.ProductRecoveryCandidate>) {
+        if (candidates.isEmpty()) return
+        val entries = candidates.associate { it.productId to it.issueSignature }
+        repository.dismissAllProductRecoveries(entries)
+    }
+
+    fun undismissProductRecovery(productId: String) {
+        repository.undismissProductRecovery(productId)
+    }
+
+    fun applyProductRecoveryCandidate(
+        candidate: com.example.util.ProductRecoveryCandidate,
+        restoreStockFromBatches: Boolean,
+        onResult: (Result<Product>) -> Unit = {}
+    ) {
+        if (_isRepairingProducts.value) return
+        val targetProduct = if (restoreStockFromBatches) {
+            candidate.proposedProduct
+        } else {
+            candidate.safeFixProduct
+        }
+        viewModelScope.launch {
+            _isRepairingProducts.value = true
+            try {
+                val res = repository.applyProductRecoveryFix(
+                    updatedProduct = targetProduct,
+                    clearStaleBatches = false
+                )
+                res.onSuccess { updated ->
+                    _recentlyResolvedRecoverySignatures.value =
+                        _recentlyResolvedRecoverySignatures.value + (candidate.productId to candidate.issueSignature)
+                    val actionLabel = if (restoreStockFromBatches && candidate.hasZeroStockWithBatch) {
+                        "Restored stock & details for ${candidate.displayName} (${updated.currentStock} ${updated.unitType})"
+                    } else {
+                        "Fixed product details for ${candidate.displayName}"
+                    }
+                    logStaffActivity(actionLabel, category = "INVENTORY")
+                }
+                onResult(res)
+            } finally {
+                _isRepairingProducts.value = false
+            }
+        }
+    }
+
+    fun keepZeroStockAndClearBatches(
+        candidate: com.example.util.ProductRecoveryCandidate,
+        applySafeMetadataToo: Boolean = true,
+        onResult: (Result<Int>) -> Unit = {}
+    ) {
+        if (_isRepairingProducts.value) return
+        viewModelScope.launch {
+            _isRepairingProducts.value = true
+            try {
+                val res: Result<Int> = if (applySafeMetadataToo && candidate.hasSafeMetadataFix) {
+                    val fixRes = repository.applyProductRecoveryFix(
+                        updatedProduct = candidate.safeFixProduct,
+                        clearStaleBatches = true
+                    )
+                    fixRes.map { candidate.activeBatchCount }
+                } else {
+                    repository.clearZeroStockStaleBatches(candidate.productId)
+                }
+                res.onSuccess { clearedCount ->
+                    _recentlyResolvedRecoverySignatures.value =
+                        _recentlyResolvedRecoverySignatures.value + (candidate.productId to candidate.issueSignature)
+                    logStaffActivity(
+                        "Kept 0 stock & cleared $clearedCount stale batch(es) for ${candidate.displayName}",
+                        category = "INVENTORY"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _isRepairingProducts.value = false
+            }
+        }
+    }
+
+    fun repairSafeProductMetadata(
+        candidates: List<com.example.util.ProductRecoveryCandidate>,
+        onResult: (Result<com.example.util.ProductRecoveryReport>) -> Unit = {}
+    ) {
+        if (_isRepairingProducts.value) return
+        viewModelScope.launch {
+            _isRepairingProducts.value = true
+            try {
+                val targetIds = candidates.filter { it.hasSafeMetadataFix }.map { it.productId }.toSet()
+                val res = repository.repairSafeProductMetadata(targetIds)
+                res.onSuccess { report ->
+                    if (report.repairedProductsCount > 0) {
+                        val repairedMap = candidates
+                            .filter { it.hasSafeMetadataFix && !it.hasZeroStockWithBatch }
+                            .associate { it.productId to it.issueSignature }
+                        if (repairedMap.isNotEmpty()) {
+                            _recentlyResolvedRecoverySignatures.value =
+                                _recentlyResolvedRecoverySignatures.value + repairedMap
+                        }
+                        logStaffActivity(
+                            "Repaired ${report.repairedProductsCount} products safely (names: ${report.namesRecovered}, cost: ${report.costsRecovered}, price: ${report.pricesRecovered})",
+                            category = "INVENTORY"
+                        )
+                    }
+                }
+                onResult(res)
+            } finally {
+                _isRepairingProducts.value = false
+            }
+        }
+    }
+
     fun repairBlankAndZeroStockProducts(
         onResult: (Result<com.example.util.ProductRecoveryReport>) -> Unit = {}
     ) {
@@ -2996,9 +3380,15 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             _isRepairingProducts.value = true
             try {
+                val snapshotCandidates = productRecoveryInspection.value.activeCandidates
                 val res = repository.repairBlankAndZeroStockProducts()
                 res.onSuccess { report ->
                     if (report.repairedProductsCount > 0) {
+                        val resolved = snapshotCandidates.associate { it.productId to it.issueSignature }
+                        if (resolved.isNotEmpty()) {
+                            _recentlyResolvedRecoverySignatures.value =
+                                _recentlyResolvedRecoverySignatures.value + resolved
+                        }
                         logStaffActivity(
                             "Repaired ${report.repairedProductsCount} restored products (names: ${report.namesRecovered}, stock: ${report.stockRecovered}, cost: ${report.costsRecovered}, price: ${report.pricesRecovered})",
                             category = "INVENTORY"
@@ -3222,6 +3612,151 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
 
     suspend fun findMissingCustomerCreditsForGalla(): List<com.example.util.MissingGallaCreditCandidate> =
         repository.findMissingCustomerCreditsForGalla()
+
+    suspend fun findOldSupplierRefundCandidates(): List<com.example.util.OldSupplierRefundCandidate> =
+        repository.findOldSupplierRefundCandidates()
+
+    suspend fun findBrokenSupplierRefundCandidates(): List<com.example.util.BrokenSupplierRefundCandidate> =
+        repository.findBrokenSupplierRefundCandidates()
+
+    fun linkOldGallaRefundToSupplier(
+        movementId: String,
+        supplierId: String,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        if (_gallaActionInFlight.value) return
+        _gallaActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.linkOldGallaRefundToSupplier(
+                    movementId = movementId,
+                    supplierId = supplierId
+                )
+                if (res.isSuccess) {
+                    logStaffActivity(
+                        "Linked old Galla refund ($movementId) to supplier ($supplierId)",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _gallaActionInFlight.value = false
+            }
+        }
+    }
+
+    fun markOldSupplierRefundReviewed(
+        candidateId: String,
+        onResult: (Result<Boolean>) -> Unit = {}
+    ) {
+        if (_gallaActionInFlight.value) return
+        _gallaActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.markOldSupplierRefundReviewed(candidateId)
+                if (res.isSuccess) {
+                    logStaffActivity(
+                        "Marked old supplier refund ($candidateId) as reviewed (hidden across devices)",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _gallaActionInFlight.value = false
+            }
+        }
+    }
+
+    fun applySupplierRefundRepairs(
+        selections: List<com.example.util.SupplierRefundRepairSelection>,
+        onResult: (Result<Int>) -> Unit = {}
+    ) {
+        if (_gallaActionInFlight.value) return
+        _gallaActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.applySupplierRefundRepairs(
+                    selections = selections,
+                    staffId = _activeStaffId.value,
+                    staffName = _activeStaffName.value
+                )
+                if (res.isSuccess) {
+                    val count = res.getOrDefault(0)
+                    logStaffActivity(
+                        "Fixed $count saved supplier refund record(s)",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _gallaActionInFlight.value = false
+            }
+        }
+    }
+
+    suspend fun loadSupplierRefundForEdit(refundId: String): Pair<LedgerEntry?, CashDrawerMovement?> =
+        repository.getSupplierRefundForEdit(refundId)
+
+    fun saveSupplierRefund(
+        refundId: String,
+        supplierId: String,
+        amount: Double,
+        pocket: com.example.util.CashPocket,
+        note: String,
+        datetimeMs: Long = 0L,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        if (_gallaActionInFlight.value) return
+        _gallaActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.saveSupplierRefund(
+                    refundId = refundId,
+                    supplierId = supplierId,
+                    amount = amount,
+                    pocket = pocket,
+                    note = note,
+                    datetimeMs = datetimeMs,
+                    staffId = _activeStaffId.value,
+                    staffName = _activeStaffName.value
+                )
+                if (res.isSuccess) {
+                    logStaffActivity(
+                        "Saved Supplier Refund ₹${"%.2f".format(amount)} (${pocket.key})",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _gallaActionInFlight.value = false
+            }
+        }
+    }
+
+    fun deleteSupplierRefund(
+        refundId: String,
+        onResult: (Result<Unit>) -> Unit = {}
+    ) {
+        if (_gallaActionInFlight.value) return
+        _gallaActionInFlight.value = true
+        viewModelScope.launch {
+            try {
+                val res = repository.deleteSupplierRefund(
+                    refundId = refundId,
+                    staffName = _activeStaffName.value
+                )
+                if (res.isSuccess) {
+                    logStaffActivity(
+                        "Deleted Supplier Refund ($refundId)",
+                        category = "OPERATIONS"
+                    )
+                }
+                onResult(res)
+            } finally {
+                _gallaActionInFlight.value = false
+            }
+        }
+    }
 
     fun confirmReconcileMissingCustomerCredits(
         choices: List<com.example.util.ReconcileGallaCreditChoice>,
@@ -3454,6 +3989,7 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         paymentOption: Shop2ReceivePaymentOption,
         partPayAmount: Double,
         note: String,
+        receivedBaseQtyByLineId: Map<String, Double> = emptyMap(),
         onResult: (Result<StockTransfer>) -> Unit = {}
     ) {
         if (_isShop2ActionInFlight.value) return
@@ -3467,7 +4003,8 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
                     partPayAmount = partPayAmount,
                     note = note,
                     staffId = _activeStaffId.value,
-                    staffName = _activeStaffName.value
+                    staffName = _activeStaffName.value,
+                    receivedBaseQtyByLineId = receivedBaseQtyByLineId
                 )
                 res.onSuccess { received ->
                     logStaffActivity(

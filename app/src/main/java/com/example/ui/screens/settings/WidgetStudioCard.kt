@@ -234,7 +234,7 @@ fun computeTodayWidgetSnapshot(
     val effectiveLowStockCount = if (lowStockProducts.isNotEmpty()) {
         lowStockProducts.size
     } else {
-        products.count { it.currentStock <= it.lowStockThreshold }
+        products.count { com.example.util.LowStockAlertPolicy.isActiveLowStockAlert(it) }
     }
 
     val safeGoal = dailyGoal.coerceAtLeast(1)

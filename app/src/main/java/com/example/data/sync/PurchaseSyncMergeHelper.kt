@@ -19,7 +19,8 @@ object PurchaseSyncMergeHelper {
 
     fun purchaseToFirestoreMap(
         purchase: Purchase,
-        items: List<PurchaseItem> = emptyList()
+        items: List<PurchaseItem> = emptyList(),
+        updatedAtMs: Long = CloudClockSyncHelper.nextWriteTimestampMs()
     ): Map<String, Any?> {
         val base = linkedMapOf<String, Any?>(
             "id" to purchase.id,
@@ -33,7 +34,9 @@ object PurchaseSyncMergeHelper {
             "previousBalance" to purchase.previousBalance,
             "paymentMode" to purchase.paymentMode,
             "notes" to purchase.notes,
-            "billPhotos" to BillPhotoHelper.decodePhotosFromJson(purchase.billPhotosJson)
+            "billPhotos" to BillPhotoHelper.decodePhotosFromJson(purchase.billPhotosJson),
+            "cashPocket" to purchase.cashPocket,
+            "updatedAt" to updatedAtMs
         )
         // Only write "items" when non-empty so partial merge writes (like ledger payment updates)
         // never wipe an already-embedded items array in Firestore.

@@ -125,6 +125,11 @@ object SaleDeletionSyncCoordinator {
                     val newStock = (prod.currentStock + totalRestoreQty).coerceAtLeast(0.0)
                     val updatedProd = prod.copy(
                         currentStock = newStock,
+                        lowStockDismissed = com.example.util.LowStockAlertPolicy.resolveDismissedAfterStockOrThreshold(
+                            existingDismissed = prod.lowStockDismissed,
+                            newStock = newStock,
+                            threshold = prod.lowStockThreshold
+                        ),
                         needsSync = true
                     )
                     local.upsertProduct(updatedProd)

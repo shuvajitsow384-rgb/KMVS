@@ -125,6 +125,25 @@ object PhotoCompressor {
     }
 
     /**
+     * Pure calculation of target `(width, height)` preserving [srcWidth]:[srcHeight] aspect ratio
+     * so the longest side is at most [maxLongestSide]. Never upscales smaller dimensions.
+     */
+    fun calculateAspectFitDimensions(
+        srcWidth: Int,
+        srcHeight: Int,
+        maxLongestSide: Int
+    ): Pair<Int, Int> {
+        if (srcWidth <= 0 || srcHeight <= 0) return 0 to 0
+        val safeMax = maxLongestSide.coerceAtLeast(1)
+        val longest = max(srcWidth, srcHeight)
+        if (longest <= safeMax) return srcWidth to srcHeight
+        val scale = safeMax.toFloat() / longest.toFloat()
+        val targetW = (srcWidth * scale).roundToInt().coerceAtLeast(1)
+        val targetH = (srcHeight * scale).roundToInt().coerceAtLeast(1)
+        return targetW to targetH
+    }
+
+    /**
      * Preserves aspect ratio and downscales [bitmap] so its longest side is at most [maxLongestSide]
      * using two-step / progressive filtered downscaling ([Bitmap.createScaledBitmap] with filter = true).
      * Never upscales a smaller bitmap.
@@ -133,17 +152,10 @@ object PhotoCompressor {
         bitmap: Bitmap,
         maxLongestSide: Int
     ): Bitmap {
-        val safeMax = maxLongestSide.coerceAtLeast(1)
         val srcW = bitmap.width
         val srcH = bitmap.height
-        if (srcW <= 0 || srcH <= 0) return bitmap
-
-        val longest = max(srcW, srcH)
-        if (longest <= safeMax) return bitmap
-
-        val scale = safeMax.toFloat() / longest.toFloat()
-        val targetW = (srcW * scale).roundToInt().coerceAtLeast(1)
-        val targetH = (srcH * scale).roundToInt().coerceAtLeast(1)
+        val (targetW, targetH) = calculateAspectFitDimensions(srcW, srcH, maxLongestSide)
+        if (targetW <= 0 || targetH <= 0 || (targetW == srcW && targetH == srcH)) return bitmap
 
         var current = bitmap
         while (current.width / 2 >= targetW && current.height / 2 >= targetH) {
@@ -418,16 +430,20 @@ object PhotoCompressor {
 
     /**
      * Compresses image from Uri into a Base64 JPEG data URL:
-     * "data:image/jpeg;base64,..."
-     * Center-crops to 1:1 square, resizes longest side to at most 800px (never upscaling),
-     * and compresses at JPEG quality 80 (stepping down 80, 75, 70, 65 to keep under 120 KB).
+     * `"data:image/jpeg;base64,..."`
+     * When [preserveAspectRatio] is `false` (default for products/avatars), center-crops to 1:1 square.
+     * When [preserveAspectRatio] is `true` (for Khata, bill, and expense documents), scales the
+     * full page proportionally without cropping any edges.
      */
     fun compressUriToBase64(
         context: Context,
         uri: Uri,
         maxDimension: Int = MAX_PRODUCT_IMAGE_DIMENSION_PX,
         quality: Int = DEFAULT_JPEG_QUALITY,
-        maxChars: Int = LOCAL_ROOM_MAX_IMAGE_CHARS
+        maxChars: Int = LOCAL_ROOM_MAX_IMAGE_CHARS,
+        preserveAspectRatio: Boolean = false,
+        maxBytes: Int = MAX_PRODUCT_IMAGE_BYTES,
+        qualityStepsOverride: IntArray? = null
     ): String? {
         return try {
             val safeTargetDim = maxDimension.coerceAtLeast(256)
@@ -497,7 +513,10 @@ object PhotoCompressor {
                 bitmap = orientedBitmap,
                 maxDimension = maxDimension,
                 quality = quality,
-                maxChars = maxChars
+                maxChars = maxChars,
+                preserveAspectRatio = preserveAspectRatio,
+                maxBytes = maxBytes,
+                qualityStepsOverride = qualityStepsOverride
             )
             if (orientedBitmap !== loadedBitmap && !orientedBitmap.isRecycled) {
                 orientedBitmap.recycle()
@@ -514,27 +533,34 @@ object PhotoCompressor {
 
     /**
      * Compresses an in-memory Bitmap into a Base64 JPEG data URL:
-     * "data:image/jpeg;base64,..."
-     * Center-crops to 1:1 square, resizes longest side to at most 800px (never upscaling),
-     * and compresses as JPEG at quality 80, lowering quality in steps (80, 75, 70, 65)
-     * if needed to keep the saved image under 120 KB.
+     * `"data:image/jpeg;base64,..."`
+     * When [preserveAspectRatio] is `false`, center-crops to 1:1 square.
+     * When [preserveAspectRatio] is `true`, preserves the full uncropped image dimensions.
      */
     fun compressBitmapToBase64(
         bitmap: Bitmap,
         maxDimension: Int = MAX_PRODUCT_IMAGE_DIMENSION_PX,
         quality: Int = DEFAULT_JPEG_QUALITY,
-        maxChars: Int = LOCAL_ROOM_MAX_IMAGE_CHARS
+        maxChars: Int = LOCAL_ROOM_MAX_IMAGE_CHARS,
+        preserveAspectRatio: Boolean = false,
+        maxBytes: Int = MAX_PRODUCT_IMAGE_BYTES,
+        qualityStepsOverride: IntArray? = null
     ): String? {
         return try {
             val width = bitmap.width
             val height = bitmap.height
             if (width <= 0 || height <= 0) return null
 
-            val squareBitmap = centerCropAndResizeSquare(bitmap, maxDimension.coerceAtLeast(96))
-            val qualitySteps = if (quality == DEFAULT_JPEG_QUALITY) {
-                QUALITY_STEPS
+            val processedBitmap = if (preserveAspectRatio) {
+                scaleBitmapProgressive(bitmap, maxDimension.coerceAtLeast(96))
             } else {
-                intArrayOf(quality.coerceIn(30, 95), 75, 70, 65).distinct().toIntArray()
+                centerCropAndResizeSquare(bitmap, maxDimension.coerceAtLeast(96))
+            }
+            val qualitySteps = when {
+                qualityStepsOverride != null && qualityStepsOverride.isNotEmpty() -> qualityStepsOverride
+                quality == DEFAULT_JPEG_QUALITY -> QUALITY_STEPS
+                preserveAspectRatio -> intArrayOf(quality.coerceIn(30, 95), 68, 60, 52).distinct().toIntArray()
+                else -> intArrayOf(quality.coerceIn(30, 95), 75, 70, 65).distinct().toIntArray()
             }
 
             var lastEncoded: String? = null
@@ -542,18 +568,18 @@ object PhotoCompressor {
                 for (stepQuality in qualitySteps) {
                     val safeQuality = stepQuality.coerceIn(30, 95)
                     val byteArray = ByteArrayOutputStream().use { out ->
-                        squareBitmap.compress(Bitmap.CompressFormat.JPEG, safeQuality, out)
+                        processedBitmap.compress(Bitmap.CompressFormat.JPEG, safeQuality, out)
                         out.toByteArray()
                     }
                     val encoded = "data:image/jpeg;base64,${Base64.encodeToString(byteArray, Base64.NO_WRAP)}"
                     lastEncoded = encoded
-                    if (byteArray.size <= MAX_PRODUCT_IMAGE_BYTES && encoded.length <= maxChars) {
+                    if (byteArray.size <= maxBytes && encoded.length <= maxChars) {
                         return encoded
                     }
                 }
             } finally {
-                if (squareBitmap !== bitmap && !squareBitmap.isRecycled) {
-                    squareBitmap.recycle()
+                if (processedBitmap !== bitmap && !processedBitmap.isRecycled) {
+                    processedBitmap.recycle()
                 }
             }
             lastEncoded

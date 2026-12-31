@@ -15,7 +15,8 @@ import java.util.Locale
 data class SupplierPeriodTotals(
     val totalCreditAdded: Double,
     val totalPaymentsMade: Double,
-    val entryCount: Int
+    val entryCount: Int,
+    val totalRefundsFromSupplier: Double = 0.0
 )
 
 data class SupplierPurchaseSummary(
@@ -81,6 +82,7 @@ object SupplierKhataHelper {
     }
 
     fun matchesSupplierLedgerEntry(supplier: Supplier, entry: LedgerEntry): Boolean {
+        if (entry.isDeleted) return false
         val isSupplierParty = entry.partyType.equals("SUPPLIER", ignoreCase = true) || entry.partyType.isBlank()
         if (!isSupplierParty) return false
         if (supplier.id.isNotBlank() && entry.partyId == supplier.id) return true
@@ -97,6 +99,76 @@ object SupplierKhataHelper {
         return LedgerCalculator.sortForDisplayDescending(
             allLedgerEntries.filter { matchesSupplierLedgerEntry(supplier, it) }
         )
+    }
+
+    /**
+     * Single source of truth for a supplier's live balance across list cards,
+     * detail sheet, To Pay summary, Pending/Settled counts, and filters.
+     * Always computes from active (non-deleted) ledger entries matching this supplier,
+     * falling back to the rounded stored balance only when no ledger entries exist.
+     */
+    fun computeLiveSupplierBalance(
+        supplier: Supplier,
+        allLedgerEntries: List<LedgerEntry>
+    ): Double {
+        val matchedEntries = allLedgerEntries.filter { matchesSupplierLedgerEntry(supplier, it) }
+        return if (matchedEntries.isNotEmpty()) {
+            LedgerCalculator.calculateSupplierBalanceForEntries(matchedEntries)
+        } else {
+            LedgerCalculator.roundMoney(supplier.balance)
+        }
+    }
+
+    /**
+     * Computes live balances for all suppliers in a single pass over [allLedgerEntries]
+     * using the exact same matching and replay rules as [computeLiveSupplierBalance].
+     */
+    fun computeLiveSupplierBalances(
+        suppliers: List<Supplier>,
+        allLedgerEntries: List<LedgerEntry>
+    ): Map<String, Double> {
+        val byPartyId = HashMap<String, MutableList<LedgerEntry>>()
+        val byBlankIdName = HashMap<String, MutableList<LedgerEntry>>()
+        for (entry in allLedgerEntries) {
+            if (entry.isDeleted) continue
+            val isSupplierParty = entry.partyType.equals("SUPPLIER", ignoreCase = true) || entry.partyType.isBlank()
+            if (!isSupplierParty) continue
+            if (entry.partyId.isNotBlank()) {
+                byPartyId.getOrPut(entry.partyId) { mutableListOf() }.add(entry)
+            } else {
+                val cleanName = entry.partyName.trim().lowercase(Locale.US)
+                if (cleanName.isNotEmpty()) {
+                    byBlankIdName.getOrPut(cleanName) { mutableListOf() }.add(entry)
+                }
+            }
+        }
+        return suppliers.associate { supplier ->
+            val idEntries = if (supplier.id.isNotBlank()) byPartyId[supplier.id].orEmpty() else emptyList()
+            val nameEntries = byBlankIdName[supplier.name.trim().lowercase(Locale.US)].orEmpty()
+            val matchedEntries = when {
+                idEntries.isEmpty() -> nameEntries
+                nameEntries.isEmpty() -> idEntries
+                else -> idEntries + nameEntries
+            }
+            val balance = if (matchedEntries.isNotEmpty()) {
+                LedgerCalculator.calculateSupplierBalanceForEntries(matchedEntries)
+            } else {
+                LedgerCalculator.roundMoney(supplier.balance)
+            }
+            supplier.id to balance
+        }
+    }
+
+    /**
+     * Formats a supplier balance so negative values display as "Advance ₹X" instead of "₹-X".
+     */
+    fun formatSupplierBalanceDisplay(balance: Double): String {
+        val rounded = LedgerCalculator.roundMoney(balance)
+        return if (rounded < 0.0) {
+            "Advance ₹${LedgerCalculator.formatMoney(-rounded)}"
+        } else {
+            "₹${LedgerCalculator.formatMoney(rounded)}"
+        }
     }
 
     fun filterEntriesByDateRange(
@@ -133,10 +205,41 @@ object SupplierKhataHelper {
         return LedgerCalculator.supplierEntryDelta(entry) > 0.0
     }
 
+    fun isSupplierRefundEntry(entry: LedgerEntry): Boolean {
+        return entry.type.trim().equals("SUPPLIER_REFUND", ignoreCase = true)
+    }
+
+    fun isLinkedAtomicSupplierRefund(entry: LedgerEntry): Boolean {
+        return isSupplierRefundEntry(entry) &&
+            entry.referenceId.trim().startsWith("SUP_REF_", ignoreCase = true)
+    }
+
+    fun isBalanceOnlyLinkedOldRefund(entry: LedgerEntry): Boolean {
+        return isSupplierRefundEntry(entry) &&
+            entry.referenceId.trim().startsWith("SUP_REF_LINKED_", ignoreCase = true)
+    }
+
+    fun refundPocketLabel(cashSource: String, isBn: Boolean): String {
+        return when (cashSource.trim().uppercase(Locale.ROOT)) {
+            "DRAWER" -> if (isBn) "নগদ (ড্রয়ার)" else "Cash (Drawer)"
+            "RESERVE" -> if (isBn) "নগদ (রিজার্ভ)" else "Cash (Reserve)"
+            "BANK" -> if (isBn) "UPI / ব্যাংক" else "UPI / Bank"
+            else -> if (isBn) "নগদ (ড্রয়ার)" else "Cash (Drawer)"
+        }
+    }
+
     fun computePeriodTotals(entries: List<LedgerEntry>): SupplierPeriodTotals {
         var creditAdded = LedgerCalculator.toMoneyBigDecimal(0.0)
         var paymentsMade = LedgerCalculator.toMoneyBigDecimal(0.0)
+        var refundsFromSupplier = LedgerCalculator.toMoneyBigDecimal(0.0)
         for (entry in entries) {
+            if (isSupplierRefundEntry(entry)) {
+                val refundAmt = LedgerCalculator.roundMoney(kotlin.math.abs(entry.amount))
+                if (refundAmt > 0.0) {
+                    refundsFromSupplier = refundsFromSupplier.add(LedgerCalculator.toMoneyBigDecimal(refundAmt))
+                }
+                continue
+            }
             val delta = LedgerCalculator.supplierEntryDelta(entry)
             if (delta > 0.0) {
                 creditAdded = creditAdded.add(LedgerCalculator.toMoneyBigDecimal(delta))
@@ -147,7 +250,8 @@ object SupplierKhataHelper {
         return SupplierPeriodTotals(
             totalCreditAdded = LedgerCalculator.roundMoney(creditAdded.toDouble()),
             totalPaymentsMade = LedgerCalculator.roundMoney(paymentsMade.toDouble()),
-            entryCount = entries.size
+            entryCount = entries.size,
+            totalRefundsFromSupplier = LedgerCalculator.roundMoney(refundsFromSupplier.toDouble())
         )
     }
 
@@ -220,6 +324,9 @@ object SupplierKhataHelper {
                 appendLine("মোট ক্রয় বিল: ${supplierPurchases.size}টি (₹${LedgerCalculator.formatMoney(totalPurchaseValue)})")
                 appendLine("মোট বাকি যোগ: ₹${LedgerCalculator.formatMoney(periodTotals.totalCreditAdded)}")
                 appendLine("মোট পরিশোধ: ₹${LedgerCalculator.formatMoney(periodTotals.totalPaymentsMade)}")
+                if (periodTotals.totalRefundsFromSupplier > 0.005) {
+                    appendLine("সাপ্লায়ার থেকে রিফান্ড: ₹${LedgerCalculator.formatMoney(periodTotals.totalRefundsFromSupplier)}")
+                }
             } else {
                 appendLine("📒 $storeName — Supplier Account Statement")
                 appendLine("Supplier: ${supplier.name}")
@@ -234,6 +341,9 @@ object SupplierKhataHelper {
                 appendLine("Purchase Bills: ${supplierPurchases.size} (Total ₹${LedgerCalculator.formatMoney(totalPurchaseValue)})")
                 appendLine("Total Credit / Billed: ₹${LedgerCalculator.formatMoney(periodTotals.totalCreditAdded)}")
                 appendLine("Total Paid: ₹${LedgerCalculator.formatMoney(periodTotals.totalPaymentsMade)}")
+                if (periodTotals.totalRefundsFromSupplier > 0.005) {
+                    appendLine("Refund from Supplier: ₹${LedgerCalculator.formatMoney(periodTotals.totalRefundsFromSupplier)}")
+                }
             }
 
             val recentEntries = LedgerCalculator.sortForDisplayDescending(supplierEntries).take(5)
@@ -241,12 +351,16 @@ object SupplierKhataHelper {
                 appendLine("────────────────────────")
                 appendLine(if (isBn) "সাম্প্রতিক লেনদেন:" else "Recent Transactions:")
                 for (entry in recentEntries) {
+                    val isRefund = isSupplierRefundEntry(entry)
                     val isDue = isSupplierDueIncrease(entry)
                     val sign = if (isDue) "+" else "-"
-                    val label = if (isDue) {
-                        if (isBn) "বাকি/বিল" else "Credit/Bill"
-                    } else {
-                        if (isBn) "পরিশোধ" else "Paid"
+                    val label = when {
+                        isRefund -> {
+                            val pocket = refundPocketLabel(entry.cashSource, isBn)
+                            if (isBn) "সাপ্লায়ার থেকে রিফান্ড ($pocket)" else "Refund from Supplier ($pocket)"
+                        }
+                        isDue -> if (isBn) "বাকি/বিল" else "Credit/Bill"
+                        else -> if (isBn) "পরিশোধ" else "Paid"
                     }
                     val dateStr = dateFormat.format(Date(entry.datetime))
                     val noteSuffix = entry.note.trim().takeIf { it.isNotEmpty() }?.let { " ($it)" } ?: ""
@@ -309,7 +423,9 @@ object SupplierKhataHelper {
         if (normType in OPENING_TYPES) return null
 
         val ref = entry.referenceId.trim()
-        if (ref.startsWith("SUP_PAY_", ignoreCase = true)) {
+        if (ref.startsWith("SUP_PAY_", ignoreCase = true) ||
+            ref.startsWith("SUP_REF_", ignoreCase = true)
+        ) {
             return null
         }
 

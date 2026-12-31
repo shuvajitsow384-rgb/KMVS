@@ -337,11 +337,7 @@ object HardwareScannerManager {
                     matched.isBulkTier && matched.isPrimaryBulk && product.bulkPrice > 0.0 -> product.bulkPrice
                     else -> product.sellingPrice
                 }
-                val resolvedCost = when {
-                    matched.costPrice > 0.0 -> matched.costPrice
-                    product.costPrice > 0.0 -> PosCartLogic.roundClean(product.costPrice * matched.effectivePackQty(), 4)
-                    else -> SaleCostCalculator.resolveUnitCost(product, unit, matched.barcode)
-                }
+                val resolvedCost = SaleCostCalculator.resolveUnitCost(product, unit, matched.barcode)
                 val resolvedMrp = if (matched.mrp > 0.0) matched.mrp else product.mrp
                 return ScannedProductMatch(
                     product = product,

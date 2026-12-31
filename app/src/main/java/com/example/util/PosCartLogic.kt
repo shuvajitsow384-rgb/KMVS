@@ -212,10 +212,18 @@ object PosCartLogic {
 
     /**
      * Step logic:
+     * - Fixed barcoded pack variants: always step by 1 pack
      * - Normal units: step 1
      * - Gram or ml units: step 100 below 1000, step 250 at/above 1000
      */
-    fun nextIncrementQty(currentQty: Double, unitType: String): Double {
+    fun nextIncrementQty(
+        currentQty: Double,
+        unitType: String,
+        isFixedPackVariant: Boolean = false
+    ): Double {
+        if (isFixedPackVariant) {
+            return round(currentQty + 1.0).coerceAtLeast(1.0)
+        }
         val next = if (isGramOrMlUnit(unitType)) {
             val step = if (currentQty < 1000.0 - 1e-6) 100.0 else 250.0
             currentQty + step
@@ -227,11 +235,20 @@ object PosCartLogic {
 
     /**
      * Decrement step logic:
+     * - Fixed barcoded pack variants: always step by 1 pack
      * - Normal units: step 1
      * - Gram or ml units: step 100 below/at 1000, step 250 above 1000
      * - Returns 0.0 when reaching 0 (or below), signaling line removal.
      */
-    fun nextDecrementQty(currentQty: Double, unitType: String): Double {
+    fun nextDecrementQty(
+        currentQty: Double,
+        unitType: String,
+        isFixedPackVariant: Boolean = false
+    ): Double {
+        if (isFixedPackVariant) {
+            val nextPack = roundClean(currentQty - 1.0, 3)
+            return if (nextPack <= 1e-6) 0.0 else round(nextPack).coerceAtLeast(1.0)
+        }
         val step = if (isGramOrMlUnit(unitType)) {
             if (currentQty > 1000.0 + 1e-6) 250.0 else 100.0
         } else {
@@ -411,7 +428,7 @@ object PosCartLogic {
                 if (rec.isSecondaryTier) {
                     return if (product.secondaryUnitRatio > 0.0) product.secondaryUnitRatio else rec.effectivePackQty()
                 }
-                return rec.effectivePackQty()
+                return ProductVariantParser.resolveEffectivePackQty(product, rec)
             }
         }
 
@@ -476,7 +493,7 @@ object PosCartLogic {
 
         // Fallback: match barcode variant record by unitLabel or name
         ProductVariantParser.findMatchingRecord(product, unitType = unit)?.let { rec ->
-            return rec.effectivePackQty()
+            return ProductVariantParser.resolveEffectivePackQty(product, rec)
         }
 
         return 1.0

@@ -1364,7 +1364,8 @@ fun GallaCashMovementDialog(
     isSaving: Boolean,
     isBn: Boolean,
     onSave: (CashDrawerMovement) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onOpenSupplierRefund: (() -> Unit)? = null
 ) {
     val appColors = MaterialTheme.appColors
     val isEditing = initialMovement != null
@@ -1567,7 +1568,13 @@ fun GallaCashMovementDialog(
                                     modifier = Modifier
                                         .heightIn(min = 42.dp)
                                         .clip(RoundedCornerShape(10.dp))
-                                        .clickable { selectedType = key }
+                                        .clickable {
+                                            if (key == GallaRegisterCalculator.MOVEMENT_SUPPLIER_REFUND && onOpenSupplierRefund != null) {
+                                                onOpenSupplierRefund()
+                                            } else {
+                                                selectedType = key
+                                            }
+                                        }
                                         .testTag("galla_move_type_$key")
                                 ) {
                                     Text(

@@ -37,6 +37,7 @@ import com.example.ui.theme.isTabletWidth
 import com.example.util.StockOutAccountingHelper
 import com.example.util.StockOutPlan
 import com.example.util.StockOutReasonType
+import com.example.util.StockTransferEngine
 import java.util.Locale
 import kotlin.math.floor
 
@@ -279,7 +280,7 @@ fun StockOutDialog(
                                         Spacer(modifier = Modifier.height(3.dp))
                                     }
                                     Text(
-                                        text = "Cost: ₹${String.format(Locale.US, "%.2f", product.costPrice)} / $unitLabel",
+                                        text = "Cost: ₹${StockTransferEngine.formatUnitPrice(product.costPrice)} / $unitLabel",
                                         fontSize = 11.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = appColors.navyPrimary
@@ -569,18 +570,18 @@ fun StockOutDialog(
                                             StockOutReasonType.DAMAGED,
                                             StockOutReasonType.EXPIRED,
                                             StockOutReasonType.WASTAGE ->
-                                                "Recorded as 'Stock Loss' expense (${StockOutAccountingHelper.formatCleanQty(displayQty)} × ₹${String.format(Locale.US, "%.2f", product.costPrice)} cost)"
+                                                "Recorded as 'Stock Loss' expense (${StockOutAccountingHelper.formatCleanQty(displayQty)} × ₹${StockTransferEngine.formatUnitPrice(product.costPrice)} cost)"
                                             StockOutReasonType.PERSONAL ->
                                                 "Recorded as 'Owner's Drawing' at cost — does NOT reduce net profit"
                                             StockOutReasonType.SHOP_EXPENSE ->
-                                                "Recorded as 'Shop Use' business expense (${StockOutAccountingHelper.formatCleanQty(displayQty)} × ₹${String.format(Locale.US, "%.2f", product.costPrice)} cost) — reduces net profit, not Stock Loss"
+                                                "Recorded as 'Shop Use' business expense (${StockOutAccountingHelper.formatCleanQty(displayQty)} × ₹${StockTransferEngine.formatUnitPrice(product.costPrice)} cost) — reduces net profit, not Stock Loss"
                                             StockOutReasonType.OTHER ->
                                                 if (countOtherAsShopExpense) {
                                                     "Recorded as 'Stock Loss' expense at cost price"
                                                 } else {
                                                     "Stock reduction only — not counted as shop expense"
                                                 }
-                                            null -> "Calculated at cost price (₹${String.format(Locale.US, "%.2f", product.costPrice)} / $unitLabel)"
+                                            null -> "Calculated at cost price (₹${StockTransferEngine.formatUnitPrice(product.costPrice)} / $unitLabel)"
                                         }
                                         Text(
                                             text = accountingHint,

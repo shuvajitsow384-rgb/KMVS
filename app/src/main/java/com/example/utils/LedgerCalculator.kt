@@ -33,7 +33,8 @@ object LedgerCalculator {
 
     private val SUPPLIER_DEBIT_TYPES = setOf(
         "PURCHASE_CREDIT", "CREDIT_TAKEN", "PURCHASE_DUE", "DUE",
-        "OPENING_BALANCE", "INITIAL_DUE", "OPENING_DUE", "OPENING_CREDIT"
+        "OPENING_BALANCE", "INITIAL_DUE", "OPENING_DUE", "OPENING_CREDIT",
+        "SUPPLIER_REFUND"
     )
 
     private val SUPPLIER_PAYMENT_TYPES = setOf(
@@ -121,6 +122,7 @@ object LedgerCalculator {
             ref.isNotEmpty() &&
             !ref.equals("OPENING", ignoreCase = true) &&
             !ref.startsWith("SUP_PAY_") &&
+            !ref.startsWith("SUP_REF_") &&
             !ref.startsWith("CUST_PAY_")
         ) {
             return "$partyKey|ref:$ref"
@@ -257,18 +259,29 @@ object LedgerCalculator {
     }
 
     /**
+     * Calculates the exact live supplier payable balance by replaying the provided supplier
+     * ledger entries (ignoring soft-deleted entries) using 2-decimal BigDecimal arithmetic.
+     */
+    fun calculateSupplierBalanceForEntries(entries: List<LedgerEntry>): Double {
+        var balance = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP)
+        val activeEntries = entries.filter { !it.isDeleted }
+        for (entry in sortChronological(activeEntries)) {
+            balance = balance.add(toMoneyBigDecimal(supplierEntryDelta(entry))).setScale(2, RoundingMode.HALF_UP)
+        }
+        return roundMoney(balance.toDouble())
+    }
+
+    /**
      * Calculates the exact live supplier payable balance by replaying the FULL ledger history
      * using 2-decimal BigDecimal arithmetic.
      */
     fun calculateSupplierBalance(supplierId: String, ledgerEntries: List<LedgerEntry>): Double {
         val entries = ledgerEntries.filter {
-            it.partyId == supplierId && (it.partyType.equals("SUPPLIER", ignoreCase = true) || it.partyType.isBlank())
+            !it.isDeleted &&
+                it.partyId == supplierId &&
+                (it.partyType.equals("SUPPLIER", ignoreCase = true) || it.partyType.isBlank())
         }
-        var balance = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP)
-        for (entry in sortChronological(entries)) {
-            balance = balance.add(toMoneyBigDecimal(supplierEntryDelta(entry))).setScale(2, RoundingMode.HALF_UP)
-        }
-        return roundMoney(balance.toDouble())
+        return calculateSupplierBalanceForEntries(entries)
     }
 
     /**
@@ -281,7 +294,9 @@ object LedgerCalculator {
     ): Map<String, LedgerBalanceSnapshot> {
         val chronological = sortChronological(
             ledgerEntries.filter {
-                it.partyId == supplierId && (it.partyType.equals("SUPPLIER", ignoreCase = true) || it.partyType.isBlank())
+                !it.isDeleted &&
+                    it.partyId == supplierId &&
+                    (it.partyType.equals("SUPPLIER", ignoreCase = true) || it.partyType.isBlank())
             }
         )
 

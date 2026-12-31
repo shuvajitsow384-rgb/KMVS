@@ -83,18 +83,21 @@ fun PosCompactProductCard(
     val isInCart = cartQtyText != null
     val isOutOfStock = model.isOutOfStock
     val isLowStock = model.isLowStock
+    val showOutOfStockAlert = isOutOfStock && !product.lowStockDismissed
     val hasPhoto = product.imageUri.isNotBlank()
     val hasVariants = model.variants.isNotEmpty()
     var showLongPressMenu by remember(product.id) { mutableStateOf(false) }
 
     val stockDotColor = when {
-        isOutOfStock -> appColors.dangerAccent
+        showOutOfStockAlert -> appColors.dangerAccent
         isLowStock -> appColors.warningAccent
+        isOutOfStock -> appColors.textMuted
         else -> appColors.successGreen
     }
     val stockBadgeBg = when {
-        isOutOfStock -> appColors.lightRedTint
+        showOutOfStockAlert -> appColors.lightRedTint
         isLowStock -> appColors.lightGoldTint
+        isOutOfStock -> appColors.elevatedSurface
         else -> appColors.lightGreenTint
     }
 
@@ -137,7 +140,7 @@ fun PosCompactProductCard(
             ) {
                 val cardMaxWidth = maxWidth
                 val isWideRowCard = cardMaxWidth >= 235.dp
-                val contentAlpha = if (isOutOfStock) 0.70f else 1f
+                val contentAlpha = if (showOutOfStockAlert) 0.70f else 1f
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),

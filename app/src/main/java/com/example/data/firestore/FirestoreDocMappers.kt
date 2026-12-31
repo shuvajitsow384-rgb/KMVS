@@ -128,6 +128,7 @@ internal object FirestoreDocMappers {
             bulkUnitType = data["bulkUnitType"]?.toString() ?: "",
             bulkQuantity = asDouble(data["bulkQuantity"]) ?: 0.0,
             bulkPrice = asDouble(data["bulkPrice"]) ?: 0.0,
+            lowStockDismissed = asBoolean(data["lowStockDismissed"]) ?: false,
             isDeleted = asBoolean(data["isDeleted"]) ?: false,
             deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
             needsSync = true
@@ -253,6 +254,7 @@ internal object FirestoreDocMappers {
             paymentMode = data["paymentMode"]?.toString() ?: "CASH",
             notes = data["notes"]?.toString() ?: "",
             billPhotosJson = billPhotosJson,
+            cashPocket = data["cashPocket"]?.toString()?.trim().orEmpty(),
             needsSync = true
         )
     }
@@ -664,7 +666,9 @@ internal object FirestoreDocMappers {
             dueDate = data["dueDate"]?.toString() ?: "",
             isDeleted = asBoolean(data["isDeleted"]) ?: false,
             deletedAt = extractTimestampMillis(data["deletedAt"]) ?: 0L,
-            needsSync = true
+            needsSync = true,
+            cashSource = data["cashSource"]?.toString()?.trim()?.uppercase(Locale.ROOT).orEmpty(),
+            proofPhotoUri = data["proofPhotoUri"]?.toString().orEmpty()
         )
     }
 
@@ -876,23 +880,40 @@ internal object FirestoreDocMappers {
                 val productName = map["productName"]?.toString()?.trim().orEmpty()
                 if (productId.isBlank() && productName.isBlank()) return@mapIndexedNotNull null
                 val sentQty = StockTransferEngine.roundQty(asDouble(map["sentQty"]) ?: 0.0)
-                val unitPrice = StockTransferEngine.roundMoney(asDouble(map["unitPrice"]) ?: 0.0)
+                val unitPrice = StockTransferEngine.preserveUnitPrice(asDouble(map["unitPrice"]) ?: 0.0)
                 val receivedQty = StockTransferEngine.roundQty(asDouble(map["receivedQty"]) ?: sentQty)
                 val shortQty = StockTransferEngine.roundQty(
                     (asDouble(map["shortQty"]) ?: (sentQty - receivedQty)).coerceAtLeast(0.0)
                 )
+                val unitType = map["unitType"]?.toString()?.trim()?.ifBlank { "pcs" } ?: "pcs"
+                val baseUnitType = map["baseUnitType"]?.toString()?.trim()?.ifBlank { unitType } ?: unitType
+                val unitMultiplier = StockTransferEngine.preserveMultiplier(asDouble(map["unitMultiplier"]) ?: 1.0)
+                val baseSentQty = asDouble(map["baseSentQty"])?.let { StockTransferEngine.roundQty(it) }
+                    ?: StockTransferEngine.calculateBaseQty(sentQty, unitMultiplier)
+                val baseReceivedQty = asDouble(map["baseReceivedQty"])?.let { StockTransferEngine.roundQty(it) }
+                    ?: StockTransferEngine.calculateBaseQty(receivedQty, unitMultiplier)
+                val baseShortQty = asDouble(map["baseShortQty"])?.let { StockTransferEngine.roundQty(it) }
+                    ?: StockTransferEngine.calculateBaseQty(shortQty, unitMultiplier)
                 StockTransferItemLine(
                     lineId = map["lineId"]?.toString()?.trim()?.ifBlank { "line_$idx" } ?: "line_$idx",
                     productId = productId,
                     productName = productName,
-                    unitType = map["unitType"]?.toString()?.trim()?.ifBlank { "pcs" } ?: "pcs",
+                    unitType = unitType,
+                    baseUnitType = baseUnitType,
+                    unitMultiplier = unitMultiplier,
                     sentQty = sentQty,
                     receivedQty = receivedQty,
                     shortQty = shortQty,
+                    baseSentQty = baseSentQty,
+                    baseReceivedQty = baseReceivedQty,
+                    baseShortQty = baseShortQty,
                     unitPrice = unitPrice,
-                    sentTotal = StockTransferEngine.roundMoney(asDouble(map["sentTotal"]) ?: (sentQty * unitPrice)),
-                    receivedTotal = StockTransferEngine.roundMoney(asDouble(map["receivedTotal"]) ?: (receivedQty * unitPrice)),
-                    shortTotal = StockTransferEngine.roundMoney(asDouble(map["shortTotal"]) ?: (shortQty * unitPrice))
+                    sentTotal = asDouble(map["sentTotal"])?.let { StockTransferEngine.roundMoney(it) }
+                        ?: StockTransferEngine.calculateLineTotal(sentQty, unitPrice),
+                    receivedTotal = asDouble(map["receivedTotal"])?.let { StockTransferEngine.roundMoney(it) }
+                        ?: StockTransferEngine.calculateLineTotalFromBaseQty(baseReceivedQty, unitMultiplier, unitPrice),
+                    shortTotal = asDouble(map["shortTotal"])?.let { StockTransferEngine.roundMoney(it) }
+                        ?: StockTransferEngine.calculateLineTotalFromBaseQty(baseShortQty, unitMultiplier, unitPrice)
                 )
             }
         } else {

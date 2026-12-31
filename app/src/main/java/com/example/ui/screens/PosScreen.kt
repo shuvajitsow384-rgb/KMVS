@@ -210,7 +210,9 @@ import com.example.util.PnlTimeRange
 import com.example.util.PosKhataBreakdownCalculator
 import com.example.util.PosCardTapOutcome
 import com.example.util.PosCartLogic
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import com.example.util.PosCatalogIndexHelper
+import com.example.util.PosCatalogScrollPolicy
 import com.example.util.PosProductUiModel
 import com.example.util.PosSavingsCalculator
 import com.example.util.PosScanResolution
@@ -1532,412 +1534,44 @@ fun PosScreen(
             }
         }
 
+        val openVariantSelectorStable: (Product) -> Unit = remember {
+            { prod -> selectedProductForVariants = prod }
+        }
+        val openQuantityDialogStable: (Product, CartItem?) -> Unit = remember {
+            { prod, line ->
+                selectedCartLine = line?.takeIf { it.quantity > 0.0 }
+                productForQuantityDialog = prod
+                showQuantityDialog = true
+            }
+        }
+        val previewPhotoStable: (Product) -> Unit = remember {
+            { prod -> previewProductPhoto = prod }
+        }
+        val latestGuardExpiredBeforeAdd by rememberUpdatedState(guardExpiredBeforeAdd)
+        val stableGuardExpiredBeforeAdd: (Product, () -> Unit) -> Unit = remember {
+            { prod, onProceed -> latestGuardExpiredBeforeAdd(prod, onProceed) }
+        }
+
         val productsGridContent: @Composable () -> Unit = {
-            val gridState = rememberLazyGridState()
-            val headerScrollState = remember {
-                object {
-                    var maxHeightPx: Float = 0f
-                    var offsetPx by mutableFloatStateOf(0f)
-                }
-            }
-            val headerNestedScrollConnection = remember {
-                object : NestedScrollConnection {
-                    override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                        val delta = available.y
-                        val maxH = headerScrollState.maxHeightPx
-                        if (delta < 0f && maxH > 0f && headerScrollState.offsetPx > -maxH) {
-                            val prev = headerScrollState.offsetPx
-                            val next = (prev + delta).coerceIn(-maxH, 0f)
-                            headerScrollState.offsetPx = next
-                            return Offset(0f, next - prev)
-                        }
-                        return Offset.Zero
-                    }
-
-                    override fun onPostScroll(
-                        consumed: Offset,
-                        available: Offset,
-                        source: NestedScrollSource
-                    ): Offset {
-                        val delta = available.y
-                        val maxH = headerScrollState.maxHeightPx
-                        if (delta > 0f && maxH > 0f && headerScrollState.offsetPx < 0f) {
-                            val prev = headerScrollState.offsetPx
-                            val next = (prev + delta).coerceIn(-maxH, 0f)
-                            headerScrollState.offsetPx = next
-                            return Offset(0f, next - prev)
-                        }
-                        return Offset.Zero
-                    }
-                }
-            }
-
-            LaunchedEffect(selectedCategory) {
-                headerScrollState.offsetPx = 0f
-                gridState.scrollToItem(0)
-            }
-
-            LaunchedEffect(searchQuery) {
-                gridState.scrollToItem(0)
-                if (searchQuery.isBlank() || filteredModels.size <= 5) {
-                    headerScrollState.offsetPx = 0f
-                }
-            }
-
-            LaunchedEffect(filteredModels.size) {
-                if (filteredModels.size <= 5 && headerScrollState.offsetPx < 0f) {
-                    headerScrollState.offsetPx = 0f
-                }
-            }
-
-            LaunchedEffect(gridState, filteredModels) {
-                if (filteredModels.isEmpty()) return@LaunchedEffect
-                snapshotFlow { gridState.firstVisibleItemIndex }
-                    .distinctUntilChanged()
-                    .collect { firstIdx ->
-                        val start = firstIdx.coerceAtLeast(0)
-                        val end = (start + 28).coerceAtMost(filteredModels.size)
-                        if (start < end) {
-                            val uris = ArrayList<String>(end - start)
-                            for (i in start until end) {
-                                val uri = filteredModels[i].product.imageUri
-                                if (uri.isNotBlank()) uris.add(uri)
-                            }
-                            if (uris.isNotEmpty()) {
-                                PhotoCompressor.prewarmThumbnailCache(
-                                    imageUris = uris,
-                                    maxDimensionPx = 128,
-                                    preferRgb565 = true
-                                )
-                            }
-                        }
-                    }
-            }
-
-            val primaryCartItemByProductId by remember {
-                derivedStateOf {
-                    val map = HashMap<String, CartItem>(cartItems.size)
-                    for (item in cartItems) {
-                        if (PosCartLogic.isFreeGiftLine(item)) continue
-                        val pid = item.product.id
-                        if (item.variantBarcode.isBlank()) {
-                            map[pid] = item
-                        } else if (!map.containsKey(pid)) {
-                            map[pid] = item
-                        }
-                    }
-                    map
-                }
-            }
-            val cartBadgeInfoByProductId by remember {
-                derivedStateOf {
-                    val source = primaryCartItemByProductId
-                    val map = HashMap<String, PosCardCartBadgeState>(source.size)
-                    for ((pid, item) in source) {
-                        if (item.quantity > 0.0) {
-                            val qtyFmt = formatPosStockValue(item.quantity)
-                            map[pid] = PosCardCartBadgeState(
-                                inBillBannerText = "In Bill: $qtyFmt ${item.unitType}",
-                                qtyDisplayText = qtyFmt
-                            )
-                        }
-                    }
-                    map
-                }
-            }
-            val hasCartItems by remember {
-                derivedStateOf { cartItems.isNotEmpty() }
-            }
-            val standardCartProductIds by remember {
-                derivedStateOf {
-                    val set = HashSet<String>(cartItems.size)
-                    for (item in cartItems) {
-                        if (item.variantBarcode.isBlank() && !PosCartLogic.isFreeGiftLine(item)) {
-                            set.add(item.product.id)
-                        }
-                    }
-                    set
-                }
-            }
-
-            val latestIsWholesale by rememberUpdatedState(isGlobalWholesaleMode)
-            val latestGuardExpired by rememberUpdatedState(guardExpiredBeforeAdd)
-
-            val dispatchTapOutcomeForProduct: (Product, CartItem?, PosCardTapOutcome) -> Unit = remember {
-                { product, cartItem, outcome ->
-                    latestGuardExpired(product) {
-                        when (outcome) {
-                            PosCardTapOutcome.INCREMENT_EXISTING -> {
-                                val existingIdx = cartItems.indexOfFirst {
-                                    it.product.id == product.id &&
-                                        it.variantBarcode.isBlank() &&
-                                        !PosCartLogic.isFreeGiftLine(it)
-                                }
-                                if (existingIdx >= 0) {
-                                    val existing = cartItems[existingIdx]
-                                    cartItems[existingIdx] = existing.copy(
-                                        quantity = PosCartLogic.nextIncrementQty(existing.quantity, existing.unitType)
-                                    )
-                                }
-                            }
-                            PosCardTapOutcome.OPEN_VARIANT_SELECTOR -> {
-                                selectedProductForVariants = product
-                            }
-                            PosCardTapOutcome.OPEN_QUANTITY_POPUP -> {
-                                selectedCartLine = cartItem?.takeIf { it.quantity > 0.0 }
-                                productForQuantityDialog = product
-                                showQuantityDialog = true
-                            }
-                            PosCardTapOutcome.QUICK_ADD_ONE -> {
-                                val quickUnit = PosCartLogic.resolveQuickAddUnit(product)
-                                PosCartLogic.addOrMergeItem(
-                                    cartItems = cartItems,
-                                    product = product,
-                                    unitType = quickUnit,
-                                    quantity = 1.0,
-                                    isGlobalWholesaleMode = latestIsWholesale
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            val onTogglePinStable: (PosProductUiModel) -> Unit = remember(viewModel) {
-                { model -> viewModel.togglePinnedQuickProduct(model.product.id) }
-            }
-            val onPhotoClickStable: (PosProductUiModel) -> Unit = remember {
-                { model -> previewProductPhoto = model.product }
-            }
-            val onCardClickStable: (PosProductUiModel) -> Unit = remember {
-                { model ->
-                    val cartItem = primaryCartItemByProductId[model.product.id]
-                    val isInBill = cartItem != null && cartItem.quantity > 0.0
-                    val outcome = PosCartLogic.resolveProductCardOutcome(
-                        product = model.product,
-                        hasVariants = model.variants.isNotEmpty(),
-                        isAlreadyInCart = isInBill
-                    )
-                    dispatchTapOutcomeForProduct(model.product, cartItem, outcome)
-                }
-            }
-            val onAddClickStable: (PosProductUiModel) -> Unit = remember {
-                { model ->
-                    val cartItem = primaryCartItemByProductId[model.product.id]
-                    val hasStandardLine = model.product.id in standardCartProductIds
-                    val outcome = PosCartLogic.resolveAddButtonOutcome(
-                        product = model.product,
-                        hasVariants = model.variants.isNotEmpty(),
-                        isAlreadyInCart = hasStandardLine
-                    )
-                    dispatchTapOutcomeForProduct(model.product, cartItem, outcome)
-                }
-            }
-            val onIncrementStable: (PosProductUiModel) -> Unit = remember {
-                { model ->
-                    val targetId = primaryCartItemByProductId[model.product.id]?.id
-                    val idx = if (targetId != null) {
-                        cartItems.indexOfFirst { it.id == targetId }
-                    } else {
-                        cartItems.indexOfFirst {
-                            it.product.id == model.product.id &&
-                                it.variantBarcode.isBlank() &&
-                                !PosCartLogic.isFreeGiftLine(it)
-                        }
-                    }
-                    if (idx >= 0) {
-                        val item = cartItems[idx]
-                        cartItems[idx] = item.copy(
-                            quantity = PosCartLogic.nextIncrementQty(item.quantity, item.unitType),
-                            exactSubtotal = null
-                        )
-                    }
-                }
-            }
-            val onDecrementStable: (PosProductUiModel) -> Unit = remember {
-                { model ->
-                    val targetId = primaryCartItemByProductId[model.product.id]?.id
-                    val idx = if (targetId != null) {
-                        cartItems.indexOfFirst { it.id == targetId }
-                    } else {
-                        cartItems.indexOfFirst {
-                            it.product.id == model.product.id &&
-                                it.variantBarcode.isBlank() &&
-                                !PosCartLogic.isFreeGiftLine(it)
-                        }
-                    }
-                    if (idx >= 0) {
-                        val item = cartItems[idx]
-                        val nextQty = PosCartLogic.nextDecrementQty(item.quantity, item.unitType)
-                        if (nextQty <= 1e-6) {
-                            cartItems.removeAt(idx)
-                        } else {
-                            cartItems[idx] = item.copy(quantity = nextQty, exactSubtotal = null)
-                        }
-                    }
-                }
-            }
-            val onSelectChipStable: (PosProductUiModel, Int) -> Unit = remember {
-                { model, chipListIdx ->
-                    val chip = model.preformattedChips.getOrNull(chipListIdx)
-                    if (chip != null) {
-                        if (chip.isBulk) {
-                            val tier = model.visibleBulkTiers.getOrNull(chip.sourceIndex)
-                            if (tier != null) {
-                                val tierUnit = PosCartLogic.resolveSelectableUnitForBulkTier(model.product, tier)
-                                val resolvedCost = if (tier.costPrice > 0.0) {
-                                    tier.costPrice
-                                } else {
-                                    SaleCostCalculator.resolveUnitCost(model.product, tierUnit, tier.barcode)
-                                }
-                                PosCartLogic.addOrMergeItem(
-                                    cartItems = cartItems,
-                                    product = model.product,
-                                    unitType = tierUnit,
-                                    quantity = 1.0,
-                                    variantUnitPrice = tier.unitPrice,
-                                    costPriceOverride = resolvedCost,
-                                    mrpOverride = tier.mrp.takeIf { it > 0.0 },
-                                    variantBarcode = tier.barcode,
-                                    isGlobalWholesaleMode = latestIsWholesale
-                                )
-                            }
-                        } else {
-                            val variant = model.variants.getOrNull(chip.sourceIndex)
-                            if (variant != null) {
-                                val variantUnit = variant.name.ifBlank {
-                                    variant.unitLabel.ifBlank { model.product.unitType }
-                                }
-                                PosCartLogic.addOrMergeItem(
-                                    cartItems = cartItems,
-                                    product = model.product,
-                                    unitType = variantUnit,
-                                    quantity = 1.0,
-                                    variantUnitPrice = variant.unitPrice,
-                                    costPriceOverride = variant.costPrice,
-                                    mrpOverride = variant.mrp,
-                                    variantBarcode = variant.barcode,
-                                    isGlobalWholesaleMode = latestIsWholesale
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .nestedScroll(headerNestedScrollConnection)
-            ) {
-                // Top utility actions, Today's Sales banner, and Quick-Pin strip scroll smoothly out of view
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clipToBounds()
-                        .layout { measurable, constraints ->
-                            val placeable = measurable.measure(constraints)
-                            val maxH = placeable.height.toFloat()
-                            headerScrollState.maxHeightPx = maxH
-                            val clampedOffset = headerScrollState.offsetPx.coerceIn(-maxH, 0f)
-                            val visibleHeight = (placeable.height + clampedOffset.roundToInt()).coerceIn(0, placeable.height)
-                            layout(placeable.width, visibleHeight) {
-                                placeable.placeRelative(0, clampedOffset.roundToInt())
-                            }
-                        }
-                ) {
-                    collapsibleToolsHeaderContent()
-                }
-
-                // Search bar + Voice + Scan + Category chips remain pinned at the top while scrolling
-                pinnedSearchAndCategoriesContent()
-
-                val density = LocalDensity.current
-                var gridContainerWidthDp by remember { mutableIntStateOf(0) }
-                val gridColumnCount = when {
-                    isExpanded -> 5
-                    isTablet && gridContainerWidthDp >= 560 -> 3
-                    else -> 2
-                }
-
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .onSizeChanged { intSize ->
-                            val widthDp = with(density) { intSize.width.toDp().value.toInt() }
-                            if (widthDp != gridContainerWidthDp) {
-                                gridContainerWidthDp = widthDp
-                            }
-                        }
-                ) {
-                    LazyVerticalGrid(
-                        state = gridState,
-                        columns = GridCells.Fixed(gridColumnCount),
-                        contentPadding = PaddingValues(
-                            start = if (isExpanded) 8.dp else 10.dp,
-                            end = if (isExpanded) 8.dp else 10.dp,
-                            top = 6.dp,
-                            bottom = if (!isExpanded && hasCartItems) 84.dp else 16.dp
-                        ),
-                        horizontalArrangement = Arrangement.spacedBy(if (isExpanded) 6.dp else 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(if (isExpanded) 6.dp else 8.dp),
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        if (filteredModels.isEmpty()) {
-                            item(key = "pos_empty_products", span = { GridItemSpan(maxLineSpan) }) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 48.dp, horizontal = 16.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Icon(imageVector = Icons.Default.Inventory2, contentDescription = null, tint = Color.Gray, modifier = Modifier.size(54.dp))
-                                        Spacer(modifier = Modifier.height(10.dp))
-                                        Text(
-                                            text = if (isBn) "কোনো পণ্য পাওয়া যায়নি" else "No items found",
-                                            color = Color.Gray,
-                                            fontSize = adaptiveBodySize(14.sp, 15.sp),
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                        if (products.isEmpty()) {
-                                            Spacer(modifier = Modifier.height(6.dp))
-                                            Text(
-                                                text = if (isBn) "স্টক ট্যাব থেকে আপনার পণ্য যোগ করুন" else "Add products from the Stock tab to start billing",
-                                                color = Color.Gray.copy(alpha = 0.8f),
-                                                fontSize = adaptiveBodySize(12.sp, 13.sp)
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            items(
-                                items = filteredModels,
-                                key = { it.product.id },
-                                contentType = { "pos_product_card" }
-                            ) { model ->
-                                val badgeState = cartBadgeInfoByProductId[model.product.id]
-                                PosProductGridCard(
-                                    model = model,
-                                    cartBadgeState = badgeState,
-                                    isBn = isBn,
-                                    isCompactFiveCol = isExpanded,
-                                    isPinned = model.product.id in pinnedQuickProductIds,
-                                    onTogglePin = onTogglePinStable,
-                                    onCardClick = onCardClickStable,
-                                    onAddClick = onAddClickStable,
-                                    onPhotoClick = onPhotoClickStable,
-                                    onIncrement = onIncrementStable,
-                                    onDecrement = onDecrementStable,
-                                    onSelectChip = onSelectChipStable
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            PosProductsGridPane(
+                viewModel = viewModel,
+                hasAnyCatalogProducts = products.isNotEmpty(),
+                filteredModels = filteredModels,
+                cartItems = cartItems,
+                selectedCategory = selectedCategory,
+                searchQuery = searchQuery,
+                pinnedQuickProductIds = pinnedQuickProductIds,
+                isBn = isBn,
+                isTablet = isTablet,
+                isExpanded = isExpanded,
+                isGlobalWholesaleMode = isGlobalWholesaleMode,
+                guardExpiredBeforeAdd = stableGuardExpiredBeforeAdd,
+                onOpenVariantSelector = openVariantSelectorStable,
+                onOpenQuantityDialog = openQuantityDialogStable,
+                onPreviewProductPhoto = previewPhotoStable,
+                collapsibleToolsHeaderContent = collapsibleToolsHeaderContent,
+                pinnedSearchAndCategoriesContent = pinnedSearchAndCategoriesContent
+            )
         }
 
         val customerHasPriorBills = remember(selectedCustomer?.id, sales) {
@@ -2492,41 +2126,60 @@ fun PosScreen(
 
     // Dialog: Select Customer for Credit Sale (matching Screenshot 22-02-23)
     if (showSelectCustomerDialog) {
+        val ownerTempUnlocked by viewModel.ownerTempUnlocked.collectAsState()
+        val isAdminForAdd = com.example.util.CustomerFormValidator.isAdminSession(
+            effectiveUser = currentUser,
+            activeStaffId = activeStaffId,
+            ownerTempUnlocked = ownerTempUnlocked
+        )
         SelectCustomerDialog(
             customers = customers,
             selectedCustomer = selectedCustomer,
             customerBalances = customerLedgerBalances,
+            isAdmin = isAdminForAdd,
             onSelectCustomer = { cust ->
                 viewModel.onPosCustomerSelected(cust)
             },
             onAddNewCustomer = { newCust ->
-                viewModel.saveCustomer(newCust) { res ->
-                    res.onSuccess { saved ->
-                        if (saved.balance > 0.005) {
-                            viewModel.addLedgerEntry(
-                                LedgerEntry(
-                                    id = UUID.randomUUID().toString(),
-                                    partyType = "CUSTOMER",
-                                    partyId = saved.id,
-                                    partyName = saved.name,
-                                    type = "OPENING_BALANCE",
-                                    amount = saved.balance,
-                                    datetime = System.currentTimeMillis(),
-                                    note = if (isBn) "প্রারম্ভিক বকেয়া" else "Opening Due",
-                                    referenceId = "OPENING",
-                                    needsSync = true
-                                )
-                            )
-                        }
-                    }.onFailure { err ->
+                viewModel.createCustomerWithOpeningDue(
+                    customer = newCust,
+                    openingDue = newCust.balance,
+                    openingDueNote = if (isBn) "প্রারম্ভিক বকেয়া" else "Opening Due"
+                ) { res ->
+                    res.onFailure { err ->
                         Toast.makeText(
                             context,
-                            err.message ?: "Failed to sync customer",
+                            err.message ?: "Failed to save customer",
                             Toast.LENGTH_LONG
                         ).show()
                     }
                 }
                 viewModel.onPosCustomerSelected(newCust)
+            },
+            onAddNewCustomerWithDue = { newCust, openingDue, note, proofUri ->
+                viewModel.createCustomerWithOpeningDue(
+                    customer = newCust,
+                    openingDue = openingDue,
+                    openingDueNote = note,
+                    proofPhotoUri = proofUri
+                ) { res ->
+                    res.onSuccess { saved ->
+                        val msg = if (openingDue > 0.005) {
+                            val dueFmt = if (openingDue % 1.0 == 0.0) openingDue.toLong().toString() else String.format(Locale.US, "%.2f", openingDue)
+                            if (isBn) "₹$dueFmt পূর্বের বাকি সহ গ্রাহক যোগ হয়েছে" else "Customer added with ₹$dueFmt previous due"
+                        } else {
+                            if (isBn) "গ্রাহক যোগ হয়েছে" else "Customer Added"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        viewModel.onPosCustomerSelected(saved)
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            err.message ?: "Failed to save customer",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
             },
             onDismissRequest = { showSelectCustomerDialog = false }
         )
@@ -2534,36 +2187,56 @@ fun PosScreen(
 
     // Modal: Add Customer Modal (matching Screenshot 22-02-30)
     if (showAddCustomerModal) {
+        val ownerTempUnlocked by viewModel.ownerTempUnlocked.collectAsState()
+        val isAdminForAdd = com.example.util.CustomerFormValidator.isAdminSession(
+            effectiveUser = currentUser,
+            activeStaffId = activeStaffId,
+            ownerTempUnlocked = ownerTempUnlocked
+        )
         AddCustomerModal(
+            isAdmin = isAdminForAdd,
             onDismissRequest = { showAddCustomerModal = false },
             onSaveCustomer = { newCust ->
-                viewModel.saveCustomer(newCust) { res ->
-                    res.onSuccess { saved ->
-                        if (saved.balance > 0.005) {
-                            viewModel.addLedgerEntry(
-                                LedgerEntry(
-                                    id = UUID.randomUUID().toString(),
-                                    partyType = "CUSTOMER",
-                                    partyId = saved.id,
-                                    partyName = saved.name,
-                                    type = "OPENING_BALANCE",
-                                    amount = saved.balance,
-                                    datetime = System.currentTimeMillis(),
-                                    note = if (isBn) "প্রারম্ভিক বকেয়া" else "Opening Due",
-                                    referenceId = "OPENING",
-                                    needsSync = true
-                                )
-                            )
-                        }
-                    }.onFailure { err ->
+                viewModel.createCustomerWithOpeningDue(
+                    customer = newCust,
+                    openingDue = newCust.balance,
+                    openingDueNote = if (isBn) "প্রারম্ভিক বকেয়া" else "Opening Due"
+                ) { res ->
+                    res.onFailure { err ->
                         Toast.makeText(
                             context,
-                            err.message ?: "Failed to sync customer",
+                            err.message ?: "Failed to save customer",
                             Toast.LENGTH_LONG
                         ).show()
                     }
                 }
                 viewModel.onPosCustomerSelected(newCust)
+                showAddCustomerModal = false
+            },
+            onSaveCustomerWithDue = { newCust, openingDue, note, proofUri ->
+                viewModel.createCustomerWithOpeningDue(
+                    customer = newCust,
+                    openingDue = openingDue,
+                    openingDueNote = note,
+                    proofPhotoUri = proofUri
+                ) { res ->
+                    res.onSuccess { saved ->
+                        val msg = if (openingDue > 0.005) {
+                            val dueFmt = if (openingDue % 1.0 == 0.0) openingDue.toLong().toString() else String.format(Locale.US, "%.2f", openingDue)
+                            if (isBn) "₹$dueFmt পূর্বের বাকি সহ গ্রাহক যোগ হয়েছে" else "Customer added with ₹$dueFmt previous due"
+                        } else {
+                            if (isBn) "গ্রাহক যোগ হয়েছে" else "Customer Added"
+                        }
+                        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        viewModel.onPosCustomerSelected(saved)
+                    }.onFailure { err ->
+                        Toast.makeText(
+                            context,
+                            err.message ?: "Failed to save customer",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
                 showAddCustomerModal = false
             }
         )
@@ -3222,6 +2895,8 @@ fun PosScreen(
     if (showOfflineSyncDialog) {
         val cloudDiagnosticsState by viewModel.cloudDiagnosticsState.collectAsState()
         val isDirectionalSyncBusy by viewModel.isDirectionalCloudSyncRunning.collectAsState()
+        val defaultDbMigrationProgress by viewModel.defaultDbMigrationProgress.collectAsState()
+        val isExportingFullLocalDb by viewModel.isExportingFullLocalDb.collectAsState()
         OfflineLocalModeDialog(
             syncStatus = syncStatus,
             currentUser = currentUser,
@@ -3245,9 +2920,9 @@ fun PosScreen(
                     val msg = res.fold(
                         onSuccess = { s ->
                             if (isBn) {
-                                "ক্লাউড থেকে আনা হয়েছে: ${s.products} পণ্য, ${s.batches} ব্যাচ, ${s.customers} গ্রাহক, ${s.sales} বিল"
+                                "ক্লাউড থেকে আনা হয়েছে: ${s.products} পণ্য, ${s.batches} ব্যাচ, ${s.customers} গ্রাহক, ${s.suppliers} মহাজন, ${s.sales} বিল, ${s.ledgers} খাতা এন্ট্রি"
                             } else {
-                                "Pulled from cloud: ${s.products} products, ${s.batches} batches, ${s.customers} customers, ${s.sales} bills"
+                                "Pulled from cloud: ${s.products} products, ${s.batches} batches, ${s.customers} customers, ${s.suppliers} suppliers, ${s.sales} bills, ${s.ledgers} ledgers"
                             }
                         },
                         onFailure = { it.message ?: if (isBn) "ডাউনলোড ব্যর্থ হয়েছে" else "Pull from cloud failed" }
@@ -3255,7 +2930,72 @@ fun PosScreen(
                     Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 }
             },
-            isDirectionalSyncBusy = isDirectionalSyncBusy
+            isDirectionalSyncBusy = isDirectionalSyncBusy,
+            defaultDbMigrationProgress = defaultDbMigrationProgress,
+            onResumeDefaultDbMigration = {
+                viewModel.startOrResumeDefaultDbMigrationUpload { res ->
+                    val msg = res.fold(
+                        onSuccess = { it },
+                        onFailure = { it.message ?: if (isBn) "আপলোড ব্যর্থ হয়েছে" else "Upload failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onTestDefaultDbWriteRead = {
+                viewModel.testDefaultDbWriteAndRead { res ->
+                    val msg = res.fold(
+                        onSuccess = { probe ->
+                            if (isBn) {
+                                "${probe.databaseId} এ ১টি রাইট ও ১টি রিড সফল হয়েছে"
+                            } else {
+                                "1 write & 1 read succeeded on ${probe.databaseId}"
+                            }
+                        },
+                        onFailure = { it.message ?: if (isBn) "পরীক্ষা ব্যর্থ হয়েছে" else "Preflight test failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onExportFullLocalDatabaseToUri = { uri ->
+                viewModel.exportFullLocalDatabaseToUri(uri = uri) { res ->
+                    val msg = res.fold(
+                        onSuccess = { summary ->
+                            if (isBn) {
+                                "সম্পূর্ণ লোকাল ডাটাবেজ সেভ হয়েছে: ${summary.tableCount}টি টেবিল, ${summary.totalRecords}টি রেকর্ড"
+                            } else {
+                                "Full local database saved: ${summary.totalRecords} records across ${summary.tableCount} tables"
+                            }
+                        },
+                        onFailure = { it.message ?: if (isBn) "এক্সপোর্ট ব্যর্থ হয়েছে" else "Full local DB export failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onCheckTabletStatus = {
+                viewModel.checkTabletMigrationStatus { res ->
+                    val msg = res.fold(
+                        onSuccess = { unlocked ->
+                            if (unlocked) {
+                                if (isBn) "ট্যাবলেট মাইগ্রেশন নিশ্চিত হয়েছে! ফোন আনলক হয়েছে।" else "Tablet migration confirmed! Phone unlocked safely."
+                            } else {
+                                if (isBn) "ট্যাবলেট ফ্ল্যাগ এখনো পাওয়া যায়নি। ট্যাবলেটে Sync Now চাপুন অথবা ফোন আনলক করুন।" else "Tablet completion flag not found yet. Tap Sync Now on tablet or Unlock Phone."
+                            }
+                        },
+                        onFailure = { it.message ?: if (isBn) "স্ট্যাটাস যাচাই ব্যর্থ হয়েছে" else "Status check failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            onUnlockPhoneAfterTabletMigration = {
+                viewModel.unlockPhoneAfterTabletMigration { res ->
+                    val msg = res.fold(
+                        onSuccess = { it },
+                        onFailure = { it.message ?: if (isBn) "ফোন আনলক ব্যর্থ হয়েছে" else "Unlock failed" }
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                }
+            },
+            isExportingLocalDb = isExportingFullLocalDb
         )
     }
 
@@ -3653,6 +3393,518 @@ private data class PendingExpiredPosGuard(
 )
 
 @Composable
+private fun PosProductsGridPane(
+    viewModel: StoreViewModel,
+    hasAnyCatalogProducts: Boolean,
+    filteredModels: List<PosProductUiModel>,
+    cartItems: SnapshotStateList<CartItem>,
+    selectedCategory: String,
+    searchQuery: String,
+    pinnedQuickProductIds: Set<String>,
+    isBn: Boolean,
+    isTablet: Boolean,
+    isExpanded: Boolean,
+    isGlobalWholesaleMode: Boolean,
+    guardExpiredBeforeAdd: (Product, () -> Unit) -> Unit,
+    onOpenVariantSelector: (Product) -> Unit,
+    onOpenQuantityDialog: (Product, CartItem?) -> Unit,
+    onPreviewProductPhoto: (Product) -> Unit,
+    collapsibleToolsHeaderContent: @Composable () -> Unit,
+    pinnedSearchAndCategoriesContent: @Composable () -> Unit
+) {
+    val initialBookmark = remember(viewModel) { viewModel.posCatalogScrollBookmark }
+    val gridState = rememberLazyGridState(
+        initialFirstVisibleItemIndex = initialBookmark.firstVisibleItemIndex.coerceAtLeast(0),
+        initialFirstVisibleItemScrollOffset = initialBookmark.firstVisibleItemScrollOffset.coerceAtLeast(0)
+    )
+    val headerScrollState = remember(viewModel) {
+        object {
+            var maxHeightPx: Float = 0f
+            var offsetPx by mutableFloatStateOf(initialBookmark.headerOffsetPx.coerceAtMost(0f))
+        }
+    }
+    val latestFilteredModels by rememberUpdatedState(filteredModels)
+    var hasRestoredForLoadedCatalog by remember(viewModel) {
+        mutableStateOf(filteredModels.isNotEmpty())
+    }
+
+    val headerNestedScrollConnection = remember(viewModel, headerScrollState) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                val delta = available.y
+                val maxH = headerScrollState.maxHeightPx
+                if (delta < 0f && maxH > 0f && headerScrollState.offsetPx > -maxH) {
+                    val prev = headerScrollState.offsetPx
+                    val next = (prev + delta).coerceIn(-maxH, 0f)
+                    headerScrollState.offsetPx = next
+                    viewModel.posCatalogScrollBookmark = viewModel.posCatalogScrollBookmark.copy(
+                        headerOffsetPx = next
+                    )
+                    return Offset(0f, next - prev)
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(
+                consumed: Offset,
+                available: Offset,
+                source: NestedScrollSource
+            ): Offset {
+                val delta = available.y
+                val maxH = headerScrollState.maxHeightPx
+                if (delta > 0f && maxH > 0f && headerScrollState.offsetPx < 0f) {
+                    val prev = headerScrollState.offsetPx
+                    val next = (prev + delta).coerceIn(-maxH, 0f)
+                    headerScrollState.offsetPx = next
+                    viewModel.posCatalogScrollBookmark = viewModel.posCatalogScrollBookmark.copy(
+                        headerOffsetPx = next
+                    )
+                    return Offset(0f, next - prev)
+                }
+                return Offset.Zero
+            }
+        }
+    }
+
+    // Only reset scroll position / expand header when the user genuinely changes category or search.
+    // Cart additions, recompositions, and returning from another bottom tab NEVER trigger a reset.
+    LaunchedEffect(selectedCategory, searchQuery) {
+        val currentBookmark = viewModel.posCatalogScrollBookmark
+        val transition = PosCatalogScrollPolicy.evaluateTransition(
+            bookmark = currentBookmark,
+            selectedCategory = selectedCategory,
+            searchQuery = searchQuery,
+            filteredCount = latestFilteredModels.size
+        )
+        viewModel.posCatalogScrollBookmark = transition.updatedBookmark
+        if (transition.shouldResetHeader) {
+            headerScrollState.offsetPx = 0f
+        }
+        if (transition.shouldScrollToTop) {
+            gridState.scrollToItem(0)
+        }
+    }
+
+    // Restore bookmark once when products finish loading after returning from another tab,
+    // or expand a collapsed header if the filtered list shrinks to a handful of items.
+    LaunchedEffect(filteredModels.size) {
+        val size = filteredModels.size
+        if (size <= 0) return@LaunchedEffect
+
+        if (!hasRestoredForLoadedCatalog) {
+            val saved = viewModel.posCatalogScrollBookmark
+            val clampedIdx = PosCatalogScrollPolicy.clampFirstVisibleIndex(saved.firstVisibleItemIndex, size)
+            val clampedOff = PosCatalogScrollPolicy.clampScrollOffset(
+                saved.firstVisibleItemScrollOffset,
+                clampedIdx,
+                saved.firstVisibleItemIndex
+            )
+            if (clampedIdx > 0 || clampedOff > 0) {
+                gridState.scrollToItem(clampedIdx, clampedOff)
+            }
+            headerScrollState.offsetPx = saved.headerOffsetPx.coerceAtMost(0f)
+            hasRestoredForLoadedCatalog = true
+        } else if (gridState.firstVisibleItemIndex >= size) {
+            val clampedIdx = PosCatalogScrollPolicy.clampFirstVisibleIndex(gridState.firstVisibleItemIndex, size)
+            gridState.scrollToItem(clampedIdx, 0)
+            viewModel.posCatalogScrollBookmark = viewModel.posCatalogScrollBookmark.copy(
+                firstVisibleItemIndex = clampedIdx,
+                firstVisibleItemScrollOffset = 0
+            )
+        }
+
+        if (size <= PosCatalogScrollPolicy.SHORT_RESULTS_HEADER_EXPAND_THRESHOLD && headerScrollState.offsetPx < 0f) {
+            headerScrollState.offsetPx = 0f
+            viewModel.posCatalogScrollBookmark = viewModel.posCatalogScrollBookmark.copy(headerOffsetPx = 0f)
+        }
+    }
+
+    // Persist exact scroll position continuously while scrolling (only when catalog is populated)
+    LaunchedEffect(gridState, viewModel) {
+        snapshotFlow {
+            gridState.firstVisibleItemIndex to gridState.firstVisibleItemScrollOffset
+        }
+            .distinctUntilChanged()
+            .collect { (firstIdx, firstOffset) ->
+                if (latestFilteredModels.isNotEmpty() && hasRestoredForLoadedCatalog) {
+                    viewModel.posCatalogScrollBookmark = viewModel.posCatalogScrollBookmark.copy(
+                        firstVisibleItemIndex = firstIdx,
+                        firstVisibleItemScrollOffset = firstOffset
+                    )
+                }
+            }
+    }
+
+    // Flush final scroll + header bookmark right before leaving composition (e.g. tab switch)
+    DisposableEffect(viewModel, gridState, headerScrollState) {
+        onDispose {
+            if (latestFilteredModels.isNotEmpty() && hasRestoredForLoadedCatalog) {
+                viewModel.posCatalogScrollBookmark = viewModel.posCatalogScrollBookmark.copy(
+                    firstVisibleItemIndex = gridState.firstVisibleItemIndex,
+                    firstVisibleItemScrollOffset = gridState.firstVisibleItemScrollOffset,
+                    headerOffsetPx = headerScrollState.offsetPx.coerceAtMost(0f)
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(gridState, filteredModels) {
+        if (filteredModels.isEmpty()) return@LaunchedEffect
+        snapshotFlow { gridState.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { firstIdx ->
+                val start = firstIdx.coerceAtLeast(0)
+                val end = (start + 28).coerceAtMost(filteredModels.size)
+                if (start < end) {
+                    val uris = ArrayList<String>(end - start)
+                    for (i in start until end) {
+                        val uri = filteredModels[i].product.imageUri
+                        if (uri.isNotBlank()) uris.add(uri)
+                    }
+                    if (uris.isNotEmpty()) {
+                        PhotoCompressor.prewarmThumbnailCache(
+                            imageUris = uris,
+                            maxDimensionPx = 128,
+                            preferRgb565 = true
+                        )
+                    }
+                }
+            }
+    }
+
+    val primaryCartItemByProductId by remember(cartItems) {
+        derivedStateOf {
+            val map = HashMap<String, CartItem>(cartItems.size)
+            for (item in cartItems) {
+                if (PosCartLogic.isFreeGiftLine(item)) continue
+                val pid = item.product.id
+                if (item.variantBarcode.isBlank()) {
+                    map[pid] = item
+                } else if (!map.containsKey(pid)) {
+                    map[pid] = item
+                }
+            }
+            map
+        }
+    }
+    val cartBadgeInfoByProductId by remember(primaryCartItemByProductId) {
+        derivedStateOf {
+            val source = primaryCartItemByProductId
+            val map = HashMap<String, PosCardCartBadgeState>(source.size)
+            for ((pid, item) in source) {
+                if (item.quantity > 0.0) {
+                    val qtyFmt = formatPosStockValue(item.quantity)
+                    map[pid] = PosCardCartBadgeState(
+                        inBillBannerText = "In Bill: $qtyFmt ${item.unitType}",
+                        qtyDisplayText = qtyFmt
+                    )
+                }
+            }
+            map
+        }
+    }
+    val hasCartItems by remember(cartItems) {
+        derivedStateOf { cartItems.isNotEmpty() }
+    }
+    val standardCartProductIds by remember(cartItems) {
+        derivedStateOf {
+            val set = HashSet<String>(cartItems.size)
+            for (item in cartItems) {
+                if (item.variantBarcode.isBlank() && !PosCartLogic.isFreeGiftLine(item)) {
+                    set.add(item.product.id)
+                }
+            }
+            set
+        }
+    }
+
+    val latestIsWholesale by rememberUpdatedState(isGlobalWholesaleMode)
+    val latestGuardExpired by rememberUpdatedState(guardExpiredBeforeAdd)
+    val latestOpenVariantSelector by rememberUpdatedState(onOpenVariantSelector)
+    val latestOpenQuantityDialog by rememberUpdatedState(onOpenQuantityDialog)
+    val latestPreviewPhoto by rememberUpdatedState(onPreviewProductPhoto)
+
+    val dispatchTapOutcomeForProduct: (Product, CartItem?, PosCardTapOutcome) -> Unit = remember(cartItems) {
+        { product, cartItem, outcome ->
+            latestGuardExpired(product) {
+                when (outcome) {
+                    PosCardTapOutcome.INCREMENT_EXISTING -> {
+                        val existingIdx = cartItems.indexOfFirst {
+                            it.product.id == product.id &&
+                                it.variantBarcode.isBlank() &&
+                                !PosCartLogic.isFreeGiftLine(it)
+                        }
+                        if (existingIdx >= 0) {
+                            val existing = cartItems[existingIdx]
+                            cartItems[existingIdx] = existing.copy(
+                                quantity = PosCartLogic.nextIncrementQty(existing.quantity, existing.unitType)
+                            )
+                        }
+                    }
+                    PosCardTapOutcome.OPEN_VARIANT_SELECTOR -> {
+                        latestOpenVariantSelector(product)
+                    }
+                    PosCardTapOutcome.OPEN_QUANTITY_POPUP -> {
+                        latestOpenQuantityDialog(product, cartItem)
+                    }
+                    PosCardTapOutcome.QUICK_ADD_ONE -> {
+                        val quickUnit = PosCartLogic.resolveQuickAddUnit(product)
+                        PosCartLogic.addOrMergeItem(
+                            cartItems = cartItems,
+                            product = product,
+                            unitType = quickUnit,
+                            quantity = 1.0,
+                            isGlobalWholesaleMode = latestIsWholesale
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    val onTogglePinStable: (PosProductUiModel) -> Unit = remember(viewModel) {
+        { model -> viewModel.togglePinnedQuickProduct(model.product.id) }
+    }
+    val onPhotoClickStable: (PosProductUiModel) -> Unit = remember {
+        { model -> latestPreviewPhoto(model.product) }
+    }
+    val onCardClickStable: (PosProductUiModel) -> Unit = remember(dispatchTapOutcomeForProduct) {
+        { model ->
+            val cartItem = primaryCartItemByProductId[model.product.id]
+            val isInBill = cartItem != null && cartItem.quantity > 0.0
+            val outcome = PosCartLogic.resolveProductCardOutcome(
+                product = model.product,
+                hasVariants = model.variants.isNotEmpty(),
+                isAlreadyInCart = isInBill
+            )
+            dispatchTapOutcomeForProduct(model.product, cartItem, outcome)
+        }
+    }
+    val onAddClickStable: (PosProductUiModel) -> Unit = remember(dispatchTapOutcomeForProduct) {
+        { model ->
+            val cartItem = primaryCartItemByProductId[model.product.id]
+            val hasStandardLine = model.product.id in standardCartProductIds
+            val outcome = PosCartLogic.resolveAddButtonOutcome(
+                product = model.product,
+                hasVariants = model.variants.isNotEmpty(),
+                isAlreadyInCart = hasStandardLine
+            )
+            dispatchTapOutcomeForProduct(model.product, cartItem, outcome)
+        }
+    }
+    val onIncrementStable: (PosProductUiModel) -> Unit = remember(cartItems) {
+        { model ->
+            val targetId = primaryCartItemByProductId[model.product.id]?.id
+            val idx = if (targetId != null) {
+                cartItems.indexOfFirst { it.id == targetId }
+            } else {
+                cartItems.indexOfFirst {
+                    it.product.id == model.product.id &&
+                        it.variantBarcode.isBlank() &&
+                        !PosCartLogic.isFreeGiftLine(it)
+                }
+            }
+            if (idx >= 0) {
+                val item = cartItems[idx]
+                cartItems[idx] = item.copy(
+                    quantity = PosCartLogic.nextIncrementQty(item.quantity, item.unitType),
+                    exactSubtotal = null
+                )
+            }
+        }
+    }
+    val onDecrementStable: (PosProductUiModel) -> Unit = remember(cartItems) {
+        { model ->
+            val targetId = primaryCartItemByProductId[model.product.id]?.id
+            val idx = if (targetId != null) {
+                cartItems.indexOfFirst { it.id == targetId }
+            } else {
+                cartItems.indexOfFirst {
+                    it.product.id == model.product.id &&
+                        it.variantBarcode.isBlank() &&
+                        !PosCartLogic.isFreeGiftLine(it)
+                }
+            }
+            if (idx >= 0) {
+                val item = cartItems[idx]
+                val nextQty = PosCartLogic.nextDecrementQty(item.quantity, item.unitType)
+                if (nextQty <= 1e-6) {
+                    cartItems.removeAt(idx)
+                } else {
+                    cartItems[idx] = item.copy(quantity = nextQty, exactSubtotal = null)
+                }
+            }
+        }
+    }
+    val onSelectChipStable: (PosProductUiModel, Int) -> Unit = remember(cartItems) {
+        { model, chipListIdx ->
+            val chip = model.preformattedChips.getOrNull(chipListIdx)
+            if (chip != null) {
+                if (chip.isBulk) {
+                    val tier = model.visibleBulkTiers.getOrNull(chip.sourceIndex)
+                    if (tier != null) {
+                        val tierUnit = PosCartLogic.resolveSelectableUnitForBulkTier(model.product, tier)
+                        val resolvedCost = if (tier.costPrice > 0.0) {
+                            tier.costPrice
+                        } else {
+                            SaleCostCalculator.resolveUnitCost(model.product, tierUnit, tier.barcode)
+                        }
+                        PosCartLogic.addOrMergeItem(
+                            cartItems = cartItems,
+                            product = model.product,
+                            unitType = tierUnit,
+                            quantity = 1.0,
+                            variantUnitPrice = tier.unitPrice,
+                            costPriceOverride = resolvedCost,
+                            mrpOverride = tier.mrp.takeIf { it > 0.0 },
+                            variantBarcode = tier.barcode,
+                            isGlobalWholesaleMode = latestIsWholesale
+                        )
+                    }
+                } else {
+                    val variant = model.variants.getOrNull(chip.sourceIndex)
+                    if (variant != null) {
+                        val variantUnit = variant.name.ifBlank {
+                            variant.unitLabel.ifBlank { model.product.unitType }
+                        }
+                        PosCartLogic.addOrMergeItem(
+                            cartItems = cartItems,
+                            product = model.product,
+                            unitType = variantUnit,
+                            quantity = 1.0,
+                            variantUnitPrice = variant.unitPrice,
+                            costPriceOverride = variant.costPrice,
+                            mrpOverride = variant.mrp,
+                            variantBarcode = variant.barcode,
+                            isGlobalWholesaleMode = latestIsWholesale
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .nestedScroll(headerNestedScrollConnection)
+    ) {
+        // Top utility actions, Today's Sales banner, and Quick-Pin strip scroll smoothly out of view
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clipToBounds()
+                .layout { measurable, constraints ->
+                    val placeable = measurable.measure(constraints)
+                    val maxH = placeable.height.toFloat()
+                    headerScrollState.maxHeightPx = maxH
+                    val clampedOffset = PosCatalogScrollPolicy.clampHeaderOffset(headerScrollState.offsetPx, maxH)
+                    val visibleHeight = (placeable.height + clampedOffset.roundToInt()).coerceIn(0, placeable.height)
+                    layout(placeable.width, visibleHeight) {
+                        placeable.placeRelative(0, clampedOffset.roundToInt())
+                    }
+                }
+        ) {
+            collapsibleToolsHeaderContent()
+        }
+
+        // Search bar + Voice + Scan + Category chips remain pinned at the top while scrolling
+        pinnedSearchAndCategoriesContent()
+
+        val density = LocalDensity.current
+        var gridContainerWidthDp by remember { mutableIntStateOf(0) }
+        val gridColumnCount = when {
+            isExpanded -> 5
+            isTablet && gridContainerWidthDp >= 560 -> 3
+            else -> 2
+        }
+
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .onSizeChanged { intSize ->
+                    val widthDp = with(density) { intSize.width.toDp().value.toInt() }
+                    if (widthDp != gridContainerWidthDp) {
+                        gridContainerWidthDp = widthDp
+                    }
+                }
+        ) {
+            LazyVerticalGrid(
+                state = gridState,
+                columns = GridCells.Fixed(gridColumnCount),
+                contentPadding = PaddingValues(
+                    start = if (isExpanded) 8.dp else 10.dp,
+                    end = if (isExpanded) 8.dp else 10.dp,
+                    top = 6.dp,
+                    bottom = if (!isExpanded && hasCartItems) 84.dp else 16.dp
+                ),
+                horizontalArrangement = Arrangement.spacedBy(if (isExpanded) 6.dp else 8.dp),
+                verticalArrangement = Arrangement.spacedBy(if (isExpanded) 6.dp else 8.dp),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                if (filteredModels.isEmpty()) {
+                    item(key = "pos_empty_products", span = { GridItemSpan(maxLineSpan) }) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 48.dp, horizontal = 16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(
+                                    imageVector = Icons.Default.Inventory2,
+                                    contentDescription = null,
+                                    tint = Color.Gray,
+                                    modifier = Modifier.size(54.dp)
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text(
+                                    text = if (isBn) "কোনো পণ্য পাওয়া যায়নি" else "No items found",
+                                    color = Color.Gray,
+                                    fontSize = adaptiveBodySize(14.sp, 15.sp),
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                if (!hasAnyCatalogProducts) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    Text(
+                                        text = if (isBn) "স্টক ট্যাব থেকে আপনার পণ্য যোগ করুন" else "Add products from the Stock tab to start billing",
+                                        color = Color.Gray.copy(alpha = 0.8f),
+                                        fontSize = adaptiveBodySize(12.sp, 13.sp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    items(
+                        items = filteredModels,
+                        key = { it.product.id },
+                        contentType = { "pos_product_card" }
+                    ) { model ->
+                        val badgeState = cartBadgeInfoByProductId[model.product.id]
+                        PosProductGridCard(
+                            model = model,
+                            cartBadgeState = badgeState,
+                            isBn = isBn,
+                            isCompactFiveCol = isExpanded,
+                            isPinned = model.product.id in pinnedQuickProductIds,
+                            onTogglePin = onTogglePinStable,
+                            onCardClick = onCardClickStable,
+                            onAddClick = onAddClickStable,
+                            onPhotoClick = onPhotoClickStable,
+                            onIncrement = onIncrementStable,
+                            onDecrement = onDecrementStable,
+                            onSelectChip = onSelectChipStable
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun PosProductGridCard(
     model: PosProductUiModel,
     cartBadgeState: PosCardCartBadgeState?,
@@ -3998,12 +4250,13 @@ private fun PosProductGridCard(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    val showStockDangerHighlight = (isOutOfStock && !product.lowStockDismissed) || isLowStock
                     Text(
                         text = model.formattedStock,
                         fontSize = 9.5.sp,
                         lineHeight = 11.sp,
-                        color = if (isOutOfStock || isLowStock) appColors.dangerAccent else appColors.textSecondary,
-                        fontWeight = if (isOutOfStock || isLowStock) FontWeight.Bold else FontWeight.Normal,
+                        color = if (showStockDangerHighlight) appColors.dangerAccent else appColors.textSecondary,
+                        fontWeight = if (showStockDangerHighlight) FontWeight.Bold else FontWeight.Normal,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
@@ -4832,7 +5085,11 @@ private fun PosCartView(
                                             .clickable {
                                                 onUpdateItemQty(
                                                     item.id,
-                                                    PosCartLogic.nextDecrementQty(item.quantity, item.unitType)
+                                                    PosCartLogic.nextDecrementQty(
+                                                        currentQty = item.quantity,
+                                                        unitType = item.unitType,
+                                                        isFixedPackVariant = item.variantBarcode.isNotBlank()
+                                                    )
                                                 )
                                             }
                                             .testTag("cart_qty_dec_${item.id}")
@@ -4883,7 +5140,11 @@ private fun PosCartView(
                                             .clickable {
                                                 onUpdateItemQty(
                                                     item.id,
-                                                    PosCartLogic.nextIncrementQty(item.quantity, item.unitType)
+                                                    PosCartLogic.nextIncrementQty(
+                                                        currentQty = item.quantity,
+                                                        unitType = item.unitType,
+                                                        isFixedPackVariant = item.variantBarcode.isNotBlank()
+                                                    )
                                                 )
                                             }
                                             .testTag("cart_qty_inc_${item.id}")

@@ -79,13 +79,23 @@ internal fun SupplierLedgerExpandedDetails(
             )
         }
 
+        SupplierKhataHelper.isSupplierRefundEntry(entry) -> {
+            SupplierRefundDetailsSection(
+                entry = entry,
+                runningSnapshot = runningSnapshot,
+                isBn = isBn,
+                onOpenBillPhotos = onOpenBillPhotos
+            )
+        }
+
         !isDueIncrease -> {
             SupplierStandalonePaymentDetailsSection(
                 entry = entry,
                 runningSnapshot = runningSnapshot,
                 clearedBills = clearedBills,
                 dateTimeFormatter = dateTimeFormatter,
-                isBn = isBn
+                isBn = isBn,
+                onOpenBillPhotos = onOpenBillPhotos
             )
         }
 
@@ -93,7 +103,8 @@ internal fun SupplierLedgerExpandedDetails(
             SupplierNoBillDetailsSection(
                 entry = entry,
                 runningSnapshot = runningSnapshot,
-                isBn = isBn
+                isBn = isBn,
+                onOpenBillPhotos = onOpenBillPhotos
             )
         }
     }
@@ -122,6 +133,9 @@ private fun SupplierLinkedBillDetailsSection(
     }
     val billPhotos = remember(purchase.billPhotosJson) {
         BillPhotoHelper.decodePhotosFromJson(purchase.billPhotosJson)
+    }
+    val entryProofPhotos = remember(entry.proofPhotoUri) {
+        BillPhotoHelper.decodePhotosFromJson(entry.proofPhotoUri)
     }
     val formattedBillDate = remember(purchase.datetime) {
         dateTimeFormatter.format(Date(purchase.datetime))
@@ -334,7 +348,7 @@ private fun SupplierLinkedBillDetailsSection(
             )
             DetailKeyValueRow(
                 label = if (isBn) "ব্যালেন্স (আগে → পরে)" else "Balance (before → after)",
-                value = "₹${LedgerCalculator.formatMoney(balanceBefore)} → ₹${LedgerCalculator.formatMoney(balanceAfter)}",
+                value = "${SupplierKhataHelper.formatSupplierBalanceDisplay(balanceBefore)} → ${SupplierKhataHelper.formatSupplierBalanceDisplay(balanceAfter)}",
                 valueColor = appColors.navyPrimary,
                 bold = true
             )
@@ -378,6 +392,14 @@ private fun SupplierLinkedBillDetailsSection(
                 }
             )
         }
+
+        if (entryProofPhotos.isNotEmpty()) {
+            SupplierEntryProofPhotosBlock(
+                photos = entryProofPhotos,
+                isBn = isBn,
+                onOpenPhotos = onOpenBillPhotos
+            )
+        }
     }
 }
 
@@ -387,11 +409,15 @@ private fun SupplierStandalonePaymentDetailsSection(
     runningSnapshot: LedgerBalanceSnapshot?,
     clearedBills: List<ClearedBillAllocation>,
     dateTimeFormatter: SimpleDateFormat,
-    isBn: Boolean
+    isBn: Boolean,
+    onOpenBillPhotos: (List<String>, Int) -> Unit
 ) {
     val appColors = MaterialTheme.appColors
     val details = remember(entry, clearedBills) {
         SupplierKhataHelper.buildStandalonePaymentDetails(entry, clearedBills)
+    }
+    val entryProofPhotos = remember(entry.proofPhotoUri) {
+        BillPhotoHelper.decodePhotosFromJson(entry.proofPhotoUri)
     }
     val formattedDate = remember(entry.datetime) {
         dateTimeFormatter.format(Date(entry.datetime))
@@ -450,7 +476,7 @@ private fun SupplierStandalonePaymentDetailsSection(
         if (runningSnapshot != null) {
             DetailKeyValueRow(
                 label = if (isBn) "ব্যালেন্স (আগে → পরে)" else "Balance (before → after)",
-                value = "₹${LedgerCalculator.formatMoney(runningSnapshot.balanceBefore)} → ₹${LedgerCalculator.formatMoney(runningSnapshot.balanceAfter)}",
+                value = "${SupplierKhataHelper.formatSupplierBalanceDisplay(runningSnapshot.balanceBefore)} → ${SupplierKhataHelper.formatSupplierBalanceDisplay(runningSnapshot.balanceAfter)}",
                 valueColor = appColors.navyPrimary,
                 bold = true
             )
@@ -514,6 +540,14 @@ private fun SupplierStandalonePaymentDetailsSection(
                 }
             }
         }
+
+        if (entryProofPhotos.isNotEmpty()) {
+            SupplierEntryProofPhotosBlock(
+                photos = entryProofPhotos,
+                isBn = isBn,
+                onOpenPhotos = onOpenBillPhotos
+            )
+        }
     }
 }
 
@@ -521,9 +555,13 @@ private fun SupplierStandalonePaymentDetailsSection(
 private fun SupplierNoBillDetailsSection(
     entry: LedgerEntry,
     runningSnapshot: LedgerBalanceSnapshot?,
-    isBn: Boolean
+    isBn: Boolean,
+    onOpenBillPhotos: (List<String>, Int) -> Unit
 ) {
     val appColors = MaterialTheme.appColors
+    val entryProofPhotos = remember(entry.proofPhotoUri) {
+        BillPhotoHelper.decodePhotosFromJson(entry.proofPhotoUri)
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -564,11 +602,111 @@ private fun SupplierNoBillDetailsSection(
         if (runningSnapshot != null) {
             DetailKeyValueRow(
                 label = if (isBn) "ব্যালেন্স (আগে → পরে)" else "Balance (before → after)",
-                value = "₹${LedgerCalculator.formatMoney(runningSnapshot.balanceBefore)} → ₹${LedgerCalculator.formatMoney(runningSnapshot.balanceAfter)}",
+                value = "${SupplierKhataHelper.formatSupplierBalanceDisplay(runningSnapshot.balanceBefore)} → ${SupplierKhataHelper.formatSupplierBalanceDisplay(runningSnapshot.balanceAfter)}",
                 valueColor = appColors.textPrimary
             )
         }
+        if (entryProofPhotos.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(2.dp))
+            SupplierEntryProofPhotosBlock(
+                photos = entryProofPhotos,
+                isBn = isBn,
+                onOpenPhotos = onOpenBillPhotos
+            )
+        }
     }
+}
+
+@Composable
+private fun SupplierRefundDetailsSection(
+    entry: LedgerEntry,
+    runningSnapshot: LedgerBalanceSnapshot?,
+    isBn: Boolean,
+    onOpenBillPhotos: (List<String>, Int) -> Unit
+) {
+    val appColors = MaterialTheme.appColors
+    val pocketLabel = remember(entry.cashSource, isBn) {
+        if (entry.cashSource.isNotBlank()) SupplierKhataHelper.refundPocketLabel(entry.cashSource, isBn) else ""
+    }
+    val entryProofPhotos = remember(entry.proofPhotoUri) {
+        BillPhotoHelper.decodePhotosFromJson(entry.proofPhotoUri)
+    }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp)
+            .padding(bottom = 10.dp)
+            .background(
+                color = Color(0xFFF0F9FF),
+                shape = RoundedCornerShape(10.dp)
+            )
+            .padding(10.dp)
+            .testTag("supplier_ledger_refund_details_${entry.id}"),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        DetailKeyValueRow(
+            label = if (isBn) "ধরন" else "Type",
+            value = if (isBn) "সাপ্লায়ার থেকে রিফান্ড" else "Refund from Supplier",
+            valueColor = Color(0xFF0369A1),
+            bold = true
+        )
+        if (pocketLabel.isNotBlank()) {
+            DetailKeyValueRow(
+                label = if (isBn) "টাকা এসেছে" else "Received In",
+                value = pocketLabel,
+                valueColor = appColors.textPrimary
+            )
+        }
+        if (entry.note.isNotBlank()) {
+            Text(
+                text = if (isBn) "নোট: ${entry.note}" else "Note: ${entry.note}",
+                fontSize = 11.sp,
+                color = appColors.textSecondary
+            )
+        }
+        if (runningSnapshot != null) {
+            DetailKeyValueRow(
+                label = if (isBn) "ব্যালেন্স (আগে → পরে)" else "Balance (before → after)",
+                value = "${SupplierKhataHelper.formatSupplierBalanceDisplay(runningSnapshot.balanceBefore)} → ${SupplierKhataHelper.formatSupplierBalanceDisplay(runningSnapshot.balanceAfter)}",
+                valueColor = appColors.textPrimary
+            )
+        }
+        if (entryProofPhotos.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(2.dp))
+            SupplierEntryProofPhotosBlock(
+                photos = entryProofPhotos,
+                isBn = isBn,
+                onOpenPhotos = onOpenBillPhotos
+            )
+        }
+    }
+}
+
+@Composable
+private fun SupplierEntryProofPhotosBlock(
+    photos: List<String>,
+    isBn: Boolean,
+    onOpenPhotos: (List<String>, Int) -> Unit
+) {
+    val appColors = MaterialTheme.appColors
+    Text(
+        text = if (isBn) {
+            "রসিদ / প্রমাণের ছবি (${photos.size}) — দেখতে ট্যাপ করুন:"
+        } else {
+            "Receipt / Proof Photos (${photos.size}) — tap to view:"
+        },
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Bold,
+        color = appColors.textPrimary
+    )
+    BillPhotoThumbnailStrip(
+        photos = photos,
+        isBn = isBn,
+        thumbnailSize = 68.dp,
+        onPhotoClick = { photoIndex ->
+            onOpenPhotos(photos, photoIndex)
+        }
+    )
 }
 
 @Composable

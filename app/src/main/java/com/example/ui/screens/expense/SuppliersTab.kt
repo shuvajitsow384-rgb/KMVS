@@ -3,6 +3,7 @@ package com.example.ui.screens.expense
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -34,6 +35,8 @@ import androidx.compose.ui.platform.LocalContext
 import com.example.data.model.LedgerEntry
 import com.example.data.model.Product
 import com.example.data.model.Supplier
+import com.example.ui.components.BrokenSupplierRefundsBanner
+import com.example.ui.components.BrokenSupplierRefundsReviewDialog
 import com.example.ui.components.DeleteSupplierConfirmDialog
 import com.example.ui.components.DeleteSupplierLedgerEntryDialog
 import com.example.ui.components.EditSupplierLedgerEntryDialog
@@ -41,6 +44,7 @@ import com.example.ui.components.SupplierCashShortfallConfirmDialog
 import com.example.ui.components.SupplierKhataHistoryDialog
 import com.example.ui.components.SupplierPaymentModeSelector
 import com.example.ui.components.SupplierPurchaseBillDialog
+import com.example.ui.components.SupplierRefundDialog
 import com.example.ui.theme.AdaptiveDialogContainer
 import com.example.ui.theme.BrandGreen
 import com.example.ui.theme.adaptiveBodySize
@@ -50,6 +54,8 @@ import com.example.ui.theme.appColors
 import com.example.ui.theme.isExpandedTabletWidth
 import com.example.ui.theme.isTabletWidth
 import com.example.ui.viewmodel.StoreViewModel
+import com.example.util.BrokenSupplierRefundCandidate
+import com.example.util.CashPocket
 import com.example.util.CashPocketEngine
 import com.example.util.SupplierCashPaymentPlan
 import com.example.util.SupplierCashSource
@@ -101,6 +107,18 @@ fun SuppliersTab(
     var supplierToDelete by remember { mutableStateOf<Supplier?>(null) }
     var supplierLedgerEntryToEdit by remember { mutableStateOf<LedgerEntry?>(null) }
     var supplierLedgerEntryToDelete by remember { mutableStateOf<LedgerEntry?>(null) }
+    var supplierForRefund by remember { mutableStateOf<Supplier?>(null) }
+    var refundEntryToEdit by remember { mutableStateOf<LedgerEntry?>(null) }
+    var isSavingSupplierRefund by remember { mutableStateOf(false) }
+    var brokenRefundCandidates by remember { mutableStateOf<List<BrokenSupplierRefundCandidate>>(emptyList()) }
+    var showBrokenRefundsDialog by remember { mutableStateOf(false) }
+    var isApplyingBrokenRefunds by remember { mutableStateOf(false) }
+    var brokenRefundScanTrigger by remember { mutableIntStateOf(0) }
+    val gallaActionInFlight by viewModel.gallaActionInFlight.collectAsState()
+
+    LaunchedEffect(brokenRefundScanTrigger, suppliers.size, ledgerEntries.size, cashLedgerEntries.size, cashDrawerMovements.size) {
+        brokenRefundCandidates = runCatching { viewModel.findBrokenSupplierRefundCandidates() }.getOrDefault(emptyList())
+    }
 
     // Reconcile live balances for each supplier
     val reconciledSuppliers = remember(suppliers, ledgerEntries) {
@@ -275,6 +293,17 @@ fun SuppliersTab(
                     }
                 }
 
+                if (brokenRefundCandidates.isNotEmpty()) {
+                    item {
+                        BrokenSupplierRefundsBanner(
+                            count = brokenRefundCandidates.size,
+                            isBn = isBn,
+                            onClick = { showBrokenRefundsDialog = true },
+                            testTag = "suppliers_broken_refunds_banner"
+                        )
+                    }
+                }
+
                 // Suppliers List Title
                 item {
                     Text(
@@ -329,6 +358,10 @@ fun SuppliersTab(
                                 }
                             },
                             onPay = { supplierForPayment = supplier },
+                            onRefund = {
+                                refundEntryToEdit = null
+                                supplierForRefund = supplier
+                            },
                             onViewLedger = {
                                 supplierForLedger = supplier
                             },
@@ -359,6 +392,10 @@ fun SuppliersTab(
                 allEntries = ledgerEntries,
                 isBn = isBn,
                 onPay = { sup -> supplierForPayment = sup },
+                onRefund = { sup ->
+                    refundEntryToEdit = null
+                    supplierForRefund = sup
+                },
                 onEdit = { sup ->
                     supplierToEdit = sup
                     showAddEditDialog = true
@@ -368,7 +405,14 @@ fun SuppliersTab(
                     supplierToEdit = null
                     showAddEditDialog = true
                 },
-                onEditLedgerEntry = { entry -> supplierLedgerEntryToEdit = entry },
+                onEditLedgerEntry = { entry ->
+                    if (SupplierKhataHelper.isSupplierRefundEntry(entry)) {
+                        refundEntryToEdit = entry
+                        supplierForRefund = reconciledSuppliers.find { it.id == entry.partyId } ?: effectiveSelectedSupplier
+                    } else {
+                        supplierLedgerEntryToEdit = entry
+                    }
+                },
                 onDeleteLedgerEntry = { entry -> supplierLedgerEntryToDelete = entry },
                 modifier = Modifier
                     .weight(0.52f)
@@ -468,7 +512,12 @@ fun SuppliersTab(
                 showAddEditDialog = true
             },
             onEditLedgerEntryClick = { entry ->
-                supplierLedgerEntryToEdit = entry
+                if (SupplierKhataHelper.isSupplierRefundEntry(entry)) {
+                    refundEntryToEdit = entry
+                    supplierForRefund = reconciledSuppliers.find { it.id == entry.partyId } ?: sup
+                } else {
+                    supplierLedgerEntryToEdit = entry
+                }
             },
             onDeleteLedgerEntryClick = { entry ->
                 supplierLedgerEntryToDelete = entry
@@ -476,6 +525,10 @@ fun SuppliersTab(
             onEditBillClick = { purch, billItems ->
                 viewModel.openPurchaseBillEditDraft(purch, billItems)
                 showPurchaseBillDialog = true
+            },
+            onRefundClick = { targetSup ->
+                refundEntryToEdit = null
+                supplierForRefund = targetSup
             }
         )
     }
@@ -510,6 +563,8 @@ fun SuppliersTab(
                         purchase = purchase,
                         items = items,
                         priceUpdates = priceUpdates,
+                        cashSourcePlan = cashPlan,
+                        includeOwnerAddedCash = includeOwnerAdded,
                         onError = { errMsg ->
                             Toast.makeText(context, errMsg, Toast.LENGTH_LONG).show()
                         },
@@ -572,28 +627,182 @@ fun SuppliersTab(
     }
 
     supplierLedgerEntryToDelete?.let { entry ->
-        DeleteSupplierLedgerEntryDialog(
-            entry = entry,
-            isBn = isBn,
-            onDismiss = { supplierLedgerEntryToDelete = null },
-            onConfirmDelete = { target ->
-                viewModel.deleteLedgerEntry(target.id) { res ->
-                    res.onSuccess {
-                        supplierLedgerEntryToDelete = null
-                        Toast.makeText(
-                            context,
-                            if (isBn) "লেনদেন এন্ট্রি মুছে ফেলা হয়েছে" else "Ledger entry deleted",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }.onFailure { err ->
-                        Toast.makeText(
-                            context,
-                            err.message ?: if (isBn) "মুছে ফেলা ব্যর্থ হয়েছে" else "Failed to delete ledger entry",
-                            Toast.LENGTH_LONG
-                        ).show()
+        if (SupplierKhataHelper.isSupplierRefundEntry(entry)) {
+            val pocketLabel = SupplierKhataHelper.refundPocketLabel(entry.cashSource, isBn)
+            AlertDialog(
+                onDismissRequest = { if (!gallaActionInFlight) supplierLedgerEntryToDelete = null },
+                icon = {
+                    Icon(
+                        imageVector = Icons.Outlined.Delete,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.error
+                    )
+                },
+                title = {
+                    Text(
+                        text = if (isBn) "রিফান্ড এন্ট্রি মুছবেন?" else "Delete Supplier Refund?",
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Text(
+                        text = if (isBn) {
+                            "এই ₹${LedgerCalculator.formatMoney(entry.amount)} রিফান্ডটি মুছে ফেললে সরবরাহকারীর খাতার হিসাব এবং $pocketLabel-এর টাকার লেজার উভয়ই আগের অবস্থায় ফিরে যাবে।"
+                        } else {
+                            "Deleting this ₹${LedgerCalculator.formatMoney(entry.amount)} refund will reverse both the supplier Khata balance and the $pocketLabel money ledger entry together."
+                        }
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            viewModel.deleteSupplierRefund(
+                                refundId = entry.id,
+                                onResult = { res ->
+                                    res.onSuccess {
+                                        supplierLedgerEntryToDelete = null
+                                        Toast.makeText(
+                                            context,
+                                            if (isBn) "রিফান্ড মুছে হিসাব রিভার্স করা হয়েছে" else "Refund deleted and balances reversed",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }.onFailure { err ->
+                                        Toast.makeText(
+                                            context,
+                                            err.message ?: if (isBn) "রিফান্ড মুছতে ব্যর্থ" else "Failed to delete refund",
+                                            Toast.LENGTH_LONG
+                                        ).show()
+                                    }
+                                }
+                            )
+                        },
+                        enabled = !gallaActionInFlight,
+                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .testTag("confirm_delete_supplier_refund_btn")
+                    ) {
+                        Text(if (isBn) "মুছে রিভার্স করুন" else "Delete & Reverse")
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { supplierLedgerEntryToDelete = null },
+                        enabled = !gallaActionInFlight,
+                        modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                    ) {
+                        Text(if (isBn) "বাতিল" else "Cancel")
                     }
                 }
+            )
+        } else {
+            DeleteSupplierLedgerEntryDialog(
+                entry = entry,
+                isBn = isBn,
+                onDismiss = { supplierLedgerEntryToDelete = null },
+                onConfirmDelete = { target ->
+                    viewModel.deleteLedgerEntry(target.id) { res ->
+                        res.onSuccess {
+                            supplierLedgerEntryToDelete = null
+                            Toast.makeText(
+                                context,
+                                if (isBn) "লেনদেন এন্ট্রি মুছে ফেলা হয়েছে" else "Ledger entry deleted",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }.onFailure { err ->
+                            Toast.makeText(
+                                context,
+                                err.message ?: if (isBn) "মুছে ফেলা ব্যর্থ হয়েছে" else "Failed to delete ledger entry",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            )
+        }
+    }
+
+    if (supplierForRefund != null || refundEntryToEdit != null) {
+        val editingEntry = refundEntryToEdit
+        val initialSupId = editingEntry?.partyId?.takeIf { it.isNotBlank() } ?: supplierForRefund?.id.orEmpty()
+        SupplierRefundDialog(
+            suppliers = reconciledSuppliers,
+            initialSupplierId = initialSupId,
+            initialLedgerEntry = editingEntry,
+            initialPocket = CashPocket.DRAWER,
+            isSaving = isSavingSupplierRefund || gallaActionInFlight,
+            isBn = isBn,
+            onSave = { refundId, supplierId, amount, pocket, note, datetimeMs ->
+                isSavingSupplierRefund = true
+                viewModel.saveSupplierRefund(
+                    refundId = refundId,
+                    supplierId = supplierId,
+                    amount = amount,
+                    pocket = pocket,
+                    note = note,
+                    datetimeMs = datetimeMs,
+                    onResult = { res ->
+                        isSavingSupplierRefund = false
+                        res.onSuccess {
+                            refundEntryToEdit = null
+                            supplierForRefund = null
+                            Toast.makeText(
+                                context,
+                                if (editingEntry != null) {
+                                    if (isBn) "রিফান্ড আপডেট হয়েছে" else "Supplier refund updated"
+                                } else {
+                                    if (isBn) "রিফান্ড সেভ হয়েছে" else "Supplier refund saved"
+                                },
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }.onFailure { err ->
+                            Toast.makeText(
+                                context,
+                                err.message ?: if (isBn) "রিফান্ড সেভ করা যায়নি" else "Failed to save supplier refund",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                )
+            },
+            onDismiss = {
+                if (!isSavingSupplierRefund && !gallaActionInFlight) {
+                    refundEntryToEdit = null
+                    supplierForRefund = null
+                }
             }
+        )
+    }
+
+    if (showBrokenRefundsDialog) {
+        BrokenSupplierRefundsReviewDialog(
+            candidates = brokenRefundCandidates,
+            isApplying = isApplyingBrokenRefunds || gallaActionInFlight,
+            isBn = isBn,
+            onApplyRepairs = { selections ->
+                if (!isApplyingBrokenRefunds && !gallaActionInFlight) {
+                    isApplyingBrokenRefunds = true
+                    viewModel.applySupplierRefundRepairs(selections) { res ->
+                        isApplyingBrokenRefunds = false
+                        res.onSuccess { count ->
+                            showBrokenRefundsDialog = false
+                            brokenRefundScanTrigger++
+                            Toast.makeText(
+                                context,
+                                if (isBn) "$count টি রিফান্ড সংশোধন করা হয়েছে" else "Fixed $count supplier refund(s)",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }.onFailure { err ->
+                            Toast.makeText(
+                                context,
+                                err.message ?: if (isBn) "সংশোধন ব্যর্থ হয়েছে" else "Failed to fix refunds",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            },
+            onDismiss = { if (!isApplyingBrokenRefunds) showBrokenRefundsDialog = false }
         )
     }
 
@@ -633,6 +842,7 @@ fun SupplierItemCard(
     isSelected: Boolean = false,
     onSelect: (() -> Unit)? = null,
     onPay: () -> Unit,
+    onRefund: (() -> Unit)? = null,
     onViewLedger: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit
@@ -851,7 +1061,12 @@ fun SupplierItemCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     // Pay Button
                     FilledTonalButton(
                         onClick = onPay,
@@ -862,7 +1077,22 @@ fun SupplierItemCard(
                     ) {
                         Icon(Icons.Default.Payment, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text(if (isBn) "টাকা দিন" else "Pay", fontSize = if (isTablet) 14.sp else 12.sp)
+                        Text(if (isBn) "টাকা দিন" else "Pay", fontSize = if (isTablet) 14.sp else 12.sp, maxLines = 1)
+                    }
+
+                    // Refund Button
+                    if (onRefund != null) {
+                        OutlinedButton(
+                            onClick = onRefund,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = if (isTablet) 48.dp else 34.dp)
+                                .testTag("refund_supplier_${supplier.id}")
+                        ) {
+                            Icon(Icons.Default.ArrowDownward, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(if (isBn) "রিফান্ড" else "Refund", fontSize = if (isTablet) 14.sp else 12.sp, maxLines = 1)
+                        }
                     }
 
                     // Ledger History Button
@@ -875,7 +1105,7 @@ fun SupplierItemCard(
                     ) {
                         Icon(Icons.Default.ReceiptLong, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text(if (isBn) "হিসাব / লেজার" else "Ledger", fontSize = if (isTablet) 14.sp else 12.sp)
+                        Text(if (isBn) "হিসাব / লেজার" else "Ledger", fontSize = if (isTablet) 14.sp else 12.sp, maxLines = 1)
                     }
                 }
 
@@ -1295,7 +1525,7 @@ fun SupplierLedgerHistoryDialog(
                                 style = MaterialTheme.typography.labelSmall
                             )
                             Text(
-                                text = "₹${String.format(Locale.US, "%.2f", liveBalance)}",
+                                text = SupplierKhataHelper.formatSupplierBalanceDisplay(liveBalance),
                                 style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                                 color = if (liveBalance > 0) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen
                             )
@@ -1342,12 +1572,15 @@ fun SupplierLedgerHistoryDialog(
                         }
                     } else {
                         items(entries, key = { it.id }) { entry ->
-                            val isDue = entry.type.uppercase() in listOf(
-                                "PURCHASE_CREDIT", "CREDIT_TAKEN", "PURCHASE_DUE", "DUE",
-                                "OPENING_BALANCE", "INITIAL_DUE", "OPENING_DUE", "OPENING_CREDIT"
-                            )
+                            val isRefund = SupplierKhataHelper.isSupplierRefundEntry(entry)
+                            val isDue = SupplierKhataHelper.isSupplierDueIncrease(entry)
                             val sdf = remember { SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()) }
                             val dateStr = remember(entry.datetime) { sdf.format(Date(entry.datetime)) }
+                            val entryTint = when {
+                                isRefund -> Color(0xFF0369A1)
+                                isDue -> MaterialTheme.colorScheme.error
+                                else -> MaterialTheme.appColors.successGreen
+                            }
 
                             Card(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1362,14 +1595,22 @@ fun SupplierLedgerHistoryDialog(
                                 ) {
                                     Surface(
                                         shape = CircleShape,
-                                        color = if (isDue) MaterialTheme.colorScheme.errorContainer else MaterialTheme.appColors.lightGreenTint,
+                                        color = when {
+                                            isRefund -> Color(0xFF0369A1).copy(alpha = 0.14f)
+                                            isDue -> MaterialTheme.colorScheme.errorContainer
+                                            else -> MaterialTheme.appColors.lightGreenTint
+                                        },
                                         modifier = Modifier.size(32.dp)
                                     ) {
                                         Box(contentAlignment = Alignment.Center) {
                                             Icon(
-                                                imageVector = if (isDue) Icons.Default.Add else Icons.Default.Remove,
+                                                imageVector = when {
+                                                    isRefund -> Icons.Default.ArrowDownward
+                                                    isDue -> Icons.Default.Add
+                                                    else -> Icons.Default.Remove
+                                                },
                                                 contentDescription = null,
-                                                tint = if (isDue) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen,
+                                                tint = entryTint,
                                                 modifier = Modifier.size(16.dp)
                                             )
                                         }
@@ -1379,10 +1620,11 @@ fun SupplierLedgerHistoryDialog(
 
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = if (isDue)
-                                                (if (isBn) "মাল ক্রয় / বাকি বৃদ্ধি" else "Purchase Due / Added")
-                                            else
-                                                (if (isBn) "টাকা পরিশোধ" else "Payment Made"),
+                                            text = when {
+                                                isRefund -> if (isBn) "সাপ্লায়ার থেকে রিফান্ড" else "Refund from Supplier"
+                                                isDue -> if (isBn) "মাল ক্রয় / বাকি বৃদ্ধি" else "Purchase Due / Added"
+                                                else -> if (isBn) "টাকা পরিশোধ" else "Payment Made"
+                                            },
                                             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold)
                                         )
                                         if (entry.note.isNotBlank()) {
@@ -1400,9 +1642,9 @@ fun SupplierLedgerHistoryDialog(
                                     }
 
                                     Text(
-                                        text = (if (isDue) "+" else "-") + "₹${String.format(Locale.US, "%.2f", entry.amount)}",
+                                        text = (if (isDue || isRefund) "+" else "-") + "₹${String.format(Locale.US, "%.2f", entry.amount)}",
                                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                                        color = if (isDue) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen
+                                        color = entryTint
                                     )
                                 }
                             }
@@ -1421,6 +1663,7 @@ private fun SupplierTabletDetailPane(
     allEntries: List<LedgerEntry>,
     isBn: Boolean,
     onPay: (Supplier) -> Unit,
+    onRefund: ((Supplier) -> Unit)? = null,
     onEdit: (Supplier) -> Unit,
     onDelete: (Supplier) -> Unit,
     onAddSupplier: () -> Unit,
@@ -1557,7 +1800,7 @@ private fun SupplierTabletDetailPane(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "₹${String.format(Locale.US, "%.2f", liveBalance)}",
+                            text = SupplierKhataHelper.formatSupplierBalanceDisplay(liveBalance),
                             style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                             color = if (liveBalance > 0) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen
                         )
@@ -1572,6 +1815,18 @@ private fun SupplierTabletDetailPane(
                             Icon(Icons.Default.Payment, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
                             Text(if (isBn) "টাকা দিন" else "Pay", fontSize = 14.sp)
+                        }
+                        if (onRefund != null) {
+                            OutlinedButton(
+                                onClick = { onRefund(supplier) },
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("tablet_refund_supplier_${supplier.id}")
+                            ) {
+                                Icon(Icons.Default.ArrowDownward, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(if (isBn) "রিফান্ড" else "Refund", fontSize = 14.sp)
+                            }
                         }
                         OutlinedButton(
                             onClick = { onEdit(supplier) },
@@ -1627,12 +1882,18 @@ private fun SupplierTabletDetailPane(
                 }
             } else {
                 items(supplierEntries, key = { it.id }) { entry ->
-                    val isDue = entry.type.uppercase() in listOf(
-                        "PURCHASE_CREDIT", "CREDIT_TAKEN", "PURCHASE_DUE", "DUE",
-                        "OPENING_BALANCE", "INITIAL_DUE", "OPENING_DUE", "OPENING_CREDIT"
-                    )
+                    val isDue = SupplierKhataHelper.isSupplierDueIncrease(entry)
+                    val isRefund = SupplierKhataHelper.isSupplierRefundEntry(entry)
+                    val refundPocket = remember(entry.cashSource, isBn, isRefund) {
+                        if (isRefund) SupplierKhataHelper.refundPocketLabel(entry.cashSource, isBn) else ""
+                    }
                     val sdf = remember { SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()) }
                     val dateStr = remember(entry.datetime) { sdf.format(Date(entry.datetime)) }
+                    val entryTint = when {
+                        isRefund -> Color(0xFF0369A1)
+                        isDue -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.appColors.successGreen
+                    }
 
                     Card(
                         modifier = Modifier.fillMaxWidth(),
@@ -1648,14 +1909,22 @@ private fun SupplierTabletDetailPane(
                             ) {
                                 Surface(
                                     shape = CircleShape,
-                                    color = if (isDue) MaterialTheme.colorScheme.errorContainer else MaterialTheme.appColors.lightGreenTint,
+                                    color = when {
+                                        isRefund -> Color(0xFF0369A1).copy(alpha = 0.14f)
+                                        isDue -> MaterialTheme.colorScheme.errorContainer
+                                        else -> MaterialTheme.appColors.lightGreenTint
+                                    },
                                     modifier = Modifier.size(36.dp)
                                 ) {
                                     Box(contentAlignment = Alignment.Center) {
                                         Icon(
-                                            imageVector = if (isDue) Icons.Default.Add else Icons.Default.Remove,
+                                            imageVector = when {
+                                                isRefund -> Icons.Default.ArrowDownward
+                                                isDue -> Icons.Default.Add
+                                                else -> Icons.Default.Remove
+                                            },
                                             contentDescription = null,
-                                            tint = if (isDue) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen,
+                                            tint = entryTint,
                                             modifier = Modifier.size(18.dp)
                                         )
                                     }
@@ -1663,10 +1932,14 @@ private fun SupplierTabletDetailPane(
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = if (isDue)
-                                            (if (isBn) "মাল ক্রয় / বাকি বৃদ্ধি" else "Purchase Due / Added")
-                                        else
-                                            (if (isBn) "টাকা পরিশোধ" else "Payment Made"),
+                                        text = when {
+                                            isRefund -> {
+                                                val base = if (isBn) "সাপ্লায়ার থেকে রিফান্ড" else "Refund from Supplier"
+                                                if (refundPocket.isNotBlank()) "$base • $refundPocket" else base
+                                            }
+                                            isDue -> if (isBn) "মাল ক্রয় / বাকি বৃদ্ধি" else "Purchase Due / Added"
+                                            else -> if (isBn) "টাকা পরিশোধ" else "Payment Made"
+                                        },
                                         fontSize = 14.sp,
                                         fontWeight = FontWeight.Bold
                                     )
@@ -1684,10 +1957,10 @@ private fun SupplierTabletDetailPane(
                                     )
                                 }
                                 Text(
-                                    text = (if (isDue) "+" else "-") + "₹${String.format(Locale.US, "%.2f", entry.amount)}",
+                                    text = (if (isDue || isRefund) "+" else "-") + "₹${String.format(Locale.US, "%.2f", entry.amount)}",
                                     fontSize = 15.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = if (isDue) MaterialTheme.colorScheme.error else MaterialTheme.appColors.successGreen
+                                    color = entryTint
                                 )
                             }
                             HorizontalDivider(

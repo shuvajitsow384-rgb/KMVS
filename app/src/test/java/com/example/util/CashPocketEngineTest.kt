@@ -617,4 +617,170 @@ class CashPocketEngineTest {
         assertFalse(blocked.isVarianceReasonProvided)
         assertFalse(blocked.canClose)
     }
+
+    @Test
+    fun case10_editPurchaseBill_preselectsSavedPocketOrLedgerOrBalanceDefault() {
+        // Saved pocket wins over balance check
+        assertEquals(
+            SupplierCashSource.RESERVE,
+            CashPocketEngine.resolveInitialEditCashSource(
+                savedCashPocket = "RESERVE",
+                ledgerCashPocket = "DRAWER",
+                cashPayout = 500.0,
+                effectiveDrawerAvailable = 5000.0,
+                effectiveReserveAvailable = 100.0
+            )
+        )
+        // Ledger pocket wins when bill.cashPocket is blank (legacy synced row)
+        assertEquals(
+            SupplierCashSource.RESERVE,
+            CashPocketEngine.resolveInitialEditCashSource(
+                savedCashPocket = "",
+                ledgerCashPocket = "RESERVE",
+                cashPayout = 500.0,
+                effectiveDrawerAvailable = 5000.0,
+                effectiveReserveAvailable = 100.0
+            )
+        )
+        // No saved pocket & no ledger pocket: Drawer if it has enough, else Reserve
+        assertEquals(
+            SupplierCashSource.DRAWER,
+            CashPocketEngine.resolveInitialEditCashSource(
+                savedCashPocket = "",
+                ledgerCashPocket = "",
+                cashPayout = 500.0,
+                effectiveDrawerAvailable = 500.0,
+                effectiveReserveAvailable = 2000.0
+            )
+        )
+        assertEquals(
+            SupplierCashSource.RESERVE,
+            CashPocketEngine.resolveInitialEditCashSource(
+                savedCashPocket = "",
+                ledgerCashPocket = "",
+                cashPayout = 500.0,
+                effectiveDrawerAvailable = 499.0,
+                effectiveReserveAvailable = 2000.0
+            )
+        )
+    }
+
+    @Test
+    fun case11_editPurchaseBill_addsBackOldPaymentFromSamePocketWithoutDoubleCounting() {
+        val purch = Purchase(
+            id = "p-edit-1",
+            datetime = 1_000_000L,
+            supplierId = "sup-1",
+            supplierName = "Suri Wholesale",
+            totalAmount = 1000.0,
+            amountPaid = 1000.0,
+            paidVia = "CASH",
+            paymentMode = "CASH",
+            cashPocket = "RESERVE"
+        )
+        val oldReserveLeg = CashLedgerEntry(
+            id = CashLedgerIds.purchasePaymentLeg("p-edit-1", "reserve"),
+            pocket = CashPocket.RESERVE.key,
+            direction = LedgerDirection.OUT.key,
+            amount = 1000.0,
+            type = "SUPPLIER_PAYMENT",
+            shiftId = "shift-current",
+            sourceRef = "p-edit-1"
+        )
+        val ctx = CashPocketEngine.resolvePurchaseEditCashContext(
+            purchase = purch,
+            cashLedgerEntries = listOf(oldReserveLeg),
+            activeShiftId = "shift-current"
+        )
+        assertEquals(SupplierCashSource.RESERVE, ctx.savedPocket)
+        assertEquals(SupplierCashSource.RESERVE, ctx.ledgerPocket)
+        assertEquals(0.0, ctx.drawerAddBack, 0.001)
+        assertEquals(1000.0, ctx.reserveAddBack, 0.001)
+
+        // Current Reserve balance is ₹200 after the old ₹1000 bill. Adding old ₹1000 back => ₹1200 available.
+        val sameAmountPlan = CashPocketEngine.planSupplierCashPayment(
+            requestedCash = 1000.0,
+            drawerAvailable = 0.0,
+            reserveAvailable = 200.0 + ctx.reserveAddBack,
+            preferredSource = SupplierCashSource.RESERVE
+        )
+        assertEquals(1000.0, sameAmountPlan.reservePart, 0.001)
+        assertEquals(0.0, sameAmountPlan.drawerPart, 0.001)
+        assertFalse(sameAmountPlan.needsOwnerAddedOption)
+
+        // Increasing payment to ₹1400 warns that Reserve only has ₹1200 (₹200 short -> Drawer/Owner)
+        val increasedPlan = CashPocketEngine.planSupplierCashPayment(
+            requestedCash = 1400.0,
+            drawerAvailable = 100.0,
+            reserveAvailable = 200.0 + ctx.reserveAddBack,
+            preferredSource = SupplierCashSource.RESERVE
+        )
+        assertEquals(1200.0, increasedPlan.reservePart, 0.001)
+        assertEquals(100.0, increasedPlan.drawerPart, 0.001)
+        assertEquals(100.0, increasedPlan.ownerAddedPart, 0.001)
+        assertTrue(increasedPlan.needsOwnerAddedOption)
+    }
+
+    @Test
+    fun case12_editPurchaseBill_reversingOldAndApplyingNewTransitionsDeltasCleanly() {
+        val oldReserveLeg = CashLedgerEntry(
+            id = CashLedgerIds.purchasePaymentLeg("p-sw-1", "reserve"),
+            pocket = CashPocket.RESERVE.key,
+            direction = LedgerDirection.OUT.key,
+            amount = 600.0,
+            type = "SUPPLIER_PAYMENT",
+            sourceRef = "p-sw-1"
+        )
+        val existingMap = mapOf(oldReserveLeg.id to oldReserveLeg)
+
+        // 1. Reserve -> Drawer (₹600): deletes old reserve leg (+600 reserve), inserts drawer leg (0 reserve/bank)
+        val toDrawer = CashPocketEngine.computeCashLedgerBatchDeltas(
+            existingById = existingMap,
+            incomingEntries = listOf(
+                oldReserveLeg.copy(isDeleted = true, deletedAt = 2_000L),
+                CashLedgerEntry(
+                    id = CashLedgerIds.purchasePaymentLeg("p-sw-1", "drawer"),
+                    pocket = CashPocket.DRAWER.key,
+                    direction = LedgerDirection.OUT.key,
+                    amount = 600.0,
+                    type = "SUPPLIER_PAYMENT",
+                    sourceRef = "p-sw-1"
+                )
+            )
+        )
+        assertEquals(600.0, toDrawer.reserveDelta, 0.001)
+        assertEquals(0.0, toDrawer.bankDelta, 0.001)
+
+        // 2. Reserve -> Split (Cash ₹250 from Reserve + UPI ₹350): reserve net +350, bank net -350
+        val toSplit = CashPocketEngine.computeCashLedgerBatchDeltas(
+            existingById = existingMap,
+            incomingEntries = listOf(
+                oldReserveLeg.copy(amount = 250.0),
+                CashLedgerEntry(
+                    id = CashLedgerIds.purchasePaymentLeg("p-sw-1", "bank"),
+                    pocket = CashPocket.BANK.key,
+                    direction = LedgerDirection.OUT.key,
+                    amount = 350.0,
+                    type = "SUPPLIER_PAYMENT",
+                    sourceRef = "p-sw-1"
+                )
+            )
+        )
+        assertEquals(350.0, toSplit.reserveDelta, 0.001)
+        assertEquals(-350.0, toSplit.bankDelta, 0.001)
+
+        // 3. Reserve -> Credit (₹0 paid): tombstones reserve leg (+600 reserve)
+        val toCredit = CashPocketEngine.computeCashLedgerBatchDeltas(
+            existingById = existingMap,
+            incomingEntries = listOf(oldReserveLeg.copy(isDeleted = true, deletedAt = 3_000L))
+        )
+        assertEquals(600.0, toCredit.reserveDelta, 0.001)
+        assertEquals(0.0, toCredit.bankDelta, 0.001)
+
+        // Primary pocket key checks
+        assertEquals("", CashPocketEngine.resolvePrimaryCashPocketKey("UPI", 500.0, null))
+        assertEquals("", CashPocketEngine.resolvePrimaryCashPocketKey("CREDIT", 0.0, null))
+        assertEquals("RESERVE", CashPocketEngine.resolvePrimaryCashPocketKey("SPLIT (Cash ₹200 + UPI ₹300)", 500.0, null, SupplierCashSource.RESERVE))
+        assertEquals("DRAWER", CashPocketEngine.resolvePrimaryCashPocketKey("CASH", 500.0, null, SupplierCashSource.DRAWER))
+    }
 }

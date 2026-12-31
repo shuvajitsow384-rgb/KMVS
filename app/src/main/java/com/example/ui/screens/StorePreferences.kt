@@ -119,6 +119,20 @@ object StorePreferences {
     private const val KEY_PIN_LOCKOUT_UNTIL = "pin_lockout_until"
     private const val KEY_LAST_APPLIED_DATA_WIPE_EPOCH = "last_applied_data_wipe_epoch"
     private const val KEY_ACTIVE_FIRESTORE_DATABASE_ID = "active_firestore_database_id"
+    private const val KEY_DEFAULT_DB_MIGRATION_PENDING = "default_db_migration_pending_v1"
+    private const val KEY_DEFAULT_DB_MIGRATION_PREPARED = "default_db_migration_prepared_v1"
+    private const val KEY_DEFAULT_DB_MIGRATION_COMPLETED = "default_db_migration_completed_v1"
+    private const val KEY_DEFAULT_DB_MIGRATION_COMPLETED_PUBLISHED = "default_db_migration_completed_published_v1"
+    private const val KEY_DEFAULT_DB_MIGRATION_USER_STARTED = "default_db_migration_user_started_v1"
+    private const val KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_TESTED = "default_db_migration_preflight_tested_v1"
+    private const val KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_PASSED = "default_db_migration_preflight_passed_v1"
+    private const val KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_BILLING = "default_db_migration_preflight_billing_v1"
+    private const val KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_MESSAGE = "default_db_migration_preflight_message_v1"
+    private const val KEY_DEFAULT_DB_SWITCHED_AT_MS = "default_db_switched_at_ms_v1"
+    private const val KEY_DEFAULT_DB_MIGRATION_TOTAL = "default_db_migration_total_v1"
+    private const val KEY_DEFAULT_DB_MIGRATION_CASH_RECONCILED = "default_db_migration_cash_reconciled_v1"
+    private const val KEY_STORE_SETTINGS_PENDING_SYNC = "store_settings_pending_sync_v1"
+    private const val KEY_VOICE_ALIASES_PENDING_SYNC = "voice_aliases_pending_sync_v1"
 
     // App Theme & Home Screen Widget Studio
     private const val KEY_APP_THEME_MODE = "app_theme_mode"
@@ -166,6 +180,7 @@ object StorePreferences {
     private const val KEY_RECEIPT_TEAR_OFF_ENABLED = "receipt_tear_off_enabled_v1"
     private const val KEY_POS_IS_GRID_PHONE = "pos_is_grid_phone_v1"
     private const val KEY_POS_IS_GRID_TABLET = "pos_is_grid_tablet_v1"
+    private const val KEY_DISMISSED_PRODUCT_RECOVERY_JSON = "dismissed_product_recovery_signatures_v1"
 
     fun isExternalScannerEnabled(context: Context): Boolean =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -1531,20 +1546,174 @@ object StorePreferences {
     }
 
     /**
-     * Ensures switching from `(default)` to the configured named Firestore database
-     * resets stale reconciliation timestamps from the previous database while keeping
-     * per-database wipe epochs isolated.
+     * Records the active Firestore database binding and triggers a zero-data-loss migration state
+     * when switching to `(default)` from a named database without deleting any Room or business caches.
      */
     fun ensureActiveDatabaseBinding(context: Context, activeDatabaseId: String): Boolean {
         val normalized = com.example.data.firestore.FirestoreProvider.normalizeDatabaseId(activeDatabaseId)
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val previous = prefs.getString(KEY_ACTIVE_FIRESTORE_DATABASE_ID, null)
         if (previous == normalized) return false
-        prefs.edit()
+        val editor = prefs.edit()
             .putString(KEY_ACTIVE_FIRESTORE_DATABASE_ID, normalized)
             .remove(KEY_LAST_FULL_RECONCILIATION_TS)
-            .commit()
+        if (normalized == com.example.data.firestore.FirestoreProvider.DEFAULT_DATABASE_ID &&
+            previous != null &&
+            previous != normalized &&
+            !prefs.getBoolean(KEY_DEFAULT_DB_MIGRATION_COMPLETED, false)
+        ) {
+            editor.putBoolean(KEY_DEFAULT_DB_MIGRATION_PENDING, true)
+            editor.putBoolean(KEY_DEFAULT_DB_MIGRATION_PREPARED, false)
+            editor.putBoolean(KEY_DEFAULT_DB_MIGRATION_USER_STARTED, false)
+            editor.putBoolean(KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_TESTED, false)
+            editor.putBoolean(KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_PASSED, false)
+            editor.putBoolean(KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_BILLING, false)
+            editor.remove(KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_MESSAGE)
+            editor.putLong(KEY_DEFAULT_DB_SWITCHED_AT_MS, System.currentTimeMillis())
+            editor.putBoolean(KEY_DEFAULT_DB_MIGRATION_CASH_RECONCILED, false)
+        }
+        editor.commit()
         return true
+    }
+
+    fun getActiveFirestoreDatabaseId(context: Context): String? =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_ACTIVE_FIRESTORE_DATABASE_ID, null)
+
+    fun isDefaultDbMigrationPending(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DEFAULT_DB_MIGRATION_PENDING, false)
+
+    fun setDefaultDbMigrationPending(context: Context, pending: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_DEFAULT_DB_MIGRATION_PENDING, pending)
+            .commit()
+    }
+
+    fun isDefaultDbMigrationPrepared(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DEFAULT_DB_MIGRATION_PREPARED, false)
+
+    fun setDefaultDbMigrationPrepared(context: Context, prepared: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_DEFAULT_DB_MIGRATION_PREPARED, prepared)
+            .commit()
+    }
+
+    fun isDefaultDbMigrationCompleted(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DEFAULT_DB_MIGRATION_COMPLETED, false)
+
+    fun setDefaultDbMigrationCompleted(context: Context, completed: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_DEFAULT_DB_MIGRATION_COMPLETED, completed)
+            .commit()
+    }
+
+    fun isDefaultDbMigrationCompletionPublished(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DEFAULT_DB_MIGRATION_COMPLETED_PUBLISHED, false)
+
+    fun setDefaultDbMigrationCompletionPublished(context: Context, published: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_DEFAULT_DB_MIGRATION_COMPLETED_PUBLISHED, published)
+            .commit()
+    }
+
+    fun isDefaultDbMigrationUserStarted(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DEFAULT_DB_MIGRATION_USER_STARTED, false)
+
+    fun setDefaultDbMigrationUserStarted(context: Context, started: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_DEFAULT_DB_MIGRATION_USER_STARTED, started)
+            .commit()
+    }
+
+    fun getDefaultDbSwitchedAtMs(context: Context): Long =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getLong(KEY_DEFAULT_DB_SWITCHED_AT_MS, 0L)
+
+    fun setDefaultDbSwitchedAtMsIfAbsent(context: Context, timestampMs: Long = System.currentTimeMillis()) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.getLong(KEY_DEFAULT_DB_SWITCHED_AT_MS, 0L) <= 0L) {
+            prefs.edit().putLong(KEY_DEFAULT_DB_SWITCHED_AT_MS, timestampMs).commit()
+        }
+    }
+
+    fun isDefaultDbPreflightTested(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_TESTED, false)
+
+    fun isDefaultDbPreflightPassed(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_PASSED, false)
+
+    fun isDefaultDbPreflightBillingBlocked(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_BILLING, false)
+
+    fun getDefaultDbPreflightMessage(context: Context): String? =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_MESSAGE, null)
+
+    fun setDefaultDbPreflightOutcome(
+        context: Context,
+        tested: Boolean,
+        passed: Boolean,
+        billingBlocked: Boolean,
+        message: String?
+    ) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_TESTED, tested)
+            .putBoolean(KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_PASSED, passed)
+            .putBoolean(KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_BILLING, billingBlocked)
+            .apply {
+                if (message.isNullOrBlank()) remove(KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_MESSAGE)
+                else putString(KEY_DEFAULT_DB_MIGRATION_PREFLIGHT_MESSAGE, message)
+            }
+            .commit()
+    }
+
+    fun getDefaultDbMigrationTotal(context: Context): Int =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_DEFAULT_DB_MIGRATION_TOTAL, 0)
+            .coerceAtLeast(0)
+
+    fun setDefaultDbMigrationTotal(context: Context, total: Int) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putInt(KEY_DEFAULT_DB_MIGRATION_TOTAL, total.coerceAtLeast(0))
+            .commit()
+    }
+
+    fun isDefaultDbMigrationCashReconciled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_DEFAULT_DB_MIGRATION_CASH_RECONCILED, false)
+
+    fun setDefaultDbMigrationCashReconciled(context: Context, reconciled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_DEFAULT_DB_MIGRATION_CASH_RECONCILED, reconciled)
+            .commit()
+    }
+
+    fun isStoreSettingsPendingSync(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_STORE_SETTINGS_PENDING_SYNC, false)
+
+    fun setStoreSettingsPendingSync(context: Context, pending: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_STORE_SETTINGS_PENDING_SYNC, pending)
+            .commit()
+    }
+
+    fun isVoiceAliasesPendingSync(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_VOICE_ALIASES_PENDING_SYNC, false)
+
+    fun setVoiceAliasesPendingSync(context: Context, pending: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_VOICE_ALIASES_PENDING_SYNC, pending)
+            .commit()
     }
 
     fun getLastAppliedDataWipeEpoch(
@@ -1867,5 +2036,78 @@ object StorePreferences {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putBoolean(key, isGrid)
             .apply()
+    }
+
+    fun getDismissedProductRecoveryMap(context: Context): Map<String, String> {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_DISMISSED_PRODUCT_RECOVERY_JSON, null)
+            .orEmpty()
+        if (raw.isBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val result = linkedMapOf<String, String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next().trim()
+                val v = obj.optString(k, "").trim()
+                if (k.isNotEmpty() && v.isNotEmpty()) {
+                    result[k] = v
+                }
+            }
+            result
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun saveDismissedProductRecoveryMap(context: Context, map: Map<String, String>) {
+        val obj = JSONObject()
+        map.forEach { (k, v) ->
+            val cleanKey = k.trim()
+            val cleanVal = v.trim()
+            if (cleanKey.isNotEmpty() && cleanVal.isNotEmpty()) {
+                obj.put(cleanKey, cleanVal)
+            }
+        }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_DISMISSED_PRODUCT_RECOVERY_JSON, obj.toString())
+            .apply()
+    }
+
+    fun dismissProductRecovery(context: Context, productId: String, signature: String): Map<String, String> {
+        val cleanId = productId.trim()
+        val cleanSig = signature.trim()
+        if (cleanId.isEmpty() || cleanSig.isEmpty()) return getDismissedProductRecoveryMap(context)
+        val updated = getDismissedProductRecoveryMap(context).toMutableMap()
+        updated[cleanId] = cleanSig
+        saveDismissedProductRecoveryMap(context, updated)
+        return updated
+    }
+
+    fun dismissProductRecoveries(context: Context, entries: Map<String, String>): Map<String, String> {
+        if (entries.isEmpty()) return getDismissedProductRecoveryMap(context)
+        val updated = getDismissedProductRecoveryMap(context).toMutableMap()
+        entries.forEach { (id, sig) ->
+            val cleanId = id.trim()
+            val cleanSig = sig.trim()
+            if (cleanId.isNotEmpty() && cleanSig.isNotEmpty()) {
+                updated[cleanId] = cleanSig
+            }
+        }
+        saveDismissedProductRecoveryMap(context, updated)
+        return updated
+    }
+
+    fun undismissProductRecovery(context: Context, productId: String): Map<String, String> {
+        val cleanId = productId.trim()
+        if (cleanId.isEmpty()) return getDismissedProductRecoveryMap(context)
+        val updated = getDismissedProductRecoveryMap(context).toMutableMap()
+        if (updated.remove(cleanId) != null) {
+            saveDismissedProductRecoveryMap(context, updated)
+        }
+        return updated
+    }
+
+    fun clearDismissedProductRecoveries(context: Context): Map<String, String> {
+        saveDismissedProductRecoveryMap(context, emptyMap())
+        return emptyMap()
     }
 }
