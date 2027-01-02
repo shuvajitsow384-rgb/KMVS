@@ -380,7 +380,8 @@ object ThermalPrintingService {
         val youSavedLine: String?,
         val upiQrBlock: ThermalUpiQrBlock? = null,
         val footerLine: String,
-        val onlineOrderLine: String? = null
+        val onlineOrderLine: String? = null,
+        val estimateBannerLine: String? = null
     )
 
     /**
@@ -400,13 +401,13 @@ object ThermalPrintingService {
         billNo: String,
         isBengali: Boolean,
         storeProfile: ReceiptStoreProfile,
-        includeUpiQr: Boolean
+        includeUpiQr: Boolean,
+        isEstimate: Boolean = false
     ): ThermalUpiQrBlock? {
         if (!includeUpiQr) return null
         val cleanVpa = UpiQrUrlBuilder.sanitizeValidUpiVpa(storeProfile.upiVpa)
         if (cleanVpa.isBlank()) return null
 
-        val isDuePayment = totals.isCreditOrDue || totals.due > 0.005
         val normalizedMode = sale.paymentMode.trim().uppercase(Locale.US)
         val isSplitMode = normalizedMode == SplitPaymentLogic.PAYMENT_MODE_SPLIT
         val splitUpiLeg = if (isSplitMode) {
@@ -416,12 +417,33 @@ object ThermalPrintingService {
         }
         val isUpiPayment = normalizedMode == "UPI" || normalizedMode == "ONLINE" ||
             (isSplitMode && splitUpiLeg > 0.005)
-        if (!isUpiPayment && !isDuePayment) return null
+        val isCreditMode = normalizedMode == "CREDIT"
 
-        val targetAmount = when {
-            isDuePayment -> totals.totalDue
-            isSplitMode -> splitUpiLeg
-            else -> totals.netTotal
+        val isDuePayment: Boolean
+        val targetAmount: Double
+        val customNote: String?
+
+        if (isEstimate) {
+            // Estimate QR prints ONLY when UPI (or Split with UPI > 0) or Credit mode is selected.
+            if (!isUpiPayment && !isCreditMode) return null
+            val prevDue = if (sale.customerId.isNotBlank()) sale.previousBalance.coerceAtLeast(0.0) else 0.0
+            val totalPayable = prevDue + totals.netTotal
+            isDuePayment = isCreditMode || prevDue > 0.005
+            targetAmount = if (isSplitMode && prevDue <= 0.005 && splitUpiLeg > 0.005) {
+                splitUpiLeg
+            } else {
+                totalPayable
+            }
+            customNote = "Estimate"
+        } else {
+            isDuePayment = totals.isCreditOrDue || totals.due > 0.005
+            if (!isUpiPayment && !isDuePayment) return null
+            targetAmount = when {
+                isDuePayment -> totals.totalDue
+                isSplitMode -> splitUpiLeg
+                else -> totals.netTotal
+            }
+            customNote = null
         }
         if (targetAmount <= 0.005) return null
 
@@ -430,7 +452,8 @@ object ThermalPrintingService {
             storeName = shopName,
             amount = targetAmount,
             billNo = billNo,
-            isDuePayment = isDuePayment
+            isDuePayment = isDuePayment,
+            customNote = customNote
         ) ?: return null
 
         return ThermalUpiQrBlock(
@@ -460,7 +483,8 @@ object ThermalPrintingService {
         isBengali: Boolean,
         storeProfile: ReceiptStoreProfile = ReceiptStoreProfile(),
         includeUpiQr: Boolean = true,
-        customerRunningBalance: Double? = null
+        customerRunningBalance: Double? = null,
+        isEstimate: Boolean = false
     ): ThermalReceiptDocument {
         require(items.isNotEmpty()) { "Cannot render receipt for an empty bill" }
 
@@ -469,8 +493,8 @@ object ThermalPrintingService {
         val phoneLine = BengaliReceiptTranslator.formatPhoneLine(storeProfile.phone, isBengali)
             .takeIf { it.isNotBlank() }
 
-        val billNo = BengaliReceiptTranslator.formatBillNumber(sale.id)
-        val billNoLine = "${BengaliReceiptTranslator.billNoLabel(isBengali)} $billNo"
+        val billNo = if (isEstimate) "" else BengaliReceiptTranslator.formatBillNumber(sale.id)
+        val billNoLine = if (isEstimate) "" else "${BengaliReceiptTranslator.billNoLabel(isBengali)} $billNo"
         val dateStr = BengaliReceiptTranslator.formatDateTime(sale.datetime, isBengali)
         val dateTimeLine = "${BengaliReceiptTranslator.thermalDateLabel(isBengali)} $dateStr"
 
@@ -542,14 +566,42 @@ object ThermalPrintingService {
             )
         }
 
+        val estimatePrevDue = if (isEstimate && sale.customerId.isNotBlank() && sale.previousBalance > 0.005) {
+            sale.previousBalance
+        } else {
+            0.0
+        }
+        val showEstimateDueBlock = isEstimate && estimatePrevDue > 0.005
+
         val netTotalRow = ThermalTotalRow(
-            label = BengaliReceiptTranslator.thermalNetTotalLabel(isBengali),
+            label = if (showEstimateDueBlock) {
+                BengaliReceiptTranslator.thermalThisBillTotalLabel(isBengali)
+            } else {
+                BengaliReceiptTranslator.thermalNetTotalLabel(isBengali)
+            },
             value = BengaliReceiptTranslator.formatCurrency(totals.netTotal, isBengali),
             isBold = true
         )
 
         val postNetTotals = buildList {
-            if (totals.showKhataBlock) {
+            if (isEstimate) {
+                if (showEstimateDueBlock) {
+                    add(
+                        ThermalTotalRow(
+                            label = BengaliReceiptTranslator.thermalPreviousDueLabel(isBengali),
+                            value = BengaliReceiptTranslator.formatCurrency(estimatePrevDue, isBengali),
+                            isBold = false
+                        )
+                    )
+                    add(
+                        ThermalTotalRow(
+                            label = BengaliReceiptTranslator.thermalTotalPayableLabel(isBengali),
+                            value = BengaliReceiptTranslator.formatCurrency(estimatePrevDue + totals.netTotal, isBengali),
+                            isBold = true
+                        )
+                    )
+                }
+            } else if (totals.showKhataBlock) {
                 add(
                     ThermalTotalRow(
                         label = BengaliReceiptTranslator.thermalPaymentModeLabel(isBengali),
@@ -589,7 +641,7 @@ object ThermalPrintingService {
                     )
                 )
             }
-            if (totals.loyaltyPointsEarned > 0.0) {
+            if (!isEstimate && totals.loyaltyPointsEarned > 0.0) {
                 add(
                     ThermalTotalRow(
                         label = if (isBengali) "★ অর্জিত পয়েন্ট" else "★ Points Earned",
@@ -617,10 +669,12 @@ object ThermalPrintingService {
             billNo = billNo,
             isBengali = isBengali,
             storeProfile = storeProfile,
-            includeUpiQr = includeUpiQr
+            includeUpiQr = includeUpiQr,
+            isEstimate = isEstimate
         )
         val footerLine = BengaliReceiptTranslator.thermalFooterMessage(isBengali)
-        val onlineOrderLine = OnlineOrderSaleHelper.extractOnlineOrderLabel(sale)
+        val onlineOrderLine = if (isEstimate) null else OnlineOrderSaleHelper.extractOnlineOrderLabel(sale)
+        val estimateBannerLine = if (isEstimate) BengaliReceiptTranslator.thermalEstimateBanner(isBengali) else null
 
         return ThermalReceiptDocument(
             shopName = shopName,
@@ -629,7 +683,7 @@ object ThermalPrintingService {
             billNoLine = billNoLine,
             dateTimeLine = dateTimeLine,
             customerLine = customerLine,
-            isCreditSale = totals.isCreditOrDue,
+            isCreditSale = !isEstimate && totals.isCreditOrDue,
             items = itemRows,
             preNetTotals = preNetTotals,
             netTotalRow = netTotalRow,
@@ -639,7 +693,8 @@ object ThermalPrintingService {
             youSavedLine = youSavedLine,
             upiQrBlock = upiQrBlock,
             footerLine = footerLine,
-            onlineOrderLine = onlineOrderLine
+            onlineOrderLine = onlineOrderLine,
+            estimateBannerLine = estimateBannerLine
         )
     }
 
@@ -796,7 +851,8 @@ object ThermalPrintingService {
         includeUpiQr: Boolean = true,
         includeTearBarPreview: Boolean = false,
         previewFeedMm: Int = DEFAULT_FOOTER_FEED_MM,
-        customerRunningBalance: Double? = null
+        customerRunningBalance: Double? = null,
+        isEstimate: Boolean = false
     ): Bitmap {
         val doc = buildReceiptDocument(
             sale = sale,
@@ -804,7 +860,8 @@ object ThermalPrintingService {
             isBengali = isBengali,
             storeProfile = storeProfile,
             includeUpiQr = includeUpiQr,
-            customerRunningBalance = customerRunningBalance
+            customerRunningBalance = customerRunningBalance,
+            isEstimate = isEstimate
         )
         return renderDocumentBitmap(
             doc = doc,
@@ -1066,19 +1123,29 @@ object ThermalPrintingService {
 
             drawSolidDivider(thick = true, topPad = 8f, bottomPad = 10f)
 
-            // 2. Bill No, Date/Time, Customer
-            val canFitBillAndDateSideBySide =
-                (bodyBoldLeftPaint.measureText(doc.billNoLine) + bodyRightPaint.measureText(doc.dateTimeLine) + 16f) <= usableWidth
-            if (canFitBillAndDateSideBySide) {
-                drawLeftRightSameBaseline(
-                    leftText = doc.billNoLine,
-                    rightText = doc.dateTimeLine,
-                    leftPaint = bodyBoldLeftPaint,
-                    rightPaint = bodyRightPaint,
-                    extraSpacing = 6f
-                )
+            // 1b. Optional Estimate Banner (pre-sale unpaid bill)
+            doc.estimateBannerLine?.let { banner ->
+                drawLineCentered(banner, bodyBoldCenterPaint, extraSpacing = 6f, forceSingleLine = true)
+                drawSolidDivider(thick = true, topPad = 4f, bottomPad = 10f)
+            }
+
+            // 2. Bill No (omitted for estimates), Date/Time, Customer
+            if (doc.billNoLine.isNotBlank()) {
+                val canFitBillAndDateSideBySide =
+                    (bodyBoldLeftPaint.measureText(doc.billNoLine) + bodyRightPaint.measureText(doc.dateTimeLine) + 16f) <= usableWidth
+                if (canFitBillAndDateSideBySide) {
+                    drawLeftRightSameBaseline(
+                        leftText = doc.billNoLine,
+                        rightText = doc.dateTimeLine,
+                        leftPaint = bodyBoldLeftPaint,
+                        rightPaint = bodyRightPaint,
+                        extraSpacing = 6f
+                    )
+                } else {
+                    drawLineLeft(doc.billNoLine, bodyBoldLeftPaint, extraSpacing = 4f)
+                    drawLineLeft(doc.dateTimeLine, bodyLeftPaint, extraSpacing = 4f)
+                }
             } else {
-                drawLineLeft(doc.billNoLine, bodyBoldLeftPaint, extraSpacing = 4f)
                 drawLineLeft(doc.dateTimeLine, bodyLeftPaint, extraSpacing = 4f)
             }
 
@@ -1132,18 +1199,20 @@ object ThermalPrintingService {
                 extraSpacing = 8f
             )
 
-            drawSolidDivider(thick = false, topPad = 6f, bottomPad = 10f)
+            if (doc.postNetTotals.isNotEmpty()) {
+                drawSolidDivider(thick = false, topPad = 6f, bottomPad = 10f)
 
-            doc.postNetTotals.forEach { row ->
-                val lp = if (row.isBold) bodyBoldLeftPaint else bodyLeftPaint
-                val rp = if (row.isBold) bodyBoldRightPaint else bodyRightPaint
-                drawLeftRightSameBaseline(
-                    leftText = row.label,
-                    rightText = row.value,
-                    leftPaint = lp,
-                    rightPaint = rp,
-                    extraSpacing = 6f
-                )
+                doc.postNetTotals.forEach { row ->
+                    val lp = if (row.isBold) bodyBoldLeftPaint else bodyLeftPaint
+                    val rp = if (row.isBold) bodyBoldRightPaint else bodyRightPaint
+                    drawLeftRightSameBaseline(
+                        leftText = row.label,
+                        rightText = row.value,
+                        leftPaint = lp,
+                        rightPaint = rp,
+                        extraSpacing = 6f
+                    )
+                }
             }
 
             drawSolidDivider(thick = true, topPad = 8f, bottomPad = 10f)
@@ -1530,7 +1599,8 @@ object ThermalPrintingService {
         feedCommandMode: PaperFeedCommandMode = PaperFeedCommandMode.UNIVERSAL_RASTER_LF,
         speedMode: String = "SLOW",
         includeUpiQr: Boolean = true,
-        customerRunningBalance: Double? = null
+        customerRunningBalance: Double? = null,
+        isEstimate: Boolean = false
     ): Result<Unit> = withContext(Dispatchers.IO) {
         if (items.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Cannot print an empty bill"))
@@ -1546,7 +1616,8 @@ object ThermalPrintingService {
                 darkness = darkness,
                 includeUpiQr = includeUpiQr,
                 includeTearBarPreview = false,
-                customerRunningBalance = customerRunningBalance
+                customerRunningBalance = customerRunningBalance,
+                isEstimate = isEstimate
             )
         } catch (e: Exception) {
             return@withContext Result.failure(e)

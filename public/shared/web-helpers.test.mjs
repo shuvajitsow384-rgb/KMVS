@@ -14,7 +14,9 @@ import {
   filterStandaloneKhataEntries,
   getCategoryIcon,
   getInstantSearchSuggestions,
+  isShareLinkRevokedOrExpired,
   matchesProductSearch,
+  normalizePublicLedgerDocs,
   reconcileLocalClaims,
   validateUpiVpa
 } from "./web-helpers.js";
@@ -237,4 +239,56 @@ test("Catalog SWR cache returns stale products immediately with isFresh flag for
   assert.equal(staleHit.isFresh, false);
   assert.equal(staleHit.products[0].id, "a1");
 });
+
+test("Public ledger normalizer skips soft-deleted entries and share link validator catches revoked/expired links", () => {
+  const docs = [
+    {
+      id: "e1",
+      data: () => ({
+        id: "e1",
+        type: "SALE_CREDIT",
+        amount: 389,
+        datetime: 1700000001000,
+        note: "Older bill",
+        isDeleted: false
+      })
+    },
+    {
+      id: "e_deleted",
+      data: () => ({
+        id: "e_deleted",
+        type: "SALE_CREDIT",
+        amount: 99,
+        datetime: 1700000002000,
+        isDeleted: true
+      })
+    },
+    {
+      id: "e2",
+      data: () => ({
+        id: "e2",
+        type: "SALE_CREDIT",
+        amount: 45,
+        datetime: { seconds: 1700000003 },
+        billNo: "#4E7E5C",
+        items: [{ n: "Rice", q: "1 kg", r: 45, a: 45 }]
+      })
+    }
+  ];
+
+  const normalized = normalizePublicLedgerDocs(docs, "cust_nil");
+  assert.equal(normalized.length, 2);
+  assert.deepEqual(normalized.map((e) => e.id), ["e1", "e2"]);
+  assert.equal(normalized[1].datetime, 1700000003000);
+  assert.equal(normalized[1].billNo, "#4E7E5C");
+
+  const now = 1700000010000;
+  assert.equal(isShareLinkRevokedOrExpired({ customerId: "cust_nil", active: true, revoked: false }, now), false);
+  assert.equal(isShareLinkRevokedOrExpired({ customerId: "cust_nil", revoked: true }, now), true);
+  assert.equal(isShareLinkRevokedOrExpired({ customerId: "cust_nil", active: false }, now), true);
+  assert.equal(isShareLinkRevokedOrExpired({ customerId: "cust_nil", status: "revoked" }, now), true);
+  assert.equal(isShareLinkRevokedOrExpired({ customerId: "cust_nil", expiresAt: now - 1000 }, now), true);
+  assert.equal(isShareLinkRevokedOrExpired({ customerId: "" }, now), true);
+});
+
 

@@ -347,7 +347,8 @@ object KhataUtils {
         nowMillis: Long = System.currentTimeMillis()
     ): CustomerAgingInfo {
         val customerEntries = allLedgerEntries.filter {
-            isCustomerParty(it) && (
+            !it.isDeleted &&
+                isCustomerParty(it) && (
                 it.partyId == customer.id ||
                     (it.partyId.isBlank() && customer.name.isNotBlank() && it.partyName.equals(customer.name, ignoreCase = true))
                 )

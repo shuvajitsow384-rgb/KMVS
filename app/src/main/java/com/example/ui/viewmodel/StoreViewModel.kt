@@ -1259,6 +1259,12 @@ class StoreViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun syncCustomerPublicKhata(customerId: String) {
+        viewModelScope.launch {
+            repository.reconcileCustomerPublicKhata(customerId)
+        }
+    }
+
     fun deleteCustomer(id: String, onResult: (Result<Unit>) -> Unit = {}) {
         viewModelScope.launch {
             val res = repository.deleteCustomer(id)

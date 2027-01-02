@@ -17,17 +17,26 @@ import java.util.Locale
  */
 object KhataSyncReconciler {
 
+    enum class MissingReason {
+        PENDING_UNUPLOADED,
+        MISSING_IN_CLOUD_SYNCED,
+        MISSING_IN_CLOUD_GUARDED
+    }
+
     data class PendingPartyEntry(
         val entry: LedgerEntry,
         val partyName: String,
         val isSupplier: Boolean,
-        val currentPartyBalance: Double
+        val currentPartyBalance: Double,
+        val missingReason: MissingReason = MissingReason.PENDING_UNUPLOADED
     )
 
     data class KhataSyncReport(
         val checkedAtMs: Long = 0L,
         val isCloudCheckDone: Boolean = false,
         val waitingEntries: List<PendingPartyEntry> = emptyList(),
+        val cloudOnlyCount: Int = 0,
+        val deletedOnCloudCount: Int = 0,
         val staleGuardedCustomersCount: Int = 0,
         val staleGuardedSuppliersCount: Int = 0,
         val staleGuardedLedgersCount: Int = 0,
@@ -208,23 +217,100 @@ object KhataSyncReconciler {
     }
 
     /**
-     * Filters requested ledger entry IDs strictly to unblocked, active, verified-absent entries
-     * so manual upload can never duplicate an existing cloud row or resurrect a deleted entry.
+     * Full Phone-vs-Cloud ledger diff comparing ALL active local customer & supplier ledger rows
+     * (regardless of `needsSync` or `PhoneOldRecordGuard`) against authoritative server IDs.
+     * Detects silent missing entries (e.g., a ₹250 supplier payment marked synced locally or
+     * trapped in the migration guard list) as well as cloud-only and cloud-deleted entries.
+     */
+    fun buildFullServerDiffReport(
+        allLocalLedgers: List<LedgerEntry>,
+        customersById: Map<String, Customer>,
+        suppliersById: Map<String, Supplier>,
+        blockedLedgerIds: Set<String>,
+        cloudActiveLedgerIds: Set<String>,
+        cloudDeletedLedgerIds: Set<String>,
+        nowMs: Long = System.currentTimeMillis()
+    ): KhataSyncReport {
+        val activeLocal = allLocalLedgers.filter { !it.isDeleted }
+        val activeLocalIds = activeLocal.map { it.id.trim() }.filter { it.isNotEmpty() }.toSet()
+
+        val waiting = activeLocal
+            .filter { entry ->
+                val id = entry.id.trim()
+                id.isNotEmpty() && id !in cloudActiveLedgerIds && id !in cloudDeletedLedgerIds
+            }
+            .sortedByDescending { it.datetime }
+            .map { entry ->
+                val supplierRow = isSupplierEntry(entry)
+                val resolvedName = if (supplierRow) {
+                    suppliersById[entry.partyId]?.name?.ifBlank { entry.partyName } ?: entry.partyName
+                } else {
+                    customersById[entry.partyId]?.name?.ifBlank { entry.partyName } ?: entry.partyName
+                }.ifBlank { if (supplierRow) "Supplier" else "Customer" }
+
+                val currentBalance = if (supplierRow) {
+                    suppliersById[entry.partyId]?.balance ?: 0.0
+                } else {
+                    customersById[entry.partyId]?.balance ?: 0.0
+                }
+
+                val reason = when {
+                    entry.id.trim() in blockedLedgerIds -> MissingReason.MISSING_IN_CLOUD_GUARDED
+                    entry.needsSync -> MissingReason.PENDING_UNUPLOADED
+                    else -> MissingReason.MISSING_IN_CLOUD_SYNCED
+                }
+
+                PendingPartyEntry(
+                    entry = entry,
+                    partyName = resolvedName,
+                    isSupplier = supplierRow,
+                    currentPartyBalance = currentBalance,
+                    missingReason = reason
+                )
+            }
+
+        val deletedOnCloud = activeLocal.count { it.id.trim() in cloudDeletedLedgerIds }
+        val cloudOnly = cloudActiveLedgerIds.count { it.trim().isNotEmpty() && it.trim() !in activeLocalIds }
+        val guardedMissing = waiting.count { it.missingReason == MissingReason.MISSING_IN_CLOUD_GUARDED }
+
+        return KhataSyncReport(
+            checkedAtMs = nowMs,
+            isCloudCheckDone = true,
+            waitingEntries = waiting,
+            cloudOnlyCount = cloudOnly,
+            deletedOnCloudCount = deletedOnCloud,
+            staleGuardedLedgersCount = guardedMissing,
+            errorMessage = null
+        )
+    }
+
+    /**
+     * Filters requested ledger entry IDs strictly to active, verified-absent server entries so
+     * manual upload can never duplicate an existing cloud row or resurrect a deleted entry.
+     * When [allowVerifiedMissingGuarded] is true (after an authoritative server ID check),
+     * entries missing on cloud may be uploaded even if flagged in the old phone snapshot.
      */
     fun selectSafeLedgerEntriesToUpload(
         requestedEntryIds: Collection<String>,
         localLedgers: List<LedgerEntry>,
         blockedLedgerIds: Set<String>,
         cloudActiveLedgerIds: Set<String>,
-        cloudDeletedLedgerIds: Set<String>
+        cloudDeletedLedgerIds: Set<String>,
+        allowVerifiedMissingGuarded: Boolean = false
     ): List<LedgerEntry> {
         val allowedIds = requestedEntryIds.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
         if (allowedIds.isEmpty()) return emptyList()
         return localLedgers
             .filter { !it.isDeleted && it.id.trim() in allowedIds }
-            .filter { it.id.trim() !in blockedLedgerIds }
+            .filter { allowVerifiedMissingGuarded || it.id.trim() !in blockedLedgerIds }
             .filter { it.id !in cloudActiveLedgerIds && it.id !in cloudDeletedLedgerIds }
             .sortedBy { it.datetime }
+    }
+
+    fun formatMissingReasonLabel(reason: MissingReason, isBn: Boolean): String = when (reason) {
+        MissingReason.PENDING_UNUPLOADED -> if (isBn) "আপলোড বাকি" else "Pending upload"
+        MissingReason.MISSING_IN_CLOUD_SYNCED -> if (isBn) "ক্লাউডে নেই" else "Missing on cloud"
+        MissingReason.MISSING_IN_CLOUD_GUARDED -> if (isBn) "গার্ডে আটকে ছিল" else "Guarded • Missing"
     }
 
     /**

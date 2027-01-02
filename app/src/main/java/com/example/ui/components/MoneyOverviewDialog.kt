@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.AccountBalance
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PointOfSale
 import androidx.compose.material.icons.filled.ReceiptLong
 import androidx.compose.material.icons.filled.Refresh
@@ -86,6 +87,11 @@ import com.example.util.CashPocket
 import com.example.util.GallaLedgerSummary
 import com.example.util.GallaRegisterCalculator
 import com.example.util.LedgerDirection
+import com.example.util.OwnerPayoutCalculator
+import com.example.util.OwnerPayoutEntry
+import com.example.util.OwnerPayoutPeriod
+import com.example.util.OwnerPayoutSource
+import com.example.util.OwnerPayoutSummary
 import com.example.util.RecalculatedPocketBalancesPreview
 import com.example.util.StaffAccessEngine
 import kotlinx.coroutines.launch
@@ -120,6 +126,8 @@ fun MoneyOverviewDialog(
     val shiftCashLedger by viewModel.cashLedgerEntries.collectAsState()
     val ledgerEntries by viewModel.ledgerEntries.collectAsState()
     val cashDrawerMovements by viewModel.cashDrawerMovements.collectAsState()
+    val cashRegisterClosings by viewModel.cashRegisterClosings.collectAsState()
+    val expenses by viewModel.expenses.collectAsState()
     val customers by viewModel.customers.collectAsState()
     val suppliers by viewModel.suppliers.collectAsState()
     val storeInfoState by com.example.data.store.StoreInfoManager.state.collectAsState()
@@ -136,8 +144,26 @@ fun MoneyOverviewDialog(
     }
 
     var selectedPocket by remember { mutableStateOf(CashPocket.DRAWER) }
+    var showOwnerPayoutsPane by remember { mutableStateOf(false) }
+    var selectedOwnerPeriod by remember { mutableStateOf(OwnerPayoutPeriod.ALL_TIME) }
     var pocketLedgerEntries by remember { mutableStateOf<List<CashLedgerEntry>>(emptyList()) }
     var isLoadingLedger by remember { mutableStateOf(false) }
+
+    val ownerPayoutSummary = remember(
+        cashRegisterClosings,
+        cashDrawerMovements,
+        expenses,
+        selectedOwnerPeriod,
+        isBn
+    ) {
+        OwnerPayoutCalculator.calculate(
+            closings = cashRegisterClosings,
+            movements = cashDrawerMovements,
+            expenses = expenses,
+            period = selectedOwnerPeriod,
+            isBn = isBn
+        )
+    }
 
     var pocketForOpening by remember { mutableStateOf<CashPocket?>(null) }
     var isLoadingRecalc by remember { mutableStateOf(false) }
@@ -624,10 +650,13 @@ fun MoneyOverviewDialog(
                                     icon = Icons.Default.PointOfSale,
                                     accentColor = appColors.warningAccent,
                                     bgTint = appColors.lightGoldTint,
-                                    selected = selectedPocket == CashPocket.DRAWER,
+                                    selected = !showOwnerPayoutsPane && selectedPocket == CashPocket.DRAWER,
                                     isNegativeWarning = drawerCash < -0.005,
                                     testTag = "money_pocket_DRAWER",
-                                    onClick = { selectedPocket = CashPocket.DRAWER },
+                                    onClick = {
+                                        showOwnerPayoutsPane = false
+                                        selectedPocket = CashPocket.DRAWER
+                                    },
                                     actionsContent = {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
@@ -681,10 +710,13 @@ fun MoneyOverviewDialog(
                                     icon = Icons.Default.Savings,
                                     accentColor = appColors.successGreen,
                                     bgTint = appColors.lightGreenTint,
-                                    selected = selectedPocket == CashPocket.RESERVE,
+                                    selected = !showOwnerPayoutsPane && selectedPocket == CashPocket.RESERVE,
                                     isNegativeWarning = reserveCash < -0.005,
                                     testTag = "money_pocket_RESERVE",
-                                    onClick = { selectedPocket = CashPocket.RESERVE }
+                                    onClick = {
+                                        showOwnerPayoutsPane = false
+                                        selectedPocket = CashPocket.RESERVE
+                                    }
                                 )
 
                                 // Pocket 3: UPI / Bank Balance
@@ -696,10 +728,13 @@ fun MoneyOverviewDialog(
                                     icon = Icons.Default.AccountBalance,
                                     accentColor = appColors.infoAccent,
                                     bgTint = appColors.infoTint,
-                                    selected = selectedPocket == CashPocket.BANK,
+                                    selected = !showOwnerPayoutsPane && selectedPocket == CashPocket.BANK,
                                     isNegativeWarning = false,
                                     testTag = "money_pocket_BANK",
-                                    onClick = { selectedPocket = CashPocket.BANK },
+                                    onClick = {
+                                        showOwnerPayoutsPane = false
+                                        selectedPocket = CashPocket.BANK
+                                    },
                                     actionsContent = if (!bankOpeningSet) {
                                         {
                                             OutlinedButton(
@@ -817,6 +852,100 @@ fun MoneyOverviewDialog(
                                     }
                                 }
 
+                                // Separately below Udhar: Given to Owner (NOT included in total)
+                                Surface(
+                                    onClick = { showOwnerPayoutsPane = true },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (showOwnerPayoutsPane) {
+                                        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                    } else {
+                                        appColors.elevatedSurface
+                                    },
+                                    border = BorderStroke(
+                                        width = if (showOwnerPayoutsPane) 2.dp else 1.dp,
+                                        color = if (showOwnerPayoutsPane) MaterialTheme.colorScheme.primary else appColors.cardBorder
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .minimumInteractiveComponentSize()
+                                        .testTag("money_overview_owner_payouts_card")
+                                ) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                                    modifier = Modifier.size(36.dp)
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Person,
+                                                            contentDescription = null,
+                                                            tint = MaterialTheme.colorScheme.primary,
+                                                            modifier = Modifier.size(19.dp)
+                                                        )
+                                                    }
+                                                }
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = if (isBn) "মালিককে দেওয়া টাকা" else "Given to Owner",
+                                                        fontWeight = FontWeight.Bold,
+                                                        fontSize = 13.sp,
+                                                        color = appColors.textPrimary
+                                                    )
+                                                    Surface(
+                                                        shape = RoundedCornerShape(6.dp),
+                                                        color = appColors.subtleSurface,
+                                                        modifier = Modifier.padding(top = 3.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = if (isBn) "মোট টাকার হিসাবে ধরা হয়নি" else "Not included in total",
+                                                            fontSize = 10.sp,
+                                                            fontWeight = FontWeight.SemiBold,
+                                                            color = appColors.textMuted,
+                                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            Text(
+                                                text = "₹${formatGallaAmount(ownerPayoutSummary.totalAmount)}",
+                                                fontWeight = FontWeight.ExtraBold,
+                                                fontSize = 17.sp,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                        val periodTag = when (selectedOwnerPeriod) {
+                                            OwnerPayoutPeriod.ALL_TIME -> if (isBn) "সব সময়" else "All Time"
+                                            OwnerPayoutPeriod.TODAY -> if (isBn) "আজ" else "Today"
+                                            OwnerPayoutPeriod.THIS_MONTH -> if (isBn) "এই মাস" else "This Month"
+                                        }
+                                        Text(
+                                            text = if (isBn) {
+                                                "$periodTag • ক্লোজিং ₹${formatGallaAmount(ownerPayoutSummary.closingHandoversTotal)} + তোলা ₹${formatGallaAmount(ownerPayoutSummary.personalWithdrawalsTotal)}"
+                                            } else {
+                                                "$periodTag • Closings ₹${formatGallaAmount(ownerPayoutSummary.closingHandoversTotal)} + Withdrawals ₹${formatGallaAmount(ownerPayoutSummary.personalWithdrawalsTotal)}"
+                                            },
+                                            fontSize = 11.sp,
+                                            color = appColors.textSecondary
+                                        )
+                                    }
+                                }
+
                                 if (isOwner) {
                                     OutlinedButton(
                                         onClick = {
@@ -884,16 +1013,28 @@ fun MoneyOverviewDialog(
                                         .fillMaxHeight()
                                         .verticalScroll(rememberScrollState())
                                 )
-                                PocketLedgerEntriesPane(
-                                    pocket = selectedPocket,
-                                    entries = displayedLedgerEntries,
-                                    isLoading = displayedLedgerLoading,
-                                    liveGallaSummary = liveGallaSummary,
-                                    isBn = isBn,
-                                    modifier = Modifier
-                                        .weight(0.52f)
-                                        .fillMaxHeight()
-                                )
+                                if (showOwnerPayoutsPane) {
+                                    OwnerPayoutLedgerPane(
+                                        summary = ownerPayoutSummary,
+                                        selectedPeriod = selectedOwnerPeriod,
+                                        onPeriodChange = { selectedOwnerPeriod = it },
+                                        isBn = isBn,
+                                        modifier = Modifier
+                                            .weight(0.52f)
+                                            .fillMaxHeight()
+                                    )
+                                } else {
+                                    PocketLedgerEntriesPane(
+                                        pocket = selectedPocket,
+                                        entries = displayedLedgerEntries,
+                                        isLoading = displayedLedgerLoading,
+                                        liveGallaSummary = liveGallaSummary,
+                                        isBn = isBn,
+                                        modifier = Modifier
+                                            .weight(0.52f)
+                                            .fillMaxHeight()
+                                    )
+                                }
                             }
                         } else {
                             LazyColumn(
@@ -904,29 +1045,49 @@ fun MoneyOverviewDialog(
                                 item {
                                     pocketsSection(Modifier.fillMaxWidth())
                                 }
-                                item {
-                                    PocketLedgerHeaderRow(
-                                        pocket = selectedPocket,
-                                        entryCount = displayedLedgerEntries.size,
-                                        isLoading = displayedLedgerLoading,
-                                        isBn = isBn
-                                    )
-                                }
-                                if (selectedPocket == CashPocket.DRAWER) {
+                                if (showOwnerPayoutsPane) {
                                     item {
-                                        DrawerShiftReconciliationStrip(
-                                            summary = liveGallaSummary,
+                                        OwnerPayoutLedgerHeaderAndSummary(
+                                            summary = ownerPayoutSummary,
+                                            selectedPeriod = selectedOwnerPeriod,
+                                            onPeriodChange = { selectedOwnerPeriod = it },
                                             isBn = isBn
                                         )
                                     }
-                                }
-                                if (displayedLedgerEntries.isEmpty() && !displayedLedgerLoading) {
-                                    item {
-                                        EmptyPocketLedgerState(selectedPocket, isBn)
+                                    if (ownerPayoutSummary.entries.isEmpty()) {
+                                        item {
+                                            EmptyOwnerPayoutsState(isBn)
+                                        }
+                                    } else {
+                                        items(ownerPayoutSummary.entries, key = { it.id }) { entry ->
+                                            OwnerPayoutEntryCard(entry = entry, isBn = isBn)
+                                        }
                                     }
                                 } else {
-                                    items(displayedLedgerEntries, key = { it.id }) { entry ->
-                                        CashLedgerEntryRowCard(entry = entry, isBn = isBn)
+                                    item {
+                                        PocketLedgerHeaderRow(
+                                            pocket = selectedPocket,
+                                            entryCount = displayedLedgerEntries.size,
+                                            isLoading = displayedLedgerLoading,
+                                            isBn = isBn
+                                        )
+                                    }
+                                    if (selectedPocket == CashPocket.DRAWER) {
+                                        item {
+                                            DrawerShiftReconciliationStrip(
+                                                summary = liveGallaSummary,
+                                                isBn = isBn
+                                            )
+                                        }
+                                    }
+                                    if (displayedLedgerEntries.isEmpty() && !displayedLedgerLoading) {
+                                        item {
+                                            EmptyPocketLedgerState(selectedPocket, isBn)
+                                        }
+                                    } else {
+                                        items(displayedLedgerEntries, key = { it.id }) { entry ->
+                                            CashLedgerEntryRowCard(entry = entry, isBn = isBn)
+                                        }
                                     }
                                 }
                             }
@@ -1527,5 +1688,278 @@ private fun RecalculatePocketCompareRow(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun OwnerPayoutLedgerPane(
+    summary: OwnerPayoutSummary,
+    selectedPeriod: OwnerPayoutPeriod,
+    onPeriodChange: (OwnerPayoutPeriod) -> Unit,
+    isBn: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val appColors = MaterialTheme.appColors
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = appColors.elevatedSurface,
+        border = BorderStroke(1.dp, appColors.cardBorder),
+        modifier = modifier
+    ) {
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth(),
+            contentPadding = PaddingValues(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            item {
+                OwnerPayoutLedgerHeaderAndSummary(
+                    summary = summary,
+                    selectedPeriod = selectedPeriod,
+                    onPeriodChange = onPeriodChange,
+                    isBn = isBn
+                )
+            }
+            if (summary.entries.isEmpty()) {
+                item {
+                    EmptyOwnerPayoutsState(isBn)
+                }
+            } else {
+                items(summary.entries, key = { it.id }) { entry ->
+                    OwnerPayoutEntryCard(entry = entry, isBn = isBn)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OwnerPayoutLedgerHeaderAndSummary(
+    summary: OwnerPayoutSummary,
+    selectedPeriod: OwnerPayoutPeriod,
+    onPeriodChange: (OwnerPayoutPeriod) -> Unit,
+    isBn: Boolean
+) {
+    val appColors = MaterialTheme.appColors
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+            text = if (isBn) {
+                "মালিককে দেওয়া টাকার খাতা (${summary.entries.size})"
+            } else {
+                "Given to Owner Ledger (${summary.entries.size})"
+            },
+            fontWeight = FontWeight.Bold,
+            fontSize = 14.5.sp,
+            color = appColors.textPrimary
+        )
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            val periods = listOf(
+                OwnerPayoutPeriod.ALL_TIME to (if (isBn) "সব সময়" else "All Time"),
+                OwnerPayoutPeriod.TODAY to (if (isBn) "আজ" else "Today"),
+                OwnerPayoutPeriod.THIS_MONTH to (if (isBn) "এই মাস" else "This Month")
+            )
+            periods.forEach { (period, label) ->
+                val active = selectedPeriod == period
+                Surface(
+                    onClick = { onPeriodChange(period) },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (active) MaterialTheme.colorScheme.primary else appColors.cardSurface,
+                    border = BorderStroke(
+                        1.dp,
+                        if (active) MaterialTheme.colorScheme.primary else appColors.cardBorder
+                    ),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("owner_payout_period_${period.name}")
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 12.sp,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                            color = if (active) MaterialTheme.colorScheme.onPrimary else appColors.textPrimary,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.4f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isBn) "মোট মালিককে দেওয়া" else "Total Given to Owner",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                    Text(
+                        text = "₹${formatGallaAmount(summary.totalAmount)}",
+                        fontSize = 17.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        text = if (isBn) {
+                            "ক্লোজিং হ্যান্ডওভার: ₹${formatGallaAmount(summary.closingHandoversTotal)}"
+                        } else {
+                            "Closings: ₹${formatGallaAmount(summary.closingHandoversTotal)}"
+                        },
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = appColors.textSecondary
+                    )
+                    Text(
+                        text = if (isBn) {
+                            "ব্যক্তিগত তোলা: ₹${formatGallaAmount(summary.personalWithdrawalsTotal)}"
+                        } else {
+                            "Withdrawals: ₹${formatGallaAmount(summary.personalWithdrawalsTotal)}"
+                        },
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = appColors.textSecondary
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OwnerPayoutEntryCard(
+    entry: OwnerPayoutEntry,
+    isBn: Boolean
+) {
+    val appColors = MaterialTheme.appColors
+    val timeFmt = remember { SimpleDateFormat("dd MMM yyyy, hh:mm a", Locale.getDefault()) }
+    val isClosing = entry.source == OwnerPayoutSource.CLOSING_HANDOVER
+    val badgeBg = if (isClosing) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+    } else {
+        appColors.lightGoldTint
+    }
+    val badgeText = if (isClosing) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        appColors.warningAccent
+    }
+    val badgeLabel = if (isClosing) {
+        if (isBn) "ক্লোজিং" else "CLOSING"
+    } else {
+        if (isBn) "তোলা" else "WITHDRAWAL"
+    }
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = appColors.cardSurface,
+        border = BorderStroke(1.dp, appColors.cardBorder),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("owner_payout_entry_${entry.id}")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = badgeBg
+                    ) {
+                        Text(
+                            text = badgeLabel,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = badgeText,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                    Text(
+                        text = entry.title,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        color = appColors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (entry.subtitle.isNotBlank()) {
+                    Text(
+                        text = entry.subtitle,
+                        fontSize = 11.sp,
+                        color = appColors.textSecondary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Text(
+                    text = timeFmt.format(Date(entry.timestampMillis)),
+                    fontSize = 10.5.sp,
+                    color = appColors.textMuted
+                )
+            }
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = "₹${formatGallaAmount(entry.amount)}",
+                fontWeight = FontWeight.ExtraBold,
+                fontSize = 15.sp,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+    }
+}
+
+@Composable
+private fun EmptyOwnerPayoutsState(isBn: Boolean) {
+    val appColors = MaterialTheme.appColors
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 28.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = if (isBn) {
+                "এই সময়ে মালিককে দেওয়া কোনো এন্ট্রি নেই"
+            } else {
+                "No owner payouts recorded in this period"
+            },
+            fontSize = 13.sp,
+            color = appColors.textSecondary
+        )
     }
 }

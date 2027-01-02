@@ -204,7 +204,7 @@ class SyncAndWipeResilienceTest {
         val namedLabel = com.example.data.firestore.FirestoreProvider.formatDatabaseBadgeLabel(namedDbId)
         assertTrue(namedLabel.startsWith("Named DB"))
         assertTrue(namedLabel.contains("d-db-id"))
-        assertEquals("(default) • Spark", com.example.data.firestore.FirestoreProvider.formatDatabaseBadgeLabel("(default)"))
+        assertEquals("(default) • Cloud", com.example.data.firestore.FirestoreProvider.formatDatabaseBadgeLabel("(default)"))
 
         val defaultKey = com.example.data.firestore.FirestoreProvider.wipeEpochPrefsKey("(default)")
         val namedKey = com.example.data.firestore.FirestoreProvider.wipeEpochPrefsKey(namedDbId)

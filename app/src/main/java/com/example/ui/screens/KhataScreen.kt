@@ -35,6 +35,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FilterList
@@ -64,6 +66,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -293,7 +296,16 @@ fun KhataScreen(
     }
 
     val customersById = remember(customers) { customers.associateBy { it.id } }
-    val resolvedPaymentClaims = remember(paymentClaims, customersById) {
+    val customerLiveBalanceMap = remember(customers, allLedgerEntries) {
+        LedgerCalculator.computeLiveCustomerBalances(customers, allLedgerEntries)
+    }
+    fun liveCustomerBalanceOf(customer: Customer): Double =
+        customerLiveBalanceMap[customer.id] ?: LedgerCalculator.roundMoney(customer.balance)
+    fun resolveLiveCustomer(customer: Customer): Customer {
+        val liveBal = liveCustomerBalanceOf(customer)
+        return if (customer.balance == liveBal) customer else customer.copy(balance = liveBal)
+    }
+    val resolvedPaymentClaims = remember(paymentClaims, customersById, customerLiveBalanceMap) {
         paymentClaims.map { claim ->
             val cust = customersById[claim.customerId]
             if (cust != null) {
@@ -302,7 +314,7 @@ fun KhataScreen(
                     customerPhone = claim.customerPhone.ifBlank { cust.phone },
                     shareToken = claim.shareToken.ifBlank { cust.shareToken },
                     dueBalanceAtClaim = if (claim.dueBalanceAtClaim == 0.0 && KhataLinkHelper.isClaimPending(claim.status)) {
-                        cust.balance
+                        liveCustomerBalanceOf(cust)
                     } else {
                         claim.dueBalanceAtClaim
                     }
@@ -340,6 +352,7 @@ fun KhataScreen(
 
     val copyCustomerKhataLink: (Customer) -> Unit = { cust ->
         if (KhataLinkHelper.isValidShareToken(cust.shareToken) && !cust.needsSync) {
+            viewModel.syncCustomerPublicKhata(cust.id)
             KhataUtils.copyKhataLink(context, cust, isBn)
         } else {
             viewModel.ensureCustomerShareLink(cust.id, regenerate = false) { res ->
@@ -358,6 +371,7 @@ fun KhataScreen(
 
     val openCustomerKhataQr: (Customer) -> Unit = { cust ->
         if (KhataLinkHelper.isValidShareToken(cust.shareToken) && !cust.needsSync) {
+            viewModel.syncCustomerPublicKhata(cust.id)
             customerForQrPopup = cust
         } else {
             viewModel.ensureCustomerShareLink(cust.id, regenerate = false) { res ->
@@ -413,6 +427,9 @@ fun KhataScreen(
         }
 
         if (existingToken != null || com.example.util.CustomerNotificationService.normalizePhoneNumber(customer.phone) == null || customer.dontSendSms) {
+            if (existingToken != null) {
+                viewModel.syncCustomerPublicKhata(customer.id)
+            }
             dispatchWithToken(existingToken)
         } else {
             viewModel.ensureCustomerShareLink(customer.id, regenerate = false) { res ->
@@ -433,13 +450,14 @@ fun KhataScreen(
             .takeIf { KhataLinkHelper.isValidShareToken(it) && !cust.needsSync }
 
         fun sendWithToken(target: Customer, token: String?) {
+            val liveTarget = resolveLiveCustomer(target)
             val event = com.example.util.CustomerNotificationService.buildEventForKhataEntry(
                 context = context,
                 type = com.example.util.CustomerNotificationEventType.BALANCE_REMINDER,
-                customer = target,
+                customer = liveTarget,
                 amount = 0.0,
-                previousDue = target.balance,
-                newTotalDue = target.balance,
+                previousDue = liveTarget.balance,
+                newTotalDue = liveTarget.balance,
                 shareTokenOverride = token
             )
             val shortSms = StorePreferences.isShortKhataSmsEnabled(context)
@@ -466,6 +484,7 @@ fun KhataScreen(
         }
 
         if (existingToken != null) {
+            viewModel.syncCustomerPublicKhata(cust.id)
             sendWithToken(cust, existingToken)
         } else {
             viewModel.ensureCustomerShareLink(cust.id, regenerate = false) { res ->
@@ -509,6 +528,7 @@ fun KhataScreen(
         }
 
         if (existingToken != null) {
+            viewModel.syncCustomerPublicKhata(cust.id)
             sendBillWithToken(cust, existingToken)
         } else {
             viewModel.ensureCustomerShareLink(cust.id, regenerate = false) { res ->
@@ -535,10 +555,10 @@ fun KhataScreen(
             it.smsRetryCount >= com.example.notifications.KhataSmsRetryWorker.MAX_AUTO_RETRIES
         }
     }
-    val totalToCollect = remember(customers) {
+    val totalToCollect = remember(customers, customerLiveBalanceMap) {
         LedgerCalculator.roundMoney(
             customers.fold(LedgerCalculator.toMoneyBigDecimal(0.0)) { acc, cust ->
-                acc.add(LedgerCalculator.toMoneyBigDecimal(cust.balance))
+                acc.add(LedgerCalculator.toMoneyBigDecimal(customerLiveBalanceMap[cust.id] ?: LedgerCalculator.roundMoney(cust.balance)))
             }.toDouble()
         )
     }
@@ -565,31 +585,34 @@ fun KhataScreen(
         )
     }
 
-    val customerAgingMap = remember(customers, allLedgerEntries) {
+    val customerAgingMap = remember(customers, allLedgerEntries, customerLiveBalanceMap) {
         customers.associate { cust ->
-            cust.id to KhataUtils.computeCustomerAging(cust, allLedgerEntries)
+            val liveCust = resolveLiveCustomer(cust)
+            cust.id to KhataUtils.computeCustomerAging(liveCust, allLedgerEntries)
         }
     }
 
-    val dueCustomersCount = remember(customers) { customers.count { LedgerCalculator.roundMoney(it.balance) > 0.0 } }
-    val overdueCount30d = remember(customers, customerAgingMap) {
+    val dueCustomersCount = remember(customers, customerLiveBalanceMap) {
+        customers.count { LedgerCalculator.roundMoney(customerLiveBalanceMap[it.id] ?: it.balance) > 0.0 }
+    }
+    val overdueCount30d = remember(customers, customerAgingMap, customerLiveBalanceMap) {
         customers.count { cust ->
-            LedgerCalculator.roundMoney(cust.balance) > 0.0 && (customerAgingMap[cust.id]?.oldestUnpaidDays ?: 0L) >= 30L
+            LedgerCalculator.roundMoney(customerLiveBalanceMap[cust.id] ?: cust.balance) > 0.0 && (customerAgingMap[cust.id]?.oldestUnpaidDays ?: 0L) >= 30L
         }
     }
-    val overdueCount15to29 = remember(customers, customerAgingMap) {
+    val overdueCount15to29 = remember(customers, customerAgingMap, customerLiveBalanceMap) {
         customers.count { cust ->
-            LedgerCalculator.roundMoney(cust.balance) > 0.0 && (customerAgingMap[cust.id]?.oldestUnpaidDays ?: 0L) in 15L..29L
+            LedgerCalculator.roundMoney(customerLiveBalanceMap[cust.id] ?: cust.balance) > 0.0 && (customerAgingMap[cust.id]?.oldestUnpaidDays ?: 0L) in 15L..29L
         }
     }
-    val highBalanceCount = remember(customers) {
-        customers.count { cust -> LedgerCalculator.roundMoney(cust.balance) >= 2500.0 }
+    val highBalanceCount = remember(customers, customerLiveBalanceMap) {
+        customers.count { cust -> LedgerCalculator.roundMoney(customerLiveBalanceMap[cust.id] ?: cust.balance) >= 2500.0 }
     }
     val onlineLinksCount = remember(customers) {
         customers.count { it.shareToken.isNotBlank() }
     }
-    val settledCustomersCount = remember(customers) {
-        customers.count { it.balance <= 0.01 }
+    val settledCustomersCount = remember(customers, customerLiveBalanceMap) {
+        customers.count { (customerLiveBalanceMap[it.id] ?: LedgerCalculator.roundMoney(it.balance)) <= 0.01 }
     }
     val failedSmsCustomersCount = failedSmsEntriesByCustomerId.size
     val customerFilterChips = remember(
@@ -648,11 +671,11 @@ fun KhataScreen(
         }
     }
 
-    val filteredCustomers = remember(customers, customerAgingMap, failedSmsEntriesByCustomerId, searchQuery, selectedFilterTag, sortByRisk) {
+    val filteredCustomers = remember(customers, customerLiveBalanceMap, customerAgingMap, failedSmsEntriesByCustomerId, searchQuery, selectedFilterTag, sortByRisk) {
         val base = customers.filter { cust ->
             val matchesQ = cust.name.contains(searchQuery, ignoreCase = true) || cust.phone.contains(searchQuery)
             val agingDays = customerAgingMap[cust.id]?.oldestUnpaidDays ?: 0L
-            val roundedBal = LedgerCalculator.roundMoney(cust.balance)
+            val roundedBal = LedgerCalculator.roundMoney(customerLiveBalanceMap[cust.id] ?: cust.balance)
             val matchesFilter = when (selectedFilterTag) {
                 "FAILED_SMS" -> failedSmsEntriesByCustomerId[cust.id].orEmpty().isNotEmpty()
                 "ONLINE_LINKS" -> cust.shareToken.isNotBlank()
@@ -660,7 +683,7 @@ fun KhataScreen(
                 "OVERDUE_30D" -> roundedBal > 0.0 && agingDays >= 30L
                 "OVERDUE_15_29D" -> roundedBal > 0.0 && agingDays in 15L..29L
                 "HIGH_BALANCE" -> roundedBal >= 2500.0
-                "SETTLED" -> LedgerCalculator.isSettled(cust.balance) || roundedBal <= 0.0
+                "SETTLED" -> LedgerCalculator.isSettled(roundedBal) || roundedBal <= 0.0
                 else -> true
             }
             matchesQ && matchesFilter
@@ -668,8 +691,9 @@ fun KhataScreen(
         if (sortByRisk) {
             base.sortedWith(
                 compareByDescending<Customer> {
-                    if (LedgerCalculator.roundMoney(it.balance) > 0.0) customerAgingMap[it.id]?.oldestUnpaidDays ?: 0L else -1L
-                }.thenByDescending { it.balance }
+                    val liveBal = LedgerCalculator.roundMoney(customerLiveBalanceMap[it.id] ?: it.balance)
+                    if (liveBal > 0.0) customerAgingMap[it.id]?.oldestUnpaidDays ?: 0L else -1L
+                }.thenByDescending { customerLiveBalanceMap[it.id] ?: LedgerCalculator.roundMoney(it.balance) }
             )
         } else {
             base
@@ -722,8 +746,40 @@ fun KhataScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
 
-            // 1. Compact Top Summary Card (To Collect / To Pay) — scrolls smoothly with page
+            // 1. Compact Top Summary Card (To Collect / To Pay + discreet Check Cloud icon)
             item(key = "khata_top_summary") {
+                val hasKhataMismatch = khataSyncReport.totalWaitingCount > 0 ||
+                    khataSyncReport.cloudOnlyCount > 0 ||
+                    khataSyncReport.deletedOnCloudCount > 0
+                val hasKhataError = !khataSyncReport.errorMessage.isNullOrBlank()
+                val isKhataVerifiedInSync = khataSyncReport.isCloudCheckDone && !hasKhataMismatch && !hasKhataError
+                val checkIconTint = when {
+                    hasKhataError -> MaterialTheme.colorScheme.error
+                    hasKhataMismatch -> MaterialTheme.appColors.accentGold
+                    isKhataVerifiedInSync -> MaterialTheme.appColors.successGreen
+                    else -> MaterialTheme.appColors.textSecondary
+                }
+                val runCloudCheck: () -> Unit = {
+                    viewModel.checkKhataSyncAgainstCloud { res ->
+                        res.onSuccess { report ->
+                            val msg = when {
+                                report.totalWaitingCount == 0 && report.cloudOnlyCount == 0 && report.deletedOnCloudCount == 0 ->
+                                    if (isBn) "সব খাতা ও মহাজন এন্ট্রি ক্লাউডে মিলে গেছে" else "All Khata & Supplier entries match cloud"
+                                report.totalWaitingCount > 0 ->
+                                    if (isBn) "${report.totalWaitingCount}টি এন্ট্রি ক্লাউডে নেই" else "${report.totalWaitingCount} entry(ies) missing in cloud"
+                                else ->
+                                    if (isBn) "ক্লাউডে ${report.cloudOnlyCount}টি অতিরিক্ত এন্ট্রি আছে" else "${report.cloudOnlyCount} cloud-only entry(ies) found"
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        }.onFailure { err ->
+                            Toast.makeText(
+                                context,
+                                err.message ?: if (isBn) "যাচাই ব্যর্থ হয়েছে" else "Cloud check failed",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
                 Card(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -735,7 +791,7 @@ fun KhataScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(start = 12.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         // Left half: To Collect (পাবো)
@@ -763,13 +819,15 @@ fun KhataScreen(
                                     text = "To Collect (পাবো)",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.appColors.textSecondary
+                                    color = MaterialTheme.appColors.textSecondary,
+                                    maxLines = 1
                                 )
                                 Text(
                                     text = "₹${LedgerCalculator.formatMoney(totalToCollect)}",
-                                    fontSize = 16.sp,
+                                    fontSize = 15.sp,
                                     fontWeight = FontWeight.Bold,
-                                    color = MaterialTheme.appColors.successGreen
+                                    color = MaterialTheme.appColors.successGreen,
+                                    maxLines = 1
                                 )
                             }
                         }
@@ -777,7 +835,7 @@ fun KhataScreen(
                         VerticalDivider(
                             modifier = Modifier
                                 .height(36.dp)
-                                .padding(horizontal = 8.dp),
+                                .padding(horizontal = 6.dp),
                             color = MaterialTheme.appColors.cardBorder
                         )
 
@@ -806,12 +864,14 @@ fun KhataScreen(
                                     text = "To Pay (দেবো)",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.appColors.textSecondary
+                                    color = MaterialTheme.appColors.textSecondary,
+                                    maxLines = 1
                                 )
                                 Text(
                                     text = SupplierKhataHelper.formatSupplierBalanceDisplay(totalToPay),
-                                    fontSize = 16.sp,
+                                    fontSize = 15.sp,
                                     fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
                                     color = when {
                                         totalToPay > 0.0 -> MaterialTheme.appColors.accentMaroon
                                         totalToPay < 0.0 -> MaterialTheme.appColors.infoAccent
@@ -820,11 +880,36 @@ fun KhataScreen(
                                 )
                             }
                         }
+
+                        IconButton(
+                            onClick = runCloudCheck,
+                            enabled = !isCheckingKhataSync && !isDirectionalCloudSyncRunning,
+                            modifier = Modifier.testTag("khata_header_check_cloud_button")
+                        ) {
+                            if (isCheckingKhataSync) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = checkIconTint
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = if (isKhataVerifiedInSync) Icons.Default.CloudDone else Icons.Default.CloudSync,
+                                    contentDescription = if (isBn) "ক্লাউডে খাতা যাচাই করুন" else "Check Khata & Supplier sync with cloud",
+                                    tint = checkIconTint,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
 
-            if (khataSyncReport.totalWaitingCount > 0 || !khataSyncReport.errorMessage.isNullOrBlank()) {
+            val showKhataSyncBanner = khataSyncReport.totalWaitingCount > 0 ||
+                khataSyncReport.cloudOnlyCount > 0 ||
+                khataSyncReport.deletedOnCloudCount > 0 ||
+                !khataSyncReport.errorMessage.isNullOrBlank()
+            if (showKhataSyncBanner) {
                 item(key = "khata_sync_check_banner") {
                     KhataSyncCheckBanner(
                         report = khataSyncReport,
@@ -834,10 +919,13 @@ fun KhataScreen(
                         onCheckCloud = {
                             viewModel.checkKhataSyncAgainstCloud { res ->
                                 res.onSuccess { report ->
-                                    val msg = if (report.totalWaitingCount == 0) {
-                                        if (isBn) "সব খাতা ও মহাজন এন্ট্রি ক্লাউডে মিলে গেছে" else "All Khata & Supplier entries match cloud"
-                                    } else {
-                                        if (isBn) "${report.totalWaitingCount}টি এন্ট্রি আপলোডের জন্য বাকি" else "${report.totalWaitingCount} entry(ies) waiting to upload"
+                                    val msg = when {
+                                        report.totalWaitingCount == 0 && report.cloudOnlyCount == 0 && report.deletedOnCloudCount == 0 ->
+                                            if (isBn) "সব খাতা ও মহাজন এন্ট্রি ক্লাউডে মিলে গেছে" else "All Khata & Supplier entries match cloud"
+                                        report.totalWaitingCount > 0 ->
+                                            if (isBn) "${report.totalWaitingCount}টি এন্ট্রি ক্লাউডে নেই" else "${report.totalWaitingCount} entry(ies) missing in cloud"
+                                        else ->
+                                            if (isBn) "ক্লাউডে ${report.cloudOnlyCount}টি অতিরিক্ত এন্ট্রি আছে" else "${report.cloudOnlyCount} cloud-only entry(ies) found"
                                     }
                                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                 }.onFailure { err ->
@@ -1406,7 +1494,8 @@ fun KhataScreen(
                                 horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 verticalAlignment = Alignment.Top
                             ) {
-                                pair.forEach { customer ->
+                                pair.forEach { rawCustomer ->
+                                    val customer = resolveLiveCustomer(rawCustomer)
                                     val failedSmsEntries = failedSmsEntriesByCustomerId[customer.id].orEmpty()
                                     val linkedAccounts = approvedAccountsByCustomerId[customer.id].orEmpty()
                                     CustomerKhataCard(
@@ -1455,7 +1544,8 @@ fun KhataScreen(
                             items = filteredCustomers,
                             key = { "cust_${it.id}" },
                             contentType = { "customer_card" }
-                        ) { customer ->
+                        ) { rawCustomer ->
+                            val customer = resolveLiveCustomer(rawCustomer)
                             val failedSmsEntries = failedSmsEntriesByCustomerId[customer.id].orEmpty()
                             val linkedAccounts = approvedAccountsByCustomerId[customer.id].orEmpty()
                             CustomerKhataCard(
@@ -2027,7 +2117,7 @@ fun KhataScreen(
                         isBn = isBn,
                         isTablet = isTablet,
                         onRetryFailedSms = { entry, cust ->
-                            val resolvedCustomer = cust ?: customers.find { it.id == entry.partyId }
+                            val resolvedCustomer = (cust ?: customers.find { it.id == entry.partyId })?.let(::resolveLiveCustomer)
                             com.example.util.CustomerNotificationService.retryFailedSms(
                                 context = context,
                                 entry = entry,
@@ -2047,7 +2137,7 @@ fun KhataScreen(
         currentUser = currentUser,
         isBn = isBn,
         onApproveClaim = { claim, confirmedBy ->
-            val claimCustomer = customers.find { it.id == claim.customerId }
+            val claimCustomer = customers.find { it.id == claim.customerId }?.let(::resolveLiveCustomer)
             val previousDue = claimCustomer?.balance ?: 0.0
             viewModel.approvePaymentClaim(claim, confirmedBy) { res ->
                 res.onSuccess {
@@ -2107,7 +2197,8 @@ fun KhataScreen(
 
     // Modal: Custom Payment & Khata (Customer)
     if (customPaymentCustomer != null) {
-        val cust = customPaymentCustomer!!
+        val rawCust = customPaymentCustomer!!
+        val cust = resolveLiveCustomer(customers.find { it.id == rawCust.id } ?: rawCust)
         CustomPaymentAndKhataDialog(
             partyName = cust.name,
             currentDueBalance = cust.balance,
@@ -2657,7 +2748,8 @@ fun KhataScreen(
 
     // Modal: Customer Ledger / Details
     if (selectedCustomerForLedger != null) {
-        val activeCustomer = customers.find { it.id == selectedCustomerForLedger!!.id } ?: selectedCustomerForLedger!!
+        val rawActiveCustomer = customers.find { it.id == selectedCustomerForLedger!!.id } ?: selectedCustomerForLedger!!
+        val activeCustomer = resolveLiveCustomer(rawActiveCustomer)
         CustomerLedgerDialog(
             customer = activeCustomer,
             allLedgerEntries = allLedgerEntries,
@@ -2917,7 +3009,8 @@ fun KhataScreen(
 
     // Counter QR Code Popup for Customer Digital Khata
     if (customerForQrPopup != null) {
-        val qrTarget = customers.find { it.id == customerForQrPopup!!.id } ?: customerForQrPopup!!
+        val rawQrTarget = customers.find { it.id == customerForQrPopup!!.id } ?: customerForQrPopup!!
+        val qrTarget = resolveLiveCustomer(rawQrTarget)
         CustomerKhataQrDialog(
             customer = qrTarget,
             isBn = isBn,

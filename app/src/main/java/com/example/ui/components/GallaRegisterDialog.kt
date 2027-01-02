@@ -1472,6 +1472,8 @@ fun GallaRegisterDialog(
                                     .weight(1f)
                                     .fillMaxWidth(),
                                 closings = cashRegisterClosings,
+                                movements = cashDrawerMovements,
+                                expenses = expenses,
                                 searchQuery = historySearchQuery,
                                 selectedFilter = historyFilter,
                                 isOwnerOrAdmin = isOwnerOrAdmin,

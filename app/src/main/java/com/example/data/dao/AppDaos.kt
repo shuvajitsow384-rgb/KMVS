@@ -546,6 +546,9 @@ interface PurchaseDao {
     @Query("SELECT * FROM purchases ORDER BY datetime DESC")
     suspend fun getAllPurchasesSync(): List<Purchase>
 
+    @Query("SELECT id FROM purchases")
+    suspend fun getAllPurchaseIdsSync(): List<String>
+
     @Query("SELECT * FROM purchases WHERE id = :id LIMIT 1")
     suspend fun getPurchaseById(id: String): Purchase?
 
@@ -623,6 +626,9 @@ interface LedgerDao {
 
     @Query("SELECT * FROM ledger_entries WHERE partyId = :partyId AND isDeleted = 0 ORDER BY datetime ASC")
     suspend fun getEntriesForPartySync(partyId: String): List<LedgerEntry>
+
+    @Query("SELECT * FROM ledger_entries WHERE partyId = :partyId ORDER BY datetime ASC")
+    suspend fun getAllEntriesForPartyIncludingDeletedSync(partyId: String): List<LedgerEntry>
 
     @Query("SELECT * FROM ledger_entries WHERE isDeleted = 0 ORDER BY datetime ASC")
     suspend fun getAllLedgerEntriesSync(): List<LedgerEntry>

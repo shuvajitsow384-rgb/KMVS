@@ -302,8 +302,11 @@ enum class GallaRecalcWindowPreset {
 
 enum class GallaHistoryDateFilter {
     ALL,
+    TODAY,
+    THIS_MONTH,
     LAST_7_DAYS,
     LAST_30_DAYS,
+    OWNER_PAYOUTS,
     VARIANCE_ONLY
 }
 
@@ -2041,6 +2044,7 @@ object GallaRegisterCalculator {
         nowMillis: Long = System.currentTimeMillis()
     ): List<CashRegisterClosing> {
         val todayStart = PnlCalculations.startOfTodayMillis(nowMillis)
+        val monthStart = OwnerPayoutCalculator.startOfMonthMillis(nowMillis)
         val sevenDaysStart = todayStart - 6L * 86_400_000L
         val thirtyDaysStart = todayStart - 29L * 86_400_000L
         val cleanQuery = query.trim().lowercase(Locale.ROOT)
@@ -2053,8 +2057,11 @@ object GallaRegisterCalculator {
             .filter { closing ->
                 when (filter) {
                     GallaHistoryDateFilter.ALL -> true
+                    GallaHistoryDateFilter.TODAY -> closing.closedAt >= todayStart
+                    GallaHistoryDateFilter.THIS_MONTH -> closing.closedAt >= monthStart
                     GallaHistoryDateFilter.LAST_7_DAYS -> closing.closedAt >= sevenDaysStart
                     GallaHistoryDateFilter.LAST_30_DAYS -> closing.closedAt >= thirtyDaysStart
+                    GallaHistoryDateFilter.OWNER_PAYOUTS -> closing.handedOverAmount > 0.005
                     GallaHistoryDateFilter.VARIANCE_ONLY ->
                         classifyVariance(effectiveVariance(closing)) != GallaVarianceStatus.MATCHED
                 }

@@ -610,3 +610,84 @@ export function computeDueReminderInfo({
   };
 }
 
+export function parseTimestampMsValue(raw) {
+  if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+  if (raw && typeof raw.toMillis === "function") return raw.toMillis();
+  if (raw && typeof raw.seconds === "number") return raw.seconds * 1000;
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+export function isShareLinkRevokedOrExpired(linkData, nowMs = Date.now()) {
+  if (!linkData || typeof linkData !== "object") return true;
+  const revoked =
+    linkData.revoked === true ||
+    linkData.active === false ||
+    String(linkData.status || "").toLowerCase() === "revoked";
+  const expiresAt = parseTimestampMsValue(linkData.expiresAt);
+  const customerId = String(linkData.customerId || "").trim();
+  return revoked || (expiresAt > 0 && expiresAt < nowMs) || !customerId;
+}
+
+function normalizeMirrorItemList(rawItems) {
+  if (!Array.isArray(rawItems)) return [];
+  return rawItems.slice(0, 60).map((it) => {
+    if (!it || typeof it !== "object") return null;
+    const n = String(it.n || "").trim();
+    const nb = String(it.nb || "").trim();
+    const q = String(it.q || "").trim();
+    const r = Number(it.r);
+    const a = Number(it.a);
+    if (!n && !nb) return null;
+    return {
+      n: n || nb,
+      nb,
+      q,
+      r: Number.isFinite(r) ? r : 0,
+      a: Number.isFinite(a) ? a : 0
+    };
+  }).filter(Boolean);
+}
+
+function optionalFiniteNum(val) {
+  if (val === null || val === undefined || val === "") return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+export function normalizePublicLedgerDocs(rawDocs = [], fallbackCustomerId = "") {
+  if (!Array.isArray(rawDocs)) return [];
+  const entries = [];
+  for (const docItem of rawDocs) {
+    if (!docItem) continue;
+    const docId = String(docItem.id || "").trim();
+    const data = typeof docItem.data === "function" ? (docItem.data() || {}) : (docItem.data || docItem);
+    if (!data || typeof data !== "object") continue;
+    if (data.isDeleted === true) continue;
+    const entryId = String(data.id || docId).trim();
+    if (!entryId) continue;
+    entries.push({
+      id: entryId,
+      partyType: String(data.partyType || "CUSTOMER"),
+      partyId: String(data.partyId || fallbackCustomerId),
+      partyName: String(data.partyName || ""),
+      type: String(data.type || "DEBIT"),
+      amount: Number(data.amount) || 0,
+      datetime: parseTimestampMsValue(data.datetime),
+      note: String(data.note || "").trim(),
+      referenceId: String(data.referenceId || "").trim(),
+      dueDate: String(data.dueDate || "").trim(),
+      items: normalizeMirrorItemList(data.items),
+      subtotal: optionalFiniteNum(data.subtotal),
+      discount: optionalFiniteNum(data.discount),
+      total: optionalFiniteNum(data.total),
+      paidNow: optionalFiniteNum(data.paidNow),
+      dueAdded: optionalFiniteNum(data.dueAdded),
+      paymentMode: String(data.paymentMode || "").trim(),
+      billNo: String(data.billNo || "").trim()
+    });
+  }
+  return entries;
+}
+
+

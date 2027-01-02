@@ -87,7 +87,10 @@ import com.example.util.GallaDrilldownItem
 import com.example.util.GallaHistoryDateFilter
 import com.example.util.GallaRegisterCalculator
 import com.example.util.GallaVarianceStatus
+import com.example.data.model.Expense
 import com.example.util.MissingGallaCreditCandidate
+import com.example.util.OwnerPayoutCalculator
+import com.example.util.PnlCalculations
 import com.example.util.ReconcileGallaCreditChoice
 import com.example.util.VarianceReason
 import java.text.SimpleDateFormat
@@ -862,6 +865,8 @@ fun GallaMovementsTabPane(
 fun GallaClosingHistoryTabPane(
     modifier: Modifier = Modifier,
     closings: List<CashRegisterClosing>,
+    movements: List<CashDrawerMovement> = emptyList(),
+    expenses: List<Expense> = emptyList(),
     searchQuery: String,
     selectedFilter: GallaHistoryDateFilter,
     isOwnerOrAdmin: Boolean,
@@ -889,6 +894,29 @@ fun GallaClosingHistoryTabPane(
     val summaryTotals = remember(filteredClosings) {
         GallaRegisterCalculator.computeHistorySummaryTotals(filteredClosings)
     }
+    val ownerWithdrawalsSummary = remember(movements, expenses, selectedFilter) {
+        val now = System.currentTimeMillis()
+        val todayStart = PnlCalculations.startOfTodayMillis(now)
+        val minTs = when (selectedFilter) {
+            GallaHistoryDateFilter.TODAY -> todayStart
+            GallaHistoryDateFilter.THIS_MONTH -> OwnerPayoutCalculator.startOfMonthMillis(now)
+            GallaHistoryDateFilter.LAST_7_DAYS -> todayStart - 6L * 86_400_000L
+            GallaHistoryDateFilter.LAST_30_DAYS -> todayStart - 29L * 86_400_000L
+            GallaHistoryDateFilter.ALL,
+            GallaHistoryDateFilter.OWNER_PAYOUTS,
+            GallaHistoryDateFilter.VARIANCE_ONLY -> Long.MIN_VALUE
+        }
+        OwnerPayoutCalculator.calculateSince(
+            closings = emptyList(),
+            movements = movements,
+            expenses = expenses,
+            minTimestampMillis = minTs,
+            isBn = isBn
+        )
+    }
+    val combinedOwnerPayout = BillDiscountCalculator.round2(
+        summaryTotals.totalHandedOver + ownerWithdrawalsSummary.personalWithdrawalsTotal
+    )
 
     LazyColumn(
         modifier = modifier,
@@ -934,8 +962,11 @@ fun GallaClosingHistoryTabPane(
                 ) {
                     val filterOptions = listOf(
                         GallaHistoryDateFilter.ALL to (if (isBn) "সব" else "All"),
+                        GallaHistoryDateFilter.TODAY to (if (isBn) "আজ" else "Today"),
+                        GallaHistoryDateFilter.THIS_MONTH to (if (isBn) "এই মাস" else "This Month"),
                         GallaHistoryDateFilter.LAST_7_DAYS to (if (isBn) "৭ দিন" else "7 Days"),
                         GallaHistoryDateFilter.LAST_30_DAYS to (if (isBn) "৩০ দিন" else "30 Days"),
+                        GallaHistoryDateFilter.OWNER_PAYOUTS to (if (isBn) "মালিকের টাকা" else "Owner Payouts"),
                         GallaHistoryDateFilter.VARIANCE_ONLY to (if (isBn) "পার্থক্য আছে" else "Short / Excess")
                     )
                     filterOptions.forEach { (filterKey, label) ->
@@ -972,7 +1003,7 @@ fun GallaClosingHistoryTabPane(
         }
 
         // Summary Totals Bar across filtered History entries
-        if (filteredClosings.isNotEmpty()) {
+        if (filteredClosings.isNotEmpty() || ownerWithdrawalsSummary.personalWithdrawalsTotal > 0.005) {
             item {
                 val netVarStatus = GallaRegisterCalculator.classifyVariance(summaryTotals.netVariance)
                 val netVarColor = when (netVarStatus) {
@@ -1035,17 +1066,28 @@ fun GallaClosingHistoryTabPane(
                             }
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = if (isBn) "মালিক / ব্যাংক জমা" else "Total Handed Over",
+                                    text = if (isBn) "মোট মালিককে দেওয়া" else "Given to Owner",
                                     fontSize = 11.sp,
                                     color = appColors.textSecondary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "₹${formatGallaAmount(summaryTotals.totalHandedOver)}",
+                                    text = "₹${formatGallaAmount(combinedOwnerPayout)}",
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = if (isBn) {
+                                        "ক্লোজিং ₹${formatGallaAmount(summaryTotals.totalHandedOver)} + তোলা ₹${formatGallaAmount(ownerWithdrawalsSummary.personalWithdrawalsTotal)}"
+                                    } else {
+                                        "Handovers ₹${formatGallaAmount(summaryTotals.totalHandedOver)} + Withdrawals ₹${formatGallaAmount(ownerWithdrawalsSummary.personalWithdrawalsTotal)}"
+                                    },
+                                    fontSize = 10.sp,
+                                    color = appColors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }

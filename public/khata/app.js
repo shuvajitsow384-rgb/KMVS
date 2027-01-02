@@ -1,13 +1,14 @@
 import { collection, doc, serverTimestamp, setDoc } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 import { db, restConfig } from "/khata/firebase-config.js";
-import { initReadCounterDebugFooter, trackedGetDoc, trackedGetDocs } from "/shop/firestore-reads.js";
+import { initReadCounterDebugFooter, trackedGetDoc, trackedGetDocs, trackedOnSnapshot } from "/shop/firestore-reads.js";
 import { fetchCollectionWithRestFallback, fetchDocWithRestFallback } from "/shared/firestore-rest.js";
 import { bindThemeToggleButton, initSharedTheme, loadSharedLang, saveSharedLang } from "/shared/theme.js";
 import {
   buildSafeUpiUrl, buildSingleBillWhatsAppText, buildStandaloneKhataWhatsAppText,
   buildWhatsAppShareUrl, computeDueReminderInfo, computeKhataHealthMetrics,
   computeKhataMonthlySummary, extractAvailableMonths, filterStandaloneKhataEntries,
-  formatMonthChipLabel, getMonthKeyFromMs, reconcileLocalClaims
+  formatMonthChipLabel, getMonthKeyFromMs, isShareLinkRevokedOrExpired,
+  normalizePublicLedgerDocs, parseTimestampMsValue, reconcileLocalClaims
 } from "/shared/web-helpers.js";
 
 const VPA_REGEX = /^[A-Za-z0-9._-]{2,}@[A-Za-z0-9.-]{2,}$/;
@@ -107,7 +108,6 @@ const STRINGS = {
   noteFieldLabel: ["Note", "নোট"],
   balanceFlowLabel: ["Balance", "ব্যালেন্স"],
   noSearchMatches: ["No transactions match your search.", "আপনার খোঁজার সাথে কোনো লেনদেন মেলেনি।"],
-  refreshBtn: ["Refresh", "রিফ্রেশ"],
   paidProgressLabel: ["Repayment progress", "পরিশোধের অগ্রগতি"],
   payNowShort: ["Pay Now", "পেমেন্ট করুন"],
   shareSummaryBtn: ["WhatsApp", "শেয়ার"],
@@ -129,8 +129,7 @@ const STRINGS = {
   billDrawerTitle: ["Bill Details", "বিলের বিবরণ"],
   viewBillBtn: ["View Bill ↗", "বিল দেখুন ↗"],
   shareBillWaBtn: ["Share Bill", "বিল শেয়ার"],
-  printBillBtn: ["Print Bill", "বিল প্রিন্ট"],
-  refreshedToast: ["Khata updated", "খাতা আপডেট হয়েছে"]
+  printBillBtn: ["Print Bill", "বিল প্রিন্ট"]
 };
 
 const state = {
@@ -945,7 +944,108 @@ function showInvalidLink(reason, allowRetry = false) {
   $("invalidTechDetails").classList.toggle("hidden", !reason);
 }
 
+let activeKhataUnsubscribes = [];
+
+function detachKhataListeners() {
+  for (const unsub of activeKhataUnsubscribes) {
+    try {
+      if (typeof unsub === "function") unsub();
+    } catch { /* ignore */ }
+  }
+  activeKhataUnsubscribes = [];
+}
+
+function applyStoreSettingsData(s) {
+  if (!s || typeof s !== "object") return;
+  state.storeName = String(s.storeName || s.store_name || s.shopName || s.name || "KMVS").trim() || "KMVS";
+  state.storePhone = String(s.phone || s.storePhone || s.shopPhone || s.mobile || "").trim();
+  state.upiVpa = sanitizeVpa(s.upiVpa || s.upi_vpa || s.upiId || s.upi_id || s.vpa || "");
+}
+
+function applyPublicLedgerSnapshotDocs(docs) {
+  const rawEntries = normalizePublicLedgerDocs(docs, state.customerId);
+  const computed = computeLedgerRows(rawEntries);
+  Object.assign(state, {
+    entries: computed.rowsNewestFirst,
+    currentDue: computed.currentDue,
+    totalDebit: computed.totalDebit,
+    totalCredit: computed.totalCredit,
+    lastUpdated: Date.now()
+  });
+  if (state.activeDrawerRow) {
+    const refreshedRow = state.entries.find((r) => r.id === state.activeDrawerRow.id) || null;
+    if (refreshedRow) {
+      state.activeDrawerRow = refreshedRow;
+      renderBillDrawer(refreshedRow);
+    } else {
+      closeBillDrawer();
+    }
+  }
+  renderStatement();
+}
+
+function attachLiveKhataListeners(token, customerId) {
+  detachKhataListeners();
+
+  const ledgerUnsub = trackedOnSnapshot(
+    collection(db, "customers", customerId, "public_ledger"),
+    "customers/public_ledger",
+    (snap) => {
+      if (state.token !== token || state.customerId !== customerId) return;
+      applyPublicLedgerSnapshotDocs(snap.docs || []);
+    },
+    (err) => {
+      console.warn("Live public_ledger listener error:", err?.message || err);
+    }
+  );
+
+  const shareUnsub = trackedOnSnapshot(
+    doc(db, "shareLinks", token),
+    "shareLinks",
+    (snap) => {
+      if (state.token !== token) return;
+      if (!snap.exists()) {
+        detachKhataListeners();
+        showInvalidLink(`shareLinks/${token} not found.`, false);
+        return;
+      }
+      const linkData = snap.data() || {};
+      if (isShareLinkRevokedOrExpired(linkData)) {
+        detachKhataListeners();
+        showInvalidLink("Share link is revoked, expired, or missing customerId.", false);
+        return;
+      }
+      const nextName = String(linkData.customerName || "").trim();
+      if (nextName !== state.customerName) {
+        state.customerName = nextName;
+        renderStatement();
+      }
+    },
+    (err) => {
+      console.warn("Live shareLinks listener error:", err?.message || err);
+    }
+  );
+
+  const storeUnsub = trackedOnSnapshot(
+    doc(db, "store_settings", "main_store_profile"),
+    "store_settings",
+    (snap) => {
+      if (state.token !== token) return;
+      if (snap && snap.exists()) {
+        applyStoreSettingsData(snap.data() || {});
+        renderStatement();
+      }
+    },
+    (err) => {
+      console.warn("Live store_settings listener error:", err?.message || err);
+    }
+  );
+
+  activeKhataUnsubscribes.push(ledgerUnsub, shareUnsub, storeUnsub);
+}
+
 async function loadKhataPage() {
+  detachKhataListeners();
   const token = extractShareToken();
   if (!token) { showInvalidLink("Missing or malformed share token in URL.", false); return; }
   state.token = token;
@@ -962,10 +1062,8 @@ async function loadKhataPage() {
     });
     if (!shareSnap.exists()) { showInvalidLink(`shareLinks/${token} not found.`, false); return; }
     const linkData = shareSnap.data() || {};
-    const revoked = linkData.revoked === true || linkData.active === false || String(linkData.status || "").toLowerCase() === "revoked";
-    const expiresAt = parseTimestampMs(linkData.expiresAt);
     const customerId = String(linkData.customerId || "").trim();
-    if (revoked || (expiresAt > 0 && expiresAt < Date.now()) || !customerId) {
+    if (isShareLinkRevokedOrExpired(linkData)) {
       showInvalidLink("Share link is revoked, expired, or missing customerId.", false);
       return;
     }
@@ -997,40 +1095,15 @@ async function loadKhataPage() {
 
     const [storeSnap, snapshot] = await Promise.all([storeSnapPromise, snapshotPromise]);
     if (storeSnap && storeSnap.exists()) {
-      const s = storeSnap.data() || {};
-      state.storeName = String(s.storeName || s.store_name || s.shopName || s.name || "KMVS").trim() || "KMVS";
-      state.storePhone = String(s.phone || s.storePhone || s.shopPhone || s.mobile || "").trim();
-      state.upiVpa = sanitizeVpa(s.upiVpa || s.upi_vpa || s.upiId || s.upi_id || s.vpa || "");
+      applyStoreSettingsData(storeSnap.data() || {});
     }
     state.customerName = String(linkData.customerName || "").trim();
 
-    const rawEntries = (snapshot.docs || []).map((d) => {
-      const data = d.data() || {};
-      return {
-        id: String(data.id || d.id), partyType: String(data.partyType || "CUSTOMER"),
-        partyId: String(data.partyId || customerId), partyName: String(data.partyName || ""),
-        type: String(data.type || "DEBIT"), amount: Number(data.amount) || 0,
-        datetime: parseTimestampMs(data.datetime), note: String(data.note || "").trim(),
-        referenceId: String(data.referenceId || "").trim(), dueDate: String(data.dueDate || "").trim(),
-        items: normalizeMirrorItems(data.items),
-        subtotal: optionalNum(data.subtotal),
-        discount: optionalNum(data.discount),
-        total: optionalNum(data.total),
-        paidNow: optionalNum(data.paidNow),
-        dueAdded: optionalNum(data.dueAdded),
-        paymentMode: String(data.paymentMode || "").trim(),
-        billNo: String(data.billNo || "").trim()
-      };
-    });
-    const computed = computeLedgerRows(rawEntries);
-    Object.assign(state, {
-      entries: computed.rowsNewestFirst, currentDue: computed.currentDue,
-      totalDebit: computed.totalDebit, totalCredit: computed.totalCredit, lastUpdated: Date.now()
-    });
     $("loadingView").classList.add("hidden");
     $("invalidView").classList.add("hidden");
     $("statementView").classList.remove("hidden");
-    renderStatement();
+    applyPublicLedgerSnapshotDocs(snapshot.docs || []);
+    attachLiveKhataListeners(token, customerId);
   } catch (err) {
     showInvalidLink(`Load failed (${err.code || "error"}): ${err.message || err}`, true);
   }
@@ -1382,10 +1455,6 @@ function bindEvents() {
   $("langEnBtn").addEventListener("click", () => { state.lang = saveSharedLang("en"); applyTranslations(); });
   $("langBnBtn").addEventListener("click", () => { state.lang = saveSharedLang("bn"); applyTranslations(); });
 
-  $("heroRefreshBtn")?.addEventListener("click", async () => {
-    await loadKhataPage();
-    showToast(t("refreshedToast"));
-  });
   $("heroPayNowBtn")?.addEventListener("click", () => {
     $("paySection")?.scrollIntoView({ behavior: "smooth", block: "start" });
   });
@@ -1459,6 +1528,7 @@ function bindEvents() {
   });
 
   const cleanupTimers = () => {
+    detachKhataListeners();
     if (state.cooldownTimerId !== null) {
       clearInterval(state.cooldownTimerId);
       state.cooldownTimerId = null;

@@ -103,7 +103,8 @@ object KhataLinkHelper {
     }
 
     fun isCustomerLedgerEntry(entry: LedgerEntry): Boolean {
-        return entry.partyType.equals("CUSTOMER", ignoreCase = true) && entry.partyId.isNotBlank()
+        return entry.partyId.isNotBlank() &&
+            (entry.partyType.equals("CUSTOMER", ignoreCase = true) || entry.partyType.isBlank())
     }
 
     fun buildShareLinkCreateMap(

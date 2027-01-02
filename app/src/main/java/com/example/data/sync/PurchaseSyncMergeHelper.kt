@@ -117,4 +117,30 @@ object PurchaseSyncMergeHelper {
             .filter { !it.needsSync && it.id in purchaseIdsWithItems }
             .map { it.copy(needsSync = true) }
     }
+
+    /**
+     * Returns sorted distinct purchase IDs referenced by active supplier ledger entries
+     * (either via `referenceId` or `purch_credit_` / `purch_pay_` IDs) that are missing
+     * from [existingPurchaseIds]. Skips soft-deleted entries, opening balances, and
+     * standalone `SUP_PAY_*` / `SUP_REF_*` references.
+     */
+    fun findMissingPurchaseIdsForSupplierLedgers(
+        ledgerEntries: List<com.example.data.model.LedgerEntry>,
+        existingPurchaseIds: Set<String>
+    ): List<String> {
+        val missing = linkedSetOf<String>()
+        for (entry in ledgerEntries) {
+            if (entry.isDeleted) continue
+            val isSupplier = entry.partyType.equals("SUPPLIER", ignoreCase = true)
+            if (!isSupplier) continue
+            val purchaseId = com.example.util.KhataHistoryGroupingHelper.extractPurchaseId(entry)
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: continue
+            if (purchaseId !in existingPurchaseIds) {
+                missing.add(purchaseId)
+            }
+        }
+        return missing.toList().sorted()
+    }
 }

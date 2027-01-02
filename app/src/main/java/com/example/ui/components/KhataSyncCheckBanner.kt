@@ -75,23 +75,31 @@ fun KhataSyncCheckBanner(
     val timeFmt = remember { SimpleDateFormat("dd MMM, hh:mm a", Locale.US) }
 
     val hasWaiting = report.totalWaitingCount > 0
+    val hasCloudDiff = report.cloudOnlyCount > 0 || report.deletedOnCloudCount > 0
     val hasError = !report.errorMessage.isNullOrBlank()
-    val accent = if (hasError && !hasWaiting) MaterialTheme.colorScheme.error else appColors.accentGold
-    val containerBg = if (hasError && !hasWaiting) {
-        MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f)
-    } else {
-        appColors.lightGoldTint
+    val isMatched = report.isCloudCheckDone && !hasWaiting && !hasCloudDiff && !hasError
+    val accent = when {
+        hasError && !hasWaiting -> MaterialTheme.colorScheme.error
+        hasWaiting || hasCloudDiff -> appColors.accentGold
+        isMatched -> appColors.successGreen
+        else -> MaterialTheme.colorScheme.primary
+    }
+    val containerBg = when {
+        hasError && !hasWaiting -> MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.4f)
+        hasWaiting || hasCloudDiff -> appColors.lightGoldTint
+        isMatched -> MaterialTheme.colorScheme.surfaceContainerLow
+        else -> MaterialTheme.colorScheme.surfaceContainerLowest
     }
 
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(10.dp),
         color = containerBg,
-        border = BorderStroke(1.dp, accent.copy(alpha = 0.4f)),
+        border = BorderStroke(1.dp, accent.copy(alpha = if (hasWaiting || hasError) 0.45f else 0.25f)),
         modifier = modifier
             .fillMaxWidth()
             .testTag("khata_sync_check_banner")
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -102,7 +110,7 @@ fun KhataSyncCheckBanner(
                     modifier = Modifier.weight(1f)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.Schedule,
+                        imageVector = if (isMatched) Icons.Default.Check else Icons.Default.Schedule,
                         contentDescription = null,
                         tint = accent,
                         modifier = Modifier.size(18.dp)
@@ -127,7 +135,20 @@ fun KhataSyncCheckBanner(
                         color = accent.copy(alpha = 0.16f)
                     ) {
                         Text(
-                            text = if (isBn) "${report.totalWaitingCount}টি বাকি" else "${report.totalWaitingCount} waiting",
+                            text = if (isBn) "${report.totalWaitingCount}টি বাকি" else "${report.totalWaitingCount} missing",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = accent,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                } else if (isMatched) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = accent.copy(alpha = 0.14f)
+                    ) {
+                        Text(
+                            text = if (isBn) "মিলে গেছে" else "In sync",
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             color = accent,
@@ -135,6 +156,41 @@ fun KhataSyncCheckBanner(
                         )
                     }
                 }
+            }
+
+            if (!hasWaiting && !hasError) {
+                Spacer(modifier = Modifier.height(4.dp))
+                val statusText = when {
+                    hasCloudDiff -> buildList {
+                        if (report.cloudOnlyCount > 0) {
+                            add(
+                                if (isBn) "ক্লাউডে অতিরিক্ত ${report.cloudOnlyCount}টি এন্ট্রি"
+                                else "${report.cloudOnlyCount} cloud-only entry(ies) — Pull from Cloud to match"
+                            )
+                        }
+                        if (report.deletedOnCloudCount > 0) {
+                            add(
+                                if (isBn) "ক্লাউডে মুছে ফেলা ${report.deletedOnCloudCount}টি"
+                                else "${report.deletedOnCloudCount} deleted on cloud"
+                            )
+                        }
+                    }.joinToString(" • ")
+                    isMatched -> if (isBn) {
+                        "সব গ্রাহক ও মহাজন লেজার ক্লাউডের সাথে মিলে গেছে।"
+                    } else {
+                        "Every customer & supplier ledger entry matches cloud."
+                    }
+                    else -> if (isBn) {
+                        "ক্লাউডের সাথে সব খাতা ও মহাজন পেমেন্ট মিলিয়ে দেখতে 'ক্লাউড যাচাই' চাপুন।"
+                    } else {
+                        "Tap Check Cloud to compare all customer & supplier entries with cloud."
+                    }
+                }
+                Text(
+                    text = statusText,
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
 
             if (hasWaiting) {
@@ -171,10 +227,30 @@ fun KhataSyncCheckBanner(
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = if (report.isCloudCheckDone) {
-                        if (isBn) "ক্লাউড সার্ভার যাচাইকৃত — নিরাপদে আপলোড করা যাবে" else "Verified missing on cloud — safe to upload with updated balances"
-                    } else {
-                        if (isBn) "নিরাপদ আপলোডের আগে ক্লাউড যাচাই করুন বা সরাসরি আপলোড দিন" else "Tap Check Cloud to verify, or Upload to sync safely with updated balances"
+                    text = buildString {
+                        if (report.isCloudCheckDone) {
+                            append(
+                                if (isBn) "ক্লাউড সার্ভার যাচাইকৃত — নিরাপদে আপলোড করা যাবে"
+                                else "Verified missing on cloud — safe to upload with updated balances"
+                            )
+                        } else {
+                            append(
+                                if (isBn) "নিরাপদ আপলোডের আগে ক্লাউড যাচাই করুন"
+                                else "Tap Check Cloud to compare all entries before uploading"
+                            )
+                        }
+                        if (report.cloudOnlyCount > 0) {
+                            append(
+                                if (isBn) " • ক্লাউডে অতিরিক্ত: ${report.cloudOnlyCount}"
+                                else " • Cloud-only: ${report.cloudOnlyCount}"
+                            )
+                        }
+                        if (report.deletedOnCloudCount > 0) {
+                            append(
+                                if (isBn) " • ক্লাউডে মুছে ফেলা: ${report.deletedOnCloudCount}"
+                                else " • Deleted on cloud: ${report.deletedOnCloudCount}"
+                            )
+                        }
                     },
                     fontSize = 10.5.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -308,7 +384,8 @@ fun KhataSyncCheckBanner(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
-                                        text = timeFmt.format(Date(item.entry.datetime)) +
+                                        text = "${KhataSyncReconciler.formatMissingReasonLabel(item.missingReason, isBn)} • " +
+                                            timeFmt.format(Date(item.entry.datetime)) +
                                             if (item.entry.note.isNotBlank()) " • ${item.entry.note}" else "",
                                         fontSize = 10.sp,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -406,9 +483,9 @@ fun KhataSyncCheckBanner(
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = if (isBn) {
-                                "আপলোড (${report.totalWaitingCount})"
+                                "মিসিং আপলোড (${report.totalWaitingCount})"
                             } else {
-                                "Upload (${report.totalWaitingCount})"
+                                "Upload Missing (${report.totalWaitingCount})"
                             },
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.Bold,

@@ -1,6 +1,11 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.bluetooth.BluetoothDevice
+import android.os.Build
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -78,6 +83,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -167,6 +173,8 @@ import com.example.ui.components.ApplyBillDiscountDialog
 import com.example.ui.components.BarcodeScanFeedback
 import com.example.ui.components.BarcodeScannerDialog
 import com.example.ui.components.BarcodeVariant
+import com.example.data.store.StoreInfoManager
+import com.example.ui.components.BluetoothPrinterDialog
 import com.example.ui.components.CashCalculatorDialog
 import com.example.ui.components.DailySalesSummaryDialog
 import com.example.ui.components.GallaRegisterDialog
@@ -227,6 +235,7 @@ import com.example.util.RoundOffMode
 import com.example.util.RoundOffResult
 import com.example.util.SaleCostCalculator
 import com.example.util.SplitPaymentLogic
+import com.example.util.ThermalPrintingService
 import com.example.util.VoiceQueryParser
 import java.util.Calendar
 import java.util.Locale
@@ -460,6 +469,9 @@ fun PosScreen(
     var showMoneyOverviewDialog by remember { mutableStateOf(false) }
     var completedSaleReceipt by remember { mutableStateOf<Pair<Sale, List<SaleItem>>?>(null) }
     var insufficientStockLines by remember { mutableStateOf<List<InsufficientStockLine>>(emptyList()) }
+    var isPrintingEstimate by remember { mutableStateOf(false) }
+    var pendingEstimatePrintSnapshot by remember { mutableStateOf<Pair<Sale, List<SaleItem>>?>(null) }
+    var estimatePrinterPickerData by remember { mutableStateOf<Pair<Sale, List<SaleItem>>?>(null) }
 
     val snackbarHostState = remember { SnackbarHostState() }
     var barcodeToCreateProduct by remember { mutableStateOf<String?>(null) }
@@ -497,7 +509,8 @@ fun PosScreen(
         showHeldBillsDialog ||
         showDailySummary ||
         showOfflineSyncDialog ||
-        completedSaleReceipt != null
+        completedSaleReceipt != null ||
+        estimatePrinterPickerData != null
 
     DisposableEffect(isPosInputModalOpen) {
         HardwareScannerManager.setOtherTextFieldFocused("POS_MODAL", isPosInputModalOpen)
@@ -882,6 +895,182 @@ fun PosScreen(
             return@onCompleteSaleActionLabel
         }
         executeCompleteSale(false)
+    }
+
+    val estimateBluetoothPermissions = remember {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            arrayOf(Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN)
+        } else {
+            arrayOf(Manifest.permission.BLUETOOTH, Manifest.permission.BLUETOOTH_ADMIN)
+        }
+    }
+
+    fun showEstimatePrinterDisconnectedMessage(
+        snapshot: Pair<Sale, List<SaleItem>>,
+        errorDetail: String? = null
+    ) {
+        posScope.launch {
+            val message = when {
+                !errorDetail.isNullOrBlank() && isBn -> "প্রিন্ট ব্যর্থ: প্রিন্টার সংযুক্ত নেই ($errorDetail)"
+                !errorDetail.isNullOrBlank() -> "Printer not connected ($errorDetail)"
+                isBn -> "কোনো থার্মাল প্রিন্টার সংযুক্ত নেই"
+                else -> "No thermal printer connected"
+            }
+            val result = snackbarHostState.showSnackbar(
+                message = message,
+                actionLabel = if (isBn) "প্রিন্টার বাছুন" else "Pick Printer",
+                duration = SnackbarDuration.Long
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                estimatePrinterPickerData = snapshot
+            }
+        }
+    }
+
+    fun executeEstimateThermalPrint(
+        device: BluetoothDevice,
+        snapshot: Pair<Sale, List<SaleItem>>
+    ) {
+        if (isPrintingEstimate) return
+        isPrintingEstimate = true
+        val (estSale, estItems) = snapshot
+        posScope.launch {
+            val storeProfile = StoreInfoManager.getReceiptStoreProfile(context)
+            val feedMm = StoreInfoManager.readPersistedFooterFeedMm(context)
+            val result = ThermalPrintingService.printReceiptOverBluetooth(
+                device = device,
+                sale = estSale,
+                items = estItems,
+                width = StorePreferences.getPaperWidth(context),
+                isBengali = StorePreferences.isReceiptBengali(context),
+                storeProfile = storeProfile,
+                darkness = StorePreferences.getPrintDarkness(context),
+                feedMm = feedMm,
+                feedCommandMode = StorePreferences.getPaperFeedCommandMode(context),
+                speedMode = StorePreferences.getPrintSpeedMode(context),
+                includeUpiQr = StorePreferences.isPrintDynamicUpiQrEnabled(context),
+                customerRunningBalance = estSale.previousBalance.takeIf { it > 0.005 },
+                isEstimate = true
+            )
+            isPrintingEstimate = false
+            if (result.isSuccess) {
+                Toast.makeText(
+                    context,
+                    if (isBn) "✓ আনুমানিক বিল প্রিন্ট হয়েছে" else "✓ Estimate bill printed",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                showEstimatePrinterDisconnectedMessage(
+                    snapshot = snapshot,
+                    errorDetail = result.exceptionOrNull()?.message
+                )
+            }
+        }
+    }
+
+    val estimateBtPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val granted = results.values.all { it }
+        val pending = pendingEstimatePrintSnapshot
+        pendingEstimatePrintSnapshot = null
+        if (granted && pending != null) {
+            val savedAddress = StorePreferences.getDefaultPrinterAddress(context)
+            val paired = ThermalPrintingService.getPairedPrinters(context)
+            val matched = paired.firstOrNull {
+                savedAddress.isNotBlank() && it.address.equals(savedAddress, ignoreCase = true)
+            }
+            if (matched != null) {
+                executeEstimateThermalPrint(matched, pending)
+            } else {
+                showEstimatePrinterDisconnectedMessage(pending)
+            }
+        } else if (!granted) {
+            Toast.makeText(
+                context,
+                if (isBn) "ব্লুটুথ অনুমতি প্রয়োজন" else "Bluetooth permission is required to print",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    val onPrintEstimateAction: () -> Unit = onPrintEstimateActionLabel@{
+        if (isPrintingEstimate || isCompletingSale) return@onPrintEstimateActionLabel
+        if (cartItems.isEmpty()) return@onPrintEstimateActionLabel
+
+        // Build pure in-memory estimate snapshot: NEVER saves, updates stock, adds Khata,
+        // generates a bill number, or writes to Firestore.
+        val estTimestamp = System.currentTimeMillis()
+        val estItems = cartItems.map { cItem ->
+            SaleItem(
+                id = "",
+                saleId = "",
+                productId = cItem.product.id,
+                productNameEn = cItem.product.nameEn,
+                productNameBn = cItem.product.nameBn,
+                unitType = cItem.unitType,
+                quantity = cItem.quantity,
+                unitPrice = cItem.unitPrice,
+                costPrice = cItem.costPrice,
+                subtotal = BillDiscountCalculator.round2(cItem.subtotal),
+                totalCost = cItem.costPrice * cItem.quantity,
+                mrp = cItem.mrp,
+                variantBarcode = cItem.variantBarcode
+            )
+        }
+        val estNotes = if (isSplitMode) {
+            val splitCash = splitCashInput.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+            val splitUpi = splitUpiInput.toDoubleOrNull()?.coerceAtLeast(0.0) ?: 0.0
+            SplitPaymentLogic.encodeSplitNotes("", splitCash, splitUpi)
+        } else {
+            ""
+        }
+        val estPrevDue = if (selectedCustomer != null && selectedCustomerLiveDue > 0.005) {
+            selectedCustomerLiveDue
+        } else {
+            0.0
+        }
+        val estSale = Sale(
+            id = "",
+            datetime = estTimestamp,
+            totalAmount = rawSubtotal,
+            discount = calculatedDiscount,
+            discountType = if (calculatedDiscount > 0.0) activeDiscountType.storageKey else "",
+            discountValue = if (calculatedDiscount > 0.0) BillDiscountCalculator.round2(discountVal) else 0.0,
+            appliedCouponCode = if (effectiveCouponDiscount > 0.005) appliedCouponCode.trim() else "",
+            couponDiscountAmount = effectiveCouponDiscount,
+            loyaltyPointsRedeemed = if (effectiveLoyaltyDiscount > 0.005) redeemedLoyaltyPoints else 0.0,
+            loyaltyDiscountAmount = effectiveLoyaltyDiscount,
+            finalAmount = finalTotal,
+            paymentMode = selectedPaymentMode,
+            customerId = selectedCustomer?.id ?: "",
+            customerName = selectedCustomer?.name ?: "",
+            isHeld = false,
+            notes = estNotes,
+            receivedAmount = 0.0,
+            dueAmount = 0.0,
+            previousBalance = estPrevDue,
+            roundOffPaise = roundOffResult.deltaPaise
+        )
+        val snapshot = estSale to estItems
+
+        val savedAddress = StorePreferences.getDefaultPrinterAddress(context)
+        if (savedAddress.isBlank()) {
+            showEstimatePrinterDisconnectedMessage(snapshot)
+            return@onPrintEstimateActionLabel
+        }
+        if (!ThermalPrintingService.hasBluetoothPermission(context)) {
+            pendingEstimatePrintSnapshot = snapshot
+            estimateBtPermissionLauncher.launch(estimateBluetoothPermissions)
+            return@onPrintEstimateActionLabel
+        }
+        val paired = ThermalPrintingService.getPairedPrinters(context)
+        val matched = paired.firstOrNull { it.address.equals(savedAddress, ignoreCase = true) }
+        if (matched == null) {
+            showEstimatePrinterDisconnectedMessage(snapshot)
+        } else {
+            executeEstimateThermalPrint(matched, snapshot)
+        }
     }
 
     val appColors = MaterialTheme.appColors
@@ -1606,6 +1795,7 @@ fun PosScreen(
                 isTablet = isTablet,
                 isEmbeddedRightPane = isEmbeddedRightPane,
                 isCompletingSale = isCompletingSale,
+                isPrintingEstimate = isPrintingEstimate,
                 highlightCustomerError = highlightCustomerError ||
                     PosCreditSaleLogic.isCreditMissingCustomer(selectedPaymentMode, selectedCustomer),
                 onBackToProducts = { selectedPosTab = 0 },
@@ -1733,7 +1923,8 @@ fun PosScreen(
                         onHoldBillAction()
                     }
                 },
-                onCompleteSale = onCompleteSaleAction
+                onCompleteSale = onCompleteSaleAction,
+                onPrintEstimate = onPrintEstimateAction
             )
         }
 
@@ -3199,6 +3390,19 @@ fun PosScreen(
                 }
             },
             onDismissRequest = { completedSaleReceipt = null }
+        )
+    }
+
+    val activeEstimatePicker = estimatePrinterPickerData
+    if (activeEstimatePicker != null && activeEstimatePicker.second.isNotEmpty()) {
+        val (estSale, estItems) = activeEstimatePicker
+        BluetoothPrinterDialog(
+            sale = estSale,
+            items = estItems,
+            onDismissRequest = { estimatePrinterPickerData = null },
+            customerRunningBalance = estSale.previousBalance.takeIf { it > 0.005 },
+            initialIsBengali = StorePreferences.isReceiptBengali(context),
+            isEstimate = true
         )
     }
 
@@ -4727,6 +4931,7 @@ private fun PosCartView(
     isTablet: Boolean = false,
     isEmbeddedRightPane: Boolean = false,
     isCompletingSale: Boolean = false,
+    isPrintingEstimate: Boolean = false,
     highlightCustomerError: Boolean = false,
     onBackToProducts: () -> Unit,
     onScanBarcode: () -> Unit = {},
@@ -4749,7 +4954,8 @@ private fun PosCartView(
     onOpenCouponLoyalty: () -> Unit = {},
     onRepeatLastBill: () -> Unit = {},
     onHoldBill: () -> Unit,
-    onCompleteSale: () -> Unit
+    onCompleteSale: () -> Unit,
+    onPrintEstimate: () -> Unit = {}
 ) {
     val appColors = MaterialTheme.appColors
     val savingsBreakdown = remember(
@@ -4819,7 +5025,62 @@ private fun PosCartView(
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
+                val canPrintEstimate = cartItems.isNotEmpty() && !isPrintingEstimate && !isCompletingSale
+                Surface(
+                    onClick = onPrintEstimate,
+                    enabled = canPrintEstimate,
+                    shape = RoundedCornerShape(8.dp),
+                    color = if (canPrintEstimate) appColors.cardSurface else appColors.elevatedSurface.copy(alpha = 0.6f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (canPrintEstimate) MaterialTheme.colorScheme.primary else appColors.cardBorder
+                    ),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .testTag("pos_print_bill_button")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(
+                            horizontal = if (isEmbeddedRightPane) 10.dp else 8.dp,
+                            vertical = if (isTablet) 7.dp else 6.dp
+                        ),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        if (isPrintingEstimate) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Print,
+                                contentDescription = if (isBn) "বিল প্রিন্ট করুন" else "Print Bill",
+                                tint = if (canPrintEstimate) MaterialTheme.colorScheme.primary else appColors.textMuted,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        if (isEmbeddedRightPane) {
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = when {
+                                    isPrintingEstimate -> if (isBn) "প্রিন্ট..." else "Printing..."
+                                    isBn -> "প্রিন্ট বিল"
+                                    else -> "Print Bill"
+                                },
+                                color = if (canPrintEstimate) MaterialTheme.colorScheme.primary else appColors.textMuted,
+                                fontSize = if (isTablet) 13.sp else 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
                 if (cartItems.isNotEmpty()) {
+                    Spacer(modifier = Modifier.width(6.dp))
                     Surface(
                         shape = RoundedCornerShape(8.dp),
                         color = appColors.lightGoldTint,

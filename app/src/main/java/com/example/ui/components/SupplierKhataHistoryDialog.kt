@@ -102,6 +102,8 @@ import com.example.ui.theme.appColors
 import com.example.ui.theme.isTabletWidth
 import com.example.util.BillPhotoHelper
 import com.example.util.ClearedBillAllocation
+import com.example.util.KhataHistoryDisplayItem
+import com.example.util.KhataHistoryGroupingHelper
 import com.example.util.KhataStatementPartyType
 import com.example.util.SupplierContactHelper
 import com.example.util.SupplierKhataHelper
@@ -110,6 +112,7 @@ import com.example.utils.LedgerCalculator
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.abs
 
 /**
  * Full Supplier Khata & History Dialog:
@@ -242,6 +245,20 @@ fun SupplierKhataHistoryContent(
 
     val filteredLedgerEntries = remember(supplierEntries, selectedDateFilter) {
         SupplierKhataHelper.filterEntriesByDateRange(supplierEntries, selectedDateFilter)
+    }
+
+    val allLedgerDisplayItems = remember(supplierEntries, runningBalancesByEntryId) {
+        KhataHistoryGroupingHelper.buildDisplayItems(
+            sortedEntries = supplierEntries,
+            runningBalancesByEntryId = runningBalancesByEntryId
+        )
+    }
+
+    val filteredLedgerDisplayItems = remember(filteredLedgerEntries, runningBalancesByEntryId) {
+        KhataHistoryGroupingHelper.buildDisplayItems(
+            sortedEntries = filteredLedgerEntries,
+            runningBalancesByEntryId = runningBalancesByEntryId
+        )
     }
 
     val periodTotals = remember(filteredLedgerEntries) {
@@ -757,9 +774,9 @@ fun SupplierKhataHistoryContent(
                                         )
                                         Text(
                                             text = if (isBn) {
-                                                "লেনদেন খতিয়ান (${supplierEntries.size})"
+                                                "লেনদেন খতিয়ান (${allLedgerDisplayItems.size})"
                                             } else {
-                                                "Ledger History (${supplierEntries.size})"
+                                                "Ledger History (${allLedgerDisplayItems.size})"
                                             },
                                             fontWeight = FontWeight.Bold,
                                             fontSize = adaptiveBodySize(12.sp, 13.sp),
@@ -806,7 +823,7 @@ fun SupplierKhataHistoryContent(
             when (selectedTab) {
                 0 -> supplierLedgerHistoryTabItems(
                     supplier = supplier,
-                    entries = filteredLedgerEntries,
+                    displayItems = filteredLedgerDisplayItems,
                     supplierPurchases = supplierPurchases,
                     itemsByPurchaseId = itemsByPurchaseId,
                     productsById = productsById,
@@ -819,7 +836,6 @@ fun SupplierKhataHistoryContent(
                     onOpenBillPhotos = { photos, startIndex ->
                         fullScreenPhotoState = photos to startIndex
                     },
-                    runningBalancesByEntryId = runningBalancesByEntryId,
                     periodTotals = periodTotals,
                     selectedDateFilter = selectedDateFilter,
                     onSelectDateFilter = { selectedDateFilter = it },
@@ -827,6 +843,7 @@ fun SupplierKhataHistoryContent(
                     onSwitchToBillsTab = { selectedTab = 1 },
                     onEditLedgerEntryClick = onEditLedgerEntryClick,
                     onDeleteLedgerEntryClick = onDeleteLedgerEntryClick,
+                    onEditBillClick = onEditBillClick,
                     dateTimeFormatter = dateTimeFormatter,
                     isBn = isBn
                 )
@@ -887,7 +904,7 @@ fun SupplierKhataHistoryContent(
 
 private fun LazyListScope.supplierLedgerHistoryTabItems(
     supplier: Supplier,
-    entries: List<LedgerEntry>,
+    displayItems: List<KhataHistoryDisplayItem>,
     supplierPurchases: List<Purchase>,
     itemsByPurchaseId: Map<String, List<PurchaseItem>>,
     productsById: Map<String, Product>,
@@ -895,7 +912,6 @@ private fun LazyListScope.supplierLedgerHistoryTabItems(
     expandedEntryIds: Map<String, Boolean>,
     onToggleExpandEntry: (String) -> Unit,
     onOpenBillPhotos: (List<String>, Int) -> Unit,
-    runningBalancesByEntryId: Map<String, LedgerBalanceSnapshot>,
     periodTotals: com.example.util.SupplierPeriodTotals,
     selectedDateFilter: String,
     onSelectDateFilter: (String) -> Unit,
@@ -903,6 +919,7 @@ private fun LazyListScope.supplierLedgerHistoryTabItems(
     onSwitchToBillsTab: () -> Unit,
     onEditLedgerEntryClick: ((LedgerEntry) -> Unit)?,
     onDeleteLedgerEntryClick: ((LedgerEntry) -> Unit)?,
+    onEditBillClick: ((Purchase, List<PurchaseItem>) -> Unit)?,
     dateTimeFormatter: SimpleDateFormat,
     isBn: Boolean
 ) {
@@ -1037,7 +1054,7 @@ private fun LazyListScope.supplierLedgerHistoryTabItems(
         }
     }
 
-    if (entries.isEmpty()) {
+    if (displayItems.isEmpty()) {
         item(key = "supplier_ledger_empty") {
             val appColors = MaterialTheme.appColors
             Card(
@@ -1096,17 +1113,38 @@ private fun LazyListScope.supplierLedgerHistoryTabItems(
             }
         }
     } else {
-        items(entries, key = { "sup_ledger_${it.id}" }) { entry ->
-            val appColors = MaterialTheme.appColors
-            val isDueIncrease = SupplierKhataHelper.isSupplierDueIncrease(entry)
-            val isRefundEntry = SupplierKhataHelper.isSupplierRefundEntry(entry)
-            val refundPocketLabel = remember(entry.cashSource, isBn, isRefundEntry) {
-                if (isRefundEntry) SupplierKhataHelper.refundPocketLabel(entry.cashSource, isBn) else ""
-            }
-            val runningSnapshot = runningBalancesByEntryId[entry.id]
-            val formattedDate = remember(entry.datetime) {
-                dateTimeFormatter.format(Date(entry.datetime))
-            }
+        items(displayItems, key = { "sup_ledger_${it.itemKey}" }) { displayItem ->
+            when (displayItem) {
+                is KhataHistoryDisplayItem.PairedSupplierPurchaseBill -> {
+                    SupplierPairedPurchaseCard(
+                        item = displayItem,
+                        supplier = supplier,
+                        supplierPurchases = supplierPurchases,
+                        itemsByPurchaseId = itemsByPurchaseId,
+                        productsById = productsById,
+                        isExpanded = expandedEntryIds[displayItem.itemKey] == true,
+                        onToggleExpand = { onToggleExpandEntry(displayItem.itemKey) },
+                        onOpenBillPhotos = onOpenBillPhotos,
+                        onEditBillClick = onEditBillClick,
+                        onEditLedgerEntryClick = onEditLedgerEntryClick,
+                        onDeleteLedgerEntryClick = onDeleteLedgerEntryClick,
+                        dateTimeFormatter = dateTimeFormatter,
+                        isBn = isBn
+                    )
+                }
+
+                is KhataHistoryDisplayItem.SingleEntry -> {
+                    val entry = displayItem.entry
+                    val appColors = MaterialTheme.appColors
+                    val isDueIncrease = SupplierKhataHelper.isSupplierDueIncrease(entry)
+                    val isRefundEntry = SupplierKhataHelper.isSupplierRefundEntry(entry)
+                    val refundPocketLabel = remember(entry.cashSource, isBn, isRefundEntry) {
+                        if (isRefundEntry) SupplierKhataHelper.refundPocketLabel(entry.cashSource, isBn) else ""
+                    }
+                    val runningSnapshot = displayItem.balanceSnapshot
+                    val formattedDate = remember(entry.datetime) {
+                        dateTimeFormatter.format(Date(entry.datetime))
+                    }
             val linkedPurchase = remember(entry.id, entry.referenceId, entry.note, supplierPurchases) {
                 SupplierKhataHelper.findLinkedPurchaseForEntry(entry, supplierPurchases)
             }
@@ -1351,6 +1389,308 @@ private fun LazyListScope.supplierLedgerHistoryTabItems(
                                     )
                                 }
                             }
+                        }
+                    }
+                }
+            }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SupplierPairedPurchaseCard(
+    item: KhataHistoryDisplayItem.PairedSupplierPurchaseBill,
+    supplier: Supplier,
+    supplierPurchases: List<Purchase>,
+    itemsByPurchaseId: Map<String, List<PurchaseItem>>,
+    productsById: Map<String, Product>,
+    isExpanded: Boolean,
+    onToggleExpand: () -> Unit,
+    onOpenBillPhotos: (List<String>, Int) -> Unit,
+    onEditBillClick: ((Purchase, List<PurchaseItem>) -> Unit)?,
+    onEditLedgerEntryClick: ((LedgerEntry) -> Unit)?,
+    onDeleteLedgerEntryClick: ((LedgerEntry) -> Unit)?,
+    dateTimeFormatter: SimpleDateFormat,
+    isBn: Boolean
+) {
+    val appColors = MaterialTheme.appColors
+    val isSettledBill = abs(item.netDelta) < 0.005
+    val isNetPayableReduced = item.netDelta < -0.005
+    val linkedPurchase = remember(item.purchaseId, item.creditEntry.id, item.paymentEntry.id, supplierPurchases) {
+        SupplierKhataHelper.findLinkedPurchaseForEntry(item.creditEntry, supplierPurchases)
+            ?: SupplierKhataHelper.findLinkedPurchaseForEntry(item.paymentEntry, supplierPurchases)
+            ?: supplierPurchases.firstOrNull { it.id == item.purchaseId }
+    }
+    val linkedItems = linkedPurchase?.let { itemsByPurchaseId[it.id].orEmpty() }.orEmpty()
+    val formattedDate = remember(item.datetime) {
+        dateTimeFormatter.format(Date(item.datetime))
+    }
+    val accentColor = if (isSettledBill || isNetPayableReduced) appColors.successGreen else appColors.accentMaroon
+    val iconBg = if (isSettledBill || isNetPayableReduced) appColors.lightGreenTint else appColors.lightRedTint
+    val titleText = when {
+        isSettledBill -> if (isBn) "ক্রয় বিল (পরিশোধিত)" else "Purchase Bill (Paid)"
+        isNetPayableReduced -> if (isBn) "ক্রয় বিল ও পরিশোধ" else "Purchase Bill & Payment"
+        else -> if (isBn) "ক্রয় বিল (আংশিক জমা)" else "Purchase Bill (Partial)"
+    }
+    val amountText = when {
+        isSettledBill -> "₹${LedgerCalculator.formatMoney(item.billTotal)}"
+        isNetPayableReduced -> "-₹${LedgerCalculator.formatMoney(abs(item.netDelta))}"
+        else -> "+₹${LedgerCalculator.formatMoney(item.netDelta)}"
+    }
+    val amountSubtext = when {
+        isSettledBill -> if (isBn) "পুরো পরিশোধ" else "Paid in full"
+        isNetPayableReduced -> if (isBn) "বাকি কমেছে" else "Payable reduced"
+        else -> if (isBn) "বাকি যোগ" else "Due added"
+    }
+    val summaryLine = if (isBn) {
+        "${item.invoiceLabel} • বিল ₹${LedgerCalculator.formatMoney(item.billTotal)} • জমা ₹${LedgerCalculator.formatMoney(item.paidAmount)} (${item.paidViaLabel})"
+    } else {
+        "${item.invoiceLabel} • Bill ₹${LedgerCalculator.formatMoney(item.billTotal)} • Paid ₹${LedgerCalculator.formatMoney(item.paidAmount)} via ${item.paidViaLabel}"
+    }
+    val hasProofPhoto = item.paymentEntry.proofPhotoUri.isNotBlank() || item.creditEntry.proofPhotoUri.isNotBlank()
+    val proofPhotoUri = item.paymentEntry.proofPhotoUri.ifBlank { item.creditEntry.proofPhotoUri }
+
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 4.dp)
+            .testTag("supplier_paired_bill_card_${item.purchaseId}"),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = appColors.cardSurface),
+        border = BorderStroke(
+            width = if (isExpanded) 1.5.dp else 1.dp,
+            color = if (isExpanded) appColors.navyPrimary.copy(alpha = 0.45f) else appColors.cardBorder
+        )
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleExpand)
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                    .testTag("supplier_paired_bill_row_${item.purchaseId}"),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = iconBg,
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Default.ShoppingCart,
+                                    contentDescription = null,
+                                    tint = accentColor,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(10.dp))
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = titleText,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = adaptiveBodySize(13.sp, 14.sp),
+                                color = appColors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = summaryLine,
+                                fontSize = 11.sp,
+                                color = appColors.textSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (!isExpanded && hasProofPhoto) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                LedgerProofPhotoBadge(
+                                    proofPhotoUri = proofPhotoUri,
+                                    isBn = isBn,
+                                    testTag = "supplier_paired_bill_proof_${item.purchaseId}"
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(10.dp))
+
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text(
+                            text = amountText,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = adaptiveBodySize(14.sp, 15.sp),
+                            maxLines = 1,
+                            softWrap = false,
+                            color = accentColor
+                        )
+                        Text(
+                            text = amountSubtext,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            color = accentColor
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 44.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = formattedDate,
+                            fontSize = 10.sp,
+                            color = appColors.textMuted
+                        )
+                        Text(
+                            text = if (isExpanded) {
+                                if (isBn) "বিবরণ ▴" else "Details ▴"
+                            } else {
+                                if (isBn) "বিবরণ ▾" else "Details ▾"
+                            },
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (linkedPurchase != null || hasProofPhoto) appColors.infoAccent else appColors.textMuted,
+                            modifier = Modifier.testTag("supplier_paired_bill_details_hint_${item.purchaseId}")
+                        )
+                    }
+
+                    item.balanceSnapshot?.let { snapshot ->
+                        val beforeText = SupplierKhataHelper.formatSupplierBalanceDisplay(snapshot.balanceBefore)
+                        val afterText = SupplierKhataHelper.formatSupplierBalanceDisplay(snapshot.balanceAfter)
+                        Text(
+                            text = if (isBn) {
+                                "ব্যালেন্স: $beforeText → $afterText"
+                            } else {
+                                "Bal: $beforeText → $afterText"
+                            },
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            color = appColors.textSecondary
+                        )
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = isExpanded) {
+                SupplierLedgerExpandedDetails(
+                    entry = item.paymentEntry,
+                    isDueIncrease = item.netDelta > 0.005,
+                    supplier = supplier,
+                    linkedPurchase = linkedPurchase,
+                    billItems = linkedItems,
+                    productsById = productsById,
+                    runningSnapshot = item.balanceSnapshot,
+                    clearedBills = emptyList(),
+                    dateTimeFormatter = dateTimeFormatter,
+                    isBn = isBn,
+                    onOpenBillPhotos = onOpenBillPhotos
+                )
+            }
+
+            val canEditBill = linkedPurchase != null && onEditBillClick != null
+            if (canEditBill || onEditLedgerEntryClick != null || onDeleteLedgerEntryClick != null) {
+                HorizontalDivider(
+                    color = appColors.cardBorder.copy(alpha = 0.65f),
+                    modifier = Modifier.padding(horizontal = 12.dp)
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (canEditBill) {
+                        TextButton(
+                            onClick = { onEditBillClick?.invoke(linkedPurchase!!, linkedItems) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("supplier_paired_bill_edit_${item.purchaseId}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Edit,
+                                contentDescription = if (isBn) "বিল সম্পাদনা" else "Edit Bill",
+                                tint = appColors.primaryButtonBg,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (isBn) "বিল সম্পাদনা" else "Edit Bill",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = appColors.primaryButtonBg
+                            )
+                        }
+                    } else if (onEditLedgerEntryClick != null) {
+                        TextButton(
+                            onClick = { onEditLedgerEntryClick(item.paymentEntry) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("supplier_paired_bill_edit_pay_${item.purchaseId}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Edit,
+                                contentDescription = if (isBn) "সম্পাদনা" else "Edit Payment",
+                                tint = appColors.primaryButtonBg,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (isBn) "সম্পাদনা" else "Edit",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = appColors.primaryButtonBg
+                            )
+                        }
+                    }
+                    if (onDeleteLedgerEntryClick != null) {
+                        TextButton(
+                            onClick = { onDeleteLedgerEntryClick(item.paymentEntry) },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("supplier_paired_bill_delete_${item.purchaseId}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Delete,
+                                contentDescription = if (isBn) "পেমেন্ট মুছুন" else "Delete Payment",
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (isBn) "মুছে ফেলুন" else "Delete",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.error
+                            )
                         }
                     }
                 }

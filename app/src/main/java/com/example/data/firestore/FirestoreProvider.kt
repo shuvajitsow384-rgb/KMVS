@@ -34,7 +34,7 @@ object FirestoreProvider {
     fun formatDatabaseBadgeLabel(databaseId: String, isBn: Boolean = false): String {
         val clean = normalizeDatabaseId(databaseId)
         if (clean == DEFAULT_DATABASE_ID) {
-            return if (isBn) "(default) • Spark" else "(default) • Spark"
+            return if (isBn) "(default) • Cloud" else "(default) • Cloud"
         }
         val shortSuffix = if (clean.length > 10) "…${clean.takeLast(7)}" else clean
         return if (isBn) {

@@ -255,10 +255,19 @@ fun CustomerLedgerPaneContent(
     val customerEntries = remember(allLedgerEntries, customer.id) {
         LedgerCalculator.sortForDisplayDescending(
             allLedgerEntries.filter {
-                it.partyId == customer.id &&
+                !it.isDeleted &&
+                    it.partyId == customer.id &&
                     (it.partyType.equals("CUSTOMER", ignoreCase = true) || it.partyType.isBlank())
             }
         )
+    }
+
+    // Live balance derived from active ledger entries (falls back to rounded stored balance only when none exist)
+    val liveCustomerBalance = remember(customer, allLedgerEntries) {
+        LedgerCalculator.computeLiveCustomerBalance(customer, allLedgerEntries)
+    }
+    val liveCustomer = remember(customer, liveCustomerBalance) {
+        if (customer.balance == liveCustomerBalance) customer else customer.copy(balance = liveCustomerBalance)
     }
 
     // Always compute running balances over the full unfiltered ledger so filtered views stay accurate
@@ -428,15 +437,15 @@ fun CustomerLedgerPaneContent(
                                             .background(appColors.successGreen.copy(alpha = 0.14f))
                                             .clickable {
                                                 if (onSendWhatsAppReminder != null) {
-                                                    onSendWhatsAppReminder(customer)
+                                                    onSendWhatsAppReminder(liveCustomer)
                                                 } else {
                                                     val event = com.example.util.CustomerNotificationService.buildEventForKhataEntry(
                                                         context = context,
                                                         type = com.example.util.CustomerNotificationEventType.BALANCE_REMINDER,
-                                                        customer = customer,
+                                                        customer = liveCustomer,
                                                         amount = 0.0,
-                                                        previousDue = customer.balance,
-                                                        newTotalDue = customer.balance
+                                                        previousDue = liveCustomerBalance,
+                                                        newTotalDue = liveCustomerBalance
                                                     )
                                                     com.example.util.CustomerNotificationService.send(
                                                         context = context,
@@ -499,7 +508,7 @@ fun CustomerLedgerPaneContent(
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(14.dp),
                             colors = CardDefaults.cardColors(
-                                containerColor = if (customer.balance > 0.01) {
+                                containerColor = if (liveCustomerBalance > 0.01) {
                                     appColors.lightRedTint.copy(alpha = 0.65f)
                                 } else {
                                     appColors.lightGreenTint.copy(alpha = 0.65f)
@@ -507,7 +516,7 @@ fun CustomerLedgerPaneContent(
                             ),
                             border = BorderStroke(
                                 1.dp,
-                                if (customer.balance > 0.01) {
+                                if (liveCustomerBalance > 0.01) {
                                     appColors.dangerAccent.copy(alpha = 0.25f)
                                 } else {
                                     appColors.successGreen.copy(alpha = 0.25f)
@@ -533,11 +542,11 @@ fun CustomerLedgerPaneContent(
                                             color = appColors.textSecondary
                                         )
                                         Text(
-                                            text = "₹${String.format(Locale.US, "%.2f", customer.balance)}",
+                                            text = "₹${String.format(Locale.US, "%.2f", liveCustomerBalance)}",
                                             fontSize = adaptiveBodySize(19.sp, 22.sp),
                                             fontWeight = FontWeight.ExtraBold,
                                             maxLines = 1,
-                                            color = if (customer.balance > 0.01) appColors.dangerAccent else appColors.successGreen
+                                            color = if (liveCustomerBalance > 0.01) appColors.dangerAccent else appColors.successGreen
                                         )
                                     }
 
@@ -567,8 +576,8 @@ fun CustomerLedgerPaneContent(
                                             .minimumInteractiveComponentSize()
                                             .clip(RoundedCornerShape(8.dp))
                                             .clickable {
-                                                onShareKhataLink?.invoke(customer)
-                                                    ?: KhataUtils.shareKhataLink(context, customer, isBn)
+                                                onShareKhataLink?.invoke(liveCustomer)
+                                                    ?: KhataUtils.shareKhataLink(context, liveCustomer, isBn)
                                             }
                                             .testTag("dialog_share_khata_link")
                                     ) {
@@ -623,15 +632,15 @@ fun CustomerLedgerPaneContent(
                                             .clip(RoundedCornerShape(8.dp))
                                             .clickable {
                                                 if (onSendSmsReminder != null) {
-                                                    onSendSmsReminder(customer)
+                                                    onSendSmsReminder(liveCustomer)
                                                 } else {
                                                     val event = com.example.util.CustomerNotificationService.buildEventForKhataEntry(
                                                         context = context,
                                                         type = com.example.util.CustomerNotificationEventType.BALANCE_REMINDER,
-                                                        customer = customer,
+                                                        customer = liveCustomer,
                                                         amount = 0.0,
-                                                        previousDue = customer.balance,
-                                                        newTotalDue = customer.balance
+                                                        previousDue = liveCustomerBalance,
+                                                        newTotalDue = liveCustomerBalance
                                                     )
                                                     com.example.util.CustomerNotificationService.send(
                                                         context = context,
@@ -663,15 +672,15 @@ fun CustomerLedgerPaneContent(
                                             .clip(RoundedCornerShape(8.dp))
                                             .clickable {
                                                 if (onSendWhatsAppReminder != null) {
-                                                    onSendWhatsAppReminder(customer)
+                                                    onSendWhatsAppReminder(liveCustomer)
                                                 } else {
                                                     val event = com.example.util.CustomerNotificationService.buildEventForKhataEntry(
                                                         context = context,
                                                         type = com.example.util.CustomerNotificationEventType.BALANCE_REMINDER,
-                                                        customer = customer,
+                                                        customer = liveCustomer,
                                                         amount = 0.0,
-                                                        previousDue = customer.balance,
-                                                        newTotalDue = customer.balance
+                                                        previousDue = liveCustomerBalance,
+                                                        newTotalDue = liveCustomerBalance
                                                     )
                                                     com.example.util.CustomerNotificationService.send(
                                                         context = context,
@@ -1080,8 +1089,8 @@ fun CustomerLedgerPaneContent(
                                                                         com.example.util.CustomerNotificationService.retryFailedSms(
                                                                             context = context,
                                                                             entry = entry,
-                                                                            customer = customer,
-                                                                            currentTotalDueOverride = customer.balance,
+                                                                            customer = liveCustomer,
+                                                                            currentTotalDueOverride = liveCustomerBalance,
                                                                             isBn = isBn
                                                                         )
                                                                     }
@@ -1669,7 +1678,7 @@ fun CustomerLedgerPaneContent(
             if (showPaymentDialog) {
                 CustomPaymentAndKhataDialog(
                     partyName = customer.name,
-                    currentDueBalance = customer.balance,
+                    currentDueBalance = liveCustomerBalance,
                     isSupplier = false,
                     drawerAvailable = drawerAvailable,
                     reserveAvailable = reserveAvailable,
@@ -1809,13 +1818,6 @@ fun CustomerLedgerPaneContent(
             }
 
             if (showPrintStatementDialog) {
-                val liveCustomerBalance = remember(customer.id, customer.balance, customerEntries, allLedgerEntries) {
-                    if (customerEntries.isNotEmpty()) {
-                        LedgerCalculator.calculateCustomerBalance(customer.id, allLedgerEntries)
-                    } else {
-                        customer.balance
-                    }
-                }
                 KhataStatementPrintDialog(
                     partyType = KhataStatementPartyType.CUSTOMER,
                     partyId = customer.id,

@@ -57,6 +57,7 @@ object KhataHistoryGroupingHelper {
             ref.isNotEmpty() &&
             !ref.equals("OPENING", ignoreCase = true) &&
             !ref.startsWith("SUP_PAY_", ignoreCase = true) &&
+            !ref.startsWith("SUP_REF_", ignoreCase = true) &&
             !ref.startsWith("CUST_PAY_", ignoreCase = true)
         ) {
             return ref

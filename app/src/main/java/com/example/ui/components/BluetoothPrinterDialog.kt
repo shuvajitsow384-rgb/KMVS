@@ -95,7 +95,8 @@ fun BluetoothPrinterDialog(
     items: List<SaleItem>,
     onDismissRequest: () -> Unit,
     customerRunningBalance: Double? = null,
-    initialIsBengali: Boolean? = null
+    initialIsBengali: Boolean? = null,
+    isEstimate: Boolean = false
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -266,7 +267,12 @@ fun BluetoothPrinterDialog(
                                     fontWeight = FontWeight.Bold
                                 )
                                 Text(
-                                    text = if (isAppBn) "ESC/POS রসিদ মুদ্রণ" else "ESC/POS Receipt Printing",
+                                    text = when {
+                                        isEstimate && isAppBn -> "আনুমানিক বিল প্রিন্ট (অপরিশোধিত)"
+                                        isEstimate -> "Estimate Slip Printing (Not Paid)"
+                                        isAppBn -> "ESC/POS রসিদ মুদ্রণ"
+                                        else -> "ESC/POS Receipt Printing"
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -750,12 +756,18 @@ fun BluetoothPrinterDialog(
                                     feedCommandMode = feedCommandMode,
                                     speedMode = printSpeedMode,
                                     includeUpiQr = includeDynamicUpiQr,
-                                    customerRunningBalance = customerRunningBalance
+                                    customerRunningBalance = customerRunningBalance,
+                                    isEstimate = isEstimate
                                 )
                                 isPrinting = false
                                 if (result.isSuccess) {
                                     isSuccess = true
-                                    printStatusMessage = if (isAppBn) "✓ সফলভাবে প্রিন্ট হয়েছে!" else "✓ Receipt printed successfully!"
+                                    printStatusMessage = when {
+                                        isEstimate && isAppBn -> "✓ আনুমানিক বিল প্রিন্ট হয়েছে!"
+                                        isEstimate -> "✓ Estimate bill printed!"
+                                        isAppBn -> "✓ সফলভাবে প্রিন্ট হয়েছে!"
+                                        else -> "✓ Receipt printed successfully!"
+                                    }
                                 } else {
                                     isSuccess = false
                                     val errMsg = result.exceptionOrNull()?.message ?: "Connection failed"
@@ -852,25 +864,27 @@ fun BluetoothPrinterDialog(
                             )
                         }
 
-                        OutlinedButton(
-                            onClick = {
-                                ReceiptPrinter.printReceipt(
-                                    context = context,
-                                    sale = sale,
-                                    items = items,
-                                    isBengali = isBengaliPrint,
-                                    customerRunningBalance = customerRunningBalance
-                                )
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .heightIn(min = 48.dp)
-                                .testTag("system_print_fallback_button"),
-                            shape = RoundedCornerShape(12.dp)
-                        ) {
-                            Icon(imageVector = Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (isAppBn) "PDF / সিস্টেম প্রিন্ট" else "PDF / Print", fontSize = adaptiveBodySize(12.sp))
+                        if (!isEstimate) {
+                            OutlinedButton(
+                                onClick = {
+                                    ReceiptPrinter.printReceipt(
+                                        context = context,
+                                        sale = sale,
+                                        items = items,
+                                        isBengali = isBengaliPrint,
+                                        customerRunningBalance = customerRunningBalance
+                                    )
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 48.dp)
+                                    .testTag("system_print_fallback_button"),
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(imageVector = Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(if (isAppBn) "PDF / সিস্টেম প্রিন্ট" else "PDF / Print", fontSize = adaptiveBodySize(12.sp))
+                            }
                         }
                     }
                 }

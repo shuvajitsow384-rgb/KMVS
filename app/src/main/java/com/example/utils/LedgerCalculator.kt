@@ -202,18 +202,150 @@ object LedgerCalculator {
     }
 
     /**
+     * Calculates the exact live customer credit balance by replaying the provided customer
+     * ledger entries (ignoring soft-deleted entries) using 2-decimal BigDecimal arithmetic.
+     */
+    fun calculateCustomerBalanceForEntries(entries: List<LedgerEntry>): Double {
+        var balance = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP)
+        val activeEntries = entries.filter { !it.isDeleted }
+        for (entry in sortChronological(activeEntries)) {
+            balance = balance.add(toMoneyBigDecimal(customerEntryDelta(entry))).setScale(2, RoundingMode.HALF_UP)
+        }
+        return roundMoney(balance.toDouble())
+    }
+
+    /**
+     * Returns true if [entry] is an active (non-deleted) customer ledger entry belonging to [customer],
+     * matching by customer ID or blank-ID case-insensitive name fallback.
+     */
+    fun matchesCustomerLedgerEntry(customer: Customer, entry: LedgerEntry): Boolean {
+        if (entry.isDeleted) return false
+        val isCustomerParty = entry.partyType.equals("CUSTOMER", ignoreCase = true) || entry.partyType.isBlank()
+        if (!isCustomerParty) return false
+        if (customer.id.isNotBlank() && entry.partyId == customer.id) return true
+        val cleanName = customer.name.trim()
+        return entry.partyId.isBlank() &&
+            cleanName.isNotEmpty() &&
+            entry.partyName.trim().equals(cleanName, ignoreCase = true)
+    }
+
+    /**
+     * Single source of truth for a customer's live balance across cards, dialogs, summaries,
+     * aging, counts, and cloud self-repair. Computes from active (non-deleted) ledger entries
+     * matching this customer, falling back to the rounded stored balance only when no active
+     * ledger entries exist.
+     */
+    fun computeLiveCustomerBalance(
+        customer: Customer,
+        allLedgerEntries: List<LedgerEntry>
+    ): Double {
+        val matchedEntries = allLedgerEntries.filter { matchesCustomerLedgerEntry(customer, it) }
+        return if (matchedEntries.isNotEmpty()) {
+            calculateCustomerBalanceForEntries(matchedEntries)
+        } else {
+            roundMoney(customer.balance)
+        }
+    }
+
+    /**
+     * Computes live balances for all customers in a single pass over [allLedgerEntries]
+     * using the exact same matching and replay rules as [computeLiveCustomerBalance].
+     */
+    fun computeLiveCustomerBalances(
+        customers: List<Customer>,
+        allLedgerEntries: List<LedgerEntry>
+    ): Map<String, Double> {
+        val byPartyId = HashMap<String, MutableList<LedgerEntry>>()
+        val byBlankIdName = HashMap<String, MutableList<LedgerEntry>>()
+        for (entry in allLedgerEntries) {
+            if (entry.isDeleted) continue
+            val isCustomerParty = entry.partyType.equals("CUSTOMER", ignoreCase = true) || entry.partyType.isBlank()
+            if (!isCustomerParty) continue
+            if (entry.partyId.isNotBlank()) {
+                byPartyId.getOrPut(entry.partyId) { mutableListOf() }.add(entry)
+            } else {
+                val cleanName = entry.partyName.trim().lowercase(Locale.US)
+                if (cleanName.isNotEmpty()) {
+                    byBlankIdName.getOrPut(cleanName) { mutableListOf() }.add(entry)
+                }
+            }
+        }
+        return customers.associate { customer ->
+            val idEntries = if (customer.id.isNotBlank()) byPartyId[customer.id].orEmpty() else emptyList()
+            val nameEntries = byBlankIdName[customer.name.trim().lowercase(Locale.US)].orEmpty()
+            val matchedEntries = when {
+                idEntries.isEmpty() -> nameEntries
+                nameEntries.isEmpty() -> idEntries
+                else -> idEntries + nameEntries
+            }
+            val balance = if (matchedEntries.isNotEmpty()) {
+                calculateCustomerBalanceForEntries(matchedEntries)
+            } else {
+                roundMoney(customer.balance)
+            }
+            customer.id to balance
+        }
+    }
+
+    /**
+     * Returns copies of customers that have at least one active ledger entry AND whose stored
+     * balance differs from the live ledger balance by more than [tolerance].
+     * Zero-entry customers are never flagged so empty/unseeded history cannot wipe balances.
+     */
+    fun findDriftedCustomerBalances(
+        customers: List<Customer>,
+        allLedgerEntries: List<LedgerEntry>,
+        tolerance: Double = 0.01
+    ): List<Customer> {
+        val byPartyId = HashMap<String, MutableList<LedgerEntry>>()
+        val byBlankIdName = HashMap<String, MutableList<LedgerEntry>>()
+        for (entry in allLedgerEntries) {
+            if (entry.isDeleted) continue
+            val isCustomerParty = entry.partyType.equals("CUSTOMER", ignoreCase = true) || entry.partyType.isBlank()
+            if (!isCustomerParty) continue
+            if (entry.partyId.isNotBlank()) {
+                byPartyId.getOrPut(entry.partyId) { mutableListOf() }.add(entry)
+            } else {
+                val cleanName = entry.partyName.trim().lowercase(Locale.US)
+                if (cleanName.isNotEmpty()) {
+                    byBlankIdName.getOrPut(cleanName) { mutableListOf() }.add(entry)
+                }
+            }
+        }
+        val drifted = mutableListOf<Customer>()
+        for (customer in customers) {
+            if (customer.isDeleted || customer.id.isBlank()) continue
+            val idEntries = byPartyId[customer.id].orEmpty()
+            val nameEntries = byBlankIdName[customer.name.trim().lowercase(Locale.US)].orEmpty()
+            val matchedEntries = when {
+                idEntries.isEmpty() -> nameEntries
+                nameEntries.isEmpty() -> idEntries
+                else -> idEntries + nameEntries
+            }
+            if (matchedEntries.isEmpty()) continue
+            val liveBalance = calculateCustomerBalanceForEntries(matchedEntries)
+            val storedBalance = roundMoney(customer.balance)
+            val drift = toMoneyBigDecimal(liveBalance)
+                .subtract(toMoneyBigDecimal(storedBalance))
+                .abs()
+            if (drift.compareTo(toMoneyBigDecimal(tolerance)) > 0) {
+                drifted.add(customer.copy(balance = liveBalance))
+            }
+        }
+        return drifted
+    }
+
+    /**
      * Calculates the exact live customer credit balance by replaying the FULL ledger history
      * using 2-decimal BigDecimal arithmetic.
      */
     fun calculateCustomerBalance(customerId: String, ledgerEntries: List<LedgerEntry>): Double {
         val entries = ledgerEntries.filter {
-            it.partyId == customerId && (it.partyType.equals("CUSTOMER", ignoreCase = true) || it.partyType.isBlank())
+            !it.isDeleted &&
+                it.partyId == customerId &&
+                (it.partyType.equals("CUSTOMER", ignoreCase = true) || it.partyType.isBlank())
         }
-        var balance = BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP)
-        for (entry in sortChronological(entries)) {
-            balance = balance.add(toMoneyBigDecimal(customerEntryDelta(entry))).setScale(2, RoundingMode.HALF_UP)
-        }
-        return roundMoney(balance.toDouble())
+        return calculateCustomerBalanceForEntries(entries)
     }
 
     /**
@@ -222,6 +354,7 @@ object LedgerCalculator {
     fun calculateAllCustomerBalances(ledgerEntries: List<LedgerEntry>): Map<String, Double> {
         val totals = LinkedHashMap<String, BigDecimal>()
         for (entry in ledgerEntries) {
+            if (entry.isDeleted) continue
             val isCustomer = entry.partyType.equals("CUSTOMER", ignoreCase = true) || entry.partyType.isBlank()
             if (!isCustomer || entry.partyId.isBlank()) continue
             val current = totals[entry.partyId] ?: BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP)
@@ -240,7 +373,9 @@ object LedgerCalculator {
     ): Map<String, LedgerBalanceSnapshot> {
         val chronological = sortChronological(
             ledgerEntries.filter {
-                it.partyId == customerId && (it.partyType.equals("CUSTOMER", ignoreCase = true) || it.partyType.isBlank())
+                !it.isDeleted &&
+                    it.partyId == customerId &&
+                    (it.partyType.equals("CUSTOMER", ignoreCase = true) || it.partyType.isBlank())
             }
         )
 
@@ -321,13 +456,14 @@ object LedgerCalculator {
     fun calculateAllPartyRunningBalances(
         ledgerEntries: List<LedgerEntry>
     ): Map<String, LedgerBalanceSnapshot> {
-        val groupedByParty = ledgerEntries.groupBy { entry ->
+        val activeEntries = ledgerEntries.filter { !it.isDeleted }
+        val groupedByParty = activeEntries.groupBy { entry ->
             val isSupplier = entry.partyType.equals("SUPPLIER", ignoreCase = true)
             val partyKey = entry.partyId.ifBlank { entry.partyName.trim().lowercase(Locale.US) }
             isSupplier to partyKey
         }
 
-        val snapshots = LinkedHashMap<String, LedgerBalanceSnapshot>(ledgerEntries.size)
+        val snapshots = LinkedHashMap<String, LedgerBalanceSnapshot>(activeEntries.size)
         for ((partyDescriptor, partyEntries) in groupedByParty) {
             val isSupplier = partyDescriptor.first
             val chronological = sortChronological(partyEntries)

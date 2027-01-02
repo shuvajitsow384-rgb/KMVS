@@ -533,6 +533,15 @@ object BengaliReceiptTranslator {
     fun thermalPaymentModeLabel(isBengali: Boolean): String =
         if (isBengali) "পেমেন্ট মাধ্যম" else "Payment Mode"
 
+    fun thermalEstimateBanner(isBengali: Boolean): String =
+        if (isBengali) "আনুমানিক বিল - টাকা পাওয়া হয়নি" else "ESTIMATE - NOT PAID"
+
+    fun thermalThisBillTotalLabel(isBengali: Boolean): String =
+        if (isBengali) "এই বিলের মোট" else "THIS BILL TOTAL"
+
+    fun thermalTotalPayableLabel(isBengali: Boolean): String =
+        if (isBengali) "মোট প্রদেয়" else "TOTAL PAYABLE"
+
     fun couponDiscountLabel(couponCode: String, isBengali: Boolean): String {
         val codeSuffix = if (couponCode.isNotBlank()) " ($couponCode)" else ""
         return if (isBengali) "কুপন ছাড়$codeSuffix:" else "Coupon$codeSuffix:"

@@ -202,6 +202,7 @@ data class PendingSyncPayload(
     val heldBillsWithItems: List<Pair<Sale, List<SaleItem>>> = emptyList(),
     val expenses: List<Expense> = emptyList(),
     val ledgerEntries: List<LedgerEntry> = emptyList(),
+    val ledgerMirrorDetailsByEntryId: Map<String, com.example.util.KhataMirrorDetails> = emptyMap(),
     val stockOuts: List<StockOutEntry> = emptyList(),
     val suppliers: List<Supplier> = emptyList(),
     val purchasesWithItems: List<Pair<Purchase, List<PurchaseItem>>> = emptyList(),
@@ -376,8 +377,15 @@ class FirestoreManager private constructor(private val appContext: Context) {
         entry: LedgerEntry,
         mirrorDetails: com.example.util.KhataMirrorDetails? = null
     ): Map<String, Any?> {
+        val base = ledgerEntryToMap(entry).toMutableMap()
+        if (entry.partyType.isBlank()) {
+            base["partyType"] = "CUSTOMER"
+        }
         val extra = mirrorDetails?.takeIf { it.hasAnyDetail }?.toFirestoreFieldsMap().orEmpty()
-        return if (extra.isEmpty()) ledgerEntryToMap(entry) else ledgerEntryToMap(entry) + extra
+        if (extra.isNotEmpty()) {
+            base.putAll(extra)
+        }
+        return base
     }
 
     private fun buildPrivateKhataEntryPair(
@@ -1015,6 +1023,121 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 }
             }
         awaitClose { registration.remove() }
+    }
+
+    /**
+     * Real-time incremental listener for supplier purchases (including embedded line items)
+     * scoped to documents updated after [afterUpdatedAtMs] to minimize Firestore read quota.
+     */
+    fun streamPurchasesWithItemsIncremental(
+        afterUpdatedAtMs: Long,
+        restartReason: ListenerRestartReason = ListenerRestartReason.APP_START
+    ): Flow<RemoteSnapshot<IncrementalPurchasesBatch>> = callbackFlow {
+        val firestore = db ?: run { close(); return@callbackFlow }
+        var hasServerSnapshot = false
+        FirestoreReadTelemetry.recordListenerRestart(appContext, "purchases", restartReason)
+        val query = firestore.collection("purchases")
+            .whereGreaterThan("updatedAt", afterUpdatedAtMs)
+        val registration = query
+            .addSnapshotListener(snapshotExecutor, MetadataChanges.EXCLUDE) { snapshot, error ->
+                if (error != null) {
+                    if (handleListenerError("Purchases", error)) {
+                        close()
+                        return@addSnapshotListener
+                    }
+                    DataSyncManager.recordError(
+                        errorMsg = error.message ?: "Purchases incremental snapshot error",
+                        details = error.stackTraceToString(),
+                        error = error,
+                        collectionName = "purchases",
+                        operation = "snapshot_listener"
+                    )
+                    return@addSnapshotListener
+                }
+                if (snapshot != null) {
+                    hasServerSnapshot = recordStreamSnapshot("purchases", snapshot, hasServerSnapshot)
+                    val purchasesList = mutableListOf<Purchase>()
+                    val embeddedItems = mutableListOf<PurchaseItem>()
+                    val observedUpdatedAtMs = ArrayList<Long>(snapshot.documents.size)
+                    var maxUpdatedAtMs = 0L
+                    for (doc in snapshot.documents) {
+                        val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
+                        if (updatedAt > 0L) {
+                            observedUpdatedAtMs.add(updatedAt)
+                            if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                        }
+                        val purchase = docToPurchase(doc) ?: continue
+                        purchasesList.add(purchase)
+                        embeddedItems.addAll(
+                            FirestoreDocMappers.extractEmbeddedPurchaseItems(doc, purchase.id)
+                        )
+                    }
+                    trySend(
+                        RemoteSnapshot(
+                            IncrementalPurchasesBatch(
+                                activePurchases = purchasesList,
+                                embeddedItems = embeddedItems,
+                                maxUpdatedAtMs = maxUpdatedAtMs,
+                                observedUpdatedAtMs = observedUpdatedAtMs
+                            ),
+                            snapshot.metadata.isFromCache
+                        )
+                    )
+                }
+            }
+        awaitClose { registration.remove() }
+    }
+
+    /**
+     * Fetches specific supplier purchase bills (and their embedded line items) directly from
+     * the server in small chunks without re-reading the entire purchases collection.
+     */
+    suspend fun fetchPurchasesWithItemsByIds(
+        purchaseIds: List<String>
+    ): Result<IncrementalPurchasesBatch> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
+        val cleanIds = purchaseIds.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+        if (cleanIds.isEmpty()) {
+            return Result.success(IncrementalPurchasesBatch(emptyList(), emptyList()))
+        }
+        return try {
+            ensureNetworkEnabled()
+            val purchasesList = mutableListOf<Purchase>()
+            val embeddedItems = mutableListOf<PurchaseItem>()
+            val observedUpdatedAtMs = mutableListOf<Long>()
+            var maxUpdatedAtMs = 0L
+            for (chunk in cleanIds.chunked(10)) {
+                val snap = firestore.collection("purchases")
+                    .whereIn(com.google.firebase.firestore.FieldPath.documentId(), chunk)
+                    .getQueryTracked(appContext, "purchases", Source.SERVER)
+                for (doc in snap.documents) {
+                    val updatedAt = FirestoreDocMappers.extractUpdatedAtMillis(doc)
+                    if (updatedAt > 0L) {
+                        observedUpdatedAtMs.add(updatedAt)
+                        if (updatedAt > maxUpdatedAtMs) maxUpdatedAtMs = updatedAt
+                    }
+                    val purchase = docToPurchase(doc) ?: continue
+                    purchasesList.add(purchase)
+                    embeddedItems.addAll(
+                        FirestoreDocMappers.extractEmbeddedPurchaseItems(doc, purchase.id)
+                    )
+                }
+            }
+            Result.success(
+                IncrementalPurchasesBatch(
+                    activePurchases = purchasesList,
+                    embeddedItems = embeddedItems,
+                    maxUpdatedAtMs = maxUpdatedAtMs,
+                    observedUpdatedAtMs = observedUpdatedAtMs
+                )
+            )
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
+                QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
+            }
+            Result.failure(e)
+        }
     }
 
     // Snapshot listeners flow for Sales (including embedded items array; bounded to recent window when sinceMillis != null)
@@ -5692,7 +5815,8 @@ class FirestoreManager private constructor(private val appContext: Context) {
         sale: Sale,
         items: List<SaleItem>,
         ledgerEntries: List<LedgerEntry> = emptyList(),
-        cashLedgerEntries: List<CashLedgerEntry> = emptyList()
+        cashLedgerEntries: List<CashLedgerEntry> = emptyList(),
+        updatedCustomer: Customer? = null
     ): Result<Boolean> {
         val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
         return try {
@@ -5706,12 +5830,40 @@ class FirestoreManager private constructor(private val appContext: Context) {
             val batch = firestore.batch()
             batch.set(saleRef, saleToMap(sale, items), SetOptions.merge())
 
+            val configuredModes = com.example.data.store.StoreInfoManager.currentPaymentModes
+            var hasCustomerLedger = false
             for (entry in ledgerEntries) {
                 val ref = firestore.collection("ledger_entries").document(entry.id)
                 val existing = ref.getDocumentTracked(appContext, "ledger_entries/${entry.id}", Source.SERVER)
                 if (!existing.exists()) {
                     batch.set(ref, ledgerEntryToMap(entry), SetOptions.merge())
                 }
+                if (com.example.util.KhataLinkHelper.isCustomerLedgerEntry(entry)) {
+                    hasCustomerLedger = true
+                    val mirrorDetails = com.example.util.KhataEntryDetailsHelper.buildForEntry(
+                        entry = entry,
+                        linkedSale = sale,
+                        saleItems = items,
+                        configuredPaymentModes = configuredModes
+                    )
+                    batch.set(
+                        firestore.collection("customers")
+                            .document(entry.partyId)
+                            .collection("public_ledger")
+                            .document(entry.id),
+                        buildPublicLedgerEntryMap(entry, mirrorDetails),
+                        SetOptions.merge()
+                    )
+                    appendPrivateKhataEntryToBatch(firestore, batch, entry, mirrorDetails)
+                }
+            }
+            if (updatedCustomer != null && hasCustomerLedger) {
+                batch.set(
+                    firestore.collection("customers").document(updatedCustomer.id),
+                    customerToMap(updatedCustomer),
+                    SetOptions.merge()
+                )
+                appendPrivateKhataSummaryToBatch(firestore, batch, updatedCustomer)
             }
             for (cashEntry in cashLedgerEntries) {
                 val ref = firestore.collection("cash_ledger").document(cashEntry.id)
@@ -5944,6 +6096,62 @@ class FirestoreManager private constructor(private val appContext: Context) {
     }
 
     /**
+     * Paginated `Source.SERVER` scan of all `ledger_entries` document IDs (active + soft-deleted)
+     * ordered by document ID (no composite index required). Used strictly on demand when the user
+     * taps Check Cloud in Khata or runs safe Phone Upload to Cloud.
+     */
+    suspend fun fetchAllLedgerEntryIdsFromServer(
+        pageSize: Int = 500,
+        maxPages: Int = 60
+    ): Result<Pair<Set<String>, Set<String>>> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
+        return try {
+            ensureNetworkEnabled()
+            val activeIds = LinkedHashSet<String>()
+            val deletedIds = LinkedHashSet<String>()
+            var lastDoc: DocumentSnapshot? = null
+            var pagesFetched = 0
+
+            while (pagesFetched < maxPages) {
+                if (QuotaCircuitBreaker.isQuotaPaused(appContext)) break
+                var query: Query = firestore.collection("ledger_entries")
+                    .orderBy(com.google.firebase.firestore.FieldPath.documentId())
+                if (lastDoc != null) {
+                    query = query.startAfter(lastDoc)
+                }
+                val snap = fetchQueryPageWithTransientRetry(
+                    collectionLabel = "ledger_entries",
+                    query = query.limit(pageSize.toLong())
+                )
+                pagesFetched++
+                val docs = snap.documents
+                if (docs.isEmpty()) break
+                for (doc in docs) {
+                    val id = doc.id.trim()
+                    if (id.isEmpty()) continue
+                    if (doc.getBoolean("isDeleted") == true) {
+                        deletedIds.add(id)
+                    } else {
+                        activeIds.add(id)
+                    }
+                }
+                if (docs.size < pageSize) break
+                lastDoc = docs.last()
+                delay(40L)
+            }
+            Result.success(activeIds to deletedIds)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
+                QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
+            }
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "fetchAllLedgerEntryIdsFromServer failed: $rawMsg")
+            Result.failure(IllegalStateException("[ledger_entries] $rawMsg", e))
+        }
+    }
+
+    /**
      * Uploads a single verified-missing phone-entered customer or supplier ledger entry together
      * with its recalculated parent party balance. Checks exact doc ID on server first so it
      * can never duplicate an existing entry or resurrect a soft-deleted entry.
@@ -5959,11 +6167,30 @@ class FirestoreManager private constructor(private val appContext: Context) {
             ensureNetworkEnabled()
             val ledgerRef = firestore.collection("ledger_entries").document(entry.id)
             val existing = ledgerRef.getDocumentTracked(appContext, "ledger_entries/${entry.id}", Source.SERVER)
-            if (existing.exists()) {
+            val isCustomerEntry = com.example.util.KhataLinkHelper.isCustomerLedgerEntry(entry)
+            val publicRef = if (isCustomerEntry) {
+                firestore.collection("customers")
+                    .document(entry.partyId)
+                    .collection("public_ledger")
+                    .document(entry.id)
+            } else null
+            val needsPublicRepair = if (publicRef != null) {
+                val existingPublic = publicRef.getDocumentTracked(
+                    appContext,
+                    "customers/${entry.partyId}/public_ledger/${entry.id}",
+                    Source.SERVER
+                )
+                !existingPublic.exists() || existingPublic.getBoolean("isDeleted") == true
+            } else false
+
+            if (existing.exists() && !needsPublicRepair) {
                 return Result.success(false)
             }
+
             val batch = firestore.batch()
-            batch.set(ledgerRef, ledgerEntryToMap(entry), SetOptions.merge())
+            if (!existing.exists()) {
+                batch.set(ledgerRef, ledgerEntryToMap(entry), SetOptions.merge())
+            }
             if (updatedCustomer != null) {
                 batch.set(
                     firestore.collection("customers").document(updatedCustomer.id),
@@ -5971,20 +6198,13 @@ class FirestoreManager private constructor(private val appContext: Context) {
                     SetOptions.merge()
                 )
                 appendPrivateKhataSummaryToBatch(firestore, batch, updatedCustomer)
-                if (com.example.util.KhataLinkHelper.isCustomerLedgerEntry(entry)) {
-                    val publicMap = buildPublicLedgerEntryMap(entry, mirrorDetails)
-                    batch.set(
-                        firestore.collection("customers")
-                            .document(entry.partyId)
-                            .collection("public_ledger")
-                            .document(entry.id),
-                        publicMap,
-                        SetOptions.merge()
-                    )
-                    appendPrivateKhataEntryToBatch(firestore, batch, entry, mirrorDetails)
-                }
             }
-            if (updatedSupplier != null) {
+            if (isCustomerEntry && publicRef != null) {
+                val publicMap = buildPublicLedgerEntryMap(entry, mirrorDetails)
+                batch.set(publicRef, publicMap, SetOptions.merge())
+                appendPrivateKhataEntryToBatch(firestore, batch, entry, mirrorDetails)
+            }
+            if (updatedSupplier != null && !existing.exists()) {
                 batch.set(
                     firestore.collection("suppliers").document(updatedSupplier.id),
                     supplierToMap(updatedSupplier),
@@ -6064,7 +6284,7 @@ class FirestoreManager private constructor(private val appContext: Context) {
     ): Result<BackfillResult> {
         val firestore = db ?: return Result.failure(Exception("Firestore not initialized"))
         val customerEntries = entries.filter {
-            it.partyType.equals("CUSTOMER", ignoreCase = true) && it.partyId.isNotBlank()
+            !it.isDeleted && com.example.util.KhataLinkHelper.isCustomerLedgerEntry(it)
         }
         if (customerEntries.isEmpty()) {
             return Result.success(BackfillResult(totalEntries = 0, customersProcessed = 0, batchesCommitted = 0))
@@ -6174,6 +6394,178 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 error = e,
                 collectionName = "customers/public_ledger, khata_accounts",
                 operation = "backfill"
+            )
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fetches the authoritative document summary map for `customers/{customerId}/public_ledger`
+     * from Firestore server so per-customer share/save reconciliation can repair missing entries
+     * and strip locally deleted tombstones without touching unrelated devices' entries.
+     */
+    suspend fun fetchCustomerPublicLedgerDocsFromServer(
+        customerId: String
+    ): Result<Map<String, com.example.util.PublicLedgerCloudDoc>> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
+        val cleanId = customerId.trim()
+        if (cleanId.isBlank()) return Result.success(emptyMap())
+        return try {
+            ensureNetworkEnabled()
+            val snap = firestore.collection("customers")
+                .document(cleanId)
+                .collection("public_ledger")
+                .getQueryTracked(appContext, "customers/$cleanId/public_ledger", Source.SERVER)
+
+            val map = LinkedHashMap<String, com.example.util.PublicLedgerCloudDoc>(snap.documents.size)
+            for (doc in snap.documents) {
+                val data = doc.data ?: continue
+                val id = data["id"]?.toString()?.trim()?.ifBlank { doc.id } ?: doc.id
+                val rawItems = data["items"] as? List<*>
+                val hasMirror = (rawItems != null && rawItems.isNotEmpty()) ||
+                    data["billNo"]?.toString()?.isNotBlank() == true ||
+                    data["subtotal"] != null ||
+                    data["total"] != null ||
+                    data["paymentMode"]?.toString()?.isNotBlank() == true
+                map[id] = com.example.util.PublicLedgerCloudDoc(
+                    id = id,
+                    amount = (data["amount"] as? Number)?.toDouble() ?: 0.0,
+                    type = data["type"]?.toString().orEmpty(),
+                    datetime = extractTimestampMillis(data["datetime"]) ?: 0L,
+                    note = data["note"]?.toString().orEmpty(),
+                    referenceId = data["referenceId"]?.toString().orEmpty(),
+                    isDeleted = data["isDeleted"] as? Boolean ?: false,
+                    hasMirrorDetails = hasMirror
+                )
+            }
+            Result.success(map)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
+                QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
+            }
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            Log.w(TAG, "fetchCustomerPublicLedgerDocsFromServer($cleanId) failed: $rawMsg")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Applies reconciled `public_ledger` upserts, tombstone deletions, linked `khata_accounts`
+     * entry mirrors, and optional customer balance alignment in <= 350-op batches.
+     */
+    suspend fun applyCustomerPublicKhataReconcileBatch(
+        customerId: String,
+        updatedCustomerForBalance: Customer?,
+        entriesToUpsert: List<LedgerEntry>,
+        mirrorDetailsByEntryId: Map<String, com.example.util.KhataMirrorDetails>,
+        entryIdsToDelete: Set<String>
+    ): Result<Int> {
+        val firestore = db ?: return Result.failure(IllegalStateException("Firestore unavailable"))
+        val cleanId = customerId.trim()
+        if (cleanId.isBlank()) return Result.success(0)
+        return try {
+            ensureNetworkEnabled()
+            val ops = mutableListOf<WriteBatch.() -> Unit>()
+            val linkedUids = getLinkedUidsForCustomer(cleanId)
+
+            for (entry in entriesToUpsert) {
+                val details = mirrorDetailsByEntryId[entry.id]
+                val publicPayload = buildPublicLedgerEntryMap(entry, details)
+                ops.add {
+                    set(
+                        firestore.collection("customers")
+                            .document(cleanId)
+                            .collection("public_ledger")
+                            .document(entry.id),
+                        publicPayload,
+                        SetOptions.merge()
+                    )
+                }
+                if (linkedUids.isNotEmpty()) {
+                    val (safeEntryId, privatePayload) = buildPrivateKhataEntryPair(entry, details)
+                    for (uid in linkedUids) {
+                        ops.add {
+                            set(
+                                firestore.collection("khata_accounts")
+                                    .document(uid)
+                                    .collection("entries")
+                                    .document(safeEntryId),
+                                privatePayload,
+                                SetOptions.merge()
+                            )
+                        }
+                    }
+                }
+            }
+
+            for (delId in entryIdsToDelete) {
+                if (delId.isBlank()) continue
+                ops.add {
+                    delete(
+                        firestore.collection("customers")
+                            .document(cleanId)
+                            .collection("public_ledger")
+                            .document(delId)
+                    )
+                }
+                if (linkedUids.isNotEmpty()) {
+                    val safeDelId = com.example.util.KhataLinkHelper.sanitizeFirestoreDocId(delId)
+                    for (uid in linkedUids) {
+                        ops.add {
+                            delete(
+                                firestore.collection("khata_accounts")
+                                    .document(uid)
+                                    .collection("entries")
+                                    .document(safeDelId)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (updatedCustomerForBalance != null) {
+                val custMap = customerToMap(updatedCustomerForBalance)
+                ops.add {
+                    set(
+                        firestore.collection("customers").document(updatedCustomerForBalance.id),
+                        custMap,
+                        SetOptions.merge()
+                    )
+                }
+                if (linkedUids.isNotEmpty()) {
+                    val summaryMap = buildPrivateKhataSummaryMap(updatedCustomerForBalance)
+                    for (uid in linkedUids) {
+                        ops.add {
+                            set(
+                                firestore.collection("khata_accounts").document(uid),
+                                summaryMap,
+                                SetOptions.merge()
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (ops.isEmpty()) return Result.success(0)
+            for (chunk in ops.chunked(350)) {
+                val batch = firestore.batch()
+                chunk.forEach { applyOp -> batch.applyOp() }
+                batch.commit().await()
+            }
+            Result.success(ops.size)
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            if (QuotaResetCalculator.isHardQuotaExhaustedThrowable(e)) {
+                QuotaCircuitBreaker.tripOnQuotaError(appContext, e.message)
+            }
+            val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+            DataSyncManager.recordError(
+                errorMsg = rawMsg,
+                details = e.stackTraceToString(),
+                error = e,
+                collectionName = "customers/public_ledger, khata_accounts",
+                operation = "reconcile_public_khata"
             )
             Result.failure(e)
         }
@@ -8585,8 +8977,9 @@ class FirestoreManager private constructor(private val appContext: Context) {
 
         data class RawOp(
             val ref: DocumentReference,
-            val data: Map<String, Any?>,
-            val merge: Boolean = true
+            val data: Map<String, Any?> = emptyMap(),
+            val merge: Boolean = true,
+            val delete: Boolean = false
         )
 
         data class AtomicUnit(
@@ -8777,44 +9170,87 @@ class FirestoreManager private constructor(private val appContext: Context) {
             if (list.isNotEmpty()) buckets.add(list)
         }
 
-        // 7. Ledger Entries (+ customer public_ledger mirror)
+        // 7. Ledger Entries (+ customer public_ledger & khata_accounts mirror with item/payment details and deletions)
         if (payload.ledgerEntries.isNotEmpty()) {
             val list = payload.ledgerEntries.mapNotNull { entry ->
                 if (entry.id.isBlank()) return@mapNotNull null
+                val isCust = com.example.util.KhataLinkHelper.isCustomerLedgerEntry(entry)
+                val linkedUids = if (isCust) getLinkedUidsForCustomer(entry.partyId) else emptySet()
                 if (entry.isDeleted) {
                     val deletedAtMs = entry.deletedAt.takeIf { it > 0L } ?: now
+                    val delOps = mutableListOf(
+                        RawOp(
+                            ref = firestore.collection("ledger_entries").document(entry.id),
+                            data = mapOf(
+                                "id" to entry.id,
+                                "isDeleted" to true,
+                                "deletedAt" to deletedAtMs,
+                                "updatedAt" to now
+                            ),
+                            merge = true
+                        )
+                    )
+                    if (isCust) {
+                        delOps.add(
+                            RawOp(
+                                ref = firestore.collection("customers")
+                                    .document(entry.partyId)
+                                    .collection("public_ledger")
+                                    .document(entry.id),
+                                delete = true
+                            )
+                        )
+                        if (linkedUids.isNotEmpty()) {
+                            val safeEntryId = com.example.util.KhataLinkHelper.sanitizeFirestoreDocId(entry.id)
+                            for (uid in linkedUids) {
+                                delOps.add(
+                                    RawOp(
+                                        ref = firestore.collection("khata_accounts")
+                                            .document(uid)
+                                            .collection("entries")
+                                            .document(safeEntryId),
+                                        delete = true
+                                    )
+                                )
+                            }
+                        }
+                    }
                     return@mapNotNull AtomicUnit(
                         kind = "ledger",
                         id = entry.id,
-                        ops = listOf(
-                            RawOp(
-                                ref = firestore.collection("ledger_entries").document(entry.id),
-                                data = mapOf(
-                                    "id" to entry.id,
-                                    "isDeleted" to true,
-                                    "deletedAt" to deletedAtMs,
-                                    "updatedAt" to now
-                                ),
-                                merge = true
-                            )
-                        ),
-                        approxBytes = TransferBatchPolicy.BASE_DOC_OVERHEAD_BYTES
+                        ops = delOps,
+                        approxBytes = TransferBatchPolicy.BASE_DOC_OVERHEAD_BYTES * delOps.size
                     )
                 }
                 val ledgerMap = ledgerEntryToMap(entry)
                 val ops = mutableListOf(
                     RawOp(firestore.collection("ledger_entries").document(entry.id), ledgerMap)
                 )
-                if (com.example.util.KhataLinkHelper.isCustomerLedgerEntry(entry)) {
+                if (isCust) {
+                    val mirrorDetails = payload.ledgerMirrorDetailsByEntryId[entry.id]
                     ops.add(
                         RawOp(
                             firestore.collection("customers")
                                 .document(entry.partyId)
                                 .collection("public_ledger")
                                 .document(entry.id),
-                            ledgerMap
+                            buildPublicLedgerEntryMap(entry, mirrorDetails)
                         )
                     )
+                    if (linkedUids.isNotEmpty()) {
+                        val (safeEntryId, privatePayload) = buildPrivateKhataEntryPair(entry, mirrorDetails)
+                        for (uid in linkedUids) {
+                            ops.add(
+                                RawOp(
+                                    firestore.collection("khata_accounts")
+                                        .document(uid)
+                                        .collection("entries")
+                                        .document(safeEntryId),
+                                    privatePayload
+                                )
+                            )
+                        }
+                    }
                 }
                 AtomicUnit(
                     kind = "ledger",
@@ -9416,10 +9852,10 @@ class FirestoreManager private constructor(private val appContext: Context) {
                 var batchOps = 0
                 for (unit in chunk) {
                     for (op in unit.ops) {
-                        if (op.merge) {
-                            batch.set(op.ref, op.data, SetOptions.merge())
-                        } else {
-                            batch.set(op.ref, op.data)
+                        when {
+                            op.delete -> batch.delete(op.ref)
+                            op.merge -> batch.set(op.ref, op.data, SetOptions.merge())
+                            else -> batch.set(op.ref, op.data)
                         }
                         batchOps++
                     }

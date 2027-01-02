@@ -117,6 +117,8 @@ class StoreRepository private constructor(
     private val categoryMutex = Mutex()
     private val mediaCompactionMutex = Mutex()
     private val khataItemsBackfillMutex = Mutex()
+    private val publicKhataMutexes = ConcurrentHashMap<String, Mutex>()
+    private val inFlightAutoPublicKhataCustomers = ConcurrentHashMap.newKeySet<String>()
     @Volatile
     private var lastServerCashBalances: CashBalancesEntity? = null
     private val _khataItemsBackfillProgress = MutableStateFlow(com.example.util.KhataItemsBackfillProgress())
@@ -183,6 +185,14 @@ class StoreRepository private constructor(
 
     private val listenerGuard = com.example.data.sync.SingletonListenerGuard()
     private val watermarkStore = com.example.data.sync.SyncWatermarkStore.getInstance(context)
+    private val customerBalanceRepairMutex = Mutex()
+    @Volatile
+    private var lastCustomerBalanceRepairAtMs: Long = 0L
+    private val CUSTOMER_BALANCE_REPAIR_COOLDOWN_MS = 5 * 60 * 1000L
+    private val missingPurchasesFetchMutex = Mutex()
+    @Volatile
+    private var lastMissingPurchasesFetchAtMs: Long = 0L
+    private val MISSING_PURCHASES_FETCH_COOLDOWN_MS = 2 * 60 * 1000L
 
     init {
         com.example.util.QuotaCircuitBreaker.init(context)
@@ -824,7 +834,8 @@ class StoreRepository private constructor(
                             isFromCache = false,
                             softDeletedIds = seed.deletedIds,
                             allowPrune = skewedWatermark &&
-                                !com.example.ui.screens.StorePreferences.isDefaultDbMigrationPending(context)
+                                !com.example.ui.screens.StorePreferences.isDefaultDbMigrationPending(context),
+                            allowOverwriteStaleGuarded = true
                         )
                         val serverNowAfterSeed = com.example.data.sync.CloudClockSyncHelper.calibratedServerNowMs()
                         val repairedWm = com.example.data.sync.IncrementalSyncWatermarkLogic.computeRepairedWatermark(
@@ -858,7 +869,8 @@ class StoreRepository private constructor(
                             remoteProducts = batch.active,
                             isFromCache = snapshot.isFromCache,
                             softDeletedIds = batch.deletedIds,
-                            allowPrune = false
+                            allowPrune = false,
+                            allowOverwriteStaleGuarded = !snapshot.isFromCache
                         )
                         if (!snapshot.isFromCache && batch.observedUpdatedAtMs.isNotEmpty()) {
                             val serverNow = com.example.data.sync.CloudClockSyncHelper.calibratedServerNowMs()
@@ -903,7 +915,8 @@ class StoreRepository private constructor(
                         mergeBatchesIntoRoom(
                             remoteBatches = seed.active,
                             isFromCache = false,
-                            allowPrune = false
+                            allowPrune = false,
+                            allowOverwriteStaleGuarded = true
                         )
                         val serverNowAfterSeed = com.example.data.sync.CloudClockSyncHelper.calibratedServerNowMs()
                         val repairedWm = if (skewedWatermark) {
@@ -938,7 +951,8 @@ class StoreRepository private constructor(
                         mergeBatchesIntoRoom(
                             remoteBatches = batch.active,
                             isFromCache = snapshot.isFromCache,
-                            allowPrune = false
+                            allowPrune = false,
+                            allowOverwriteStaleGuarded = !snapshot.isFromCache
                         )
                         if (!snapshot.isFromCache && batch.observedUpdatedAtMs.isNotEmpty()) {
                             val serverNow = com.example.data.sync.CloudClockSyncHelper.calibratedServerNowMs()
@@ -1062,10 +1076,13 @@ class StoreRepository private constructor(
                     val baseWatermarkMs = if (plan.requiresInitialSeed || skewedWatermark) {
                         val seedStartMs = System.currentTimeMillis()
                         val seed = firestoreManager.fetchSuppliersInitialSeed().getOrThrow()
+                        val activeSupIds = activePostSnapshotSupplierIdsLocal()
                         mergeSuppliersIntoRoom(
                             remoteSuppliers = seed.active,
                             isFromCache = false,
-                            allowPrune = false
+                            allowPrune = false,
+                            allowOverwriteStaleGuarded = true,
+                            activePhoneSupplierIds = activeSupIds
                         )
                         val serverNowAfterSeed = com.example.data.sync.CloudClockSyncHelper.calibratedServerNowMs()
                         val repairedWm = if (skewedWatermark) {
@@ -1097,10 +1114,13 @@ class StoreRepository private constructor(
                         restartReason = restartReason
                     ).collect { snapshot ->
                         val batch = snapshot.data
+                        val activeSupIds = activePostSnapshotSupplierIdsLocal()
                         mergeSuppliersIntoRoom(
                             remoteSuppliers = batch.active,
                             isFromCache = snapshot.isFromCache,
-                            allowPrune = false
+                            allowPrune = false,
+                            allowOverwriteStaleGuarded = !snapshot.isFromCache,
+                            activePhoneSupplierIds = activeSupIds
                         )
                         if (!snapshot.isFromCache && batch.observedUpdatedAtMs.isNotEmpty()) {
                             val serverNow = com.example.data.sync.CloudClockSyncHelper.calibratedServerNowMs()
@@ -1345,6 +1365,9 @@ class StoreRepository private constructor(
                         } else {
                             watermarkStore.markInitialSeedCompleted(uid, dbId, col, seedWm)
                         }
+                        scope.launch(Dispatchers.IO) {
+                            reconcileAndRepairCustomerBalancesIfSafe()
+                        }
                         seedWm
                     } else {
                         plan.storedWatermarkMs
@@ -1378,10 +1401,103 @@ class StoreRepository private constructor(
                                 serverNowMs = serverNow
                             )
                         }
+                        if (!snapshot.isFromCache && (batch.active.isNotEmpty() || batch.deletedIds.isNotEmpty())) {
+                            scope.launch(Dispatchers.IO) {
+                                reconcileAndRepairCustomerBalancesIfSafe()
+                            }
+                            if (batch.active.any { it.partyType.equals("SUPPLIER", ignoreCase = true) }) {
+                                scope.launch(Dispatchers.IO) {
+                                    fetchMissingPurchasesForSupplierLedgersIfSafe()
+                                }
+                            }
+                        }
                     }
                 } catch (e: Exception) {
                     if (e !is kotlinx.coroutines.CancellationException) {
                         Log.e(TAG, "Error in ledger incremental snapshot collection", e)
+                    }
+                }
+            }
+            // Stream Purchases (with embedded items) live across phone & tablet using incremental watermark
+            listenerJobs += scope.launch {
+                try {
+                    val (uid, dbId) = currentSyncScopeKey()
+                    val col = com.example.data.sync.IncrementalSyncWatermarkLogic.SyncCollection.PURCHASES
+                    val calibratedNowMs = firestoreManager.ensureServerClockCalibrated()
+                    val plan = watermarkStore.getPlan(uid, dbId, col)
+                    val skewedWatermark = !plan.requiresInitialSeed &&
+                        com.example.data.sync.IncrementalSyncWatermarkLogic.isFutureSkewedWatermark(
+                            storedWatermarkMs = plan.storedWatermarkMs,
+                            serverNowMs = calibratedNowMs
+                        )
+                    val baseWatermarkMs = if (plan.requiresInitialSeed || skewedWatermark) {
+                        val seedStartMs = System.currentTimeMillis()
+                        val seed = firestoreManager.fetchPurchasesWithItemsDelta(null).getOrThrow()
+                        mergePurchasesIntoRoom(
+                            remotePurchases = seed.activePurchases,
+                            embeddedItems = seed.embeddedItems,
+                            isFromCache = false,
+                            allowPrune = false
+                        )
+                        val serverNowAfterSeed = com.example.data.sync.CloudClockSyncHelper.calibratedServerNowMs()
+                        val seedObserved = seed.observedUpdatedAtMs.ifEmpty {
+                            listOfNotNull(seed.maxUpdatedAtMs.takeIf { it > 0L })
+                        }
+                        val seedWm = if (skewedWatermark) {
+                            com.example.data.sync.IncrementalSyncWatermarkLogic.computeRepairedWatermark(
+                                serverNowMs = serverNowAfterSeed,
+                                observedUpdatedAtMs = seedObserved
+                            )
+                        } else {
+                            com.example.data.sync.IncrementalSyncWatermarkLogic.computeSeedWatermark(
+                                seedStartedAtMs = seedStartMs,
+                                observedUpdatedAtMs = seedObserved
+                            )
+                        }
+                        if (skewedWatermark) {
+                            watermarkStore.repairWatermark(uid, dbId, col, seedWm)
+                        } else {
+                            watermarkStore.markInitialSeedCompleted(uid, dbId, col, seedWm)
+                        }
+                        seedWm
+                    } else {
+                        plan.storedWatermarkMs
+                    }
+                    scope.launch(Dispatchers.IO) {
+                        fetchMissingPurchasesForSupplierLedgersIfSafe()
+                    }
+                    val streamAfterMs = com.example.data.sync.IncrementalSyncWatermarkLogic.computeIncrementalQueryAfterMs(
+                        storedWatermarkMs = baseWatermarkMs,
+                        serverNowMs = com.example.data.sync.CloudClockSyncHelper.calibratedServerNowMs()
+                    )
+                    firestoreManager.streamPurchasesWithItemsIncremental(
+                        afterUpdatedAtMs = streamAfterMs,
+                        restartReason = restartReason
+                    ).collect { snapshot ->
+                        val batch = snapshot.data
+                        mergePurchasesIntoRoom(
+                            remotePurchases = batch.activePurchases,
+                            embeddedItems = batch.embeddedItems,
+                            isFromCache = snapshot.isFromCache,
+                            allowPrune = false
+                        )
+                        if (!snapshot.isFromCache && batch.maxUpdatedAtMs > 0L) {
+                            val serverNow = com.example.data.sync.CloudClockSyncHelper.calibratedServerNowMs()
+                            val observed = batch.observedUpdatedAtMs.ifEmpty {
+                                listOf(batch.maxUpdatedAtMs)
+                            }
+                            watermarkStore.advanceWatermark(
+                                uid = uid,
+                                databaseId = dbId,
+                                collection = col,
+                                observedUpdatedAtMs = observed,
+                                serverNowMs = serverNow
+                            )
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (e !is kotlinx.coroutines.CancellationException) {
+                        Log.e(TAG, "Error in purchases incremental snapshot collection", e)
                     }
                 }
             }
@@ -1612,6 +1728,13 @@ class StoreRepository private constructor(
     fun refreshHistoricalDeltasIfStale(minIntervalMs: Long = 2 * 60_000L) {
         if (!canSyncWithFirestore() || com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)) return
         if (!isNetworkConnected()) return
+        val status = DataSyncManager.syncStatus.value
+        val hasActiveListeners = synchronized(syncLock) { listenerJobs.any { it.isActive } }
+        if (status == SyncStatus.OFFLINE || !hasActiveListeners) {
+            Log.i(TAG, "Foreground catch-up: reconnecting from Local/Offline to Live sync.")
+            startAuthorizedSync(ListenerRestartReason.RECONNECT)
+            return
+        }
         scope.launch(Dispatchers.IO) {
             if (isAutomaticBackgroundPushAllowed() && countPendingLocalChanges() > 0) {
                 Log.i(TAG, "Foreground/reconnect catch-up: pushing pending local changes.")
@@ -2327,10 +2450,15 @@ class StoreRepository private constructor(
         remoteProducts: List<Product>,
         isFromCache: Boolean,
         softDeletedIds: Set<String> = emptySet(),
-        allowPrune: Boolean = false
-    ) = withContext(Dispatchers.IO) {
+        allowPrune: Boolean = false,
+        allowOverwriteStaleGuarded: Boolean = false
+    ): Int = withContext(Dispatchers.IO) {
         val productDao = database.productDao()
         val maxRoomImageChars = com.example.util.PhotoCompressor.LOCAL_ROOM_MAX_IMAGE_CHARS
+        val isPhoneGuardActive = allowOverwriteStaleGuarded &&
+            !com.example.util.DeviceRoleHelper.isTabletDevice(context) &&
+            com.example.util.PhoneOldRecordGuard.hasSnapshot(context)
+        var refreshedGuardedCount = 0
 
         val remoteDeletedIds = linkedSetOf<String>()
         remoteDeletedIds.addAll(softDeletedIds)
@@ -2374,10 +2502,23 @@ class StoreRepository private constructor(
 
             for (remote in chunk) {
                 val local = localById[remote.id]
-                if (local != null && (local.needsSync || local.isDeleted)) {
-                    // Local mutation or pending soft-delete wins! Do not overwrite.
-                    Log.d(TAG, "Local product ${local.id} has needsSync=true; keeping local row")
+                val isGuarded = isPhoneGuardActive &&
+                    com.example.util.PhoneOldRecordGuard.isOldRecordBlocked(context, "products", remote.id)
+                val canOverwrite = local == null ||
+                    com.example.data.sync.StockSyncReconciler.shouldOverwriteStockRowFromServer(
+                        localNeedsSync = local.needsSync,
+                        localIsDeleted = local.isDeleted,
+                        isFromCache = isFromCache,
+                        isBlockedByPhoneGuard = isGuarded,
+                        allowOverwriteStaleGuarded = allowOverwriteStaleGuarded
+                    )
+                if (!canOverwrite) {
+                    // Genuine unblocked local edit or pending soft-delete wins! Do not overwrite.
+                    Log.d(TAG, "Local product ${local?.id} has active needsSync=true; keeping local row")
                     continue
+                }
+                if (local != null && local.needsSync && isGuarded) {
+                    refreshedGuardedCount++
                 }
                 val recentWriteMs = recentProductRecoveryWriteMs[remote.id]
                 if (isFromCache && recentWriteMs != null && (System.currentTimeMillis() - recentWriteMs) < 20_000L) {
@@ -2432,6 +2573,12 @@ class StoreRepository private constructor(
             }
         }
         updatePendingSyncCount()
+        if (refreshedGuardedCount > 0) {
+            DataSyncManager.recordSuccess(
+                "Auto-refreshed $refreshedGuardedCount stuck guarded product(s) from cloud"
+            )
+        }
+        refreshedGuardedCount
     }
 
     private suspend fun mergeCustomersIntoRoom(
@@ -2515,6 +2662,101 @@ class StoreRepository private constructor(
             deleteInChunks(toPrune) { customerDao.deleteCustomersByIdsFromSync(it) }
         }
         updatePendingSyncCount()
+        if (!isFromCache && activeRemotes.isNotEmpty()) {
+            scope.launch(Dispatchers.IO) {
+                reconcileAndRepairCustomerBalancesIfSafe()
+            }
+        }
+    }
+
+    /**
+     * Automatically repairs stale stored customer balances in both Firestore (including private
+     * `khata_accounts` mirror summaries via [FirestoreManager.pushCustomer]) and Room once the
+     * full cloud ledger history has been seeded. Guarded by mutex, cooldown, quota breaker,
+     * and skips customers with pending unsynced edits or entries or zero active ledger entries.
+     */
+    suspend fun reconcileAndRepairCustomerBalancesIfSafe(force: Boolean = false): Int = withContext(Dispatchers.IO) {
+        if (!canSyncWithFirestore() || !isNetworkConnected() || !isAutomaticBackgroundPushAllowed()) {
+            return@withContext 0
+        }
+        if (com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)) {
+            return@withContext 0
+        }
+        val (uid, dbId) = currentSyncScopeKey()
+        val ledgerPlan = watermarkStore.getPlan(
+            uid,
+            dbId,
+            com.example.data.sync.IncrementalSyncWatermarkLogic.SyncCollection.LEDGER_ENTRIES
+        )
+        if (ledgerPlan.requiresInitialSeed) {
+            return@withContext 0
+        }
+        if (!customerBalanceRepairMutex.tryLock()) {
+            return@withContext 0
+        }
+        try {
+            val nowMs = System.currentTimeMillis()
+            if (!force && lastCustomerBalanceRepairAtMs > 0L &&
+                nowMs - lastCustomerBalanceRepairAtMs < CUSTOMER_BALANCE_REPAIR_COOLDOWN_MS
+            ) {
+                return@withContext 0
+            }
+            val allCustomers = database.customerDao().getAllCustomersSync()
+            val allLedgers = database.ledgerDao().getAllLedgerEntriesSync()
+            if (allCustomers.isEmpty() || allLedgers.isEmpty()) {
+                lastCustomerBalanceRepairAtMs = nowMs
+                return@withContext 0
+            }
+            val unsyncedLedgerPartyIds = allLedgers.asSequence()
+                .filter { !it.isDeleted && it.needsSync && it.partyId.isNotBlank() }
+                .map { it.partyId }
+                .toSet()
+            val driftedCustomers = com.example.utils.LedgerCalculator.findDriftedCustomerBalances(
+                customers = allCustomers,
+                allLedgerEntries = allLedgers,
+                tolerance = 0.01
+            )
+            var repairedCount = 0
+            for (drifted in driftedCustomers) {
+                if (com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)) break
+                if (!canSyncWithFirestore() || !isNetworkConnected()) break
+                if (drifted.id in unsyncedLedgerPartyIds) continue
+                val latestLocal = database.customerDao().getCustomerById(drifted.id) ?: continue
+                if (latestLocal.needsSync) continue
+                val repaired = latestLocal.copy(
+                    balance = drifted.balance,
+                    needsSync = false
+                )
+                val pushRes = firestoreManager.pushCustomer(repaired)
+                if (pushRes.isSuccess) {
+                    database.customerDao().insertCustomer(repaired)
+                    repairedCount++
+                } else {
+                    Log.w(TAG, "Customer balance repair push skipped for ${drifted.id}: ${pushRes.exceptionOrNull()?.message}")
+                }
+                delay(40L)
+            }
+            lastCustomerBalanceRepairAtMs = System.currentTimeMillis()
+            if (repairedCount > 0) {
+                DataSyncManager.recordSuccess("Repaired $repairedCount customer balance(s) in cloud")
+            }
+            repairedCount
+        } finally {
+            customerBalanceRepairMutex.unlock()
+        }
+    }
+
+    private suspend fun activePostSnapshotSupplierIdsLocal(): Set<String> = withContext(Dispatchers.IO) {
+        if (com.example.util.DeviceRoleHelper.isTabletDevice(context)) return@withContext emptySet()
+        val blockedLedgers = if (com.example.util.PhoneOldRecordGuard.hasSnapshot(context)) {
+            com.example.util.PhoneOldRecordGuard.loadSnapshot(context).idsByTable["ledger_entries"].orEmpty()
+        } else {
+            emptySet()
+        }
+        val pendingLedgers = database.ledgerDao().getLedgerEntriesNeedingSync()
+        com.example.data.sync.KhataSyncReconciler
+            .findActivePostSnapshotPartyIds(pendingLedgers, blockedLedgers)
+            .supplierIds
     }
 
     private suspend fun mergeSuppliersIntoRoom(
@@ -2658,6 +2900,66 @@ class StoreRepository private constructor(
             }
         }
         updatePendingSyncCount()
+    }
+
+    /**
+     * Detects active supplier ledger entries whose linked purchase bill document is missing
+     * locally (e.g. ledger synced before the bill itself) and fetches only those missing bills
+     * with their embedded items from the server. Guarded by connectivity, quota breaker, mutex,
+     * and cooldown so repeated snapshots cannot cause read storms.
+     */
+    suspend fun fetchMissingPurchasesForSupplierLedgersIfSafe(force: Boolean = false): Int = withContext(Dispatchers.IO) {
+        if (!canSyncWithFirestore() || !isNetworkConnected()) {
+            return@withContext 0
+        }
+        if (com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)) {
+            return@withContext 0
+        }
+        if (!missingPurchasesFetchMutex.tryLock()) {
+            return@withContext 0
+        }
+        try {
+            val nowMs = System.currentTimeMillis()
+            if (!force && lastMissingPurchasesFetchAtMs > 0L &&
+                nowMs - lastMissingPurchasesFetchAtMs < MISSING_PURCHASES_FETCH_COOLDOWN_MS
+            ) {
+                return@withContext 0
+            }
+            val allLedgers = database.ledgerDao().getAllLedgerEntriesSync()
+            if (allLedgers.isEmpty()) {
+                lastMissingPurchasesFetchAtMs = nowMs
+                return@withContext 0
+            }
+            val existingPurchaseIds = database.purchaseDao().getAllPurchaseIdsSync().toSet()
+            val missingIds = com.example.data.sync.PurchaseSyncMergeHelper.findMissingPurchaseIdsForSupplierLedgers(
+                ledgerEntries = allLedgers,
+                existingPurchaseIds = existingPurchaseIds
+            )
+            if (missingIds.isEmpty()) {
+                lastMissingPurchasesFetchAtMs = nowMs
+                return@withContext 0
+            }
+            val res = firestoreManager.fetchPurchasesWithItemsByIds(missingIds)
+            var fetchedCount = 0
+            res.onSuccess { batch ->
+                if (batch.activePurchases.isNotEmpty()) {
+                    mergePurchasesIntoRoom(
+                        remotePurchases = batch.activePurchases,
+                        embeddedItems = batch.embeddedItems,
+                        isFromCache = false,
+                        allowPrune = false
+                    )
+                    fetchedCount = batch.activePurchases.size
+                    DataSyncManager.recordSuccess("Fetched $fetchedCount missing supplier bill(s)")
+                }
+            }.onFailure { err ->
+                Log.w(TAG, "Missing purchase bill fetch failed: ${err.message}")
+            }
+            lastMissingPurchasesFetchAtMs = System.currentTimeMillis()
+            fetchedCount
+        } finally {
+            missingPurchasesFetchMutex.unlock()
+        }
     }
 
     private val saleDeletionLocalStore = object : com.example.data.sync.SaleDeletionLocalStore {
@@ -3044,19 +3346,37 @@ class StoreRepository private constructor(
     private suspend fun mergeBatchesIntoRoom(
         remoteBatches: List<ProductBatch>,
         isFromCache: Boolean,
-        allowPrune: Boolean = true
-    ) = withContext(Dispatchers.IO) {
+        allowPrune: Boolean = true,
+        allowOverwriteStaleGuarded: Boolean = false
+    ): Int = withContext(Dispatchers.IO) {
         val batchDao = database.productBatchDao()
+        val isPhoneGuardActive = allowOverwriteStaleGuarded &&
+            !com.example.util.DeviceRoleHelper.isTabletDevice(context) &&
+            com.example.util.PhoneOldRecordGuard.hasSnapshot(context)
         val toInsert = mutableListOf<ProductBatch>()
+        var refreshedGuardedCount = 0
 
         for (remote in remoteBatches) {
             val local = batchDao.getBatchById(remote.id)
             val recentWriteMs = recentBatchRecoveryWriteMs[remote.id]
-            if (local != null && local.needsSync) {
-                // Local batch wins until pushed
+            val isGuarded = isPhoneGuardActive &&
+                com.example.util.PhoneOldRecordGuard.isOldRecordBlocked(context, "product_batches", remote.id)
+            val canOverwrite = local == null ||
+                com.example.data.sync.StockSyncReconciler.shouldOverwriteStockRowFromServer(
+                    localNeedsSync = local.needsSync,
+                    localIsDeleted = false,
+                    isFromCache = isFromCache,
+                    isBlockedByPhoneGuard = isGuarded,
+                    allowOverwriteStaleGuarded = allowOverwriteStaleGuarded
+                )
+            if (!canOverwrite) {
+                // Genuine unblocked local batch edit wins until pushed
             } else if (isFromCache && recentWriteMs != null && (System.currentTimeMillis() - recentWriteMs) < 20_000L) {
                 // Guard freshly cleared/updated batch against stale Firestore cache snapshot
             } else {
+                if (local != null && local.needsSync && isGuarded) {
+                    refreshedGuardedCount++
+                }
                 toInsert.add(remote.copy(needsSync = false))
             }
         }
@@ -3073,6 +3393,12 @@ class StoreRepository private constructor(
             deleteInChunks(toPrune) { batchDao.deleteBatchesByIds(it) }
         }
         updatePendingSyncCount()
+        if (refreshedGuardedCount > 0) {
+            DataSyncManager.recordSuccess(
+                "Auto-refreshed $refreshedGuardedCount stuck guarded batch(es) from cloud"
+            )
+        }
+        refreshedGuardedCount
     }
 
     private suspend fun mergePaymentClaimsIntoRoom(
@@ -4693,7 +5019,14 @@ class StoreRepository private constructor(
         val synced = updated.copy(needsSync = false)
         database.customerDao().insertCustomer(synced)
         updatePendingSyncCount()
-        Result.success(synced)
+        if (canSyncWithFirestore() &&
+            isNetworkConnected() &&
+            !com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)
+        ) {
+            reconcileCustomerPublicKhata(synced.id)
+        }
+        val latestSynced = database.customerDao().getCustomerById(synced.id) ?: synced
+        Result.success(latestSynced)
     }
 
     suspend fun deleteCustomer(id: String): Result<Unit> = withContext(Dispatchers.IO) {
@@ -4797,6 +5130,9 @@ class StoreRepository private constructor(
                     }
                 }
                 updatePendingSyncCount()
+                if (com.example.util.KhataLinkHelper.isCustomerLedgerEntry(localEntry)) {
+                    triggerAutoPublicKhataSyncForCustomer(localEntry.partyId)
+                }
                 return@withContext Result.success(Unit)
             } else {
                 return@withContext Result.failure(
@@ -4956,6 +5292,9 @@ class StoreRepository private constructor(
                     updatedLinkedPurchase?.let { database.purchaseDao().insertPurchase(it.copy(needsSync = false)) }
                 }
                 updatePendingSyncCount()
+                if (com.example.util.KhataLinkHelper.isCustomerLedgerEntry(localEntry)) {
+                    triggerAutoPublicKhataSyncForCustomer(localEntry.partyId)
+                }
                 return@withContext Result.success(Unit)
             } else {
                 return@withContext Result.failure(
@@ -5053,6 +5392,7 @@ class StoreRepository private constructor(
                             markCashLedgerEntriesSyncedInTx(persistedRev, commitResult.cashBalances)
                         }
                         updatePendingSyncCount()
+                        triggerAutoPublicKhataSyncForCustomer(existing.partyId)
                         return@withLock Result.success(Unit)
                     } else {
                         database.withTransaction {
@@ -5122,6 +5462,9 @@ class StoreRepository private constructor(
                         }
                     }
                     updatePendingSyncCount()
+                    if (com.example.util.KhataLinkHelper.isCustomerLedgerEntry(existing)) {
+                        triggerAutoPublicKhataSyncForCustomer(existing.partyId)
+                    }
                 }
             }
         }
@@ -5206,6 +5549,7 @@ class StoreRepository private constructor(
                 }
                 updatePendingSyncCount()
                 refreshKhataSyncReport()
+                triggerAutoPublicKhataSyncForCustomer(customer.id)
                 return@withContext Result.success(Unit)
             } else {
                 val err = res.exceptionOrNull()
@@ -5320,6 +5664,7 @@ class StoreRepository private constructor(
         }
         paymentClaimAlertTracker.markClaimsSeen(listOf(claim.id))
         updatePendingSyncCount()
+        triggerAutoPublicKhataSyncForCustomer(customer.id)
         Result.success(Unit)
     }
 
@@ -6787,6 +7132,17 @@ class StoreRepository private constructor(
             markCatalogSynced(catalogMirrorIds)
         }
         updatePendingSyncCount()
+        val touchedCustomerIds = buildSet {
+            updatedCustomer?.id?.takeIf { it.isNotBlank() }?.let { add(it) }
+            for (entry in ledgerEntries) {
+                if (com.example.util.KhataLinkHelper.isCustomerLedgerEntry(entry)) {
+                    add(entry.partyId)
+                }
+            }
+        }
+        for (custId in touchedCustomerIds) {
+            triggerAutoPublicKhataSyncForCustomer(custId)
+        }
     }
 
     private suspend fun rollbackLocalSaleTransaction(
@@ -7214,13 +7570,6 @@ class StoreRepository private constructor(
         if (khataEffect != null) {
             val customer = database.customerDao().getCustomerById(localReturn.customerId)
             if (customer != null) {
-                val newBalance = com.example.util.ReturnExchangeCalculator.round2(
-                    customer.balance + khataEffect.balanceDelta
-                )
-                val updatedCust = customer.copy(
-                    balance = newBalance,
-                    needsSync = true
-                )
                 val notePrefix = if (khataEffect.ledgerType == "REPLACEMENT_DUE") {
                     "Exchange Difference • Voucher #${localReturn.voucherNumber}"
                 } else {
@@ -7239,20 +7588,33 @@ class StoreRepository private constructor(
                     referenceId = localReturn.id,
                     needsSync = true
                 )
+                lateinit var updatedCust: Customer
                 database.withTransaction {
-                    database.customerDao().insertCustomer(updatedCust)
                     database.ledgerDao().insertLedgerEntry(ledgerEntry)
+                    val partyEntries = database.ledgerDao().getEntriesForPartySync(customer.id)
+                    val newBalance = com.example.util.LedgerCalculator.calculateCustomerBalance(customer.id, partyEntries)
+                    updatedCust = customer.copy(
+                        balance = newBalance,
+                        needsSync = true
+                    )
+                    database.customerDao().insertCustomer(updatedCust)
                 }
 
                 if (firestoreManager.isInitialized && isAutomaticBackgroundPushAllowed()) {
                     scope.launch {
-                        val res = firestoreManager.commitCustomerLedgerAndBalanceAtomically(updatedCust, ledgerEntry)
+                        val mirrorDetails = resolveMirrorDetailsForEntry(ledgerEntry)
+                        val res = firestoreManager.commitCustomerLedgerAndBalanceAtomically(
+                            updatedCustomer = updatedCust,
+                            entry = ledgerEntry,
+                            mirrorDetails = mirrorDetails
+                        )
                         if (res.isSuccess) {
                             database.withTransaction {
                                 database.customerDao().insertCustomer(updatedCust.copy(needsSync = false))
                                 database.ledgerDao().insertLedgerEntry(ledgerEntry.copy(needsSync = false))
                             }
                             updatePendingSyncCount()
+                            triggerAutoPublicKhataSyncForCustomer(customer.id)
                         }
                     }
                 }
@@ -7929,6 +8291,7 @@ class StoreRepository private constructor(
             activeSupplierIds = activePartyIds.supplierIds
         )
         val pendingLedgersToPush = guardList("ledger_entries", allPendingLedgers) { it.id }
+        val ledgerMirrorDetailsByEntryId = buildMirrorDetailsMapForEntries(pendingLedgersToPush)
 
         return com.example.data.firestore.PendingSyncPayload(
             products = pendingProducts,
@@ -7939,6 +8302,7 @@ class StoreRepository private constructor(
             heldBillsWithItems = pendingHeldSalesWithItems,
             expenses = guardList("expenses", expenseDao.getExpensesNeedingSync()) { it.id },
             ledgerEntries = pendingLedgersToPush,
+            ledgerMirrorDetailsByEntryId = ledgerMirrorDetailsByEntryId,
             stockOuts = guardList("stock_out_entries", stockOutDao.getStockOutNeedingSync()) { it.id },
             suppliers = pendingSuppliersToPush,
             purchasesWithItems = pendingPurchasesWithItems,
@@ -8056,6 +8420,9 @@ class StoreRepository private constructor(
                 if (delRes?.isSuccess == true) {
                     ledgerDao.deleteLedgerEntryFromSync(delLedger.id)
                     com.example.util.QuotaCircuitBreaker.recordBackgroundWrites(context, 1)
+                    if (com.example.util.KhataLinkHelper.isCustomerLedgerEntry(delLedger)) {
+                        triggerAutoPublicKhataSyncForCustomer(delLedger.partyId)
+                    }
                 } else {
                     val err = delRes?.exceptionOrNull()
                     if (err != null && com.example.util.QuotaResetCalculator.isHardQuotaExhaustedThrowable(err)) {
@@ -8735,6 +9102,7 @@ class StoreRepository private constructor(
         val failedIds = mutableListOf<String>()
         var lastErr: Throwable? = null
 
+        val touchedCustomerIds = linkedSetOf<String>()
         for (sale in safeToUpload) {
             if (com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)) {
                 failedIds.add(sale.id)
@@ -8744,17 +9112,38 @@ class StoreRepository private constructor(
             val linkedLedgers = database.ledgerDao().getEntriesByReferenceId(sale.id).filter { !it.isDeleted }
             val linkedCashLedgers = database.cashLedgerDao().getAllEntriesSync()
                 .filter { !it.isDeleted && it.type.equals("SALE", ignoreCase = true) && it.sourceRef == sale.id }
+            val primaryCustId = linkedLedgers
+                .firstOrNull { com.example.util.KhataLinkHelper.isCustomerLedgerEntry(it) }
+                ?.partyId
+                ?.trim()
+                .orEmpty()
+            val updatedCustomer = if (primaryCustId.isNotBlank()) {
+                database.customerDao().getCustomerById(primaryCustId)?.let { cust ->
+                    val custEntries = database.ledgerDao().getEntriesForPartySync(cust.id)
+                    val recalcBal = com.example.util.LedgerCalculator.calculateCustomerBalance(cust.id, custEntries)
+                    cust.copy(balance = recalcBal, needsSync = false)
+                }
+            } else null
             val res = firestoreManager.pushVerifiedMissingSaleBundle(
                 sale = sale,
                 items = items,
                 ledgerEntries = linkedLedgers,
-                cashLedgerEntries = linkedCashLedgers
+                cashLedgerEntries = linkedCashLedgers,
+                updatedCustomer = updatedCustomer
             )
             res.fold(
                 onSuccess = { didUpload ->
                     if (didUpload) uploadedCount++ else skippedCount++
+                    for (entry in linkedLedgers) {
+                        if (com.example.util.KhataLinkHelper.isCustomerLedgerEntry(entry)) {
+                            touchedCustomerIds.add(entry.partyId)
+                        }
+                    }
                     database.withTransaction {
                         database.saleDao().insertSale(sale.copy(needsSync = false))
+                        if (updatedCustomer != null) {
+                            database.customerDao().insertCustomer(updatedCustomer)
+                        }
                     }
                 },
                 onFailure = { err ->
@@ -8765,6 +9154,10 @@ class StoreRepository private constructor(
             if (safeToUpload.size > 5) {
                 kotlinx.coroutines.delay(40L)
             }
+        }
+        for (custId in touchedCustomerIds) {
+            if (com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)) break
+            reconcileCustomerPublicKhata(custId)
         }
 
         updatePendingSyncCount()
@@ -9236,6 +9629,99 @@ class StoreRepository private constructor(
         firestoreManager.backfillPublicKhataHistory(entries, detailsByEntryId)
     }
 
+    private fun publicKhataMutexFor(customerId: String): Mutex =
+        publicKhataMutexes.computeIfAbsent(customerId) { Mutex() }
+
+    /**
+     * Reconciles a single customer's complete local ledger against `customers/{id}/public_ledger`
+     * on Firestore server: upserts missing/stale/non-enriched entries, deletes only locally
+     * soft-deleted tombstones, and aligns cached customer balance if drifted.
+     */
+    suspend fun reconcileCustomerPublicKhata(customerId: String): Result<Int> = withContext(Dispatchers.IO) {
+        val cleanId = customerId.trim()
+        if (cleanId.isBlank()) return@withContext Result.success(0)
+        if (!canSyncWithFirestore() ||
+            !isNetworkConnected() ||
+            com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)
+        ) {
+            return@withContext Result.failure(IllegalStateException("Cloud sync unavailable"))
+        }
+        publicKhataMutexFor(cleanId).withLock {
+            val customer = database.customerDao().getCustomerById(cleanId)
+                ?: return@withLock Result.success(0)
+            val allLocalEntries = database.ledgerDao().getAllEntriesForPartyIncludingDeletedSync(cleanId)
+            val activeLocalEntries = allLocalEntries.filter {
+                !it.isDeleted && com.example.util.PublicKhataReconciler.isCustomerEntryForId(it, cleanId)
+            }
+            val mirrorDetailsByEntryId = buildMirrorDetailsMapForEntries(activeLocalEntries)
+            val cloudRes = firestoreManager.fetchCustomerPublicLedgerDocsFromServer(cleanId)
+            if (cloudRes.isFailure) {
+                return@withLock Result.failure(
+                    cloudRes.exceptionOrNull() ?: IllegalStateException("Failed to fetch public Khata")
+                )
+            }
+            val cloudDocs = cloudRes.getOrThrow()
+            val plan = com.example.util.PublicKhataReconciler.computeReconcilePlan(
+                customerId = cleanId,
+                currentCustomerBalance = customer.balance,
+                allLocalCustomerEntries = allLocalEntries,
+                cloudPublicDocsById = cloudDocs,
+                mirrorDetailsByEntryId = mirrorDetailsByEntryId
+            )
+            if (!plan.hasMutations) {
+                return@withLock Result.success(0)
+            }
+            val shouldSyncCustomerDoc = plan.shouldUpdateCustomerBalance ||
+                plan.entriesToUpsert.isNotEmpty() ||
+                plan.entryIdsToDelete.isNotEmpty()
+            val updatedCustomerForCloud = if (shouldSyncCustomerDoc) {
+                customer.copy(balance = plan.recomputedBalance, needsSync = false)
+            } else {
+                null
+            }
+            val applyRes = firestoreManager.applyCustomerPublicKhataReconcileBatch(
+                customerId = cleanId,
+                updatedCustomerForBalance = updatedCustomerForCloud,
+                entriesToUpsert = plan.entriesToUpsert,
+                mirrorDetailsByEntryId = mirrorDetailsByEntryId,
+                entryIdsToDelete = plan.entryIdsToDelete
+            )
+            if (applyRes.isSuccess) {
+                if (plan.shouldUpdateCustomerBalance) {
+                    val latest = database.customerDao().getCustomerById(cleanId)
+                    if (latest != null && kotlin.math.abs(latest.balance - plan.recomputedBalance) > 0.005) {
+                        database.customerDao().insertCustomer(
+                            latest.copy(balance = plan.recomputedBalance)
+                        )
+                    }
+                }
+                val touched = plan.entriesToUpsert.size + plan.entryIdsToDelete.size
+                Log.d(TAG, "reconcileCustomerPublicKhata($cleanId): synced $touched public_ledger change(s)")
+            }
+            applyRes
+        }
+    }
+
+    fun triggerAutoPublicKhataSyncForCustomer(customerId: String) {
+        val cleanId = customerId.trim()
+        if (cleanId.isBlank()) return
+        if (!isAutomaticBackgroundPushAllowed() ||
+            !isNetworkConnected() ||
+            com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)
+        ) {
+            return
+        }
+        if (!inFlightAutoPublicKhataCustomers.add(cleanId)) return
+        scope.launch {
+            try {
+                delay(150L)
+                reconcileCustomerPublicKhata(cleanId)
+            } finally {
+                inFlightAutoPublicKhataCustomers.remove(cleanId)
+            }
+        }
+    }
+
     /**
      * Recomputes local progress for the one-time resumable Khata item-details backfill (zero Firestore reads).
      */
@@ -9534,14 +10020,30 @@ class StoreRepository private constructor(
             )
         }
         val remoteProducts = productsRes.getOrThrow()
-        mergeProductsIntoRoom(remoteProducts, isFromCache = false, allowPrune = true)
+        val refreshedProducts = mergeProductsIntoRoom(
+            remoteProducts = remoteProducts,
+            isFromCache = false,
+            allowPrune = true,
+            allowOverwriteStaleGuarded = true
+        )
         succeededWatermarks[com.example.data.sync.IncrementalSyncWatermarkLogic.SyncCollection.PRODUCTS] = emptyList()
 
         var batchesCount = 0
+        var refreshedBatches = 0
         firestoreManager.fetchBatchesFromServer().onSuccess { batches ->
             batchesCount = batches.size
-            mergeBatchesIntoRoom(batches, isFromCache = false)
+            refreshedBatches = mergeBatchesIntoRoom(
+                remoteBatches = batches,
+                isFromCache = false,
+                allowPrune = true,
+                allowOverwriteStaleGuarded = true
+            )
             succeededWatermarks[com.example.data.sync.IncrementalSyncWatermarkLogic.SyncCollection.PRODUCT_BATCHES] = emptyList()
+        }
+        if (refreshedProducts > 0 || refreshedBatches > 0) {
+            DataSyncManager.recordSuccess(
+                "Stock reconciled: refreshed $refreshedProducts stuck product(s) & $refreshedBatches batch(es) from cloud"
+            )
         }
         val phoneSnap = if (!com.example.util.DeviceRoleHelper.isTabletDevice(context) &&
             com.example.util.PhoneOldRecordGuard.hasSnapshot(context)
@@ -9778,11 +10280,9 @@ class StoreRepository private constructor(
             val pendingLedgers = database.ledgerDao().getLedgerEntriesNeedingSync()
             val pendingCustomers = database.customerDao().getCustomersNeedingSync()
             val pendingSuppliers = database.supplierDao().getSuppliersNeedingSync()
+            val allLocalLedgers = database.ledgerDao().getAllLedgerEntriesSync()
             val customersById = database.customerDao().getAllCustomersSync().associateBy { it.id }
             val suppliersById = database.supplierDao().getAllSuppliersSync().associateBy { it.id }
-            val unblockedIds = pendingLedgers
-                .filter { !it.isDeleted && it.id.trim() !in blockedLedgers }
-                .map { it.id }
 
             if (!canSyncWithFirestore() || !isNetworkConnected()) {
                 val msg = if (!isNetworkConnected()) {
@@ -9807,38 +10307,18 @@ class StoreRepository private constructor(
                 return@withContext Result.failure(IllegalStateException(msg))
             }
 
-            if (unblockedIds.isEmpty()) {
-                val cleanReport = com.example.data.sync.KhataSyncReconciler.buildKhataSyncReport(
-                    localPendingLedgers = pendingLedgers,
-                    customersById = customersById,
-                    suppliersById = suppliersById,
-                    blockedLedgerIds = blockedLedgers,
-                    blockedCustomerIds = blockedCustomers,
-                    blockedSupplierIds = blockedSuppliers,
-                    localPendingCustomers = pendingCustomers,
-                    localPendingSuppliers = pendingSuppliers,
-                    cloudActiveLedgerIds = emptySet(),
-                    isCloudCheckDone = true
-                )
-                _khataSyncReport.value = cleanReport
-                return@withContext Result.success(cleanReport)
-            }
-
-            val idsRes = firestoreManager.checkLedgerEntryIdsOnServer(unblockedIds)
+            // True Phone-vs-Cloud comparison: fetch ALL server ledger IDs (active + soft-deleted)
+            // so even missing entries marked needsSync=false or trapped in PhoneOldRecordGuard are caught.
+            val idsRes = firestoreManager.fetchAllLedgerEntryIdsFromServer()
             return@withContext idsRes.fold(
                 onSuccess = { (cloudActive, cloudDeleted) ->
-                    val report = com.example.data.sync.KhataSyncReconciler.buildKhataSyncReport(
-                        localPendingLedgers = pendingLedgers,
+                    val report = com.example.data.sync.KhataSyncReconciler.buildFullServerDiffReport(
+                        allLocalLedgers = allLocalLedgers,
                         customersById = customersById,
                         suppliersById = suppliersById,
                         blockedLedgerIds = blockedLedgers,
-                        blockedCustomerIds = blockedCustomers,
-                        blockedSupplierIds = blockedSuppliers,
-                        localPendingCustomers = pendingCustomers,
-                        localPendingSuppliers = pendingSuppliers,
                         cloudActiveLedgerIds = cloudActive,
-                        cloudDeletedLedgerIds = cloudDeleted,
-                        isCloudCheckDone = true
+                        cloudDeletedLedgerIds = cloudDeleted
                     )
                     _khataSyncReport.value = report
                     Result.success(report)
@@ -9902,7 +10382,8 @@ class StoreRepository private constructor(
             localLedgers = allLocalLedgers,
             blockedLedgerIds = blockedLedgers,
             cloudActiveLedgerIds = cloudActive,
-            cloudDeletedLedgerIds = cloudDeleted
+            cloudDeletedLedgerIds = cloudDeleted,
+            allowVerifiedMissingGuarded = true
         )
         if (toUpload.isEmpty()) {
             // Clear dirty flag for entries already confirmed present on cloud
@@ -9917,6 +10398,7 @@ class StoreRepository private constructor(
 
         var uploadedCount = 0
         var lastError: Throwable? = null
+        val touchedCustomerIds = linkedSetOf<String>()
         for (entry in toUpload) {
             val isSupplier = com.example.data.sync.KhataSyncReconciler.isSupplierEntry(entry)
             var updatedCust: Customer? = null
@@ -9935,13 +10417,7 @@ class StoreRepository private constructor(
                     val entries = database.ledgerDao().getEntriesForPartySync(cust.id)
                     val recalcBal = com.example.utils.LedgerCalculator.calculateCustomerBalance(cust.id, entries)
                     updatedCust = cust.copy(balance = recalcBal, needsSync = false)
-                    if (entry.type.equals("PAYMENT", ignoreCase = true)) {
-                        mirrorDetails = com.example.util.KhataEntryDetailsHelper.buildForPayment(
-                            entry = entry,
-                            rawPaymentMode = "",
-                            configuredPaymentModes = com.example.data.store.StoreInfoManager.currentPaymentModes
-                        )
-                    }
+                    mirrorDetails = resolveMirrorDetailsForEntry(entry)
                 }
             }
 
@@ -9954,6 +10430,9 @@ class StoreRepository private constructor(
             if (pushRes.isSuccess) {
                 val uploaded = pushRes.getOrThrow()
                 if (uploaded) uploadedCount++
+                if (!isSupplier && entry.partyId.isNotBlank()) {
+                    touchedCustomerIds.add(entry.partyId)
+                }
                 database.withTransaction {
                     database.ledgerDao().insertLedgerEntry(entry.copy(needsSync = false))
                     updatedCust?.let { database.customerDao().insertCustomer(it) }
@@ -9964,6 +10443,10 @@ class StoreRepository private constructor(
                 break
             }
             delay(60L)
+        }
+        for (custId in touchedCustomerIds) {
+            if (com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)) break
+            reconcileCustomerPublicKhata(custId)
         }
         updatePendingSyncCount()
         checkKhataSyncAgainstCloud()
@@ -10026,9 +10509,56 @@ class StoreRepository private constructor(
      */
     suspend fun forceUploadLocalDataToCloud(): Result<String> = withContext(Dispatchers.IO) {
         if (!com.example.util.DeviceRoleHelper.isTabletDevice(context)) {
-            val msg = "Only the store tablet can upload local data to (default). Phones must not upload old records."
-            DataSyncManager.recordError(msg)
-            return@withContext Result.failure(IllegalStateException(msg))
+            if (com.example.ui.screens.StorePreferences.isDefaultDbMigrationPending(context)) {
+                val msg = "Phone migration is still waiting on tablet confirmation. Unlock phone or check tablet status first."
+                DataSyncManager.recordError(msg)
+                return@withContext Result.failure(IllegalStateException(msg))
+            }
+            if (!canSyncWithFirestore()) {
+                return@withContext Result.failure(IllegalStateException("Sign in as authorized staff first."))
+            }
+            if (!isNetworkConnected()) {
+                val msg = "No internet connection. Connect to internet to upload missing phone entries."
+                DataSyncManager.recordError(msg)
+                return@withContext Result.failure(IllegalStateException(msg))
+            }
+            if (com.example.util.QuotaCircuitBreaker.isQuotaPaused(context)) {
+                val state = com.example.util.QuotaCircuitBreaker.currentState(context)
+                val friendly = com.example.util.FirestoreSyncErrorHelper.classifyMessage(
+                    state.lastQuotaError ?: "RESOURCE_EXHAUSTED: Quota limit exceeded."
+                )
+                DataSyncManager.recordError(friendly.messageEn)
+                return@withContext Result.failure(IllegalStateException(friendly.messageEn))
+            }
+            return@withContext try {
+                DataSyncManager.clearError()
+                DataSyncManager.setStatus(SyncStatus.SYNCING)
+                val pushedOk = pushPendingLocalChanges()
+                val diffRes = checkKhataSyncAgainstCloud()
+                val missingIds = diffRes.getOrNull()?.waitingEntries?.map { it.entry.id }.orEmpty()
+                val khataSummary = if (missingIds.isNotEmpty()) {
+                    uploadVerifiedKhataEntries(missingIds).getOrElse { it.message ?: "Khata upload failed" }
+                } else {
+                    ""
+                }
+                DataSyncManager.setStatus(if (pushedOk) SyncStatus.LIVE_ACTIVE else SyncStatus.ERROR)
+                val summaryMsg = when {
+                    missingIds.isNotEmpty() && khataSummary.isNotBlank() -> khataSummary
+                    pushedOk -> "Phone changes uploaded safely. All Khata & Supplier entries match cloud."
+                    else -> DataSyncManager.lastError.value ?: "Some phone changes could not be uploaded."
+                }
+                if (pushedOk || missingIds.isNotEmpty()) {
+                    Result.success(summaryMsg)
+                } else {
+                    Result.failure(IllegalStateException(summaryMsg))
+                }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                val rawMsg = com.example.util.FirestoreSyncErrorHelper.extractCompleteRawMessage(e)
+                DataSyncManager.recordError(rawMsg)
+                DataSyncManager.setStatus(SyncStatus.ERROR)
+                Result.failure(e)
+            }
         }
         if (firestoreManager.getConnectedDatabaseId() == com.example.data.firestore.FirestoreProvider.DEFAULT_DATABASE_ID) {
             return@withContext startOrResumeDefaultDbMigrationUpload()
@@ -10275,8 +10805,17 @@ class StoreRepository private constructor(
                                 remoteProducts = seed.active,
                                 isFromCache = false,
                                 softDeletedIds = seed.deletedIds,
-                                allowPrune = true
+                                allowPrune = true,
+                                allowOverwriteStaleGuarded = true
                             )
+                            firestoreManager.fetchBatchesInitialSeed().onSuccess { batchSeed ->
+                                mergeBatchesIntoRoom(
+                                    remoteBatches = batchSeed.active,
+                                    isFromCache = false,
+                                    allowPrune = true,
+                                    allowOverwriteStaleGuarded = true
+                                )
+                            }
                             val (uid, dbId) = currentSyncScopeKey()
                             val col = com.example.data.sync.IncrementalSyncWatermarkLogic.SyncCollection.PRODUCTS
                             val prevPlan = watermarkStore.getPlan(uid, dbId, col)
@@ -13395,6 +13934,10 @@ class StoreRepository private constructor(
                 markCashLedgerEntriesSyncedInTx(persistedCash, commitResult.cashBalances)
             }
             updatePendingSyncCount()
+            triggerAutoPublicKhataSyncForCustomer(targetCust.id)
+            if (oldCustToClean.isNotBlank()) {
+                triggerAutoPublicKhataSyncForCustomer(oldCustToClean)
+            }
             return Result.success(Unit)
         }
 

@@ -239,4 +239,61 @@ class KhataSyncReconcilerTest {
         assertEquals(169.0, report.customerWaitingAmount, 0.001)
         assertEquals(250.0, report.supplierWaitingAmount, 0.001)
     }
+
+    @Test
+    fun `full server diff catches missing 250 supplier payment even when needsSync is false or guarded`() {
+        val customers = mapOf("c1" to customer("c1", "Aakash", 208.0, needsSync = false))
+        val suppliers = mapOf("s1" to supplier("s1", "Metro Traders", 9388.0, needsSync = false))
+        val allLocal = listOf(
+            ledger("l_synced_ok", "c1", "CUSTOMER", "PAYMENT", 100.0, datetime = 100L, needsSync = false),
+            ledger("l_missing_sup_250_synced", "s1", "SUPPLIER", "PAYMENT_MADE", 250.0, datetime = 200L, needsSync = false),
+            ledger("l_missing_guarded_cust", "c1", "CUSTOMER", "PAYMENT", 50.0, datetime = 300L, needsSync = true),
+            ledger("l_cloud_deleted", "s1", "SUPPLIER", "PAYMENT_MADE", 75.0, datetime = 400L, needsSync = false),
+            ledger("l_local_deleted", "c1", "CUSTOMER", "PAYMENT", 25.0, datetime = 500L, needsSync = false, isDeleted = true)
+        )
+
+        val report = KhataSyncReconciler.buildFullServerDiffReport(
+            allLocalLedgers = allLocal,
+            customersById = customers,
+            suppliersById = suppliers,
+            blockedLedgerIds = setOf("l_missing_guarded_cust"),
+            cloudActiveLedgerIds = setOf("l_synced_ok", "l_cloud_only_on_tablet"),
+            cloudDeletedLedgerIds = setOf("l_cloud_deleted")
+        )
+
+        assertTrue(report.isCloudCheckDone)
+        assertEquals(2, report.totalWaitingCount)
+        assertEquals(1, report.cloudOnlyCount)
+        assertEquals(1, report.deletedOnCloudCount)
+        assertEquals(250.0, report.supplierWaitingAmount, 0.001)
+        assertEquals(50.0, report.customerWaitingAmount, 0.001)
+        assertEquals(
+            KhataSyncReconciler.MissingReason.MISSING_IN_CLOUD_SYNCED,
+            report.supplierWaitingEntries.first().missingReason
+        )
+        assertEquals(
+            KhataSyncReconciler.MissingReason.MISSING_IN_CLOUD_GUARDED,
+            report.customerWaitingEntries.first().missingReason
+        )
+    }
+
+    @Test
+    fun `verified missing upload allows guarded absent entry but still blocks duplicates and tombstones`() {
+        val local = listOf(
+            ledger("l_guarded_missing_250", "s1", "SUPPLIER", "PAYMENT_MADE", 250.0, datetime = 100L, needsSync = false),
+            ledger("l_already_in_cloud", "s1", "SUPPLIER", "PAYMENT_MADE", 90.0, datetime = 200L, needsSync = true),
+            ledger("l_deleted_in_cloud", "s1", "SUPPLIER", "PAYMENT_MADE", 75.0, datetime = 300L, needsSync = true)
+        )
+
+        val selected = KhataSyncReconciler.selectSafeLedgerEntriesToUpload(
+            requestedEntryIds = local.map { it.id },
+            localLedgers = local,
+            blockedLedgerIds = setOf("l_guarded_missing_250"),
+            cloudActiveLedgerIds = setOf("l_already_in_cloud"),
+            cloudDeletedLedgerIds = setOf("l_deleted_in_cloud"),
+            allowVerifiedMissingGuarded = true
+        )
+
+        assertEquals(listOf("l_guarded_missing_250"), selected.map { it.id })
+    }
 }
